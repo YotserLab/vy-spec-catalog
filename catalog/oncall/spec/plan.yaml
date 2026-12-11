@@ -1,0 +1,486 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: Python 3
+  framework: Django + Django REST Framework with Celery workers and Channels-free polling API
+  backend: engine/ Django project with apps per domain (alerts, schedules, integrations, user_management)
+  database: relational database via Django ORM (PostgreSQL or MySQL; django_mysql supported)
+  queue: Celery broker RabbitMQ or Redis for escalations, notifications and scheduled tasks
+  frontend: React SPA (grafana-plugin) embedding engine APIs plus public API
+  notifications: provider apps for Slack, Telegram, email, SMS/voice (Twilio, Exotel), webhooks and mobile push
+decisions:
+  D01:
+    decision: Every public object exposes a prefixed publicPrimaryKey generated at creation
+    because: NF01 keeps API identifiers stable and typed across channels, schedules, users and alert groups for
+      the Grafana plugin
+    rejected: raw sequential database ids
+    accepted_loss: an extra unique column maintained per object type
+    revisit_when: key generation becomes a write-path bottleneck
+  D02:
+    decision: Open alert groups are deduplicated at the database level by channel, channel filter, distinction and
+      open flag
+    because: NF02 guarantees at most one open group per combination under concurrent alert ingestion
+    rejected: application-level locking or post-insert cleanup
+    accepted_loss: a partial unique index couples grouping semantics to schema
+    revisit_when: grouping rules outgrow the fixed column set
+  D03:
+    decision: Escalation, notification and reminder work runs as Celery tasks on a RabbitMQ or Redis broker
+    because: constraints allow a Celery broker; wait steps, rate-limit handling and unsilence timers need durable
+      async retries
+    rejected: executing escalation synchronously inside the alert POST
+    accepted_loss: broker becomes a required runtime dependency for alerting latency
+    revisit_when: broker outages delay paging beyond acceptable incident response time
+  D04:
+    decision: Schedule-affecting mutations (shift edits, swap deletes) are soft deletes or timestamp truncations
+    because: NF04 keeps history and in-flight schedules consistent while the final iCal regenerates
+    rejected: hard deletes of started shifts
+    accepted_loss: queries must always filter deletedAt/until
+    revisit_when: soft-deleted row volume degrades schedule reads
+data_model:
+  AlertReceiveChannel:
+    fields:
+    - id
+    - publicPrimaryKey
+    - organizationId
+    - teamId
+    - authorId
+    - serviceAccountId
+    - integration
+    - token
+    - allowSourceBasedResolving
+    - verbalName
+    - deletedAt
+    - groupingIdTemplate
+    - resolveConditionTemplate
+    - acknowledgeConditionTemplate
+    - rateLimitedInSlackAt
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: organizationId
+    - to: Team
+      kind: many-to-one
+      via: teamId
+    - to: User
+      kind: many-to-one
+      via: authorId
+    - to: ServiceAccount
+      kind: many-to-one
+      via: serviceAccountId
+    - to: ChannelFilter
+      kind: one-to-many
+      via: alertReceiveChannelId
+    - to: AlertGroup
+      kind: one-to-many
+      via: channelId
+  ChannelFilter:
+    fields:
+    - id
+    - publicPrimaryKey
+    - alertReceiveChannelId
+    - escalationChainId
+    - order
+    - filteringTerm
+    - filteringTermType
+    - filteringLabels
+    - isDefault
+    - notifyInSlack
+    - notifyInTelegram
+    - slackChannelId
+    relations:
+    - to: AlertReceiveChannel
+      kind: many-to-one
+      via: alertReceiveChannelId
+    - to: EscalationChain
+      kind: many-to-one
+      via: escalationChainId
+    - to: AlertGroup
+      kind: one-to-many
+      via: channelFilterId
+  AlertGroup:
+    fields:
+    - id
+    - publicPrimaryKey
+    - channelId
+    - channelFilterId
+    - distinction
+    - isOpenForGrouping
+    - resolved
+    - resolvedAt
+    - resolvedBy
+    - acknowledged
+    - acknowledgedAt
+    - acknowledgedBy
+    - silenced
+    - silencedAt
+    - silencedUntil
+    - silencedByUser
+    - rawEscalationSnapshot
+    - maintenanceUuid
+    - rootAlertGroupId
+    - responseTime
+    relations:
+    - to: AlertReceiveChannel
+      kind: many-to-one
+      via: channelId
+    - to: ChannelFilter
+      kind: many-to-one
+      via: channelFilterId
+    - to: AlertGroup
+      kind: many-to-one
+      via: rootAlertGroupId
+    - to: AlertGroup
+      kind: one-to-many
+      via: rootAlertGroupId
+    - to: Alert
+      kind: one-to-many
+      via: alertGroupId
+  Alert:
+    fields:
+    - id
+    - publicPrimaryKey
+    - alertGroupId
+    - title
+    - message
+    - startsAt
+    - endsAt
+    - status
+    - wipedAt
+    relations:
+    - to: AlertGroup
+      kind: many-to-one
+      via: alertGroupId
+  AlertGroupLogRecord:
+    fields:
+    - id
+    - type
+    - reason
+    - authorId
+    - actionSource
+    - createdAt
+    relations:
+    - to: User
+      kind: many-to-one
+      via: authorId
+  EscalationChain:
+    fields:
+    - id
+    - publicPrimaryKey
+    - organizationId
+    - teamId
+    - name
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: organizationId
+    - to: Team
+      kind: many-to-one
+      via: teamId
+    - to: ChannelFilter
+      kind: one-to-many
+      via: escalationChainId
+    - to: EscalationPolicy
+      kind: one-to-many
+      via: escalationChainId
+  EscalationPolicy:
+    fields:
+    - id
+    - publicPrimaryKey
+    - escalationChainId
+    - order
+    - step
+    - waitDelay
+    - notifyScheduleId
+    - notifyToGroupId
+    - notifyToTeamMembersId
+    - notifyToUsersQueue
+    - fromTime
+    - toTime
+    - numAlertsInWindow
+    - numMinutesInWindow
+    - customWebhookId
+    - severity
+    - important
+    relations:
+    - to: EscalationChain
+      kind: many-to-one
+      via: escalationChainId
+    - to: OnCallSchedule
+      kind: many-to-one
+      via: notifyScheduleId
+  OnCallSchedule:
+    fields:
+    - id
+    - publicPrimaryKey
+    - organizationId
+    - teamId
+    - name
+    - timeZone
+    - slackChannelId
+    - slackUserGroupId
+    - notifyOnCallShiftFreq
+    - mentionOnCallStart
+    - mentionOnCallNext
+    - notifyEmptyOnCall
+    - hasGaps
+    - gapsReportSentAt
+    - hasEmptyShifts
+    - emptyShiftsReportSentAt
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: organizationId
+    - to: Team
+      kind: many-to-one
+      via: teamId
+    - to: EscalationPolicy
+      kind: one-to-many
+      via: notifyScheduleId
+    - to: CustomOnCallShift
+      kind: one-to-many
+      via: scheduleId
+    - to: ShiftSwapRequest
+      kind: one-to-many
+      via: scheduleId
+  CustomOnCallShift:
+    fields:
+    - id
+    - publicPrimaryKey
+    - organizationId
+    - teamId
+    - scheduleId
+    - name
+    - timeZone
+    - source
+    - type
+    - start
+    - duration
+    - rotationStart
+    - frequency
+    - interval
+    - until
+    - weekStart
+    - byDay
+    - byMonth
+    - byMonthday
+    - users
+    - rollingUsers
+    - startRotationFromUserIndex
+    - priorityLevel
+    - updatedShiftId
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: organizationId
+    - to: Team
+      kind: many-to-one
+      via: teamId
+    - to: OnCallSchedule
+      kind: many-to-one
+      via: scheduleId
+    - to: CustomOnCallShift
+      kind: many-to-one
+      via: updatedShiftId
+    - to: CustomOnCallShift
+      kind: one-to-many
+      via: updatedShiftId
+  ScheduleEvent:
+    fields:
+    - start
+    - end
+    - users
+    - priorityLevel
+  ShiftSwapRequest:
+    fields:
+    - id
+    - publicPrimaryKey
+    - scheduleId
+    - swapStart
+    - swapEnd
+    - description
+    - beneficiaryId
+    - benefactorId
+    - slackMessageId
+    - deletedAt
+    - createdAt
+    - updatedAt
+    relations:
+    - to: OnCallSchedule
+      kind: many-to-one
+      via: scheduleId
+    - to: User
+      kind: many-to-one
+      via: beneficiaryId
+    - to: User
+      kind: many-to-one
+      via: benefactorId
+  Organization:
+    fields:
+    - id
+    - publicPrimaryKey
+    - stackId
+    - orgId
+    - name
+    - isMoved
+    - defaultSlackChannelId
+    - alertGroupTableColumns
+    - provisionedPlugins
+    relations:
+    - to: AlertReceiveChannel
+      kind: one-to-many
+      via: organizationId
+    - to: EscalationChain
+      kind: one-to-many
+      via: organizationId
+    - to: OnCallSchedule
+      kind: one-to-many
+      via: organizationId
+    - to: CustomOnCallShift
+      kind: one-to-many
+      via: organizationId
+    - to: Team
+      kind: one-to-many
+      via: organizationId
+    - to: User
+      kind: one-to-many
+      via: organizationId
+    - to: ServiceAccount
+      kind: one-to-many
+      via: organizationId
+  Team:
+    fields:
+    - id
+    - publicPrimaryKey
+    - organizationId
+    - teamId
+    - name
+    - email
+    - avatarUrl
+    - isSharingResourcesToAll
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: organizationId
+    - to: AlertReceiveChannel
+      kind: one-to-many
+      via: teamId
+    - to: EscalationChain
+      kind: one-to-many
+      via: teamId
+    - to: OnCallSchedule
+      kind: one-to-many
+      via: teamId
+    - to: CustomOnCallShift
+      kind: one-to-many
+      via: teamId
+  User:
+    fields:
+    - id
+    - publicPrimaryKey
+    - userId
+    - organizationId
+    - username
+    - role
+    - permissions
+    - isActive
+    - notificationRule
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: organizationId
+    - to: AlertReceiveChannel
+      kind: one-to-many
+      via: authorId
+    - to: AlertGroupLogRecord
+      kind: one-to-many
+      via: authorId
+    - to: ShiftSwapRequest
+      kind: one-to-many
+      via: beneficiaryId
+    - to: ShiftSwapRequest
+      kind: one-to-many
+      via: benefactorId
+  ServiceAccount:
+    fields:
+    - id
+    - grafanaId
+    - organizationId
+    - name
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: organizationId
+    - to: AlertReceiveChannel
+      kind: one-to-many
+      via: serviceAccountId
+contracts:
+  alert-ingest:
+    kind: http
+    producer: Alert sources (Prometheus, Grafana, Alertmanager)
+    consumers:
+    - alerts
+    idempotency: unique channel token plus grouping by channel/filter/distinction dedupes repeated alerts; resolve
+      signals auto-resolve open groups
+    on_failure: 'na: synchronous http POST'
+    rules:
+    - ALT-R01
+    - ALT-R03
+    - ALT-R06
+    - ALT-R08
+  escalation-dispatch:
+    kind: queue
+    producer: alerts
+    consumers:
+    - escalation
+    - schedules
+    idempotency: each escalation step fires once per open group; repeat-escalation is capped at 5
+    on_failure: Celery retries with backoff; exhausted tasks leave the group open for manual or next-step handling
+    rules:
+    - ESC-R02
+    - ESC-R08
+    - ESC-R09
+  schedule-ical:
+    kind: http
+    producer: schedules
+    consumers:
+    - iCalendar clients
+    idempotency: final schedule iCal is regenerated deterministically whenever shifts change
+    on_failure: 'na: read-only export'
+    rules:
+    - SCH-R06
+    - SCH-R09
+    - SCH-R13
+  swap-notifications:
+    kind: event
+    producer: shift-swaps
+    consumers:
+    - Slack
+    idempotency: Slack message id stored on the request dedupes follow-up reminders
+    on_failure: reminder tasks reschedule; deletedAt requests stop further notifications
+    rules:
+    - SWP-R05
+    - SWP-R07
+    - SWP-R09
+  notification-quota:
+    kind: job
+    producer: organizations
+    consumers:
+    - Email provider
+    - SMS/voice provider (Twilio, Exotel)
+    idempotency: per-user daily counters reset each day; exceeding quota rejects the send
+    on_failure: failed sends are retried by the provider task; quota state is authoritative in DB
+    rules:
+    - ORG-R08
+    - ORG-R12
+external:
+- Alert sources (Prometheus, Grafana, Alertmanager)
+- Slack
+- Telegram
+- Email provider
+- SMS/voice provider (Twilio, Exotel)
+- iCalendar clients
+- Grafana IRM
+structure:
+- engine/apps/<domain>/ (alerts, schedules, integrations, user_management)
+- engine/settings/ configuration
+- grafana-plugin/ React frontend
+- helm/ and docker-compose deployment

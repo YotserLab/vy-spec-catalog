@@ -1,0 +1,157 @@
+# Technical plan for Memos (spec_version 2). Business rules stay in domains/.
+stack:
+  backend: "Go modular backend (Echo HTTP) with a proto-defined store layer"
+  database: "SQLite, MySQL or PostgreSQL via driver-agnostic store migrations (NF04)"
+  api: "ConnectRPC/protobuf API generated from proto definitions"
+  attachments: "Chunked uploads stored on local disk or S3-compatible object storage"
+  frontend: "React single-page app served by the Go binary"
+decisions:
+  D01:
+    decision: "Read authorization is a typed access scope evaluated in SQL before pagination"
+    because: "NF02 and ACC-R01 require fail-closed reads; filtering in the application layer would leak private memos into feeds."
+    rejected: "Post-fetch filtering cannot guarantee private memos never appear in collections."
+    accepted_loss: "The access predicate is embedded in every listing query."
+    revisit_when: "Query complexity grows enough to need a dedicated authorization service."
+  D02:
+    decision: "Comments are independent memo rows linked by an immutable COMMENT relation"
+    because: "ENG-R01 and MEM-R09 reuse the memo pipeline so comments inherit visibility, reactions and payload handling for free."
+    rejected: "A dedicated comment table would duplicate memo semantics and access rules."
+    accepted_loss: "Comment queries must join through memo relations."
+    revisit_when: "Comment volume or threading depth demands a dedicated model."
+  D03:
+    decision: "Usage limits are resolved live at check time with no stored counters"
+    because: "USR-R03 to USR-R05 define an ordered per-user setting evaluated on every check."
+    rejected: "Stored counters drift and cannot express the ordered first-match rule."
+    accepted_loss: "Concurrent requests can overshoot a limit (USR-R05)."
+    revisit_when: "Strict quota enforcement becomes a requirement."
+  D04: "SPACE visibility reuses space membership for both reads and writes, enforced inside the write transaction via MemoWritePolicy (NF01, SPC-R06, SPC-R07)"
+data_model:
+  Memo:
+    fields: ["id: int pk", "uid: string unique", "content: text markdown", "visibility: enum PUBLIC|PROTECTED|PRIVATE|SPACE", "pinned: boolean", "row_status: enum NORMAL|ARCHIVED", "space_id: uuid fk nullable", "creator_id: int fk", "created_ts: timestamp", "updated_ts: timestamp"]
+    relations:
+      - {to: User, kind: many-to-one, via: creator_id}
+      - {to: Space, kind: many-to-one, via: space_id}
+      - {to: MemoPayload, kind: one-to-one, via: memo_id}
+      - {to: MemoShare, kind: one-to-many, via: memo_id}
+      - {to: Attachment, kind: one-to-many, via: memo_id}
+      - {to: Reaction, kind: one-to-many, via: memo_id}
+      - {to: MemoRelation, kind: one-to-many, via: memo_id}
+      - {to: MemoComment, kind: one-to-many, via: context_memo_id}
+  MemoPayload:
+    fields: ["tags: json", "property_title: string", "has_link: boolean", "has_code: boolean", "has_task_list: boolean", "has_incomplete_tasks: boolean", "location: json"]
+    relations:
+      - {to: Memo, kind: one-to-one, via: memo_id}
+  MemoShare:
+    fields: ["id: int pk", "uid: string", "memo_id: int fk", "creator_id: int fk", "expires_ts: timestamp nullable"]
+    relations:
+      - {to: Memo, kind: many-to-one, via: memo_id}
+      - {to: User, kind: many-to-one, via: creator_id}
+  MemoAccessScope:
+    fields: ["user_id: int fk", "allow_public: boolean", "allow_protected: boolean"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  MemoWritePolicy:
+    fields: ["actor_user_id: int fk", "lifecycle_only: boolean", "creating_share: boolean"]
+    relations:
+      - {to: User, kind: many-to-one, via: actor_user_id}
+  User:
+    fields: ["id: int pk", "username: string", "role: enum ADMIN|USER", "row_status: enum NORMAL|ARCHIVED", "email: string"]
+    relations:
+      - {to: Memo, kind: one-to-many, via: creator_id}
+      - {to: SpaceMember, kind: one-to-many, via: user_id}
+      - {to: AccessToken, kind: one-to-many, via: user_id}
+      - {to: UsageLimitEntry, kind: many-to-many, via: user_ids}
+  UsageLimitEntry:
+    fields: ["all_users: boolean", "user_ids: json list", "memo_count: int", "memo_content_bytes: int", "storage_bytes: int", "upload_bytes: int"]
+    relations:
+      - {to: User, kind: many-to-many, via: user_ids}
+  AccessToken:
+    fields: ["id: int pk", "user_id: int fk", "token: string", "expires_ts: timestamp nullable"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Attachment:
+    fields: ["id: int pk", "uid: string", "memo_id: int fk", "filename: string", "content_type: string", "size: int", "creator_id: int fk", "storage_path: string"]
+    relations:
+      - {to: Memo, kind: many-to-one, via: memo_id}
+      - {to: User, kind: many-to-one, via: creator_id}
+      - {to: AttachmentThumbnail, kind: one-to-one, via: attachment_id}
+  AttachmentThumbnail:
+    fields: ["attachment_id: int fk", "size: int"]
+    relations:
+      - {to: Attachment, kind: one-to-one, via: attachment_id}
+  MemoComment:
+    fields: ["memo_id: int fk", "context_memo_id: int fk", "visibility: string", "creator_id: int fk"]
+    relations:
+      - {to: Memo, kind: many-to-one, via: memo_id}
+      - {to: Memo, kind: many-to-one, via: context_memo_id}
+      - {to: User, kind: many-to-one, via: creator_id}
+  Reaction:
+    fields: ["id: int pk", "memo_id: int fk", "creator_id: int fk", "reaction_type: string", "created_ts: timestamp"]
+    relations:
+      - {to: Memo, kind: many-to-one, via: memo_id}
+      - {to: User, kind: many-to-one, via: creator_id}
+  MemoRelation:
+    fields: ["memo_id: int fk", "related_memo_id: int fk", "type: enum COMMENT|REFERENCE"]
+    relations:
+      - {to: Memo, kind: many-to-one, via: memo_id}
+      - {to: Memo, kind: many-to-one, via: related_memo_id}
+  Space:
+    fields: ["id: int pk", "uid: string unique", "title: string", "description: text", "icon: string"]
+    relations:
+      - {to: SpaceMember, kind: one-to-many, via: space_id}
+      - {to: SpaceInvitation, kind: one-to-many, via: space_id}
+      - {to: Memo, kind: one-to-many, via: space_id}
+  SpaceMember:
+    fields: ["space_id: int fk", "user_id: int fk", "status: enum INVITED|ACTIVE", "role: enum ADMIN|USER"]
+    relations:
+      - {to: Space, kind: many-to-one, via: space_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  SpaceInvitation:
+    fields: ["space_id: int fk", "user_id: int fk", "status: string"]
+    relations:
+      - {to: Space, kind: many-to-one, via: space_id}
+      - {to: User, kind: many-to-one, via: user_id}
+contracts:
+  memo_api:
+    kind: http
+    producer: memo
+    consumers: [access, space, engagement, attachments]
+    idempotency: "Writes apply only fields in the update mask; missing UIDs are generated; deletes cascade the comment subtree"
+    rules: [MEM-R01, MEM-R10, MEM-R11, MEM-R14, ACC-R01]
+  memo_write_transaction:
+    kind: http
+    producer: memo
+    consumers: [access, space]
+    idempotency: "Actor, space membership and share state are revalidated inside the write transaction via MemoWritePolicy"
+    rules: [ACC-R12, ACC-R13, SPC-R06, SPC-R07, MEM-R12]
+  attachment_upload:
+    kind: http
+    producer: attachments
+    consumers: [account]
+    idempotency: "Uploads are bounded chunks; a committed replacement is never overwritten by a retried finalize of an older upload"
+    rules: [ATT-R01, ATT-R02, ATT-R03, ATT-R04, ATT-R09, USR-R03, USR-R04]
+  comment_create:
+    kind: http
+    producer: engagement
+    consumers: [memo, space, access]
+    idempotency: "Comment creation atomically creates the memo row plus an immutable COMMENT relation; reactions upsert per user, memo and type"
+    rules: [ENG-R01, ENG-R02, ENG-R03, ENG-R04, ENG-R06, MEM-R09]
+  user_webhooks:
+    kind: job
+    producer: account
+    consumers: [webhook-receivers]
+    idempotency: "Webhook preferences are stored per user in settings; deliveries are best-effort notifications"
+    on_failure: "na: webhook delivery retry semantics are out of the extracted scope"
+    rules: [USR-R09]
+  sso_login:
+    kind: http
+    producer: oidc-provider
+    consumers: [account]
+    idempotency: "Personal access tokens authenticate API calls on behalf of their user and can be revoked"
+    rules: [USR-R08, USR-R01]
+external:
+  - object-storage
+  - smtp
+  - webhook-receivers
+  - oidc-provider
+structure: "na: spec mirrors the upstream Go repo layout (server/, store/, proto/); no new target layout is prescribed"

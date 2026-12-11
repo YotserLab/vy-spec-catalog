@@ -1,0 +1,80 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: replication
+prefix: REP
+summary: Continuous update pipeline - the database tracks an OSM replication sequence, periodically downloads diffs up to a size cap, applies them through osm2pgsql in append mode, flushes deletions and records progress with an indexed flag.
+patterns: [command]
+pattern_details:
+  command:
+    roles:
+      invoker: CommandlineParser
+      command: UpdateReplication
+      receiver: NominatimArgs
+    evidence: ["src/nominatim_db/cli.py", "src/nominatim_db/clicmd/replication.py"]
+    note: "replication init/check/update are subcommand operations of one command class"
+entities:
+  ReplicationState:
+    - sequence_id
+    - lastimportdate
+    - indexed
+  DiffBatch:
+    - sequence_from
+    - sequence_to
+    - size_kb
+states:
+  ReplicationState: uninitialized -> active -> lagging -> up_to_date
+permissions:
+  administrator: [init, check, update, configure_interval]
+rules:
+  REP-R01: Replication must be initialized before updates; init maps the database date minus a 3-hour safety margin to a replication sequence and fails if the service is unreachable.
+  REP-R02: check_for_updates compares the stored sequence with the replication service state and reports up-to-date or new-data-available exit codes.
+  REP-R03: Each update downloads diffs starting at sequence_id + 1 up to a configured maximum size in KB.
+  REP-R04: Before downloading, the updater sleeps until the configured update interval has elapsed since the last import date.
+  REP-R05: When data is waiting to be indexed, an indexed_only run skips the download and reports more pending.
+  REP-R06: Applied diffs are written to a temp file, loaded by osm2pgsql in append mode with JIT disabled, then pending deletions are flushed.
+  REP-R07: After a successful apply, the stored sequence and timestamp advance and the indexed flag is set false until indexing completes.
+  REP-R08: An update that finds no new diffs leaves the status untouched and reports no changes.
+  REP-R09: The --once flag exits after a single update; --catch-up keeps running until no changes remain.
+  REP-R10: After replication updates, indexing runs unless disabled, restoring the indexed flag.
+use_cases:
+  REP-UC01:
+    priority: P1
+    story: Operator initializes replication on a fresh import
+    rules:
+      - REP-R01
+      - REP-R02
+    acceptance:
+      - "Given a database with an import date, when --init runs, then the replication sequence is stored and check reports the current state"
+      - "Given an unreachable replication URL, when --init runs, then it fails with a usage error"
+  REP-UC02:
+    priority: P1
+    story: Daemon applies pending diffs on an interval
+    rules:
+      - REP-R03
+      - REP-R04
+      - REP-R06
+      - REP-R07
+    acceptance:
+      - "Given pending diffs and elapsed interval, when update runs, then diffs are downloaded, osm2pgsql appends them, deletions flush and the sequence advances with indexed=false"
+      - "Given the interval has not elapsed, when update runs, then it sleeps until the interval boundary"
+  REP-UC03:
+    priority: P2
+    story: Operator catches up after downtime
+    rules:
+      - REP-R09
+      - REP-R03
+    acceptance:
+      - "Given many pending sequences, when --catch-up runs, then updates repeat in capped batches until no changes remain"
+  REP-UC04:
+    priority: P2
+    story: Update skipped while indexing is pending
+    rules:
+      - REP-R05
+      - REP-R10
+    acceptance:
+      - "Given indexed=false and indexed_only mode, when update runs, then it reports more pending without downloading"
+      - "Given an update with do_index enabled, when indexing finishes, then the indexed flag returns to true"
+edge_cases:
+  - "The init timestamp is backdated 3 hours to guarantee no gap between import and replication -> REP-R01"
+  - "A missing replication setup makes check return exit code 254 and update raise a usage error -> REP-R02"
+  - "Concurrent state is recorded per single-row import_status with date, sequence and indexed flag -> REP-R07"

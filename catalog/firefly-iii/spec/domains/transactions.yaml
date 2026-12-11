@@ -1,0 +1,131 @@
+domain: transactions
+prefix: TRX
+summary: Transaction group validation, type-specific account combinations, balanced journal creation, multi-currency handling and reconciliation protection.
+patterns: [factory, repository, observer, strategy, embedded-queue, outbox, soft-delete, polymorphic-relation, facade]
+pattern_details:
+  factory:
+    roles:
+      factory: [TransactionJournalFactory, TransactionFactory, TransactionGroupFactory]
+      products: [TransactionJournal, Transaction, TransactionGroup]
+    evidence: ["app/Factory/TransactionJournalFactory.php", "app/Factory/TransactionFactory.php", "app/Factory/TransactionGroupFactory.php"]
+    note: "balanced journal creation is delegated to dedicated factories"
+  repository:
+    roles:
+      repository: [JournalRepository, TransactionGroupRepository]
+      contract: [JournalRepositoryInterface, TransactionGroupRepositoryInterface]
+    evidence: ["app/Repositories/Journal/JournalRepository.php", "app/Repositories/TransactionGroup/TransactionGroupRepository.php"]
+    note: "journal and group persistence sits behind repository interfaces"
+  observer:
+    roles:
+      subject: [CreatedSingleTransactionGroup, UpdatedSingleTransactionGroup, DestroyedSingleTransactionGroup]
+      listeners: [ProcessesNewTransactionGroup, ProcessesUpdatedTransactionGroup, ProcessesDestroyedTransactionGroup, StoresAuditLogEntry, MailsNewTransactionsReport]
+    evidence: ["app/Events/Model/TransactionGroup/", "app/Listeners/Model/TransactionGroup/", "app/Handlers/Observer/"]
+    note: "group events drive rule processing, audit logging, mail and cleanup listeners"
+  strategy:
+    roles:
+      context: SearchRuleEngine
+      strategy: ActionInterface
+      impls: [SetBudget, SetCategory, AddTag, ConvertToTransfer, LinkToBill, RemoveAllTags]
+    evidence: ["app/TransactionRules/Engine/SearchRuleEngine.php", "app/TransactionRules/Actions/"]
+    note: "rule actions are interchangeable operations executed by the rule engine"
+  embedded-queue:
+    roles:
+      worker: laravel_queue
+      jobs: [CreateRecurringTransactions, SendWebhookMessage, DownloadExchangeRates, WarnAboutBills]
+    evidence: ["app/Jobs/CreateRecurringTransactions.php", "app/Jobs/SendWebhookMessage.php"]
+    note: "recurring transaction creation and webhook delivery run as queued jobs"
+  outbox:
+    roles:
+      outbox: WebhookMessage
+      dispatcher: SendWebhookMessage
+      log: [WebhookAttempt, WebhookDelivery, WebhookResponse]
+    evidence: ["app/Models/WebhookMessage.php", "app/Jobs/SendWebhookMessage.php", "app/Repositories/TransactionGroup/TransactionGroupRepository.php"]
+    note: "webhook messages are persisted in the same flow then delivered by a queued job"
+  soft-delete:
+    roles:
+      entity: [TransactionJournal, TransactionGroup, Transaction, Rule, RuleGroup]
+      flag: deleted_at
+    evidence: ["app/Models/TransactionJournal.php", "app/Models/TransactionGroup.php", "app/Models/Transaction.php"]
+    note: "journals, groups, transactions and rules use Eloquent SoftDeletes"
+  polymorphic-relation:
+    roles:
+      source: [Attachment, Note]
+      targets: [TransactionJournal, Transaction, Budget]
+      discriminator: [attachable_type, noteable_type]
+    evidence: ["app/Models/Attachment.php", "app/Models/Note.php"]
+    note: "attachments and notes morph to several owning model types"
+  facade:
+    roles:
+      facade: [Steam, Amount, Balance]
+      subsystems: support_helpers
+    evidence: ["app/Support/Facades/"]
+    note: "facades provide a simplified entry point over amount, balance and date helpers"
+entities:
+  TransactionGroup: [id, user_id, user_group_id, title]
+  TransactionJournal: [id, transaction_group_id, transaction_type_id, transaction_currency_id, description, date, date_tz, order, bill_id, completed]
+  Transaction: [id, transaction_journal_id, account_id, transaction_currency_id, amount, foreign_currency_id, foreign_amount, reconciled]
+states:
+  TransactionGroup: "batch_incomplete -> completed"
+  Transaction: "unreconciled -> reconciled; reconciled rows cannot have financial fields updated unless first unreconciled"
+permissions:
+  owner: [create, update, delete, reconcile]
+  member: [create, update]
+  api_client: [create, update, read]
+rules:
+  TRX-R01: "Transaction type must be withdrawal, deposit, transfer, opening-balance or reconciliation."
+  TRX-R02: "Amount is required and must be a positive decimal amount; foreign amount is optional and must be zero or positive."
+  TRX-R03: "A transaction group must contain at least one transaction split, and all splits in one group must have the same transaction type."
+  TRX-R04: "A group with more than one split requires a non-empty group title."
+  TRX-R05: "Every transaction journal is represented by two transaction rows - a negative row on the source account and a positive row on the destination account."
+  TRX-R06: "Withdrawal source and destination accounts must match configured type combinations; transfer additionally rejects identical source and destination accounts."
+  TRX-R07: "A reconciliation transaction must identify either a source account or a destination account, but not both and not neither."
+  TRX-R08: "A bill reference is stored only when the transaction type is withdrawal; bill input on other types is ignored for the journal bill link."
+  TRX-R09: "When source and destination asset or liability accounts use different currencies, foreign amount and foreign currency are mandatory and must correspond to the destination currency for transfers and withdrawals."
+  TRX-R10: "For multi-currency transfers or asset-liability movements, the positive destination row swaps primary and foreign currency amounts so each account sees amount in its expected currency."
+  TRX-R11: "Foreign currency identical to normal currency is normalized away instead of being persisted as foreign currency."
+  TRX-R12: "When error_if_duplicate_hash is true, a journal whose deterministic content hash already exists for the user is rejected as a duplicate of the original transaction group."
+  TRX-R13: "If creating one journal in a multi-journal batch fails or duplicates, all journals already created for that batch are force-deleted before the error is returned."
+  TRX-R14: "Creation emits transaction-group events after persistence with independent flags for rule execution, webhooks and batch submission; rules and webhooks default to enabled."
+  TRX-R15: "A reconciled transaction cannot update amount, foreign amount, currencies or source and destination account identifiers while it remains reconciled."
+use_cases:
+  TRX-UC01:
+    priority: P1
+    story: User records a simple withdrawal
+    rules: [TRX-R01, TRX-R02, TRX-R05, TRX-R06]
+    acceptance:
+      - "Given valid asset source and expense destination, when the withdrawal is created, then the journal contains negative source and positive destination rows"
+      - "Given zero amount, when validation runs, then creation is rejected"
+  TRX-UC02:
+    priority: P1
+    story: User records a transfer between different currency accounts
+    rules: [TRX-R09, TRX-R10, TRX-R11]
+    acceptance:
+      - "Given EUR source and USD destination without foreign amount, when validation runs, then the transfer is rejected"
+      - "Given foreign currency USD and both amounts, when creation succeeds, then source and destination rows expose amounts in their own account currencies"
+  TRX-UC03:
+    priority: P1
+    story: API client imports transactions idempotently
+    rules: [TRX-R12, TRX-R13, TRX-R14]
+    acceptance:
+      - "Given error_if_duplicate_hash true and identical content already exists, when creation runs, then a duplicate validation error is returned"
+      - "Given the second split fails after the first was created, when the batch ends, then no partial journal batch remains"
+  TRX-UC04:
+    priority: P2
+    story: User edits a reconciled transaction
+    rules: [TRX-R15]
+    acceptance:
+      - "Given a reconciled transaction and a new amount in the update payload, when validation runs, then the financial field is rejected"
+      - "Given reconciled is first set false, when the same financial field is updated, then the reconciliation protection no longer applies"
+  TRX-UC05:
+    priority: P2
+    story: User creates a split transaction group
+    rules: [TRX-R03, TRX-R04]
+    acceptance:
+      - "Given two withdrawal splits without group title, when validation runs, then the group is rejected"
+      - "Given mixed withdrawal and deposit splits, when validation runs, then the group is rejected"
+edge_cases:
+  - "Transfer source equals destination -> TRX-R06"
+  - "Reconciliation specifies both sides -> TRX-R07"
+  - "Foreign currency same as primary currency -> TRX-R11"
+  - "Rule deletes transaction immediately after creation -> TRX-R14"
+  - "Updating split group without journal ids -> TRX-R03"

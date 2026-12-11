@@ -1,0 +1,124 @@
+domain: storage
+prefix: STB
+summary: "Local TSDB lifecycle: WAL-backed head, persisted 2-hour blocks, retention by time and size, compaction, tombstone deletes, staleness markers, out-of-order samples, exemplars and snapshots."
+patterns: [iterator]
+pattern_details:
+  iterator:
+    roles:
+      collection: storage.SeriesSet / ChunkSeriesSet
+      iterator: Series.Iterator / ChunkSeries.Iterator over chunkenc encodings
+    evidence: ["storage/interface.go", "storage/merge.go", "storage/lazy.go", "tsdb/chunkenc/"]
+    note: "head and blocks expose series/chunk iterators; merge and lazy sets compose them for queries"
+entities:
+  HeadBlock:
+  - min_time
+  - max_time
+  - series_count
+  - chunk_count
+  - wal_position
+  PersistedBlock:
+  - ulid
+  - min_time
+  - max_time
+  - size_bytes
+  - compaction_level
+  - tombstones
+  Series:
+  - labels_hash
+  - ref
+  - chunk_refs
+  Sample:
+  - series_ref
+  - timestamp
+  - value
+  - histogram
+  Tombstone:
+  - series_ref
+  - mint
+  - maxt
+  Exemplar:
+  - series_ref
+  - labels
+  - value
+  - timestamp
+  WALSegment:
+  - index
+  - size_bytes
+  - checksum
+states:
+  PersistedBlock: compacting -> persisted -> retention_deleted
+  Series: appended -> queried -> tombstoned | evicted
+  HeadBlock: open -> compacted_to_block | truncated
+permissions:
+  operator:
+  - configure_retention
+  - delete_series
+  - snapshot
+  - query_data
+rules:
+  STB-R01: When neither retention time nor retention size is configured, samples are retained for 15 days by default.
+  STB-R02: Retention size accepts a byte limit and a disk percentage; when both are set the percentage limit prevails.
+  STB-R03: Persisted blocks cover aligned 2-hour time ranges by default, and compaction produces blocks spanning at most a configured maximum block duration.
+  STB-R04: Every append is written to the WAL before being visible in the head, and a restart replays WAL segments to rebuild head state.
+  STB-R05: Out-of-order samples are only accepted within a configurable time window; the default window of zero disables out-of-order ingestion entirely.
+  STB-R06: An in-memory out-of-order chunk holds at most 32 samples by default before the chunk must be flushed.
+  STB-R07: Deleting series through the admin API requires the admin API to be enabled and at least one match[] selector; deletes are recorded as tombstones covering the requested time range.
+  STB-R08: Tombstoned samples stay on disk until tombstones are cleaned; cleaning tombstones is a separate admin operation that frees the space.
+  STB-R09: The admin snapshot operation writes a copy of persisted blocks to a snapshots directory and can optionally skip the head data.
+  STB-R10: Exemplars are stored in a bounded circular buffer per series governed by a configured maximum exemplar count.
+  STB-R11: A series whose newest sample is older than the lookback delta returns no data point, and staleness markers make that boundary explicit for range queries.
+  STB-R12: Head memory is truncated once it spans beyond the block range so the WAL can be checkpointed and old segments removed.
+  STB-R13: Compaction only runs on non-overlapping aligned block ranges; blocks that cannot be compacted further stay as isolated persisted blocks.
+  STB-R14: Appending a sample identical in timestamp and value to an existing sample is a no-op, while the same timestamp carrying a different value is rejected as a duplicate.
+  STB-R15: The server exposes self-monitoring metrics for scrape, rule evaluation and TSDB internals alongside liveness and readiness endpoints.
+use_cases:
+  STB-UC01:
+    priority: P1
+    story: Server stores scraped samples durably across restarts
+    rules:
+    - STB-R04
+    - STB-R12
+    acceptance:
+    - Given appended samples, when the process restarts, then WAL replay restores the same series and samples into the head
+    - Given head data older than the block range, when compaction runs, then head memory is truncated and a persisted block covers the range
+  STB-UC02:
+    priority: P1
+    story: Operator controls how long data is kept
+    rules:
+    - STB-R01
+    - STB-R02
+    - STB-R03
+    acceptance:
+    - Given no retention flags, when the server runs, then samples older than 15 days are eventually deleted
+    - Given both a byte limit and a disk percentage, when enforcement evaluates, then the percentage limit takes precedence
+  STB-UC03:
+    priority: P2
+    story: Operator deletes a mis-scraped series and reclaims space
+    rules:
+    - STB-R07
+    - STB-R08
+    acceptance:
+    - Given admin enabled, when delete_series is called with a match[] and time range, then tombstones hide matching samples from queries
+    - Given tombstones written, when clean_tombstones runs, then the deleted sample data is physically removed
+    - Given admin disabled, when delete_series is called, then the request fails as unavailable
+  STB-UC04:
+    priority: P2
+    story: Out-of-order and exemplar ingestion respects configured bounds
+    rules:
+    - STB-R05
+    - STB-R06
+    - STB-R10
+    acceptance:
+    - Given the default zero out-of-order window, when a sample arrives with a timestamp before the latest in-order sample, then it is rejected
+    - Given exemplar storage enabled with a max count, when more exemplars arrive than the cap, then the oldest exemplars are evicted
+  STB-UC05:
+    priority: P3
+    story: Operator takes a consistent snapshot for backup or migration
+    rules:
+    - STB-R09
+    acceptance:
+    - Given a running server, when the snapshot endpoint is called, then a new snapshot directory contains the persisted blocks
+    - Given skip_head true, when the snapshot is created, then head data is excluded from the snapshot
+edge_cases:
+- Series deleted via tombstones remain queryable until tombstone cleaning, so space is not freed immediately -> STB-R08
+- A series evicted from the head due to churn can reappear later and must not collide with stale references -> STB-R12

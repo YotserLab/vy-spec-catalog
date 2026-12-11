@@ -1,0 +1,150 @@
+domain: billing
+prefix: BIL
+summary: Trial and subscription lifecycle, traffic acceptance windows, usage quotas, grace periods and the resulting site locking.
+patterns: [state-machine, adapter]
+pattern_details:
+  state-machine:
+    roles:
+      context: Subscription.status
+      states: [active, past_due, paused, deleted]
+    evidence: ["lib/plausible/billing/subscription/status.ex", "lib/plausible/billing/subscription_state.ex"]
+    note: "status enum drives traffic acceptance, grace period, site locking and scheduled deletion via SubscriptionState"
+  adapter:
+    roles:
+      adapter: PaddleClassic/PaddleBilling webhook parsers
+      adaptee: provider webhook payloads
+      target: SubscriptionState application functions
+    evidence: ["lib/plausible/billing/paddle_classic/webhooks.ex", "lib/plausible/billing/paddle_billing/webhooks.ex", "lib/plausible_web/controllers/paddle_classic_controller.ex", "lib/plausible_web/controllers/paddle_billing_controller.ex"]
+    note: "each provider parses its own webhook format then calls provider-independent SubscriptionState create/update/cancel"
+entities:
+  Subscription:
+  - id
+  - team_id
+  - type
+  - paddle_subscription_id
+  - paddle_plan_id
+  - billing_subscription_id
+  - billing_interval
+  - status
+  - next_bill_amount
+  - next_bill_date
+  - last_bill_date
+  - currency_code
+  Plan:
+  - generation
+  - kind
+  - features
+  - monthly_pageview_limit
+  - site_limit
+  - team_member_limit
+  - volume
+  - data_retention_in_years
+  - monthly_product_id
+  - yearly_product_id
+  EnterprisePlan:
+  - id
+  - team_id
+  - paddle_plan_id
+  - billing_interval
+  - monthly_pageview_limit
+  - site_limit
+  - team_member_limit
+  - hourly_api_request_limit
+  GracePeriod:
+  - end_date
+  - is_over
+  - manual_lock
+states:
+  Subscription: active -> past_due -> paused | deleted | active
+permissions:
+  owner:
+  - manage_subscription
+  - change_plan
+  api_client:
+  - consume_api_limit
+rules:
+  BIL-R01: A new team starts a trial expiring 30 days out, and ingestion traffic is accepted until the trial expiry plus 14 days via
+    accept_traffic_until.
+  BIL-R02: With a subscription, accept_traffic_until is the next_bill_date plus 30 days, while a free_10k plan accepts traffic effectively
+    forever.
+  BIL-R03: Subscription statuses are active, past_due, paused and deleted and change only through provider webhooks; past_due keeps stats
+    access while paused restricts it.
+  BIL-R04: Subscription creation is idempotent on the provider subscription id; a duplicate webhook delivery inserts nothing and reports
+    the divergence instead.
+  BIL-R05: 'A cancelled subscription is recorded without locking anything: the team keeps the plan until next_bill_date and owners plus
+    billing members are notified.'
+  BIL-R06: A successful payment records the billing dates and amount, refreshes accept_traffic_until and cancels any scheduled team
+    deletion.
+  BIL-R07: A team that outgrows its plan gets a 7-day grace period; when it ends with usage still over limit the team's sites are locked
+    and owners plus billing members are emailed.
+  BIL-R08: A manual grace period has no end date and can only be lifted manually, serving enterprise accounts.
+  BIL-R09: Monthly pageview usage is pageviews plus custom events across all owned sites over the current, last and penultimate billing
+    cycles, or the last 30 days when no billing anchor exists.
+  BIL-R10: Trials get 10 sites, 10 team members and unlimited pageviews; teams created before 2021-05-05 are grandfathered to unlimited
+    sites, and the free_10k plan gets 50 sites and 10k monthly pageviews.
+  BIL-R11: A plan change whose limits the current usage cannot fit is rejected, unless the team's one-time allow_next_upgrade_override flag
+    is set, which the change consumes.
+  BIL-R12: Enterprise teams may always add sites even over the site limit to avoid disruption; overage is flagged by the background usage
+    check instead.
+  BIL-R13: A manual subscription without provider checkout is allowed only for the team's latest enterprise plan, only with yearly billing
+    and only when no manual or resumable subscription exists.
+  BIL-R14: Applying subscription state realigns the team by refreshing accept_traffic_until, removing the grace period, consuming the
+    upgrade override, recomputing the lock, cancelling deletion schedules and syncing the hourly API limit from an enterprise plan.
+  BIL-R15: Feature availability gates Props, Funnels, Stats API, Sites API and Shared Links per plan while Goals is free for every plan.
+use_cases:
+  BIL-UC01:
+    priority: P1
+    story: Team runs through trial into a paid subscription
+    rules:
+    - BIL-R01
+    - BIL-R02
+    - BIL-R03
+    acceptance:
+    - Given a new team, when it is created, then trial expiry is set 30 days out and traffic is accepted 14 days beyond it
+    - Given a subscription webhook activating a plan, when it is applied, then accept_traffic_until moves to next_bill_date plus 30 days
+  BIL-UC02:
+    priority: P1
+    story: Failed payment degrades access progressively
+    rules:
+    - BIL-R03
+    - BIL-R05
+    - BIL-R06
+    - BIL-R07
+    acceptance:
+    - Given a payment failure, when the status becomes past_due, then stats access continues
+    - Given a cancelled subscription, when the webhook lands, then the team is notified but nothing locks before next_bill_date
+    - Given a successful payment, when it is recorded, then deletion schedules are cancelled and traffic acceptance is refreshed
+  BIL-UC03:
+    priority: P1
+    story: Over-limit team is grace-perioded then locked
+    rules:
+    - BIL-R07
+    - BIL-R09
+    - BIL-R12
+    acceptance:
+    - Given usage over the plan limit, when the grace period expires still over limit, then the team's sites lock and owners are emailed
+    - Given usage back under limit when the period ends, when it is checked, then the grace period is removed instead of locking
+    - Given a team needing upgrade that owns no sites, when the check runs, then it is unlocked rather than locked
+  BIL-UC04:
+    priority: P2
+    story: Support provisions a manual enterprise subscription
+    rules:
+    - BIL-R13
+    acceptance:
+    - Given the team's latest enterprise plan with yearly billing and no resumable subscription, when the manual subscription is created,
+      then it succeeds
+    - Given an older enterprise plan or a monthly interval, when the manual subscription is attempted, then it is rejected
+  BIL-UC05:
+    priority: P2
+    story: Team upgrades within plan limits
+    rules:
+    - BIL-R10
+    - BIL-R11
+    - BIL-R15
+    acceptance:
+    - Given usage exceeding the target plan's limits, when the change is attempted without override, then it is rejected
+    - Given the one-time override flag set, when the change completes, then the flag is consumed
+edge_cases:
+- A duplicate subscription webhook insert conflicts and reports divergence instead of double-creating -> BIL-R04
+- A team needing to upgrade but owning zero sites is left unlocked -> BIL-R07
+- A trial expired but traffic still flows for 14 more days before payment_required -> BIL-R01

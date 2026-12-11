@@ -1,0 +1,254 @@
+stack:
+  backend: Go HTTP/gRPC server with pluggable container engine clients (docker, swarm, kubernetes)
+  frontend: Vue 3 SPA served by the backend
+  realtime: Server-Sent Events for live log streaming with ping and retry hints
+  auth: 'pluggable providers: none, simple user store, forward-proxy headers, OIDC'
+  agents: optional dozzle-agent over gRPC+TLS for remote or restricted hosts
+  storage: in-memory container state cache reconciled from engine events; embedded store for users and sessions
+decisions:
+  D01:
+    decision: Go backend plus Vue 3 single-page frontend serving docker, swarm and kubernetes hosts
+    because: constraints infra_allowed lists go and vue-3 and Host.mode covers kubernetes; a single binary plus static UI
+      fits self-hosted sidecar deployment
+    rejected: desktop app or heavyweight agent framework
+    accepted_loss: UI capabilities limited to what the web app exposes
+    revisit_when: users demand a native desktop client
+  D02:
+    decision: Server-Sent Events for live log tailing
+    because: 'NF01: one-directional push with periodic ping and reconnect hint suits log streaming'
+    rejected: bidirectional websocket channel
+    accepted_loss: no client-to-server messages on the stream itself
+    revisit_when: interactive log commands over the stream are needed
+  D03:
+    decision: Server-side per-user label and action filters on every lookup
+    because: 'NF02/NF03: shared hosts must not leak containers across users'
+    rejected: client-side filtering only
+    accepted_loss: filter evaluation cost on each request
+    revisit_when: filter evaluation becomes a measured bottleneck
+data_model:
+  ContainerAction:
+    fields:
+    - type (start|stop|restart|remove)
+    - container_id
+    - host
+    - status
+    relations:
+    - to: Container
+      kind: many-to-one
+      via: container_id
+    - to: Host
+      kind: many-to-one
+      via: host
+  UpdateRecord:
+    fields:
+    - container_id
+    - old_image
+    - new_image
+    - completed_at
+    relations:
+    - to: Container
+      kind: many-to-one
+      via: container_id
+  User:
+    fields:
+    - username
+    - email
+    - password_hash
+    - roles
+    - container_labels
+    - action_filters
+    relations: []
+  Session:
+    fields:
+    - token
+    - user
+    - expires_at
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user
+  AuthProvider:
+    fields:
+    - type (none|simple|forward-proxy|oidc)
+    - config
+    relations: []
+  Container:
+    fields:
+    - id
+    - name
+    - image
+    - state
+    - health
+    - host
+    - labels
+    - stats
+    - group
+    relations:
+    - to: Host
+      kind: many-to-one
+      via: host
+  Host:
+    fields:
+    - id
+    - name
+    - mode (server|swarm|k8s|agent)
+    - available
+    - mode
+    - address
+    relations: []
+  ContainerStat:
+    fields:
+    - cpu
+    - memory
+    - network_rx
+    - network_tx
+    - timestamp
+    relations: []
+  AgentConnection:
+    fields:
+    - host_id
+    - tls_cert
+    - connected_at
+    - status
+    relations:
+    - to: Host
+      kind: one-to-one
+      via: host_id
+  LogEvent:
+    fields:
+    - id
+    - timestamp
+    - stream (stdout|stderr)
+    - message
+    - level
+    - container_id
+    - host
+    relations:
+    - to: Container
+      kind: many-to-one
+      via: container_id
+    - to: Host
+      kind: many-to-one
+      via: host
+  LogStream:
+    fields:
+    - scope (container|containers|labels|group|host)
+    - filters
+    - since
+    - std_types
+    relations: []
+  NotificationRule:
+    fields:
+    - id
+    - name
+    - enabled
+    - container_expression
+    - log_expression
+    - metric_expression
+    - event_expression
+    - dispatcher_ids
+    - cooldown
+    relations:
+    - to: Dispatcher
+      kind: many-to-many
+      via: dispatcher_ids
+  Dispatcher:
+    fields:
+    - id
+    - name
+    - type (webhook|environment)
+    - config
+    relations: []
+  Alert:
+    fields:
+    - rule_id
+    - container_id
+    - triggered_at
+    - cooldown_until
+    relations:
+    - to: NotificationRule
+      kind: many-to-one
+      via: rule_id
+    - to: Container
+      kind: many-to-one
+      via: container_id
+contracts:
+  engine-events:
+    kind: event
+    producer: docker
+    consumers:
+    - containers
+    idempotency: state cache entries immutable; reconnect reconciles drift
+    on_failure: engine stream reconnects and refreshes cached container state
+    rules:
+    - CNT-R01
+    - CNT-R02
+    - CNT-R03
+    - HST-R03
+    - HST-R04
+  live-log-stream:
+    kind: http
+    producer: logs
+    consumers:
+    - browser
+    idempotency: stream resumes via since/cursor parameters
+    on_failure: client reconnects with retry hint; ping keeps connection alive
+    rules:
+    - LOG-R01
+    - LOG-R02
+    - LOG-R03
+    - LOG-R04
+    - LOG-R05
+    - LOG-R06
+  agent-link:
+    kind: http
+    producer: dozzle-agent
+    consumers:
+    - hosts
+    idempotency: agent reconnects resume container state sync
+    on_failure: agent retries connection; host marked unavailable until reconnect
+    rules:
+    - HST-R05
+    - HST-R06
+    - HST-R07
+    - HST-R08
+    - HST-R09
+  dispatch-alert:
+    kind: event
+    producer: notifications
+    consumers:
+    - webhook-endpoint
+    idempotency: cooldown window suppresses duplicate alerts per rule
+    on_failure: failed dispatch logged; rule cooldown prevents alert storms
+    rules:
+    - NOT-R01
+    - NOT-R02
+    - NOT-R03
+    - NOT-R04
+    - NOT-R05
+    - NOT-R06
+  authenticate:
+    kind: http
+    producer: oidc-provider
+    consumers:
+    - auth
+    idempotency: session tokens expire; OIDC flow is stateless per request
+    on_failure: auth falls back to next configured provider or denies access
+    rules:
+    - AUT-R01
+    - AUT-R02
+    - AUT-R03
+    - AUT-R04
+    - AUT-R05
+    - AUT-R06
+external:
+- docker
+- swarm
+- kubernetes
+- dozzle-agent
+- oidc-provider
+- webhook-endpoint
+- browser
+structure:
+- spec/
+- dist/ artifacts generated by catalog tooling

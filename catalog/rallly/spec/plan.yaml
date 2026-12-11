@@ -1,0 +1,106 @@
+# Technical plan for the Rallly extraction (Next.js scheduling polls).
+stack:
+  framework: "Next.js App Router with tRPC procedures and React Query on the client"
+  orm: "Prisma over PostgreSQL (driver adapter pg)"
+  auth: "better-auth for user accounts, sessions and space API keys"
+  cache: "Upstash Redis or self-hosted Redis for rate limiting (hono-rate-limiter)"
+  storage: "S3-compatible object storage for user-uploaded assets"
+  jobs: "email queue package for invite/notification mail; scheduled endpoint for auto-close"
+decisions:
+  D01:
+    decision: "Store polls, options, participants, votes and invites in PostgreSQL via Prisma, minting participant and invite tokens in application code."
+    because: "NF02 and PRT-R04 require CSPRNG tokens of at least 32 chars that the database cannot default; constraints.infra_forbidden bans a non-PostgreSQL primary store."
+    rejected: "Database-generated tokens or a separate session/token store"
+    accepted_loss: "Token entropy depends on application code correctness."
+    revisit_when: "If authentication moves to a dedicated identity service."
+  D02:
+    decision: "Enforce the open-poll write rule inside a row-locking transaction instead of client-side checks."
+    because: "PRT-R03 and NF01 require every participant write to re-check poll status under concurrency."
+    rejected: "Optimistic client-side status checks only"
+    accepted_loss: "Vote write throughput is bounded by row lock contention per poll."
+    revisit_when: "If polls scale to vote rates where row locking becomes a bottleneck."
+  D03:
+    decision: "Run auto-close as a batched scheduled scan that re-checks the due condition per batch."
+    because: "PLL-R05, PLL-R06 and NF03 require bounded batches that never close a reopened poll from a stale scan."
+    rejected: "A single unbounded sweep or one timer per poll"
+    accepted_loss: "Close latency is up to one scan interval."
+    revisit_when: "If near-real-time close latency becomes a requirement."
+data_model:
+  Poll:
+    fields: [id, title, description, location, conferencing, timeZone, displayTimeZone, floating, status, closedReason, kind, deadline, deleted, deletedAt, hideParticipants, hideScores, disableComments, requireParticipantEmail, allowTentativeVotes, muted, userId, spaceId, scheduledEventId, createdAt, updatedAt]
+    relations:
+      - {to: Option, kind: one-to-many, via: pollId}
+      - {to: Participant, kind: one-to-many, via: pollId}
+      - {to: PollInvite, kind: one-to-many, via: pollId}
+      - {to: ScheduledEvent, kind: one-to-one, via: scheduledEventId}
+  Option:
+    fields: [id, startTime, duration, pollId, createdAt]
+    relations:
+      - {to: Poll, kind: many-to-one, via: pollId}
+      - {to: Vote, kind: one-to-many, via: optionId}
+  ScheduledEvent:
+    fields: [id, pollId, start, end, timeZone, conferencing]
+    relations:
+      - {to: Poll, kind: one-to-one, via: pollId}
+  Participant:
+    fields: [id, name, email, note, token, userId, pollId, locale, timeZone, createdAt]
+    relations:
+      - {to: Poll, kind: many-to-one, via: pollId}
+      - {to: Vote, kind: one-to-many, via: participantId}
+  Vote:
+    fields: [id, participantId, optionId, pollId, type, createdAt, updatedAt]
+    relations:
+      - {to: Participant, kind: many-to-one, via: participantId}
+      - {to: Option, kind: many-to-one, via: optionId}
+      - {to: Poll, kind: many-to-one, via: pollId}
+  PollInvite:
+    fields: [id, pollId, email, name, token, openedAt, remindedAt, revokedAt, participantId, createdAt]
+    relations:
+      - {to: Poll, kind: many-to-one, via: pollId}
+      - {to: Participant, kind: many-to-one, via: participantId}
+contracts:
+  vote-submission:
+    kind: http
+    producer: participation
+    consumers: [polls]
+    idempotency: "Votes upsert per participant/option under the poll row lock; edits reuse the same edit token (PRT-R04)"
+    rules: [PRT-R01, PRT-R02, PRT-R03, PRT-R04, PRT-R10]
+  poll-lifecycle-webhooks:
+    kind: event
+    producer: polls
+    consumers: ["Webhook consumers"]
+    idempotency: "Each lifecycle event writes one activity record and schedules one webhook dispatch in the same transaction (PLL-R11)"
+    on_failure: "Webhook dispatch retries via the queue; poll state is already committed (PLL-R11)"
+    rules: [PLL-R03, PLL-R04, PLL-R10, PLL-R11]
+  auto-close-scan:
+    kind: job
+    producer: "Cron scheduler"
+    consumers: [polls]
+    idempotency: "Each batch re-checks the due condition; closedReason 'auto' marks scheduler closes (PLL-R04, PLL-R06)"
+    on_failure: "A failed batch aborts and the next scheduled run resumes; reopened polls are never closed by a stale scan (PLL-R06)"
+    rules: [PLL-R05, PLL-R06]
+  invite-emails:
+    kind: queue
+    producer: participation
+    consumers: ["Email provider"]
+    idempotency: "Invite links are single-token; revocation and re-invite rotate the token (PRT-R06, PRT-R08)"
+    on_failure: "Email queue retries failed sends; invite state persists independently of delivery (PRT-R05)"
+    rules: [PRT-R05, PRT-R06, PRT-R07, PRT-R08, PRT-R09]
+  poll-finalization:
+    kind: http
+    producer: polls
+    consumers: ["Conferencing provider"]
+    idempotency: "Finalizing is terminal; a scheduled poll never reopens (PLL-R03, PLL-R12)"
+    rules: [PLL-R03, PLL-R12]
+  vote-screen:
+    kind: screen
+    producer: "Voting web page"
+    consumers: [participation, polls]
+    rules: [PRT-R03, PLL-R01, PLL-R07]
+external:
+  - "Voting web page"
+  - "Webhook consumers"
+  - "Cron scheduler"
+  - "Email provider"
+  - "Conferencing provider"
+structure: "na: upstream pnpm/turbo monorepo (apps/web, packages/*) already mirrors the domain split"

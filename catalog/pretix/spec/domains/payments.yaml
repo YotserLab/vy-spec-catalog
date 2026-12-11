@@ -1,0 +1,167 @@
+domain: payments
+prefix: PAY
+summary: Payment and refund state machines on orders, race-safe confirmation, late-payment policy and refund
+  allocation across payments.
+patterns: [state-machine, plugin-architecture]
+pattern_details:
+  state-machine:
+    roles:
+      context: OrderPayment
+      states: [OrderPayment.PAYMENT_STATE_CREATED, OrderPayment.PAYMENT_STATE_PENDING, OrderPayment.PAYMENT_STATE_CONFIRMED, OrderPayment.PAYMENT_STATE_FAILED, OrderPayment.PAYMENT_STATE_CANCELED, OrderPayment.PAYMENT_STATE_REFUNDED]
+      refunds: OrderRefund
+    evidence: ["src/pretix/base/models/orders.py"]
+    note: "payment and refund states transition through _mark_paid_inner and refund handlers"
+  plugin-architecture:
+    roles:
+      registry: pretix.base.signals.register_payment_providers
+      impls: [pretix.plugins.paypal2, pretix.plugins.stripe, pretix.plugins.banktransfer]
+    evidence: ["src/pretix/base/signals.py", "src/pretix/plugins/"]
+    note: "payment providers are plugins registered via EventPluginSignal"
+entities:
+  OrderPayment:
+  - id
+  - order_id
+  - local_id
+  - state
+  - amount
+  - provider
+  - fee_id
+  - info
+  - created
+  - payment_date
+  OrderRefund:
+  - id
+  - order_id
+  - payment_id
+  - local_id
+  - state
+  - source
+  - amount
+  - provider
+  - comment
+  - created
+  - execution_date
+  OrderFee:
+  - id
+  - order_id
+  - fee_type
+  - value
+  - tax_rate
+  - tax_value
+  - canceled
+states:
+  OrderPayment: created -> pending -> confirmed | failed | canceled; confirmed -> refunded
+  OrderRefund: created -> transit -> done | failed | canceled; external -> done
+permissions:
+  organizer:
+  - create_manual_payment
+  - confirm
+  - refund
+  - mark_refunded
+  buyer:
+  - pay
+  - request_refund
+  api_client:
+  - confirm
+  - refund
+  payment_provider:
+  - confirm
+  - fail
+  - report_external_refund
+rules:
+  PAY-R01: A payment state is one of created, pending, confirmed, failed, canceled or refunded.
+  PAY-R02: Confirming an already confirmed payment is ignored under a row lock, so duplicate provider callbacks are
+    idempotent.
+  PAY-R03: Failing a payment that is already confirmed, failed or refunded is ignored; a canceled payment may still be
+    marked failed, and failure mails are never sent when the payment was canceled or the order is already paid,
+    canceled or expired.
+  PAY-R04: The order is marked paid only when confirmed plus refunded payments minus active refunds reach the order
+    total; a partial confirmation leaves the order pending.
+  PAY-R05: Marking the order paid re-validates quota inside the transaction and aborts with a quota-exceeded error
+    unless force is set.
+  PAY-R06: A payment is rejected after payment_term_last unless explicitly ignored, and after order expiry it requires
+    the payment_term_accept_late setting or force.
+  PAY-R07: An order flagged require_approval cannot be marked paid until it is approved.
+  PAY-R08: A refund state is one of created, transit, done, failed, canceled or external, and its source is admin,
+    buyer or external.
+  PAY-R09: A payment becomes refunded only when the sum of its done, transit and created refunds reaches its amount.
+  PAY-R10: A refund marked done sets its execution date without changing the order status, and a refund recorded from
+    an external source is marked done automatically when it zeroes the order's open balance.
+  PAY-R11: The open balance of an order is total minus confirmed payments plus refunds in created, transit or done
+    state, computed against a zero total for canceled orders.
+  PAY-R12: Automatic refund proposals prefer a payment with exactly the refundable amount, then the smallest payment
+    covering it partially, then the largest refundable remainder, restricted to providers that support the needed
+    refund type.
+  PAY-R13: Payments and refunds carry per-order sequence numbers, producing human-readable identifiers
+    CODE-P-n and CODE-R-n.
+  PAY-R14: Fee types are payment, shipping, service, giftcard, cancellation or other and non-canceled fees count into
+    the total; a cancellation fee is taxed by the configured cancellation tax mode and may never exceed the order
+    total.
+  PAY-R15: Approving a zero-total order creates and confirms a zero-amount payment with provider 'free'.
+use_cases:
+  PAY-UC01:
+    priority: P1
+    story: Buyer pays for a pending order
+    rules:
+    - PAY-R02
+    - PAY-R04
+    - PAY-R05
+    acceptance:
+    - Given a pending order of 50.00, when a 50.00 payment confirms, then the order becomes paid and the payer is
+      mailed
+    - Given a confirmed payment of 20.00 on a 50.00 order, when confirmation finishes, then the order stays pending
+  PAY-UC02:
+    priority: P1
+    story: Provider callbacks arrive twice or out of order
+    rules:
+    - PAY-R02
+    - PAY-R03
+    acceptance:
+    - Given an already confirmed payment, when a second confirm callback arrives, then it is ignored without error
+    - Given a confirmed payment, when a late failure callback arrives, then it is ignored and the payment stays
+      confirmed
+  PAY-UC03:
+    priority: P1
+    story: Organizer refunds a paid order
+    rules:
+    - PAY-R08
+    - PAY-R09
+    - PAY-R12
+    acceptance:
+    - Given two confirmed payments, when the organizer refunds the order total, then refunds are proposed so the
+      smallest number of provider refunds is needed
+    - Given a payment whose refunds reach its amount, when the last refund completes, then the payment turns refunded
+  PAY-UC04:
+    priority: P2
+    story: Payment arrives after the deadline
+    rules:
+    - PAY-R05
+    - PAY-R06
+    - PAY-R07
+    acceptance:
+    - Given an expired order without payment_term_accept_late, when the payment confirms, then marking paid is
+      rejected
+    - Given a pending order past expiry whose quota is gone, when the payment confirms without force, then the
+      quota check fails the confirmation
+  PAY-UC05:
+    priority: P2
+    story: Provider reports a refund executed outside the system
+    rules:
+    - PAY-R10
+    acceptance:
+    - Given an order whose open balance equals the external refund, when the refund is recorded, then it is
+      immediately marked done
+  PAY-UC06:
+    priority: P2
+    story: Organizer approves a free order
+    rules:
+    - PAY-R15
+    acceptance:
+    - Given a pending approval order totaling 0.00, when it is approved, then a free payment is confirmed and the
+      order becomes paid
+edge_cases:
+- Failure callback for a payment the buyer already canceled -> PAY-R03
+- Refund done date missing on save -> PAY-R10
+- Order total exceeded by confirmed payments -> ORD-R15
+- Refund for an order already fully refunded -> PAY-R11
+- Zero-total order still requires approval before completion -> PAY-R07

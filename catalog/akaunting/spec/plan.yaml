@@ -1,0 +1,205 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:                      # layer: choice (only what is decided)
+  language: "PHP with the Laravel framework"
+  backend: "modular monolith: controllers, managers for business logic, npjt query repositories for SQL"
+  database: "MySQL or MariaDB with a global company scope on every tenantable row (NF02)"
+  tenancy: "company_id column plus membership table user_companies; active company bound per request"
+  concurrency: "per-company number sequences under an optional cache lock that degrades to unlocked (NF03)"
+  scheduling: "Laravel scheduler runs daily recurring document/transaction generation and reminders"
+decisions:                  # D01: "decision (why)" string, or dict (spec_version 2):
+  D01:
+    decision: "Filter every tenantable row by company_id through a global scope"
+    because: "NF02 requires company isolation with uniqueness per company, never globally"
+    rejected: "separate schemas or databases per company"
+    accepted_loss: "every query pays a tenant predicate and bypassing the scope is a privileged operation"
+    revisit_when: "a single company outgrows the shared-table model"
+  D02:
+    decision: "Model invoices and bills as one Document entity discriminated by type"
+    because: "the same lifecycle, items, taxes, totals and numbering apply to both directions"
+    rejected: "separate invoice and bill tables and managers"
+    accepted_loss: "type-conditional validation and status rules live in one code path"
+    revisit_when: "divergent invoice vs bill requirements justify splitting the entity"
+  D03:
+    decision: "Derive paid and partial document statuses solely from linked transactions"
+    because: "DOC-R09 keeps document status consistent with recorded money movement"
+    rejected: "allowing direct writes of paid/partial status"
+    accepted_loss: "status display requires aggregating transactions on each read or write"
+    revisit_when: "reporting latency from transaction aggregation becomes measurable"
+  D04:
+    decision: "Soft-delete records and keep per-company number sequences in company settings"
+    because: "NF05 preserves auditability and CMP-R08 gives each company independent numbering"
+    rejected: "hard deletes and a single global document sequence"
+    accepted_loss: "uniqueness checks must always exclude soft-deleted rows"
+    revisit_when: "storage growth from soft-deleted rows needs archival"
+data_model:                 # Entity (from domains): {fields: [...], relations: [{to, kind, via}]}
+  Company:
+    fields: [id, name, email, tax_number, phone, address, country, enabled, created_by]
+    relations:
+    - {to: User, kind: many-to-many, via: user_companies}
+    - {to: UserCompany, kind: one-to-many, via: company_id}
+    - {to: Setting, kind: one-to-many, via: company_id}
+  User:
+    fields: [id, name, email, password, locale, enabled, landing_page, last_logged_in_at]
+    relations:
+    - {to: Company, kind: many-to-many, via: user_companies}
+    - {to: UserCompany, kind: one-to-many, via: user_id}
+    - {to: Role, kind: many-to-many, via: roles}
+  UserCompany:
+    fields: [user_id, company_id]
+    relations:
+    - {to: User, kind: many-to-one, via: user_id}
+    - {to: Company, kind: many-to-one, via: company_id}
+  Role:
+    fields: [id, name, display_name, permissions]
+  Setting:
+    fields: [company_id, key, value]
+    relations:
+    - {to: Company, kind: many-to-one, via: company_id}
+  Document:
+    fields: [id, company_id, type, document_number, order_number, status, issued_at, due_at, amount, currency_code, currency_rate, discount_type, discount_rate, category_id, contact_id, contact_name, contact_email, parent_id]
+    relations:
+    - {to: Company, kind: many-to-one, via: company_id}
+    - {to: Contact, kind: many-to-one, via: contact_id}
+    - {to: Category, kind: many-to-one, via: category_id}
+    - {to: Document, kind: many-to-one, via: parent_id}
+    - {to: DocumentItem, kind: one-to-many, via: document_id}
+    - {to: DocumentItemTax, kind: one-to-many, via: document_id}
+    - {to: DocumentTotal, kind: one-to-many, via: document_id}
+    - {to: DocumentHistory, kind: one-to-many, via: document_id}
+  DocumentItem:
+    fields: [id, document_id, item_id, name, sku, quantity, price, tax, discount_type, discount_rate, total]
+    relations:
+    - {to: Document, kind: many-to-one, via: document_id}
+    - {to: Item, kind: many-to-one, via: item_id}
+    - {to: DocumentItemTax, kind: one-to-many, via: document_item_id}
+  DocumentItemTax:
+    fields: [id, document_id, document_item_id, tax_id, name, amount]
+    relations:
+    - {to: Document, kind: many-to-one, via: document_id}
+    - {to: DocumentItem, kind: many-to-one, via: document_item_id}
+    - {to: Tax, kind: many-to-one, via: tax_id}
+  DocumentTotal:
+    fields: [id, document_id, code, name, amount, sort_order]
+    relations:
+    - {to: Document, kind: many-to-one, via: document_id}
+  DocumentHistory:
+    fields: [id, document_id, status, notify, description]
+    relations:
+    - {to: Document, kind: many-to-one, via: document_id}
+  Recurring:
+    fields: [id, recurable, frequency, interval, started_at, status, limit_by, limit_count, limit_date, auto_send]
+  Transaction:
+    fields: [id, company_id, type, number, account_id, paid_at, amount, currency_code, currency_rate, document_id, contact_id, category_id, payment_method, reference, parent_id, split_id, reconciled]
+    relations:
+    - {to: Company, kind: many-to-one, via: company_id}
+    - {to: Account, kind: many-to-one, via: account_id}
+    - {to: Document, kind: many-to-one, via: document_id}
+    - {to: Contact, kind: many-to-one, via: contact_id}
+    - {to: Category, kind: many-to-one, via: category_id}
+    - {to: TransactionTax, kind: one-to-many, via: transaction_id}
+    - {to: Transfer, kind: one-to-one, via: split_id}
+  TransactionTax:
+    fields: [id, transaction_id, tax_id, name, amount]
+    relations:
+    - {to: Transaction, kind: many-to-one, via: transaction_id}
+    - {to: Tax, kind: many-to-one, via: tax_id}
+  Transfer:
+    fields: [id, expense_transaction_id, income_transaction_id]
+    relations:
+    - {to: Transaction, kind: many-to-one, via: expense_transaction_id}
+    - {to: Transaction, kind: many-to-one, via: income_transaction_id}
+  Account:
+    fields: [id, company_id, type, name, number, currency_code, opening_balance, bank_name, enabled]
+    relations:
+    - {to: Company, kind: many-to-one, via: company_id}
+    - {to: Transaction, kind: one-to-many, via: account_id}
+    - {to: Reconciliation, kind: one-to-many, via: account_id}
+  Reconciliation:
+    fields: [id, company_id, account_id, started_at, ended_at, closing_balance, transactions, reconciled]
+    relations:
+    - {to: Company, kind: many-to-one, via: company_id}
+    - {to: Account, kind: many-to-one, via: account_id}
+  Contact:
+    fields: [id, company_id, type, name, email, user_id, tax_number, phone, address, country, currency_code, enabled]
+    relations:
+    - {to: Company, kind: many-to-one, via: company_id}
+    - {to: User, kind: many-to-one, via: user_id}
+    - {to: ContactPerson, kind: one-to-many, via: contact_id}
+    - {to: Document, kind: one-to-many, via: contact_id}
+  ContactPerson:
+    fields: [id, contact_id, name, email, phone]
+    relations:
+    - {to: Contact, kind: many-to-one, via: contact_id}
+  Item:
+    fields: [id, company_id, type, name, description, sale_price, purchase_price, category_id, enabled]
+    relations:
+    - {to: Company, kind: many-to-one, via: company_id}
+    - {to: Category, kind: many-to-one, via: category_id}
+  Category:
+    fields: [id, company_id, name, type, color, enabled]
+    relations:
+    - {to: Company, kind: many-to-one, via: company_id}
+  Tax:
+    fields: [id, company_id, name, rate, type, enabled]
+    relations:
+    - {to: Company, kind: many-to-one, via: company_id}
+  Currency:
+    fields: [id, company_id, name, code, rate, precision, enabled, default]
+    relations:
+    - {to: Company, kind: many-to-one, via: company_id}
+  Report:
+    fields: [id, company_id, class, name, description, settings]
+    relations:
+    - {to: Company, kind: many-to-one, via: company_id}
+  EmailTemplate:
+    fields: [id, company_id, alias, class, name, subject, body]
+    relations:
+    - {to: Company, kind: many-to-one, via: company_id}
+contracts:                  # "name": "text -> RULE" or dict {kind, producer, consumers, ...}
+  tenant_scope_binding:
+    kind: http
+    producer: companies
+    consumers: [documents, transactions, banking, catalog, reports]
+    idempotency: "the active company is resolved once per request and applied as a global scope"
+    rules: [CMP-R01, CMP-R02, CMP-R03, CMP-R04]
+  document_payment_posting:
+    kind: http
+    producer: transactions
+    consumers: [documents]
+    idempotency: "paying the remaining amount is idempotent; re-posting the same payment is rejected by the remainder check"
+    rules: [TRX-R03, TRX-R04, TRX-R05, DOC-R09]
+  transfer_pair_write:
+    kind: http
+    producer: transactions
+    consumers: [banking]
+    idempotency: "a transfer writes its expense/income pair in one transaction, so retries cannot leave half a pair"
+    rules: [TRX-R08, TRX-R09, BNK-R03]
+  bank_reconciliation:
+    kind: http
+    producer: banking
+    consumers: [transactions]
+    idempotency: "a reconciled transaction cannot be deleted and reconciliation only covers unreconciled transactions in the period"
+    rules: [BNK-R04, BNK-R05, BNK-R06, BNK-R08, TRX-R12]
+  recurring_schedule_runner:
+    kind: job
+    producer: documents
+    consumers: [documents, transactions]
+    idempotency: "each schedule run clones the next numbered draft once; limits stop generation after count or date"
+    on_failure: "a failed generation leaves the schedule untouched and retries on the next daily run"
+    rules: [DOC-R13, DOC-R14, TRX-R14, CMP-R09]
+  reminder_dispatch:
+    kind: job
+    producer: reports
+    consumers: [documents]
+    idempotency: "reminders target accrued unpaid documents by due-date offset, so each document is reminded once per offset"
+    on_failure: "a failed send leaves the document unpaid and is retried by the next daily reminder run"
+    rules: [RPT-R06, RPT-R07, RPT-R08]
+external:
+- "MySQL/MariaDB database"
+- "Redis cache/lock store (optional; number allocation degrades to unlocked)"
+- "SMTP mail server for invoice/bill reminders and customer notifications"
+- "portal customers reach documents through the client portal UI"
+structure:                   # main folders/files (optional)
+- "app/Modules or app/Http + app/Managers: Laravel modular monolith"
+- "database/migrations: schema per module with company_id on tenantable tables"
+- "modules/: optional add-on modules outside core scope"

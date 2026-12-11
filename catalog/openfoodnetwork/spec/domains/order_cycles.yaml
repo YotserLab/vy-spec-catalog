@@ -1,0 +1,69 @@
+domain: order_cycles
+prefix: OCD
+summary: Order cycle lifecycle, scheduling, exchange topology, distributor method selection and subscription synchronization.
+patterns: [observer, embedded-queue]
+pattern_details:
+  observer:
+    roles:
+      subject: [OrderCycle, Exchange]
+      listeners: [OrderCycle#sync_subscriptions, OrderManagement::Subscriptions::ProxyOrderSyncer, Exchange#touch_receiver, Exchange#delete_related_exchange_variants]
+    evidence: ["app/models/order_cycle.rb", "app/models/exchange.rb", "engines/order_management/app/services/order_management/subscriptions/proxy_order_syncer.rb"]
+    note: "after_save callbacks fan out to subscription proxy sync and exchange receiver touch"
+  embedded-queue:
+    roles:
+      jobs: [OrderCycleClosingJob, OpenOrderCycleJob, TriggerOrderCyclesToOpenJob, OrderCycleNotificationJob, SubscriptionPlacementJob]
+    evidence: ["app/jobs/order_cycle_closing_job.rb", "app/jobs/open_order_cycle_job.rb", "app/jobs/trigger_order_cycles_to_open_job.rb"]
+    note: "Sidekiq ActiveJob workers open, close and notify order cycles"
+entities:
+  OrderCycle: [id, name, coordinator_id, orders_open_at, orders_close_at, opened_at, processed_at, mails_sent]
+  OrderCycleSchedule: [order_cycle_id, schedule_id]
+  Schedule: [id, order_cycle_ids]
+  Exchange: [id, order_cycle_id, sender_id, receiver_id, incoming]
+  DistributorPaymentMethod: [id, distributor_id, payment_method_id]
+  DistributorShippingMethod: [id, distributor_id, shipping_method_id]
+states:
+  OrderCycle: "undated -> upcoming -> open -> closed"
+permissions:
+  enterprise_manager: [create, edit, clone, schedule, select_methods]
+  admin: [create, edit, clone, schedule, select_methods, view_all]
+  shopper: [view_active_cycles]
+  system: [sync_subscriptions]
+rules:
+  OCD-R01: An order cycle belongs to a coordinator enterprise and connects producers and distributors through incoming and outgoing exchanges.
+  OCD-R02: A cycle is upcoming when orders_open_at is in the future, open when now is between open and close, closed when orders_close_at has passed, and undated when either bound is missing.
+  OCD-R03: orders_close_at must be strictly after orders_open_at when both are present.
+  OCD-R04: Moving orders_open_at to a later date resets opened_at; moving orders_close_at to a later date resets processed_at and mails_sent.
+  OCD-R05: When a cycle transitions to open or upcoming with a changed close date after being closed, subscriptions on attached schedules re-sync their proxy orders.
+  OCD-R06: Orders cannot be destroyed together with their order cycle; the cycle restricts deletion while orders exist.
+  OCD-R07: Non-admin users only see cycles they coordinate or cycles exchanging with enterprises they manage; admins see all.
+  OCD-R08: When the coordinator sells 'own' products or no distributor methods are selected, all attachable distributor payment and shipping methods apply; otherwise only explicitly selected methods apply per distributor.
+  OCD-R09: Attachable payment methods must belong to cycle distributors and be available; attachable shipping methods must be frontend-enabled.
+  OCD-R10: Cloning a cycle creates an independent copy through the clone service preserving its exchanges configuration.
+  OCD-R11: A cycle's variants are the distinct variants across all its exchanges; supplied variants come from incoming exchanges and distributed variants from outgoing ones.
+  OCD-R12: earliest_closing_times returns, per distributor, the minimum orders_close_at across active outgoing exchanges.
+use_cases:
+  OCD-UC01:
+    priority: P1
+    story: Coordinator creates an order cycle with open and close windows for producers and distributors
+    rules: [OCD-R01, OCD-R02, OCD-R03]
+    acceptance:
+      - "Given a coordinator enterprise, when a cycle is saved with close after open, then it becomes visible as upcoming or open depending on current time"
+      - "Given close_at before open_at, when the cycle is validated, then a validation error is added"
+  OCD-UC02:
+    priority: P1
+    story: Coordinator reschedules a cycle and subscriptions follow
+    rules: [OCD-R04, OCD-R05, OCD-R08]
+    acceptance:
+      - "Given an open cycle, when orders_close_at is moved later, then processed_at and mails_sent are reset"
+      - "Given schedules attached to the cycle, when it re-opens after being closed, then subscription proxy orders are re-synced"
+  OCD-UC03:
+    priority: P2
+    story: Distributor sees only cycles and methods relevant to them
+    rules: [OCD-R07, OCD-R08, OCD-R09, OCD-R12]
+    acceptance:
+      - "Given a non-admin user, when cycles are listed, then only coordinated or exchanged-with-managed-enterprises cycles appear"
+      - "Given selected distributor payment methods, when methods are listed for checkout, then only selected or all attachable methods appear per OCD-R08"
+edge_cases:
+  - "Cycle with missing open or close date -> OCD-R02 treats it as undated and excluded from dated scopes"
+  - "Cycle deleted while orders exist -> OCD-R06 restricts the deletion"
+  - "Coordinator sells own products -> OCD-R08 ignores per-distributor method selection"

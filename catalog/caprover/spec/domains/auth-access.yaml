@@ -1,0 +1,74 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: auth-access
+prefix: AUT
+summary: "Authentication and API access: single admin password with bcrypt, optional TOTP second factor, JWT sessions with token versioning, login throttling and namespaced API routing."
+patterns: [singleton, cache]
+pattern_details:
+  singleton:
+    roles:
+      instances: [Authenticator, ServiceManager]
+    evidence: ["src/user/Authenticator.ts", "src/user/ServiceManager.ts"]
+    note: "getAuthenticator(namespace) and ServiceManager.get cache one instance per namespace"
+  cache:
+    roles:
+      cache: CircularQueue
+      consumer: LoginRouter
+      key: failed_login_timestamps
+    evidence: ["src/routes/login/LoginRouter.ts", "src/utils/CircularQueue.ts"]
+    note: "recent failed-login timestamps kept in a bounded in-memory queue to throttle retries"
+entities:
+  AdminUser:
+    - hashed_password
+    - otp_enabled
+    - token_version
+  AuthToken:
+    - jwt
+    - expires_in
+    - cookie
+states:
+  AuthToken: "issued -> valid -> expired | revoked"
+permissions:
+  admin: [login, changepassword, read_apps, deploy, manage_system]
+  anonymous: [login]
+  deploy_token: [trigger_build]
+  webhook: [trigger_build]
+rules:
+  AUT-R01: CapRover is single-user per namespace; the admin authenticates with a password and optionally a TOTP one-time code.
+  AUT-R02: New passwords require at least 8 characters, at most 29 characters, and a UTF-8 bcrypt input of at most 72 bytes; until changed, the built-in default password applies.
+  AUT-R03: Successful login returns a JWT valid for 480 hours in the response body and sets an auth cookie for browser sessions.
+  AUT-R04: The JWT embeds namespace and tokenVersion; changing the password rotates tokenVersion and invalidates every previously issued token.
+  AUT-R05: Failed logins are recorded in a queue of the last 5 attempts; a failure within 30 seconds of the oldest triggers a 30-second backoff error.
+  AUT-R06: When OTP is enabled, login requires a valid TOTP token; wrong OTP and wrong password return the same generic invalid-credentials error.
+  AUT-R07: The x-namespace header must equal the root namespace; any other value is rejected before routing.
+  AUT-R08: The REST API is versioned under /api/v<version>; unsupported versions are rejected.
+  AUT-R09: changepassword requires the current password to be correct and applies the same length and bcrypt-byte validation to the new password.
+  AUT-R10: All /user routes require a valid JWT except login, the build-trigger pseudo-user (deploy token) and the push webhook pseudo-user.
+use_cases:
+  AUT-UC01:
+    priority: P1
+    story: Admin logs in with password and optional OTP and receives a JWT
+    rules: [AUT-R01, AUT-R02, AUT-R03, AUT-R06]
+    acceptance:
+      - "Given correct password and valid OTP when enabled, when login runs, then a 480h JWT is returned and an auth cookie is set"
+      - "Given OTP enabled and missing otpToken, when login runs, then it fails with OTP required"
+  AUT-UC02:
+    priority: P1
+    story: Admin changes password and all old sessions are revoked
+    rules: [AUT-R04, AUT-R09]
+    acceptance:
+      - "Given the old password correct, when changepassword runs, then a new bcrypt hash is stored and tokenVersion rotates invalidating old JWTs"
+      - "Given a wrong old password, when changepassword runs, then it fails without changing the hash"
+  AUT-UC03:
+    priority: P2
+    story: Attacker brute-forces the login endpoint
+    rules: [AUT-R05, AUT-R06]
+    acceptance:
+      - "Given 5 failed logins with the oldest under 30 seconds ago, when another attempt arrives, then it is rejected with a backoff error"
+      - "Given wrong password and wrong OTP, when login runs, then the same generic error is returned for both"
+edge_cases:
+  - "Password longer than 29 chars at login -> AUT-R02"
+  - "JWT presented after password change -> AUT-R04"
+  - "OTP enabled but token missing -> AUT-R06"
+  - "Unknown x-namespace -> AUT-R07"
+  - "Unsupported API version -> AUT-R08"

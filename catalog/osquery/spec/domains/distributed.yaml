@@ -1,0 +1,87 @@
+domain: distributed
+prefix: DIS
+summary: 'Distributed query channel over TLS: enrollment returning a node_key, read endpoint delivering query requests, write endpoint accepting results, denylist and retry guards.'
+patterns: [adapter]
+pattern_details:
+  adapter:
+    roles:
+      adapter: osquery::Distributed (TLS channel)
+      adaptee: DistributedPlugin transport implementations
+      target: DistributedQueryRequest / DistributedQueryResult
+    evidence: ["osquery/distributed/distributed.h", "osquery/remote/transports/tls.cpp", "osquery/remote/requests.cpp", "osquery/dispatcher/distributed_runner.cpp"]
+    note: "TLS transport adapts remote JSON read/write endpoints into request/result structs executed locally"
+entities:
+  DistributedRequest:
+  - id
+  - query
+  - node_key
+  DistributedResult:
+  - request_id
+  - columns
+  - rows
+  - status
+  - message
+  Enrollment:
+  - node_key
+  - certificates
+states:
+  Enrollment: pending -> enrolled
+permissions:
+  administrator:
+  - configure_tls_endpoints
+  - manage_node_identity
+  fleet_manager:
+  - publish_queries
+  - collect_results
+rules:
+  DIS-R01: Enrollment exchanges the host identity for a node_key persisted in the database and used to authenticate subsequent distributed traffic.
+  DIS-R02: The read endpoint is polled for pending distributed queries; each request carries an id and the SQL query text.
+  DIS-R03: Executed distributed queries produce results keyed by request id with columns, rows, status and message.
+  DIS-R04: Results are posted to the write endpoint as JSON; the response body is ignored and the queue clears only on success.
+  DIS-R05: Failed writes keep results for retry with the next flush, and results larger than distributed_results_max_bytes are dropped to bound memory.
+  DIS-R06: Distributed requests are retried up to distributed_tls_max_attempts per endpoint call.
+  DIS-R07: A denylist blocks repeated failing or abusive queries for distributed_denylist_duration seconds (default 1 day).
+  DIS-R08: disable_distributed defaults to true, so the distributed channel is off unless explicitly enabled.
+  DIS-R09: Distributed query names currently executing are tracked so concurrent identical queries are not run twice.
+  DIS-R10: TLS endpoints and enrollment require certificates configured through the tls plugin flags.
+use_cases:
+  DIS-UC01:
+    priority: P1
+    story: Fleet service pushes a query and collects results
+    rules:
+    - DIS-R01
+    - DIS-R02
+    - DIS-R03
+    - DIS-R04
+    acceptance:
+    - Given an enrolled node and enabled distributed plugin, when the read endpoint returns a request, then the query executes and the result posts to the write endpoint keyed by request id
+  DIS-UC02:
+    priority: P1
+    story: Write endpoint failure retries results later
+    rules:
+    - DIS-R04
+    - DIS-R05
+    - DIS-R06
+    acceptance:
+    - Given results queued for write, when the write call fails within max attempts, then results remain queued and are retried on the next flush
+    - Given a result exceeding distributed_results_max_bytes, when the write fails, then the batch is dropped with a warning
+  DIS-UC03:
+    priority: P2
+    story: Abusive query is denylisted
+    rules:
+    - DIS-R07
+    - DIS-R09
+    acceptance:
+    - Given a query marked as running or denylisted, when the same query arrives again within the denylist duration, then it is refused with a denylisted status result
+  DIS-UC04:
+    priority: P3
+    story: Operator enables distributed mode explicitly
+    rules:
+    - DIS-R08
+    - DIS-R10
+    acceptance:
+    - Given default flags, when the daemon runs, then no distributed polling occurs until disable_distributed is set false and TLS endpoints are configured
+edge_cases:
+- Only the latest result per request id is kept; a newer result replaces one pending from a failed write -> DIS-R05
+- Enrollment without a returned node_key leaves the node unidentified and distributed calls fail -> DIS-R01
+- Results from a failed write are deduplicated by request id so only the newest result per query is resent -> DIS-R05

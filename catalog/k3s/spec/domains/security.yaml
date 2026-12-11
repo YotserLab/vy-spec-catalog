@@ -1,0 +1,87 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: security
+prefix: SEC
+summary: k3s security posture - secrets encryption at rest, certificate rotation, node-password verification, CIS hardening flags and credential storage on disk.
+patterns: [strategy, state-machine]
+pattern_details:
+  strategy:
+    roles:
+      context: secretsencrypt
+      strategy: apiserverconfigv1.ProviderConfiguration
+      impls: [AESCBCProvider, SecretBoxProvider, identity]
+    evidence: ["pkg/secretsencrypt/config.go"]
+    note: "encryption providers are interchangeable entries ordered in the provider list; keys list is rebuilt per provider choice"
+  state-machine:
+    roles:
+      entity: handlers.EncryptionState
+      states: [disabled, enabled, prepare, reencrypt]
+      transitions: [rotate, prepareAndEnable, reencryptAndRemoveKey]
+    evidence: ["pkg/server/handlers/secrets-encrypt.go", "pkg/cli/cmds/secrets_encrypt.go"]
+    note: "Stage field drives prepare/reencrypt requests; stage and hash annotations gate progression via verifyEncryptionHashAnnotation"
+entities:
+  EncryptionConfig:
+  - provider
+  - active_key
+  - previous_keys
+  - secrets_count
+  - reencrypt_state
+  CertificateSet:
+  - ca
+  - serving_cert
+  - client_cert
+  - sans
+  - rotation_state
+  NodePassword:
+  - node_name
+  - password_hash
+  - rotation
+states:
+  EncryptionConfig: disabled -> prepare -> active -> rotating -> reencrypt_active -> reencrypt_finished
+  CertificateSet: valid -> expiring -> rotated
+permissions:
+  cluster_operator: [enable_secrets_encryption, rotate_certs, rotate_encryption_keys, reset_node_passwords]
+  node_operator: [present_node_password]
+rules:
+  SEC-R01: --secrets-encryption enables encryption at rest for Kubernetes Secrets using the apiserver encryption provider config generated from local keys.
+  SEC-R02: "Enabling or changing encryption runs a two-phase process - prepare generates the config, then a re-encryption pass rewrites stored secrets under the new key."
+  SEC-R03: Encryption providers supported are AES-CBC and SecretBox with 32-byte keys; the identity provider represents encryption disabled.
+  SEC-R04: A re-encryption run paginates Secrets in pages and emits progress/complete Events on affected objects so operators can observe progress.
+  SEC-R05: --rotate-certs triggers background rotation of serving and client certificates before expiry; rotation is non-disruptive on a healthy cluster.
+  SEC-R06: Certificate SANs include all node IPs and hostnames discovered at startup plus operator-configured --tls-san entries.
+  SEC-R07: Node-password secrets are stored as Kubernetes Secrets in kube-system with type k3s.cattle.io/node-password; the plaintext password is never stored server-side, only a hash.
+  SEC-R08: An agent presenting a node name whose password hash does not match is rejected; resetting the password requires updating the agent's token/password configuration.
+  SEC-R09: CIS hardening flags --secrets-encryption, --protect-kernel-defaults and restrictive defaults are part of the secure-by-default posture for production installs.
+  SEC-R10: Private keys and certificates are stored under the k3s data directory with restrictive file permissions and are never embedded in manifests or committed artifacts.
+  SEC-R11: Registries credentials and bootstrap tokens come from files (registries.yaml, config.yaml) or environment; they are passed to containerd without logging plaintext secrets.
+  SEC-R12: The API server audit and authn/z behavior is inherited from upstream Kubernetes flags passed via --kube-apiserver-arg.
+use_cases:
+  SEC-UC01:
+    priority: P1
+    story: Operator enables encryption at rest for Secrets
+    rules: [SEC-R01, SEC-R02, SEC-R03, SEC-R04]
+    acceptance:
+    - "Given --secrets-encryption on a running server, when the re-encryption completes, then stored Secrets are unreadable without the encryption key and progress Events were emitted"
+  SEC-UC02:
+    priority: P2
+    story: Operator rotates certificates before expiry
+    rules: [SEC-R05, SEC-R06]
+    acceptance:
+    - "Given --rotate-certs, when certificates approach expiry, then new certs with the full SAN set are issued and components reload without API downtime"
+  SEC-UC03:
+    priority: P2
+    story: Cluster responds to a compromised node password
+    rules: [SEC-R07, SEC-R08]
+    acceptance:
+    - "Given a node-password secret for worker-1, when an agent presents the wrong password for that node name, then registration is rejected and the secret hash must be reset to admit the node again"
+  SEC-UC04:
+    priority: P3
+    story: Operator hardens a production install per CIS guidance
+    rules: [SEC-R09, SEC-R10, SEC-R12]
+    acceptance:
+    - "Given a production install with --secrets-encryption and --protect-kernel-defaults, when audited, then secrets are encrypted at rest and host kernel defaults are not overwritten"
+edge_cases:
+- Re-encryption interrupted mid-pass -> SEC-R04
+- Node re-registers after password secret reset -> SEC-R08
+- Cert rotation while API under load -> SEC-R05
+- Old encryption key retained for reads -> SEC-R03

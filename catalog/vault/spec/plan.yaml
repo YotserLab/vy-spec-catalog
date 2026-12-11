@@ -1,0 +1,159 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go"
+  api: "HTTP+JSON sys/ and secret-engine endpoints, CLI and UI as thin clients"
+  storage: "pluggable physical backend; integrated Raft default, Consul/PostgreSQL/MySQL/etcd/cloud supported"
+  core: "barrier-encrypted logical/physical split with mount table routing (out of scope: seal/unseal)"
+  plugins: "Go plugins and external plugin processes mounted as secrets/auth backends"
+  audit: "pluggable audit devices (file, socket, syslog) behind an audit broker"
+decisions:
+  D01:
+    decision: "Barrier-encrypted storage with pluggable physical backends, Raft integrated by default"
+    because: "Single-binary operability for self-hosted installs; constraints allow external storage but none is mandatory"
+    rejected: "Requiring an external database for every deployment"
+    accepted_loss: "Raft quorum operations add clustering complexity"
+    revisit_when: "Geo-replication or performance-standby needs outgrow the OSS feature set"
+  D02:
+    decision: "HCL ACL policy language with additive capabilities and deny-always-wins evaluation per request"
+    because: "POL-R01..R04 give fine-grained least privilege over arbitrary path patterns without per-resource roles"
+    rejected: "Static role lists or per-secret ACL entries"
+    accepted_loss: "Policy debugging requires the capabilities-self endpoint (POL-R10)"
+    revisit_when: "Policy counts or evaluation cost become a bottleneck"
+  D03:
+    decision: "Token accessor as the stable non-secret handle; token IDs stored salted"
+    because: "NF03 requires that raw token values are never stored or logged; AUT-R03/AUT-R11 encode the lookup model"
+    rejected: "Storing or returning raw token IDs for management operations"
+    accepted_loss: "Management APIs must use accessors, complicating token migration"
+    revisit_when: "A token format change makes accessor-based lookup obsolete"
+  D04:
+    decision: "Central expiration manager owns lease TTLs, renewal and revocation trees"
+    because: "LSE-R01..LSE-R12 require serialized issue/renew/revoke per NF04; dynamic secrets need a single revocation authority"
+    rejected: "Per-backend ad-hoc timers for lease expiry"
+    accepted_loss: "Lease state is a single point that must be persisted and restored (LSE-R10)"
+    revisit_when: "Horizontal scaling requires replicated expiration without a standby"
+data_model:
+  MountEntry:
+    fields: ["path: string normalized", "type: string plugin type", "accessor: string stable", "uuid: string", "config: map", "options: map", "local: boolean", "tainted: boolean", "namespace: string"]
+    relations:
+      - {to: MountTable, kind: many-to-one, via: table}
+      - {to: RouteEntry, kind: one-to-many, via: mountEntry}
+  MountTable:
+    fields: ["entries: map path->MountEntry", "root: string", "seal_wrap: string", "audit: bool"]
+    relations:
+      - {to: MountEntry, kind: one-to-many, via: entries}
+  RouteEntry:
+    fields: ["backend: string", "prefix: string", "mountEntry: fk MountEntry"]
+    relations:
+      - {to: MountEntry, kind: many-to-one, via: mountEntry}
+  Policy:
+    fields: ["name: string", "type: string acl|token", "rules: HCL text", "templated: boolean"]
+    relations:
+      - {to: TokenEntry, kind: many-to-many, via: policies}
+      - {to: TokenRole, kind: many-to-many, via: allowed_policies}
+  ACLPermissions:
+    fields: ["capabilities: bitmap", "allowed_parameters: list", "denied_parameters: list", "min_wrapping_ttl: duration", "max_wrapping_ttl: duration", "mfa_methods: list", "control_group: string"]
+    relations: []
+  Capability:
+    fields: ["name: enum create|read|update|delete|list|sudo|deny|patch|subscribe|recover"]
+    relations: []
+  TokenEntry:
+    fields: ["id: salted string", "accessor: string", "parent: fk TokenEntry", "policies: list Policy", "inlinePolicy: string", "ttl: duration", "explicitMaxTTL: duration", "numUses: integer", "period: duration", "boundCIDRs: list", "role: string", "cubbyholeID: string"]
+    relations:
+      - {to: TokenEntry, kind: many-to-one, via: parent}
+      - {to: Policy, kind: many-to-many, via: policies}
+      - {to: LeaseEntry, kind: one-to-many, via: clientToken}
+  Auth:
+    fields: ["clientToken: string", "policies: list", "metadata: map", "leaseDuration: duration", "renewable: boolean"]
+    relations:
+      - {to: TokenEntry, kind: one-to-one, via: clientToken}
+  TokenRole:
+    fields: ["name: string", "allowed_policies: list Policy", "ttl_bounds: range", "token_type: enum"]
+    relations:
+      - {to: Policy, kind: many-to-many, via: allowed_policies}
+  LeaseEntry:
+    fields: ["leaseID: string", "clientToken: fk TokenEntry", "path: string", "secret: map", "auth: map", "issueTime: timestamp", "expireTime: timestamp", "lastRenewalTime: timestamp", "loginRole: string"]
+    relations:
+      - {to: TokenEntry, kind: many-to-one, via: clientToken}
+  ExpirationManager:
+    fields: ["leases: map leaseID->LeaseEntry", "revocation_jobs: queue", "restore_state: bool"]
+    relations:
+      - {to: LeaseEntry, kind: one-to-many, via: leases}
+  RoleEntry:
+    fields: ["name: string", "allowed_domains: list", "allow_subdomains: bool", "allow_wildcards: bool", "key_type: enum", "ttl: duration", "max_ttl: duration", "key_usage: list", "ext_key_usage: list", "generate_lease: bool"]
+    relations: []
+  IssuerEntry:
+    fields: ["name: string", "issuer_type: enum", "key: pem", "certificate_chain: list", "revocation_tier: string"]
+    relations: []
+  CertificateEntry:
+    fields: ["serial: string", "certificate: pem", "private_key: pem optional", "metadata: map"]
+    relations: []
+  AuditBackend:
+    fields: ["type: enum file|socket|syslog", "path: string", "options: map", "salt: bytes persisted", "formatter: string"]
+    relations:
+      - {to: AuditEntry, kind: one-to-many, via: device}
+  AuditEntry:
+    fields: ["type: request|response", "mountPoint: string", "path: string", "operation: string", "auth: map", "request: map", "response: map", "error: string"]
+    relations:
+      - {to: AuditBackend, kind: many-to-one, via: device}
+  EntryFormatter:
+    fields: ["header_formatter: string", "elision_rules: list", "filter: expression"]
+    relations: []
+contracts:
+  secrets_request_routing:
+    kind: http
+    producer: vault_clients
+    consumers: secrets-engines
+    idempotency: "secret reads/writes are path-addressed; lease-bearing responses are renewed via sys/leases, not retried blindly"
+    rules: [SEC-R01, SEC-R05, SEC-R07, SEC-R10]
+  mount_management:
+    kind: http
+    producer: vault_clients
+    consumers: secrets-engines
+    idempotency: "mount enable/disable/remount are idempotent on path; unmount uses tainted write-ahead per SEC-R04"
+    rules: [SEC-R01, SEC-R02, SEC-R03, SEC-R04, SEC-R08]
+  acl_evaluation:
+    kind: http
+    producer: secrets-engines
+    consumers: policies-acl
+    idempotency: "capability evaluation is pure per request; no state mutated (POL-R09)"
+    rules: [POL-R01, POL-R03, POL-R04, POL-R06, POL-R09]
+  token_lifecycle:
+    kind: http
+    producer: auth_methods
+    consumers: auth-tokens
+    idempotency: "login issues a fresh token each call; token creation honors num_uses and TTL bounds (AUT-R02, AUT-R04)"
+    rules: [AUT-R01, AUT-R02, AUT-R03, AUT-R04, AUT-R05]
+  lease_expiration:
+    kind: job
+    producer: leases
+    consumers: [secrets-engines, auth-tokens]
+    idempotency: "issue/renew/revoke are serialized per lease per NF04; revocation is idempotent once removed (LSE-R05, LSE-R08)"
+    on_failure: "repeated revocation failure marks the lease irrevocable and surfaces the error (LSE-R08)"
+    rules: [LSE-R01, LSE-R02, LSE-R05, LSE-R08, LSE-R09, LSE-R11]
+  pki_issuance:
+    kind: http
+    producer: pki_clients
+    consumers: pki
+    idempotency: "issue/:role generates a fresh keypair+cert per call; revoke by serial is idempotent (PKI-R03, PKI-R06)"
+    rules: [PKI-R02, PKI-R03, PKI-R04, PKI-R05, PKI-R06]
+  audit_broker:
+    kind: event
+    producer: secrets-engines
+    consumers: [audit]
+    idempotency: "each entry is written to all enabled devices; delivery requires at least one success (AUD-R03)"
+    on_failure: "sensitive requests fail closed when no audit device succeeds per NF01 (AUD-R03)"
+    rules: [AUD-R02, AUD-R03, AUD-R04, AUD-R07]
+external:
+  - vault_clients
+  - auth_methods
+  - pki_clients
+  - syslog_servers
+  - socket_endpoints
+  - storage_backends
+  - plugin_auth_idp
+structure:
+  - "vault/: core router, mount table, ACL evaluation, token and lease managers"
+  - "builtin/logical, builtin/credential: secrets engines and auth methods"
+  - "physical/, helper/storage: pluggable storage backends"
+  - "http/, command/: API surface and CLI"
+  - "audit/: audit broker and device implementations"

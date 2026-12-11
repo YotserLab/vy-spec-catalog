@@ -1,0 +1,412 @@
+stack:
+  runtime: JVM broker and controller nodes; clients in Java plus other language SDKs
+  metadata: KRaft quorum controller owning a replicated metadata log (no external store)
+  storage: per-partition append-only logs striped across local or mounted disks, segmented with sparse indexes
+  replication: leader/follower ISR model; followers fetch from leader, high watermark bounds reads
+  protocol: binary TCP protocol with idempotent/transactional producer semantics and consumer group coordination
+  security: SASL and SSL listeners plus ACLs bound to principals and resources
+decisions:
+  D01:
+    decision: KRaft controller quorum replaces ZooKeeper for cluster metadata
+    because: constraints.infra_forbidden bans any external metadata store; the replicated metadata log with epochs preserves
+      fencing
+    rejected: ZooKeeper-backed controller
+    accepted_loss: controller quorum adds operational surface versus a single metadata source
+    revisit_when: mixed-version clusters still require the ZooKeeper path
+  D02:
+    decision: Partitioned append-only log with ISR-bounded replication
+    because: NF04 replica lag bound (replica.lag.time.max.ms) keeps the in-sync replica set well-defined; constraints require
+      honoring replication guarantees
+    rejected: single-writer queue without replicas
+    accepted_loss: replication overhead per partition and per record
+    revisit_when: workloads are proven safe on single-node deployments
+  D03:
+    decision: Consumer groups coordinated broker-side with explicit committed offsets
+    because: NF03 long-poll fetch plus group rebalancing gives at-least-once consumption and horizontal scale
+    rejected: client-side-only partition assignment
+    accepted_loss: rebalances pause consumption during membership changes
+    revisit_when: exactly-once stream processing becomes a hard requirement
+data_model:
+  Principal:
+    fields:
+    - type
+    - name
+    relations: []
+  Acl:
+    fields:
+    - principal
+    - resource_type
+    - resource_name
+    - operation
+    - permission_type
+    relations:
+    - to: Principal
+      kind: many-to-one
+      via: principal
+    - to: Resource
+      kind: many-to-one
+      via: resource_name
+  Resource:
+    fields:
+    - type
+    - name
+    relations: []
+  AclBinding:
+    fields:
+    - acl_id
+    - resource
+    - operation
+    relations:
+    - to: Acl
+      kind: many-to-one
+      via: acl_id
+    - to: Resource
+      kind: many-to-one
+      via: resource
+  TopicPartition:
+    fields:
+    - topic
+    - partition
+    relations:
+    - to: Topic
+      kind: many-to-one
+      via: topic
+    - to: Partition
+      kind: many-to-one
+      via: partition
+  FetchedRecord:
+    fields:
+    - offset
+    - key
+    - value
+    - timestamp
+    relations:
+    - to: TopicPartition
+      kind: many-to-one
+      via: topic_partition
+  CommittedOffset:
+    fields:
+    - group
+    - topic_partition
+    - offset
+    - metadata
+    - commit_timestamp
+    relations:
+    - to: ConsumerGroup
+      kind: many-to-one
+      via: group
+    - to: TopicPartition
+      kind: many-to-one
+      via: topic_partition
+  ConsumerFetchOffset:
+    fields:
+    - topic_partition
+    - next_offset
+    relations:
+    - to: TopicPartition
+      kind: many-to-one
+      via: topic_partition
+  ConsumerGroup:
+    fields:
+    - group_id
+    - state
+    - generation
+    - members
+    relations:
+    - to: GroupMember
+      kind: one-to-many
+      via: members
+  GroupMember:
+    fields:
+    - member_id
+    - instance_id
+    - assignment
+    - session_deadline
+    relations:
+    - to: ConsumerGroup
+      kind: many-to-one
+      via: member_id
+  OffsetCommit:
+    fields:
+    - group
+    - topic_partition
+    - offset
+    - metadata
+    - commit_timestamp
+    relations:
+    - to: ConsumerGroup
+      kind: many-to-one
+      via: group
+    - to: TopicPartition
+      kind: many-to-one
+      via: topic_partition
+  Coordinator:
+    fields:
+    - group_id
+    - broker
+    - epoch
+    relations:
+    - to: ConsumerGroup
+      kind: many-to-one
+      via: group_id
+  Topic:
+    fields:
+    - name
+    - partitions
+    - replication_factor
+    - configs
+    relations:
+    - to: Partition
+      kind: one-to-many
+      via: partitions
+  Partition:
+    fields:
+    - id
+    - leader
+    - replicas
+    - isr
+    - epoch
+    relations:
+    - to: Broker
+      kind: many-to-one
+      via: leader
+  Broker:
+    fields:
+    - node_id
+    - host
+    - port
+    - rack
+    relations: []
+  Controller:
+    fields:
+    - node_id
+    - quorum_members
+    relations:
+    - to: Broker
+      kind: one-to-one
+      via: node_id
+  MetadataLog:
+    fields:
+    - offset
+    - record
+    - epoch
+    relations: []
+  ProducerRecord:
+    fields:
+    - topic
+    - partition
+    - key
+    - value
+    - headers
+    - timestamp
+    relations:
+    - to: Topic
+      kind: many-to-one
+      via: topic
+  RecordBatch:
+    fields:
+    - partition
+    - base_sequence
+    - records
+    - base_offset
+    - producer_id
+    - sequence
+    relations:
+    - to: Partition
+      kind: many-to-one
+      via: partition
+    - to: ProducerState
+      kind: many-to-one
+      via: producer_id
+    - to: LogSegment
+      kind: many-to-one
+      via: base_offset
+  ProducerState:
+    fields:
+    - producer_id
+    - epoch
+    - in_flight
+    relations: []
+  DeliveryResult:
+    fields:
+    - offset
+    - timestamp
+    - exception
+    relations: []
+  PartitionReplica:
+    fields:
+    - partition
+    - broker
+    - log_end_offset
+    - high_watermark
+    - leader_epoch
+    relations:
+    - to: Partition
+      kind: many-to-one
+      via: partition
+    - to: Broker
+      kind: many-to-one
+      via: broker
+  ISR:
+    fields:
+    - members
+    - leader
+    relations:
+    - to: PartitionReplica
+      kind: many-to-many
+      via: members
+  FollowerFetch:
+    fields:
+    - fetch_offset
+    - leader_epoch
+    - max_bytes
+    relations: []
+  FetchSession:
+    fields:
+    - session_id
+    - partitions
+    relations:
+    - to: TopicPartition
+      kind: many-to-many
+      via: partitions
+  PartitionLog:
+    fields:
+    - partition
+    - segments
+    - log_start_offset
+    relations:
+    - to: Partition
+      kind: one-to-one
+      via: partition
+    - to: LogSegment
+      kind: one-to-many
+      via: segments
+  LogSegment:
+    fields:
+    - base_offset
+    - size_bytes
+    - max_timestamp
+    - index_interval
+    relations:
+    - to: RecordBatch
+      kind: one-to-many
+      via: base_offset
+  IndexEntry:
+    fields:
+    - offset
+    - position
+    relations:
+    - to: LogSegment
+      kind: many-to-one
+      via: position
+  DeleteMarker:
+    fields:
+    - key
+    - offset
+    - timestamp
+    relations:
+    - to: PartitionLog
+      kind: many-to-one
+      via: offset
+contracts:
+  produce-records:
+    kind: queue
+    producer: producer
+    consumers:
+    - replication
+    - storage
+    idempotency: producer id + sequence dedup; idempotent and transactional producers supported
+    on_failure: producer retries with backoff until delivery.timeout.ms (default 120s), then fails the batch
+    rules:
+    - PROD-R01
+    - PROD-R02
+    - PROD-R03
+    - PROD-R04
+    - PROD-R05
+    - PROD-R06
+    - PROD-R07
+    - PROD-R08
+  replicate-log:
+    kind: queue
+    producer: replication
+    consumers:
+    - storage
+    idempotency: followers refetch by offset; leader epoch fences stale replicas
+    on_failure: lagging follower drops from ISR; truncation and refetch restore consistency
+    rules:
+    - REPL-R01
+    - REPL-R02
+    - REPL-R03
+    - REPL-R04
+    - REPL-R05
+    - REPL-R06
+    - REPL-R07
+    - REPL-R08
+    - REPL-R09
+    - REPL-R10
+  fetch-records:
+    kind: queue
+    producer: storage
+    consumers:
+    - consumer
+    idempotency: fetches are offset-based and replayable; commits advance the group offset
+    on_failure: consumer retries fetch; uncommitted offsets redeliver after rebalance
+    rules:
+    - CONS-R01
+    - CONS-R02
+    - CONS-R03
+    - CONS-R04
+    - CONS-R05
+    - CONS-R06
+    - CONS-R07
+    - CONS-R08
+    - CONS-R09
+    - CONS-R10
+  commit-offsets:
+    kind: queue
+    producer: groups
+    consumers:
+    - metadata
+    idempotency: offset commits are keyed by group+topic-partition and may be compacted
+    on_failure: coordinator failover re-elects; uncommitted progress is lost and redelivered
+    rules:
+    - GRP-R01
+    - GRP-R02
+    - GRP-R03
+    - GRP-R04
+    - GRP-R05
+    - GRP-R06
+    - GRP-R07
+    - GRP-R08
+    - GRP-R09
+    - GRP-R10
+  authorize-request:
+    kind: http
+    producer: acl
+    consumers:
+    - producer
+    - consumer
+    - groups
+    idempotency: stateless check per request against principal, resource type and operation
+    rules:
+    - ACL-R01
+    - ACL-R02
+    - ACL-R03
+    - ACL-R04
+    - ACL-R05
+    - ACL-R06
+    - ACL-R07
+    - ACL-R08
+    - ACL-R09
+    - ACL-R10
+    - ACL-R11
+    - ACL-R12
+    - ACL-R13
+    - ACL-R14
+    - ACL-R15
+external:
+- schema-registry
+- kafka-connect
+structure:
+- spec/
+- dist/ artifacts generated by catalog tooling

@@ -1,0 +1,115 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  cli: "kustomize CLI (Go) exposing build and edit subcommands over the krusty API"
+  engine: "api/krusty accumulation pipeline: load -> accumulate -> customize -> emit YAML"
+  yaml: "kyaml low-level YAML toolkit for parse, patch and field-path manipulation"
+  generators: "builtin generators for ConfigMap, Secret and Helm chart inflation with content-hash names"
+  plugins: "exec and fn (KRM function) plugins gated behind --enable-alpha-plugins"
+  output: "multi-document YAML on stdout or files; deterministic bytes (NF01)"
+decisions:
+  D01:
+    decision: "kustomize renders Kubernetes manifests client-side and never contacts a cluster during build"
+    because: "builds must be deterministic and offline; cluster access is forbidden by constraints.infra_forbidden and determinism is required by NF01"
+    rejected: "server-side or cluster-aware templating"
+    accepted_loss: "no live cluster state (CRDs, webhooks) can influence rendering unless schemas are supplied via openapi/crds fields"
+    revisit_when: "users demand cluster-aware rendering as a first-class mode"
+  D02:
+    decision: "Generated resources get a 10-char content-hash name suffix derived once at the root build"
+    because: "identical inputs must produce byte-identical output while name changes still trigger rollouts on content change (NF01, NF02, GEN-R04, GEN-R05)"
+    rejected: "hashing per build level or omitting hashes entirely"
+    accepted_loss: "generated names change whenever content changes, which can surprise git diffs"
+    revisit_when: "a stable-name mode becomes the default upstream"
+  D03:
+    decision: "Builtin transformers run in a fixed order per kustomization level"
+    because: "patches, namespace, prefix/suffix, labels and replacements must compose predictably regardless of declaration order (TRN-R01)"
+    rejected: "user-defined transformer ordering"
+    accepted_loss: "power users cannot reorder builtin transformations"
+    revisit_when: "upstream exposes configurable transformer ordering"
+  D04:
+    decision: "External plugins are gated behind --enable-alpha-plugins and speak the KRM function protocol"
+    because: "exec plugins exchange ResourceList JSON on stdin/stdout and fn plugins run as containers; keeping them opt-in limits the trusted surface (PLG-R02, PLG-R03, PLG-R04)"
+    rejected: "loading arbitrary plugins by default"
+    accepted_loss: "plugin users must pass an explicit flag"
+    revisit_when: "plugins graduate from alpha and the flag is removed"
+data_model:
+  Command:
+    fields: [name, args, flags, output]
+    relations:
+    - {to: Kustomization, kind: many-to-one, via: args}
+  Kustomization:
+    fields: [kind, api_version, resources, components, namespace, name_prefix, name_suffix, deprecated_fields]
+    relations:
+    - {to: Resource, kind: one-to-many, via: resources}
+    - {to: Patch, kind: one-to-many, via: patches}
+    - {to: TransformerConfig, kind: one-to-many, via: transformers}
+    - {to: GeneratorEntry, kind: one-to-many, via: generators}
+  Resource:
+    fields: [api_version, kind, name, namespace, origin, labels, back_references]
+    relations:
+    - {to: Resource, kind: many-to-many, via: back_references}
+    - {to: Patch, kind: many-to-one, via: target}
+  GeneratorEntry:
+    fields: [name, namespace, behavior, literals, files, envs, options]
+    relations:
+    - {to: GeneratedResource, kind: one-to-many, via: name}
+  GeneratedResource:
+    fields: [kind, name, data, hash_suffix]
+    relations:
+    - {to: GeneratorEntry, kind: many-to-one, via: name}
+  HelmChart:
+    fields: [name, repo, version, values_file]
+    relations:
+    - {to: GeneratedResource, kind: one-to-many, via: name}
+  Patch:
+    fields: [path, inline_patch, target, options, patch_kind]
+    relations:
+    - {to: Resource, kind: many-to-one, via: target}
+  PluginConfig:
+    fields: [kind, api_version, path_or_inline, runtime]
+    relations:
+    - {to: Validator, kind: one-to-many, via: config}
+  Validator:
+    fields: [config, must_not_modify]
+    relations:
+    - {to: PluginConfig, kind: many-to-one, via: config}
+    - {to: Resource, kind: many-to-many, via: config}
+  TransformerConfig:
+    fields: [namespace, name_prefix, name_suffix, labels, common_annotations, images, replicas, replacements, vars]
+    relations:
+    - {to: Resource, kind: one-to-many, via: namespace}
+contracts:
+  remote_base_loading:
+    kind: http
+    producer: kustomization
+    consumers: [git_server, http_file_server]
+    idempotency: "remote bases resolve by git ref/commit or HTTP URL; identical refs render identically (KUS-R06)"
+    rules: [KUS-R03, KUS-R06, KUS-R07]
+  helm_inflation:
+    kind: http
+    producer: generators
+    consumers: [helm_repository]
+    idempotency: "charts are pinned by repo+version and inflated once per build; output feeds ordinary resources (GEN-R09)"
+    rules: [GEN-R09, PLG-R07, CLI-R04]
+  exec_plugins:
+    kind: job
+    producer: plugins
+    consumers: [exec_plugin_binary]
+    idempotency: "each plugin invocation exchanges a ResourceList JSON document on stdin/stdout (PLG-R02)"
+    on_failure: "a plugin failure aborts the whole build and no partial manifests are printed (CLI-R09)"
+    rules: [PLG-R01, PLG-R02, PLG-R03, PLG-R08, CLI-R05, CLI-R09]
+  fn_containers:
+    kind: job
+    producer: plugins
+    consumers: [container_runtime]
+    idempotency: "fn functions run as containers with declared network, mount and env options per invocation (PLG-R04)"
+    on_failure: "a failing container function fails the build; no partial output is emitted (CLI-R09)"
+    rules: [PLG-R04, CLI-R05, CLI-R09]
+  build_pipeline:
+    kind: job
+    producer: cli
+    consumers: [manifest_pipeline]
+    idempotency: "identical inputs produce byte-identical multi-document YAML including hash suffixes (NF01, NF02)"
+    on_failure: "any accumulation, plugin or transform failure exits non-zero with stderr diagnostics and clean stdout (CLI-R08, CLI-R09)"
+    rules: [CLI-R01, CLI-R02, CLI-R03, CLI-R08, CLI-R09, KUS-R14, PAT-R07]
+external: [git_server, http_file_server, helm_repository, exec_plugin_binary, container_runtime, manifest_pipeline]
+structure: "Go monorepo (kubernetes-sigs/kustomize): api/ (krusty engine, kyaml), kustomize/commands/ (CLI), api/internal/ (builtin transformers/generators), plugin helpers under api/krusty"

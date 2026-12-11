@@ -1,0 +1,119 @@
+domain: filesystem
+prefix: FS
+summary: Scoped file operations over the REST API - listing, metadata, upload (multipart and tus), download, delete, copy, rename, search, preview, raw and checksum.
+patterns: [proxy, composite, cache, observer, ports-and-adapters]
+pattern_details:
+  proxy:
+    roles:
+      proxy: files.ScopedFs
+      real: afero.BasePathFs
+    evidence: ["files/scoped.go"]
+    note: "ScopedFs wraps the filesystem and refuses symlinks resolving outside the scope on every call"
+  composite:
+    roles:
+      component: files.FileInfo
+      composite: files.Listing
+      leaf: FileInfo
+    evidence: ["files/file.go", "files/listing.go"]
+    note: "FileInfo embeds Listing with Items so files and directories share one tree representation"
+  cache:
+    roles:
+      cache: [http.FileCache, diskcache.FileCache]
+      source: previewHandler
+      key: previewCacheKey
+    evidence: ["http/preview.go", "diskcache/file_cache.go", "diskcache/cache.go"]
+    note: "generated image previews are memoized through the diskcache interface"
+  observer:
+    roles:
+      subject: file_operations
+      listeners: [runner.Runner]
+    evidence: ["runner/runner.go", "http/resource.go", "http/tus_handlers.go"]
+    note: "configured before_<evt> and after_<evt> shell commands run around file operations"
+  ports-and-adapters:
+    roles:
+      ports: [http.ImgService, http.UploadCache, afero.Fs]
+      adapters: [img.Service, memoryUploadCache, redisUploadCache, files.ScopedFs]
+    evidence: ["http/preview.go", "img/service.go", "http/upload_cache_memory.go", "http/upload_cache_redis.go"]
+    note: "image processing, upload tracking and the filesystem sit behind swappable interfaces"
+entities:
+  FileInfo:
+  - name
+  - path
+  - size
+  - modified
+  - isDir
+  - type
+  - content
+  - executable
+  - owner
+  Upload:
+  - path
+  - offset
+  - size
+states: 'na: files and directories have no lifecycle states in the API'
+permissions:
+  admin:
+  - all file operations within any user scope via admin endpoints
+  user:
+  - operations gated by permission flags and path rules
+  share_visitor:
+  - read-only access limited to the shared path subtree
+rules:
+  FS-R01: Every file operation is confined to the requesting user's scope directory; paths are cleaned and the root path cannot be deleted or used as a copy destination.
+  FS-R02: Resource GET returns file metadata; directories return their entries sorted by the user's saved sorting preference.
+  FS-R03: File content download requires the download permission; without it the API returns 202 Accepted without content.
+  FS-R04: Upload requires the create permission and a path allowed by rules; when the destination exists, override requires the modify permission, rename generates a version-suffixed name, and neither yields 409 Conflict.
+  FS-R05: Resumable uploads are supported through the tus protocol endpoints for create, head, patch and delete.
+  FS-R06: Deletion requires the delete permission, is forbidden for the scope root, removes share links under the path for the user and deletes cached thumbnails.
+  FS-R07: Copy requires the create permission, rename requires the rename permission, and overriding an existing destination additionally requires the modify permission.
+  FS-R08: Copy, rename and delete re-evaluate path rules on every descendant so a denied child cannot be bypassed through an allowed parent.
+  FS-R09: Recursive listing returns a flat array of every entry under a directory in a single call and aborts early when the client disconnects.
+  FS-R10: The checksum query parameter computes the file hash only when the user holds the download permission.
+  FS-R11: Command execution requires server exec enabled, the user's execute permission and the command name present in the user's allowlist; commands run over websocket.
+  FS-R12: The preview endpoint serves resized images or generated thumbnails when enabled, and the raw endpoint serves file bytes or archives.
+use_cases:
+  FS-UC01:
+    priority: P1
+    story: User browses and downloads files inside their scope
+    rules:
+    - FS-R01
+    - FS-R02
+    - FS-R03
+    acceptance:
+    - Given a valid token, when the user requests a directory, then its entries are returned sorted by their preference
+    - Given a file and the download permission, when raw is requested, then the file bytes are served
+    - Given a user without download permission, when file content is requested, then a 202 response is returned without content
+  FS-UC02:
+    priority: P1
+    story: User uploads files including resumable tus uploads
+    rules:
+    - FS-R04
+    - FS-R05
+    acceptance:
+    - Given create permission and an allowed path, when files are posted, then they are written to the destination
+    - Given an existing destination without override or rename, when uploading, then a 409 conflict is returned
+    - Given a tus upload in progress, when patch requests arrive, then the upload offset advances until completion
+  FS-UC03:
+    priority: P1
+    story: User copies, renames and deletes files respecting permissions and rules
+    rules:
+    - FS-R06
+    - FS-R07
+    - FS-R08
+    acceptance:
+    - Given rename permission, when a rename is requested, then the file is moved and thumbnails are invalidated
+    - Given create permission, when a copy is requested to an allowed destination, then the tree is duplicated
+    - Given a subtree containing a rule-denied descendant, when delete or move targets the parent, then the operation is rejected
+  FS-UC04:
+    priority: P2
+    story: User searches and lists a directory recursively
+    rules:
+    - FS-R09
+    - FS-R12
+    acceptance:
+    - Given a large directory tree, when recursive listing is requested, then all entries are returned in one flat list
+    - Given an image file, when the preview endpoint is called with a size, then a resized preview is served
+edge_cases:
+- Symlink escaping the scope is refused at the filesystem layer -> FS-R01
+- Deleting a file also purges share links under its path -> FS-R06
+- Walk aborts on client disconnect to avoid wasted work -> FS-R09

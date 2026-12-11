@@ -1,0 +1,100 @@
+domain: carts
+prefix: CRT
+summary: Cart composition, computed totals, checkout validation and idempotent conversion into an order.
+patterns: [observer, command, strategy]
+pattern_details:
+  observer:
+    roles:
+      subject: Cart
+      listeners: [emitEventStep, createHook]
+    evidence: ["packages/core/core-flows/src/cart/workflows/complete-cart.ts"]
+    note: "checkout emits placement events and hook steps consumed by subscribers"
+  command:
+    roles:
+      invoker: createWorkflow
+      command: createStep
+      receiver: MedusaService
+    evidence: ["packages/core/core-flows/src/cart/steps/validate-cart.ts", "packages/core/workflows-sdk/src/utils/composer/create-step.ts"]
+    note: "each workflow step is an object carrying a compensation function for saga rollback"
+  strategy:
+    roles:
+      context: PaymentModuleService
+      strategy: IPaymentProvider
+      impls: [StripeBase, AdyenProviderService]
+    evidence: ["packages/core/types/src/payment/provider.ts", "packages/modules/providers/payment-stripe/src/core/stripe-base.ts", "packages/modules/providers/payment-adyen/src/services/adyen-provider.ts"]
+    note: "payment provider resolved per payment session provider_id"
+entities:
+  Cart: [id, region_id, customer_id, sales_channel_id, email, currency_code, locale, shipping_address, billing_address, metadata, completed_at, subtotal, total, tax_total, discount_total, discount_subtotal, credit_line_total, shipping_subtotal, shipping_tax_total]
+  LineItem: [id, cart_id, variant_id, product_id, quantity, unit_price, raw_unit_price, requires_shipping, is_discountable, is_giftcard, is_tax_inclusive, is_custom_price, metadata, adjustments, tax_lines]
+  ShippingMethod: [id, cart_id, shipping_option_id, amount, raw_amount, is_tax_inclusive, data, tax_lines, adjustments]
+  PaymentSession: [id, provider_id, status, amount, currency_code]
+states:
+  Cart: "open -> completed; completed is terminal for cart mutation"
+  PaymentSession: "pending -> authorized | captured"
+permissions:
+  customer: [create_cart, update_cart, add_items, update_items, select_shipping, complete_cart]
+  admin: [create_cart, update_cart, add_items, update_items, remove_items, complete_cart]
+  api_client: [create_cart, update_cart, complete_cart]
+rules:
+  CRT-R01: Cart and item totals are computed values, not stored facts; retrieving a cart without totals does not persist or refresh them.
+  CRT-R02: Cart total is computed as subtotal plus tax total minus discount subtotal and credit-line total, using decimal arithmetic.
+  CRT-R03: Tax-inclusive item subtotal is unit price times quantity divided by one plus the sum of applicable tax rates divided by 100; tax total is the difference between gross subtotal and net subtotal.
+  CRT-R04: A line item merges with an existing line only when both items represent the same variant, have equal metadata, and either both are custom-priced at the same unit price or neither is custom-priced.
+  CRT-R05: A cart line item defaults to requiring shipping, while discountable, gift-card, tax-inclusive and custom-price flags default to false unless explicitly supplied.
+  CRT-R06: A completed cart cannot be mutated or completed again as a new checkout; completion returns the existing linked order instead of creating a duplicate.
+  CRT-R07: Cart completion requires at least one line item in the cart.
+  CRT-R08: Unless non-negative credit lines cover a total of zero or less, completion requires a payment collection containing at least one processable payment session in pending, requires_more, authorized, captured or pending_authorization status.
+  CRT-R09: Every processable payment session provider must be enabled for the cart region when the cart has a region; otherwise completion is rejected before order creation.
+  CRT-R10: If any cart item requires shipping, completion requires at least one selected shipping method, and every required product shipping profile must be satisfied by the selected shipping options.
+  CRT-R11: When a region uses automatic taxes, has at least one country, and the cart has taxable items or shipping methods, completion rejects a shipping address without a country code.
+  CRT-R12: Cart completion first creates a pending order and cart-order link, then marks the cart completed, reserves inventory, registers promotion usage, emits placement events and authorizes payment last to reduce compensation risk.
+  CRT-R13: Cart completion does not validate that the payment session amount equals the cart total; payment synchronization is a separate pre-completion concern.
+  CRT-R14: If checkout compensation runs, an already authorized payment is canceled and an already captured payment is refunded unless another order is concurrently being created from the same cart.
+use_cases:
+  CRT-UC01:
+    priority: P1
+    story: Customer completes a valid cart and receives the order id
+    rules: [CRT-R06, CRT-R07, CRT-R08, CRT-R09, CRT-R10, CRT-R11, CRT-R12]
+    acceptance:
+      - "Given a cart with items, a processable payment session and valid shipping, when checkout completes, then a pending order is created and the cart is marked completed"
+      - "Given the same cart id is submitted again after successful completion, when checkout completes, then the same order id is returned without creating a second order"
+  CRT-UC02:
+    priority: P1
+    story: Checkout rejects missing payment or shipping prerequisites
+    rules: [CRT-R07, CRT-R08, CRT-R09, CRT-R10]
+    acceptance:
+      - "Given a cart with no items, when checkout starts, then completion fails before order creation"
+      - "Given an item requiring shipping and no selected shipping method, when checkout starts, then completion fails"
+      - "Given a positive total and no processable payment session, when checkout starts, then completion fails"
+  CRT-UC03:
+    priority: P1
+    story: System computes totals for mixed items, taxes and discounts
+    rules: [CRT-R01, CRT-R02, CRT-R03]
+    acceptance:
+      - "Given a tax-exclusive item with tax lines, when totals are requested, then subtotal, tax total and total are returned as computed values"
+      - "Given a tax-inclusive item, when totals are requested, then the tax portion is extracted by dividing gross amount by one plus the applicable rate"
+  CRT-UC04:
+    priority: P2
+    story: Customer adds the same variant twice with compatible data
+    rules: [CRT-R04, CRT-R05]
+    acceptance:
+      - "Given two non-custom-priced items with identical metadata, when the second is added, then quantity is increased on the existing line"
+      - "Given different metadata, when the second item is added, then a separate line item is created"
+  CRT-UC05:
+    priority: P2
+    story: Automatic-tax checkout requires taxable destination country
+    rules: [CRT-R11]
+    acceptance:
+      - "Given automatic taxes and a shipping address without country, when completion is attempted for a taxable cart, then checkout is rejected"
+  CRT-UC06:
+    priority: P2
+    story: Payment compensation protects checkout after authorization failure downstream
+    rules: [CRT-R12, CRT-R14]
+    acceptance:
+      - "Given payment was authorized before a later step fails, when compensation runs, then the authorization is canceled or a capture is refunded as appropriate"
+edge_cases:
+  - "Double click or retry after successful checkout -> CRT-R06, NF02"
+  - "Zero-total cart fully covered by credit lines -> CRT-R08"
+  - "Payment provider enabled globally but not linked to the cart region -> CRT-R09"
+  - "Same variant with same price but different metadata keys -> CRT-R04"
+  - "Provider enabled payment amount differs from cart total -> CRT-R13"

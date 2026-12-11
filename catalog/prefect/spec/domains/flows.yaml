@@ -1,0 +1,111 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: flows
+prefix: FLW
+summary: "Flow and task authoring: decorators, parameters, task runners, retries, caching, result persistence, hooks, subflows and the client/server state split."
+patterns: [observer, strategy, cache]
+pattern_details:
+  observer:
+    roles:
+      subject: FlowEngine state transitions
+      listeners: [on_completion_hooks, on_failure_hooks, on_cancellation_hooks, on_crashed_hooks, on_running_hooks]
+    evidence: ["src/prefect/flow_engine.py", "src/prefect/flows.py", "src/prefect/runner/_hook_runner.py"]
+    note: "call_hooks dispatches user-registered hooks per terminal/intermediate state"
+  strategy:
+    roles:
+      context: task submission
+      strategy: TaskRunner
+      impls: [ThreadPoolTaskRunner, ProcessPoolTaskRunner, PrefectTaskRunner]
+    evidence: ["src/prefect/task_runners.py"]
+    note: "task runners are interchangeable executors selected per flow/task"
+  cache:
+    roles:
+      cache: CachePolicy
+      impls: [CacheKeyFnPolicy, CompoundCachePolicy]
+      store: ResultStore
+    evidence: ["src/prefect/cache_policies.py", "src/prefect/results.py", "src/prefect/server/orchestration/core_policy.py"]
+    note: "cache policies compute keys from inputs; server-side CacheInsertion/CacheRetrieval rules serve cached task results"
+entities:
+  Flow:
+  - name
+  - entrypoint
+  - parameters_schema
+  - retries
+  - retry_delay_seconds
+  Task:
+  - name
+  - cache_key_fn
+  - cache_expiration
+  - retries
+  FlowRun:
+  - flow_id
+  - deployment_id
+  - state
+  - parameters
+  - run_count
+  TaskRun:
+  - flow_run_id
+  - task_key
+  - dynamic_key
+  - state
+  - run_count
+states:
+  TaskRun: scheduled -> pending -> running -> completed | failed | crashed | cancelled
+  FlowRun: scheduled -> pending -> running -> completed | failed | cancelled | crashed
+permissions:
+  flow_author: [define_flow, define_task, deploy]
+  operator: [trigger_run, cancel_run, retry_run, read_state]
+  viewer: [read_state, read_logs]
+rules:
+  FLW-R01: The flow decorator registers a function as a flow, and a plain function passed to the engine entrypoint is auto-converted into a flow.
+  FLW-R02: Flow parameters are validated against the function signature, and deployments can enforce the generated parameter schema.
+  FLW-R03: A flow run and its task runs are distinct persisted entities; each task run belongs to exactly one flow run.
+  FLW-R04: Task results are persisted through configurable result storage blocks and carried inside states as serialized data.
+  FLW-R05: Flow state transitions are proposed by the client engine and accepted or rejected by server orchestration rules.
+  FLW-R06: Task run states are advanced locally by the task engine and reported to the server through prefect.task_run events.
+  FLW-R07: A failed task retries inside the task engine up to its retries limit, tracking attempts in run_count.
+  FLW-R08: Flow retries are decided server-side; a failed transition is rejected and replaced by an AwaitingRetry state while retries remain.
+  FLW-R09: Calling a flow inside another flow creates a child flow run whose terminal state gates the parent's progress.
+  FLW-R10: A task with a cache key skips execution and reuses the stored result while the cache entry is valid.
+  FLW-R11: Flow run parameters larger than the configured limit, defaulting to 512 KB, are rejected with a validation error.
+  FLW-R12: A running flow can be paused, suspended or cancelled; suspension is delivered to the engine through a suspension request event.
+  FLW-R13: Lifecycle hooks run around flow execution for completion, failure, cancellation and crash outcomes.
+  FLW-R14: Task concurrency inside a flow is controlled by a task runner, with thread and process pool implementations available.
+  FLW-R15: Submitting nested tasks to a bounded thread pool runner emits a deadlock warning when all workers are busy.
+use_cases:
+  FLW-UC01:
+    priority: P1
+    story: Author defines a flow with tasks and runs it locally
+    rules:
+    - FLW-R01
+    - FLW-R03
+    - FLW-R04
+    acceptance:
+    - Given a decorated flow, when it runs locally, then a flow run and one task run per task are created with states tracked on the server
+  FLW-UC02:
+    priority: P1
+    story: A failed task retries without failing the flow
+    rules:
+    - FLW-R07
+    - FLW-R08
+    acceptance:
+    - Given a task with retries 2, when it fails once, then it retries and the flow only fails after retries are exhausted
+  FLW-UC03:
+    priority: P2
+    story: Cached task avoids recomputation
+    rules:
+    - FLW-R10
+    acceptance:
+    - Given a task with a valid cache entry, when the flow runs again, then the task returns the cached result without executing
+  FLW-UC04:
+    priority: P2
+    story: Operator suspends a flow run waiting on external input
+    rules:
+    - FLW-R12
+    acceptance:
+    - Given a running flow, when suspension is requested, then the flow parks until resumed or cancelled
+edge_cases:
+- Parameters exceed size limit -> FLW-R11
+- Nested subflow inside a submitted task -> FLW-R15
+- Flow crashes mid-run -> FLW-R13
+- Cache entry expired -> FLW-R10

@@ -1,0 +1,180 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "ASP.NET Core (.NET) modular monolith; domain services return typed Attempt/OperationResult values"
+  database: "EF Core persistence with pluggable providers: SQL Server, PostgreSQL, MySQL or SQLite"
+  search: "Examine index layer over Lucene for backoffice and delivery queries"
+  storage: "Filesystem media storage with optional cloud blob providers"
+  api: "Management API and Delivery API (OpenAPI) plus the backoffice web client"
+decisions:
+  D01:
+    decision: "Documents, media and members are modeled as three typed trees sharing one entity-tree mechanics (path, level, sort order, recycle bin)"
+    because: "All three trees need identical move, copy, trash and restore semantics; one mechanics avoids triplicating tree code (DOC-R01, MED-R01, MEM-R01)"
+    rejected: "Three unrelated storage models per tree"
+    accepted_loss: "Tree-specific differences must be expressed as flags on shared entities"
+    revisit_when: "A fourth tree type appears with incompatible lifecycle rules"
+  D02:
+    decision: "Content is stored as versions with per-culture publish states and scheduled release/expiry actions"
+    because: "Editors need draft/publish separation, variant content per language and timed publishing (DOC-R02, DOC-R03, DOC-R06, LOC-R04)"
+    rejected: "Single mutable row per document with no version history"
+    accepted_loss: "Every save writes a new ContentVersion row that must be pruned by history cleanup"
+    revisit_when: "Version storage volume makes cleanup policies insufficient"
+  D03:
+    decision: "Access is an action-based granular permission model bound to user groups and tree nodes, with admin-group bypass"
+    because: "Editors need per-node create/update/delete/publish rights without global roles (USR-R05, USR-R06, DOC publish checks)"
+    rejected: "Coarse role-only authorization"
+    accepted_loss: "Permission evaluation runs on every operation and must stay cache-friendly"
+    revisit_when: "Permission graphs grow deep enough to need a dedicated policy engine"
+  D04:
+    decision: ".NET/EF Core with multiple database providers instead of a single vendor database"
+    because: "Self-hosted operators choose their own database; the spec treats the supported providers as interchangeable (constraints.infra_allowed)"
+    rejected: "Binding the CMS to one database engine"
+    accepted_loss: "Provider-specific SQL and migration differences must be maintained"
+    revisit_when: "A provider gains features the others cannot express"
+data_model:
+  ContentType:
+    fields: [id, key, name, alias, parent_id, allowed_as_root, is_element, supports_publishing, variations, default_template_id, allowed_templates, property_groups]
+    relations:
+      - {to: ContentType, kind: many-to-one, via: parent_id}
+      - {to: Document, kind: one-to-many, via: content_type_id}
+      - {to: DocumentBlueprint, kind: one-to-many, via: content_type_id}
+  ContentTypeSort:
+    fields: [content_type_id, allowed_content_type_id, sort_order]
+    relations:
+      - {to: ContentType, kind: many-to-one, via: content_type_id}
+      - {to: ContentType, kind: many-to-one, via: allowed_content_type_id}
+  PropertyType:
+    fields: [id, alias, name, data_type_id, property_editor_alias, property_group_id, is_required, supports_variation]
+    relations: []
+  Document:
+    fields: [id, key, name, parent_id, path, level, sort_order, content_type_id, template_id, trashed, published_version_id, publish_culture_infos, schedule, creator_id]
+    relations:
+      - {to: Document, kind: many-to-one, via: parent_id}
+      - {to: ContentType, kind: many-to-one, via: content_type_id}
+      - {to: ContentVersion, kind: many-to-one, via: published_version_id}
+      - {to: User, kind: many-to-one, via: creator_id}
+      - {to: ContentSchedule, kind: one-to-many, via: schedule}
+      - {to: PublicAccessEntry, kind: one-to-many, via: id}
+  ContentVersion:
+    fields: [id, document_id, version_date, user_id, culture_infos, values]
+    relations:
+      - {to: Document, kind: many-to-one, via: document_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  ContentSchedule:
+    fields: [id, culture, date, action, include_invariant]
+    relations:
+      - {to: Document, kind: many-to-one, via: schedule}
+  DocumentBlueprint:
+    fields: [id, name, content_type_id, parent_id, property_values]
+    relations:
+      - {to: ContentType, kind: many-to-one, via: content_type_id}
+      - {to: Document, kind: many-to-one, via: parent_id}
+  Language:
+    fields: [id, iso_code, culture_name, is_default, is_mandatory, fallback_iso_code]
+    relations:
+      - {to: Language, kind: many-to-one, via: fallback_iso_code}
+  DictionaryItem:
+    fields: [id, item_key, language_id, value]
+    relations:
+      - {to: Language, kind: many-to-one, via: language_id}
+  Domain:
+    fields: [id, domain_name, language_id, root_content_id, is_wildcard]
+    relations:
+      - {to: Language, kind: many-to-one, via: language_id}
+      - {to: Document, kind: many-to-one, via: root_content_id}
+  MediaItem:
+    fields: [id, key, name, parent_id, path, sort_order, media_type_id, trashed, creator_id]
+    relations:
+      - {to: MediaItem, kind: many-to-one, via: parent_id}
+      - {to: MediaType, kind: many-to-one, via: media_type_id}
+      - {to: MediaFile, kind: one-to-many, via: media_id}
+      - {to: User, kind: many-to-one, via: creator_id}
+  MediaType:
+    fields: [id, key, name, alias, property_types, allowed_content_types]
+    relations:
+      - {to: PropertyType, kind: one-to-many, via: property_types}
+  MediaFile:
+    fields: [id, media_id, path, upload_date, extension]
+    relations:
+      - {to: MediaItem, kind: many-to-one, via: media_id}
+  Member:
+    fields: [id, key, name, username, email, member_type_id, is_approved, is_locked_out, failed_password_attempts, last_login_date, last_lockout_date, last_password_change_date, groups, security_stamp]
+    relations:
+      - {to: MemberType, kind: many-to-one, via: member_type_id}
+      - {to: MemberGroup, kind: many-to-many, via: groups}
+  MemberType:
+    fields: [id, alias, property_types, member_profile_access]
+    relations:
+      - {to: PropertyType, kind: one-to-many, via: property_types}
+  MemberGroup:
+    fields: [id, name]
+    relations:
+      - {to: Member, kind: many-to-many, via: groups}
+  PublicAccessEntry:
+    fields: [id, content_id, rules]
+    relations:
+      - {to: Document, kind: many-to-one, via: content_id}
+      - {to: PublicAccessRule, kind: one-to-many, via: rules}
+  PublicAccessRule:
+    fields: [access_entry_id, rule_type, rule_value]
+    relations:
+      - {to: PublicAccessEntry, kind: many-to-one, via: access_entry_id}
+  User:
+    fields: [id, key, username, email, user_groups, state, kind, security_stamp, two_factor_providers, is_approved]
+    relations:
+      - {to: UserGroup, kind: many-to-many, via: user_groups}
+      - {to: ContentVersion, kind: one-to-many, via: user_id}
+      - {to: Document, kind: one-to-many, via: creator_id}
+      - {to: MediaItem, kind: one-to-many, via: creator_id}
+  UserGroup:
+    fields: [id, key, alias, name, permissions, allowed_sections, allowed_languages, has_access_to_all_languages, has_access_to_invariant, start_content_id, start_media_id, granular_permissions]
+    relations:
+      - {to: User, kind: many-to-many, via: user_groups}
+      - {to: Document, kind: many-to-one, via: start_content_id}
+      - {to: MediaItem, kind: many-to-one, via: start_media_id}
+  UserInvitation:
+    fields: [id, email, user_group_keys, expiry]
+    relations:
+      - {to: UserGroup, kind: many-to-many, via: user_group_keys}
+contracts:
+  management_api:
+    kind: http
+    producer: Backoffice Client
+    consumers: [content-types, documents, media, members, users, localization]
+    idempotency: "Mutations return Attempt/OperationResult and are scoped to a unit of work; retries see committed state only (NF01, NF03)"
+    on_failure: "na: synchronous http; expected failures return typed operation results instead of exceptions"
+    rules: "Tree writes run inside a scoped unit of work -> DOC-R02; granular permissions gate every action -> USR-R05"
+  delivery_api:
+    kind: http
+    producer: Delivery API Client
+    consumers: [documents, media, localization]
+    idempotency: "Published content is served from cache built from published versions; reads never mutate state (NF04)"
+    on_failure: "na: synchronous http; unpublished or unauthorized content returns not-found"
+    rules: "Only published paths are publicly visible -> DOC-R04; domains bind hostnames to languages and root documents -> LOC-R07"
+  scheduled_release_job:
+    kind: job
+    producer: documents
+    consumers: [documents]
+    idempotency: "Each scheduled action fires once per culture and date; executed actions are consumed"
+    on_failure: "A failed scheduled action is retried on the next aligned interval; the document keeps its previous publish state"
+    rules: "Scheduled actions release or expire a document per culture -> DOC-R06; scheduling drives AwaitingRelease/Expired states -> DOC-R07"
+  tree_change_notifications:
+    kind: event
+    producer: documents
+    consumers: [Examine search index, Webhook subscribers]
+    idempotency: "Every tree write publishes one notification batch per committed unit of work (NF02)"
+    on_failure: "Notification delivery failures are logged; the committed tree change is not rolled back"
+    rules: "Content type saves publish change notifications -> CTY-R12; moving a published document republishes it under the new parent -> DOC-R11"
+  member_authentication:
+    kind: http
+    producer: Site Member
+    consumers: [members]
+    idempotency: "Token issuance is scoped to openid and offline_access; credential changes revoke issued tokens (MEM-R07)"
+    on_failure: "na: synchronous http; failed logins increment the attempt counter toward lockout (MEM-R05)"
+    rules: "Unapproved members cannot complete login -> MEM-R04; member tokens are scoped to openid and offline_access -> MEM-R10"
+external:
+  - Backoffice Client
+  - Delivery API Client
+  - Site Member
+  - Examine search index
+  - Webhook subscribers
+structure: "src/Umbraco.Core (domain), src/Umbraco.Infrastructure (persistence, Examine), src/Umbraco.Cms.Api.* (Management/Delivery APIs), templates/ backoffice client"

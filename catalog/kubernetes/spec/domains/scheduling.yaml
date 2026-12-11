@@ -1,0 +1,103 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: scheduling
+prefix: SCH
+summary: Scheduler control-plane behavior - the filter/score/reserve/permit/bind cycle, node fit plugins (resources, affinity, taints), preemption on fit failure and weighted node scoring.
+patterns: [plugin-architecture, cache, chain-of-responsibility]
+pattern_details:
+  plugin-architecture:
+    roles:
+      extension-point: framework.Plugin (Filter/Score/Reserve/Permit/Bind)
+      impls: [framework/plugins/noderesources, framework/plugins/nodeaffinity, framework/plugins/tainttoleration, framework/plugins/interpodaffinity, framework/plugins/defaultbinder]
+    evidence: ["pkg/scheduler/framework/interface.go", "pkg/scheduler/framework/plugins/", "pkg/scheduler/framework_init.go"]
+    note: "each scheduling stage runs a configurable plugin chain via the framework runtime"
+  cache:
+    roles:
+      cache: scheduler/backend/cache + api_cache
+      source: API server watches
+      key: nodeInfo/podInfo snapshot
+    evidence: ["pkg/scheduler/backend/cache/cache.go", "pkg/scheduler/backend/api_cache/api_cache.go"]
+    note: "assume-then-bind: cache snapshot updated before binding so parallel cycles see reserved resources"
+  chain-of-responsibility:
+    roles:
+      handler: FilterPlugin implementations
+      chain: [noderesources, nodeaffinity, taints, volumes, ...]
+    evidence: ["pkg/scheduler/framework/runtime/framework.go"]
+    note: "filter plugins run in order and the first Unschedulable verdict short-circuits scoring"
+entities:
+  Pod:
+  - spec.node_name
+  - spec.node_selector
+  - spec.affinity
+  - spec.tolerations
+  - spec.containers.resources
+  - spec.priority
+  - spec.priority_class_name
+  Node:
+  - status.allocatable
+  - status.conditions
+  - spec.taints
+  - spec.unschedulable
+  SchedulingCycle:
+  - filter
+  - score
+  - reserve
+  - permit
+  - bind
+states: "na: each scheduling cycle is transient; plugin evaluation state is per-cycle and not persisted"
+permissions:
+  cluster_admin: [configure_scheduler, set_pod_affinity_and_priority]
+  workload_owner: [set_node_selector_affinity_tolerations_priority_requests_limits]
+  scheduler: [read_nodes_pods, bind_pods_to_nodes, preempt_lower_priority_pods]
+  pod: [declares_scheduling_constraints_via_spec]
+rules:
+  SCH-R01: A pending pod without spec.nodeName enters the scheduling queue; once spec.nodeName is set the pod is skipped by the scheduler and owned by the kubelet on that node.
+  SCH-R02: Each scheduling cycle runs filter plugins (PreFilter, Filter, PostFilter) that eliminate infeasible nodes; if no node passes, the cycle fails with a structured fit-error diagnosis.
+  SCH-R03: "PostFilter plugins may trigger preemption: victims with lower priority are nominated for eviction so the pending pod can be scheduled, respecting PodDisruptionBudget-like constraints where enabled."
+  SCH-R04: Scoring plugins assign each feasible node a score; node scores are weighted sums of plugin scores and the highest-scoring node becomes the bind target.
+  SCH-R05: Before binding, the scheduler assumes and reserves the pod's resources in its cache snapshot so concurrent cycles see updated usage and avoid double-booking.
+  SCH-R06: Permit plugins may delay binding; a permit wait holds the pod in the scheduling queue and other cycles must account for the reserved resources.
+  SCH-R07: NodeResourcesFit requires the sum of pod requests (init max plus sum of containers, adjusted for pod overhead) to fit within node allocatable minus existing pod requests; limits are not used for fit.
+  SCH-R08: Node affinity (required and preferred), nodeSelector and pod topology spread act as filter or score constraints that keep pods on or off matching nodes.
+  SCH-R09: A pod tolerates a node taint only if it declares a matching toleration with sufficient tolerationSeconds for NoExecute taints; untolerated taints make the node infeasible.
+  SCH-R10: spec.priority and priorityClassName influence both queue ordering and preemption victims; higher-priority pods preempt lower-priority ones.
+  SCH-R11: The final bind step runs bind plugins and issues a binding request; a failed bind returns the pod to the queue rather than marking it permanently unschedulable.
+  SCH-R12: Unschedulable pods stay Pending with events recording why (insufficient cpu, untolerated taint, affinity mismatch); they are retried when cluster state changes or backoff expires.
+  SCH-R13: VolumeBinding, VolumeZone and VolumeRestrictions plugins constrain scheduling to nodes where the pod's volumes can be attached or are accessible.
+  SCH-R14: InterPodAffinity and InterPodAntiAffinity rules make co-location or separation between pods a hard filter or a soft score depending on required vs preferred terms.
+  SCH-R15: The scheduler runs multiple workers in parallel with a per-node and per-pod cache snapshot; scheduling decisions are made against a consistent snapshot refreshed per cycle.
+use_cases:
+  SCH-UC01:
+    priority: P1
+    story: Pending pod is scheduled onto the best feasible node
+    rules: [SCH-R01, SCH-R02, SCH-R04, SCH-R11]
+    acceptance:
+    - "Given a pod with no nodeName and resource requests fitting two nodes, when scheduling runs, then the pod is bound to the node with the highest weighted score"
+    - "Given the bind call fails, when scheduling retries, then the pod returns to Pending without being dropped"
+  SCH-UC02:
+    priority: P1
+    story: Resource and taint constraints prevent infeasible placements
+    rules: [SCH-R07, SCH-R09]
+    acceptance:
+    - "Given a node with 500m allocatable CPU already requested, when a pod requests 600m, then no filter passes and the pod stays Pending with an insufficient-cpu event"
+    - "Given a node tainted dedicated=gpu:NoSchedule, when a pod lacks the toleration, then the node is filtered out"
+  SCH-UC03:
+    priority: P1
+    story: High-priority pod preempts lower-priority victims when nothing fits
+    rules: [SCH-R03, SCH-R10, SCH-R12]
+    acceptance:
+    - "Given a high-priority pod that fits no node, when PostFilter runs, then lower-priority pods are nominated for eviction and the pod is scheduled"
+    - "Given the preempted pod's owner recreates it, when it cannot fit, then it remains Pending with a fit-error event"
+  SCH-UC04:
+    priority: P2
+    story: Affinity and topology spread steer placement across zones and nodes
+    rules: [SCH-R08, SCH-R13, SCH-R14]
+    acceptance:
+    - "Given podAntiAffinity required against pods with label app=db, when a matching pod exists on every node, then the new pod cannot schedule"
+    - "Given topologySpreadConstraints across zones, when scoring runs, then nodes in under-represented zones score higher"
+edge_cases:
+- Bind failure mid-cycle -> SCH-R11
+- Permit plugin delays binding while resources stay reserved -> SCH-R06
+- Init container requests exceed sum of app containers -> SCH-R07
+- NoExecute taint with tolerationSeconds expiry -> SCH-R09
+- Preemption finds no lower-priority victims -> SCH-R03

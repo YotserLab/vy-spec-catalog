@@ -1,0 +1,108 @@
+domain: messaging
+prefix: MES
+summary: Push message creation by applications, paged retrieval and deletion by users, and realtime delivery over websocket.
+patterns: [observer, ports-and-adapters]
+pattern_details:
+  observer:
+    roles:
+      subject: api.MessageAPI
+      notifier_port: api.Notifier
+      listeners: "stream.API websocket clients per userID"
+    evidence: ["api/message.go", "api/stream/stream.go"]
+    note: "stored message is pushed via Notifier.Notify to every open stream connection of the owning user"
+  ports-and-adapters:
+    roles:
+      ports: [api.MessageDatabase, api.Notifier]
+      adapters: [database.GormDatabase, stream.API]
+    evidence: ["api/message.go", "database/database.go"]
+    note: "consumer-defined interfaces decouple the HTTP API from gorm persistence and websocket delivery"
+entities:
+  Message:
+  - id
+  - application_id
+  - message
+  - title
+  - priority
+  - extras
+  - date
+states:
+  Message: created -> stored -> delivered -> deleted
+permissions:
+  application:
+  - create_message
+  user:
+  - read_messages
+  - delete_messages
+  client:
+  - read_messages
+  - open_stream
+rules:
+  MES-R01: Creating a message requires a non-empty message body; title, priority and extras are optional.
+  MES-R02: When authenticating with an application token the sending application is derived from the token and any appid in the body is ignored; otherwise appid is required and must reference an application owned by the authenticated user.
+  MES-R03: A blank or whitespace title falls back to the application name, and a missing priority falls back to the application's default priority.
+  MES-R04: The extras field is accepted only with an application/json content type and is stored as a JSON object using namespace::action keys.
+  MES-R05: A stored message carries the server-side creation timestamp and a monotonically increasing id.
+  MES-R06: Message listings return newest first and accept a limit between 1 and 200 defaulting to 100 plus a since cursor returning only ids below it; a next link is provided when more messages exist.
+  MES-R07: Users can list all messages across their applications or restrict to one owned application; foreign application ids return 404.
+  MES-R08: Single messages, all messages of an application, or all messages of the user can be deleted, always with ownership checks that return 404 for foreign resources.
+  MES-R09: The websocket stream endpoint requires client or user authentication and upgrades the connection; the server pings on the configured interval (45 s default) and drops connections that miss the pong deadline.
+  MES-R10: Every new message is pushed to all open stream connections of the owning user; each connection has a write buffer of 1 and a 2 s write deadline.
+  MES-R11: Websocket upgrades reject origins that are neither same-host nor in the configured allowed-origins list.
+  MES-R12: Deleting a user or a client closes their stream connections so pushes stop immediately.
+use_cases:
+  MES-UC01:
+    priority: P1
+    story: Application pushes a notification
+    rules:
+    - MES-R01
+    - MES-R02
+    - MES-R03
+    - MES-R05
+    acceptance:
+    - Given a valid application token, when a message with body and title is posted, then it is stored with the application id and server timestamp and returned
+    - Given a message without title or priority, when posted via the application token, then the title defaults to the application name and priority to its default
+    - Given a client token instead of an application token, when posting without appid, then it is rejected; with an owned appid it succeeds
+  MES-UC02:
+    priority: P1
+    story: Client receives messages in realtime
+    rules:
+    - MES-R09
+    - MES-R10
+    - MES-R11
+    acceptance:
+    - Given an authenticated client with an open stream, when a message is created for its user, then the message JSON is written to the connection
+    - Given a websocket request from a foreign origin, when upgrading, then the handshake is rejected
+    - Given a client that stops ponging, when the deadline passes, then the connection is closed
+  MES-UC03:
+    priority: P1
+    story: User reads missed messages with paging
+    rules:
+    - MES-R06
+    - MES-R07
+    acceptance:
+    - Given more than 100 stored messages, when the user lists messages, then the first page returns 100 with a next link carrying the since cursor
+    - Given a since value, when listing, then only messages with lower ids are returned
+    - Given another user's application id, when listing its messages, then it returns 404
+  MES-UC04:
+    priority: P2
+    story: User cleans up messages
+    rules:
+    - MES-R08
+    - MES-R12
+    acceptance:
+    - Given a stored message, when the owning user deletes it by id, then it is removed
+    - Given an application with messages, when the application is deleted, then all its messages are removed
+    - Given a client with an open stream, when the client is deleted, then its connection is closed
+  MES-UC05:
+    priority: P2
+    story: Application attaches structured extras
+    rules:
+    - MES-R04
+    acceptance:
+    - Given a JSON request body with extras keys in namespace::action form, when the message is created, then extras are stored and returned as an object
+    - Given a form-encoded request, when extras are supplied, then they are not accepted
+edge_cases:
+- "A slow websocket consumer is disconnected by the 2 s write deadline instead of buffering unboundedly -> MES-R10"
+- "Messages are ordered by descending id so since acts as an exclusive upper bound cursor -> MES-R06"
+- "An application token makes the appid body field meaningless and ignored -> MES-R02"
+- "Deleting the last admin's messages still requires ownership of each application -> MES-R08"

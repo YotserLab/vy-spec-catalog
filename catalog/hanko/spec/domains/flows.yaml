@@ -1,0 +1,96 @@
+domain: flows
+prefix: FLW
+summary: Flow engine state machines - flow lifecycle, CSRF tokens, states, actions, hooks, subflows and session issuance.
+patterns: [state-machine, builder, observer, repository]
+pattern_details:
+  state-machine:
+    roles:
+      context: defaultFlow
+      states: [created, in_progress, completed, expired, cancelled]
+      transitions: [ExecuteAction, stateDetails]
+    evidence: ["backend/flowpilot/flow.go", "backend/flowpilot/state_detail.go", "backend/flow_api/flow/flows.go"]
+    note: "flowpilot composes named flows out of states and actions; execution advances through stateDetails"
+  builder:
+    roles:
+      builder: FlowBuilder
+      product: defaultFlow
+    evidence: ["backend/flowpilot/builder.go", "backend/flowpilot/builder_subflow.go"]
+    note: "FlowBuilder fluent API assembles states, hooks and subflows before Build/MustBuild"
+  observer:
+    roles:
+      subject: defaultActionExecutionContext
+      listeners: [HookAction]
+    evidence: ["backend/flowpilot/builder.go", "backend/flowpilot/context_action_exec.go", "backend/flowpilot/context_flow.go"]
+    note: "BeforeState/AfterState/AfterFlow/BeforeEachAction/AfterEachAction hooks fire around states, actions and flow completion"
+  repository:
+    roles:
+      store: Persister
+      impls: [flowPersister]
+    evidence: ["backend/persistence/persister.go", "backend/persistence/flow_persister.go"]
+    note: "flow state and stash persisted through the shared Persister interface"
+entities:
+  Flow:
+  - id
+  - name
+  - state
+  - tenant_id
+  - csrf_token
+  - stash
+  - created_at
+  - updated_at
+  FlowAction:
+  - action_id
+  - name
+  - payload
+states:
+  Flow: created -> in_progress -> completed | expired | cancelled
+permissions:
+  end_user:
+  - start_flow
+  - execute_action
+  - complete_flow
+rules:
+  FLW-R01: Flows are named state machines (login, registration, credential_onboarding, credential_usage, mfa_creation, mfa_usage, profile, device_trust, capabilities, token_exchange) composed of states, actions and hooks.
+  FLW-R02: Starting a flow returns a flow ID and a random 32-character CSRF token; every subsequent action call must present the matching CSRF token or it is rejected.
+  FLW-R03: Executing an action regenerates the CSRF token, so clients must use the token from the latest response.
+  FLW-R04: Each state exposes a fixed set of named actions (e.g. webauthn_generate_request_options, webauthn_verify_assertion_response, password_login, verify_passcode); actions not valid in the current state are rejected.
+  FLW-R05: Actions delegate to services (webauthn, password, passcode, TOTP) and stash intermediate results (user id, credentials, session data IDs) in the flow stash for later hooks.
+  FLW-R06: Hooks run at defined points (e.g. hook_issue_session, hook_send_passcode, hook_persist_webauthn_credential) and perform side effects like persisting users, issuing sessions or sending email.
+  FLW-R07: Complex flows are composed from subflows - credential usage, credential onboarding, user details, MFA and capabilities - so the same building blocks serve login, registration and profile updates.
+  FLW-R08: A completed login-type flow issues a session JWT via the session manager and sets the session cookie; the session issuance is a hook, not an action return value.
+  FLW-R09: Flow state and stash are persisted in the database per tenant, allowing multi-step ceremonies to survive across requests.
+  FLW-R10: The token_exchange flow exchanges a third-party OAuth code for a session using a dedicated rate limiter separate from interactive flows.
+use_cases:
+  FLW-UC01:
+    priority: P1
+    story: User completes passwordless login through the flow API
+    rules:
+    - FLW-R01
+    - FLW-R02
+    - FLW-R03
+    - FLW-R04
+    - FLW-R08
+    acceptance:
+    - Given a started login flow, when the client posts valid actions with the current CSRF token, then states advance until a session cookie is issued
+    - Given a stale CSRF token, when an action is posted, then it is rejected and the client must refetch flow state
+  FLW-UC02:
+    priority: P1
+    story: Registration flow onboards passkey and password
+    rules:
+    - FLW-R05
+    - FLW-R06
+    - FLW-R07
+    acceptance:
+    - Given a registration flow, when passkey attestation and password actions succeed, then hooks persist the user, credential and session atomically in the flow transaction
+  FLW-UC03:
+    priority: P2
+    story: MFA challenge during login
+    rules:
+    - FLW-R04
+    - FLW-R07
+    acceptance:
+    - Given a user with MFA enrolled, when password login succeeds, then the flow transitions to an MFA state requiring a passcode or security-key assertion before session issuance
+edge_cases:
+- Action executed out of order (e.g. verify before generate options) -> rejected because the action is not registered for the current state -> FLW-R04
+- Flow abandoned mid-ceremony -> state and stash persist until expiry/cleanup -> FLW-R09
+- Webauthn session data ID stashed in flow is consumed by the verify action -> single-use enforced downstream -> PKY-R11

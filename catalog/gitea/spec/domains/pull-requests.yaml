@@ -1,0 +1,155 @@
+domain: pull-requests
+prefix: PUL
+summary: Pull request lifecycle, review and approval gates, merge styles and permission checks, automerge and merge queue behavior.
+patterns: [strategy, embedded-queue, observer]
+pattern_details:
+  strategy:
+    roles:
+      context: doMergeStyle
+      strategy: MergeStyle
+      impls: [MergeStyleMerge, MergeStyleRebase, MergeStyleRebaseMerge, MergeStyleSquash, MergeStyleFastForwardOnly]
+    evidence: ["services/pull/merge.go", "models/repo/git.go"]
+    note: "merge algorithm selected per request from the repo's allowed merge styles"
+  embedded-queue:
+    roles:
+      queue: MergeQueueBranch
+      items: MergeQueueEntry
+    evidence: ["models/pull/merge_queue.go", "services/pull/merge_queue.go"]
+    note: "protected branches can require serialization through a persisted per-branch merge queue"
+  observer:
+    roles:
+      subject: PullRequest
+      listeners: [notify.Notifier]
+    evidence: ["services/notify/notifier.go"]
+    note: "review and merge events (PullRequestReviewRequest, MergePullRequest, AutoMergePullRequest, PullRequestSynchronized) are broadcast through the Notifier fan-out"
+entities:
+  PullRequest:
+  - id
+  - type
+  - status
+  - conflicted_files
+  - commits_ahead
+  - commits_behind
+  - changed_protected_files
+  - issue_id
+  - index
+  - head_repo_id
+  - head_branch
+  - base_repo_id
+  - base_branch
+  - merge_base
+  - allow_maintainer_edit
+  - has_merged
+  - merged_commit_id
+  - merger_id
+  - flow
+  Review:
+  - id
+  - issue_id
+  - reviewer_id
+  - reviewer_team_id
+  - type
+  - official
+  - dismissed
+  - stale
+  - commit_id
+  AutoMerge:
+  - id
+  - pull_id
+  - doer_id
+  - merge_style
+  MergeQueue:
+  - protected_branch_id
+  - merge_method
+states:
+  PullRequest: 'checking -> mergeable | conflict | error | manually_merged | merged'
+permissions:
+  repo_writer:
+  - open_pull_request
+  - review_pull_request
+  - merge_pull_request
+  - request_reviewers
+  repo_admin:
+  - force_merge
+  - dismiss_reviews
+  repo_reader:
+  - view_pull_requests
+  - comment_on_pull_request
+  api_client:
+  - manage_pull_requests_with_scopes
+rules:
+  PUL-R01: A pull request is an issue flagged as pull plus a record binding head repo and branch to base repo and branch, with computed commits ahead, commits behind and merge base.
+  PUL-R02: A pull request is mergeable only when its status is not checking, conflict, error or unrelated and it is not marked work in progress.
+  PUL-R03: The allowed merge styles are merge, rebase, rebase-merge, squash, fast-forward-only, manually-merged and rebase-update-only, each enabled per repository pull unit, with a configurable default.
+  PUL-R04: Merging requires write access on the code unit and, on a protected branch, membership of the merge whitelist when one is enabled.
+  PUL-R05: Merge is denied when the pull request is already merged or closed, is work in progress, is not in a mergeable state, fails branch protections or has open blocking dependencies.
+  PUL-R06: A repository admin may force merge over failed branch protections unless the rule blocks admin override, and allowlisted users may bypass protection rules.
+  PUL-R07: Scheduled automerge tolerates conflict and checking states at request time and re-evaluates protections when it executes; a merge that fails keeps the pull request open.
+  PUL-R08: Review types are pending, approve, comment, reject and request; an unpublished pending review is invisible to others.
+  PUL-R09: Only the latest approval, rejection or review request of each reviewer is official; official requires the reviewer to be approvals-whitelisted or hold code write access.
+  PUL-R10: The official flag of all reviews and requests is recomputed whenever the pull request is retargeted to another base branch.
+  PUL-R11: The manually-merged style marks the pull request merged against a commit that must already exist in the base branch, without creating a merge commit.
+  PUL-R12: AGit-flow pull requests have no head branch and are created by pushing to a special ref instead of a branch.
+  PUL-R13: A merge queue can be required on a protected branch with a configured merge method; queued entries are tested against the latest base so an outdated head does not block.
+  PUL-R14: Head branch deletion after merge follows the pull unit default unless the merger overrides it per request.
+  PUL-R15: A pull request from a fork sets head_repo_id to the fork while base_repo_id stays the target repository, and allow_maintainer_edit permits base maintainers to push to the head branch.
+use_cases:
+  PUL-UC01:
+    priority: P1
+    story: Writer opens a pull request and receives approvals
+    rules:
+    - PUL-R01
+    - PUL-R02
+    - PUL-R08
+    - PUL-R09
+    acceptance:
+    - Given a pushed branch, when the writer opens the pull request, then an issue and a pull record are created sharing the repo index sequence
+    - Given a reviewer without code write who approves, when approvals are counted, then the review is not official unless whitelisted
+    - Given a reviewer who approved then commented, when the latest review is checked, then only the approval stays official if it is the newest
+  PUL-UC02:
+    priority: P1
+    story: Merger integrates a pull request with an allowed style
+    rules:
+    - PUL-R03
+    - PUL-R04
+    - PUL-R05
+    acceptance:
+    - Given squash disabled on the repo, when a squash merge is requested, then it is rejected as an invalid merge style
+    - Given a work-in-progress pull request, when merge is attempted, then it is denied
+    - Given an issue with an open blocking dependency, when merge is attempted, then it is denied
+  PUL-UC03:
+    priority: P1
+    story: Admin force merges over a failing protection check
+    rules:
+    - PUL-R06
+    acceptance:
+    - Given failing status checks on a protected branch, when a repo admin force merges, then the merge proceeds
+    - Given the same checks with admin override blocked by the rule, when force merge is attempted, then it is denied
+  PUL-UC04:
+    priority: P2
+    story: User schedules an automerge while checks are still running
+    rules:
+    - PUL-R07
+    acceptance:
+    - Given a pull request still in checking state, when the user schedules automerge, then the request is accepted and executed once checks settle
+    - Given the scheduled merge whose protections fail at execution, when it runs, then the pull request stays open
+  PUL-UC05:
+    priority: P2
+    story: Retargeting a pull request invalidates old approvals
+    rules:
+    - PUL-R10
+    acceptance:
+    - Given official approvals on the old base branch, when the pull request is retargeted, then review official flags are recomputed and stale approvals no longer count
+  PUL-UC06:
+    priority: P3
+    story: A contributor uses AGit flow without a head branch
+    rules:
+    - PUL-R12
+    acceptance:
+    - Given a push to the AGit ref, when the pull request is created, then it has no head branch yet can be reviewed and merged
+edge_cases:
+- A second review replaces the official flag of the same reviewer -> PUL-R09
+- Retarget to a differently protected branch keeps stale official approvals -> PUL-R10
+- Merge queue absorbs an outdated head branch -> PUL-R13
+- The merge commit of the pull request itself must not retrigger closing -> REP-R15
+- A fork pull request lets base maintainers edit the head branch -> PUL-R15

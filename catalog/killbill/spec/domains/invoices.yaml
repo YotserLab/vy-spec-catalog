@@ -1,0 +1,141 @@
+domain: invoices
+prefix: INV
+summary: Invoice generation from billing events, invoice lifecycle and statuses, item types, auto-invoicing controls and usage billing.
+patterns: [composite, strategy, state-machine, embedded-queue]
+pattern_details:
+  composite:
+    roles:
+      composite: "AccountItemTree / SubscriptionItemTree"
+      component: "ItemsNodeInterval / Item"
+      leaf: "invoice items"
+    evidence: ["invoice/src/main/java/org/killbill/billing/invoice/tree/"]
+    note: "invoice items organized as an interval tree for proration and adjustment"
+  strategy:
+    roles:
+      context: "DefaultInvoiceGenerator"
+      strategy: "InvoiceItemGenerator"
+      impls: ["FixedAndRecurringInvoiceItemGenerator", "UsageInvoiceItemGenerator"]
+    evidence: ["invoice/src/main/java/org/killbill/billing/invoice/generator/"]
+    note: "recurring/fixed vs usage billing produce items through interchangeable generators"
+  state-machine:
+    roles:
+      context: "Invoice lifecycle"
+      states: ["draft", "committed", "voided"]
+    evidence: ["invoice/src/main/java/org/killbill/billing/invoice/", "invoice/src/main/java/org/killbill/billing/invoice/dao/"]
+  embedded-queue:
+    roles:
+      producer: "notification posters (NextBillingDatePoster, ParentInvoiceCommitmentPoster)"
+      queue: "notification queue keys"
+      consumer: "notifiers processed by the notification thread"
+    evidence: ["invoice/src/main/java/org/killbill/billing/invoice/notification/"]
+entities:
+  Invoice:
+  - id
+  - account_id
+  - invoice_date
+  - target_date
+  - currency
+  - status
+  - parent_invoice_id
+  InvoiceItem:
+  - id
+  - invoice_id
+  - item_type
+  - amount
+  - currency
+  - service_period_start
+  - service_period_end
+  InvoicePayment:
+  - id
+  - invoice_id
+  - payment_id
+  - amount
+  UsageRecord:
+  - subscription_id
+  - unit_type
+  - date
+  - amount
+  - tracking_id
+states:
+  Invoice: draft -> committed -> voided
+  InvoiceItem: pending -> billed -> adjusted
+permissions:
+  api_integrator:
+  - trigger_invoice_generation
+  - dry_run_invoice
+  - commit_invoice
+  - void_invoice
+  - record_usage
+  - query_invoices
+  billing_admin:
+  - set_account_invoicing_tags
+rules:
+  INV-R01: Invoices are generated per account at its bill cycle day from computed billing events, and the target date cannot exceed the configured number of months in the future.
+  INV-R02: The generation target date is adjusted forward to the latest target date of an existing invoice that contains RECURRING or USAGE items.
+  INV-R03: An auto-generated invoice starts COMMITTED unless the account is configured for draft invoicing, in which case it starts DRAFT.
+  INV-R04: Invoice statuses are DRAFT, COMMITTED and VOID; transitioning to the same status or modifying a VOID invoice is rejected.
+  INV-R05: Committing a DRAFT invoice emits an invoice creation event; voiding an invoice emits an adjustment event and deactivates its usage tracking ids.
+  INV-R06: Invoice item types are RECURRING, USAGE, FIXED, TAX, EXTERNAL_CHARGE, PARENT_SUMMARY and adjustments ITEM_ADJ, CREDIT_ADJ, CBA_ADJ and REPAIR_ADJ.
+  INV-R07: The AUTO_INVOICING_OFF account tag disables automatic invoice generation; removing the tag reprocesses the account's unpaid invoices.
+  INV-R08: Usage billing is IN_ARREAR only, with usage types CONSUMABLE (tiered blocks) and CAPACITY (capacity tiers).
+  INV-R09: Recording rolled-up usage requires a tracking id; an already-used tracking id is rejected and an empty one generates a random UUID.
+  INV-R10: Usage reads prefer plugin-provided raw usage and fall back to stored rolled-up usage rows when no plugin answers.
+  INV-R11: Invoice balance is computed from item amounts minus recorded payments and refunds; payments and refunds are tracked per invoice.
+  INV-R12: Credit balance adjustments are recomputed whenever an invoice changes status.
+  INV-R13: Dry-run invoice generation computes the resulting items without persisting an invoice.
+  INV-R14: Invoices may be parent invoices aggregating children; child invoices are excluded when the parent is DRAFT or VOID.
+  INV-R15: Each invoice has a single currency resolved at generation time from the account and catalog.
+use_cases:
+  INV-UC01:
+    priority: P1
+    story: System generates the monthly invoice for an account at its bill cycle day
+    rules:
+    - INV-R01
+    - INV-R02
+    - INV-R03
+    - INV-R06
+    acceptance:
+    - Given an account with recurring subscriptions, when its bill cycle day arrives, then an invoice is generated containing RECURRING items for the period
+    - Given a target date beyond the configured future limit, when generation is requested, then it is rejected as too far in the future
+    - Given an account tagged AUTO_INVOICING_DRAFT, when the invoice is generated, then it starts in DRAFT status
+  INV-UC02:
+    priority: P1
+    story: Integrator records usage that is billed in arrears
+    rules:
+    - INV-R08
+    - INV-R09
+    - INV-R10
+    acceptance:
+    - Given a consumable usage plan, when the integrator records daily rolled-up amounts with a new tracking id, then the usage is stored for billing
+    - Given a tracking id already recorded, when the integrator retries with the same id, then ingestion is rejected as a duplicate
+    - Given usage billed in arrears, when the invoice is generated, then USAGE items reflect the recorded consumption for the period
+  INV-UC03:
+    priority: P2
+    story: Integrator reviews and commits a draft invoice
+    rules:
+    - INV-R04
+    - INV-R05
+    acceptance:
+    - Given a DRAFT invoice, when the integrator commits it, then an invoice creation event is emitted and the status becomes COMMITTED
+    - Given a VOID invoice, when the integrator tries to change its status, then the transition is rejected
+  INV-UC04:
+    priority: P2
+    story: Billing admin pauses automatic invoicing for an account
+    rules:
+    - INV-R07
+    - INV-R12
+    acceptance:
+    - Given an account tagged AUTO_INVOICING_OFF, when its bill cycle day arrives, then no automatic invoice is generated
+    - Given the tag is removed while unpaid invoices exist, when reprocessing runs, then the unpaid invoices are handled
+  INV-UC05:
+    priority: P3
+    story: Integrator previews an invoice without persisting it
+    rules:
+    - INV-R13
+    acceptance:
+    - Given an account with upcoming charges, when the integrator requests a dry-run invoice, then the computed items are returned without creating an invoice
+edge_cases:
+- Invoice target date earlier than an existing billed invoice -> INV-R02
+- Usage tracking id reused across retries -> INV-R09
+- Invoice voided while usage tracking ids exist -> INV-R05
+- Payment recorded against an invoice -> INV-R11

@@ -1,0 +1,108 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  core: "Python 3 Odoo server with a modular app registry (sales, purchase, stock, account, crm modules installed per company)"
+  db: "PostgreSQL as the only supported datastore; record rules, groups and multi-company scoping enforced server-side (NF05)"
+  orm: "Odoo ORM models with explicit state machines, computed stored fields and audit-friendly write guards (NF04)"
+  documents: "sale/purchase orders and invoices share balanced-entry machinery; invoices post immutable journal-assigned names (ACC-R02)"
+  stock: "demand-driven inventory: confirmed orders create pickings and moves; availability is reserved on quants per product/location/lot/package/owner (STK rules)"
+  frontend: "OWL/JavaScript web client and portal, treated as platform services outside the extracted business rules (A02)"
+decisions:
+  D01:
+    decision: "Keep sales, purchasing, inventory, accounting and CRM as modules of one Odoo server sharing a single ORM and database"
+    because: "the cross-domain flows (order confirm creates pickings and invoice demand, STK-R02/SAL-R07/PUR-R05) require shared models and transactions"
+    rejected: "splitting each domain into a separate service"
+    accepted_loss: "module coupling means a schema change can touch several apps at once"
+    revisit_when: "deployment scale demands independent scaling per domain"
+  D02:
+    decision: "Enforce record rules, groups and company scoping in the ORM so every query is filtered server-side"
+    because: "NF05 requires portal customers and users to only see documents linked to their partner/company"
+    rejected: "relying on UI-level filtering or per-endpoint checks"
+    accepted_loss: "every model must declare correct record rules or data leaks across companies"
+    revisit_when: "a domain needs row-level security the ORM rules cannot express"
+  D03:
+    decision: "Model stock availability as quants with reserved quantities updated by assignment, and derive picking/move states from their children"
+    because: "STK-R01/R03/R04 require reservation without moving stock and readiness computed from move states"
+    rejected: "computing availability on the fly per request or storing a single stock level per product/location"
+    accepted_loss: "quant rows multiply with lot/package/owner dimensions and need periodic reconciliation"
+    revisit_when: "quant cardinality makes reservation queries too slow"
+  D04:
+    decision: "Generate invoices and journal entries from confirmed orders through dedicated link entities (SaleOrderLineInvoice, PurchaseOrderLineInvoice) instead of copying lines"
+    because: "SAL-R08/R09 and PUR-R07 require partial invoicing tracked per line with order-level status recomputation"
+    rejected: "duplicating order lines into invoice lines without provenance"
+    accepted_loss: "invoice edits must reconcile against the originating order lines"
+    revisit_when: "invoicing flows need line edits decoupled from the source order"
+  D05:
+    decision: "Post every accounting document as balanced debit-equals-credit journal items with an immutable sequence name per journal"
+    because: "NF01 and ACC-R02 require balanced posted entries and immutable numbering"
+    rejected: "allowing unbalanced or renumberable posted entries"
+    accepted_loss: "draft entries must be validated before posting and resets need reversal entries instead of edits"
+    revisit_when: "a jurisdiction requires different numbering or balancing rules"
+data_model:
+  AccountMove: {fields: [name, move_type, state, journal_id, partner_id, invoice_date, date, amount_untaxed, amount_tax, amount_total, amount_residual, payment_state, currency_id, line_ids, company_id], relations: [{to: AccountMoveLine, kind: one-to-many, via: line_ids}, {to: AccountPayment, kind: many-to-many, via: reconciled_invoice_ids}]}
+  AccountMoveLine: {fields: [move_id, account_id, partner_id, debit, credit, balance, currency_id, amount_currency, date_maturity, reconciled, tax_ids], relations: [{to: AccountMove, kind: many-to-one, via: move_id}, {to: AccountPartialReconcile, kind: one-to-many, via: debit_move_id}]}
+  AccountPayment: {fields: [name, payment_type, partner_type, partner_id, amount, currency_id, state, journal_id, destination_account_id, reconciled_invoice_ids], relations: [{to: AccountMove, kind: many-to-many, via: reconciled_invoice_ids}]}
+  AccountPartialReconcile: {fields: [debit_move_id, credit_move_id, amount, full_reconcile_id], relations: [{to: AccountMoveLine, kind: many-to-one, via: debit_move_id}, {to: AccountMoveLine, kind: many-to-one, via: credit_move_id}]}
+  CrmLead: {fields: [name, type, partner_id, contact_name, partner_name, email_from, phone, user_id, team_id, stage_id, priority, expected_revenue, recurring_revenue, probability, date_deadline, won_status, active, campaign_id, medium_id, source_id], relations: [{to: CrmStage, kind: many-to-one, via: stage_id}, {to: CrmTeam, kind: many-to-one, via: team_id}]}
+  CrmStage: {fields: [name, sequence, team_ids, is_won, is_lost, fold, requirements], relations: [{to: CrmTeam, kind: many-to-many, via: team_ids}, {to: CrmLead, kind: one-to-many, via: stage_id}]}
+  CrmTeam: {fields: [name, user_id, member_ids, use_leads], relations: [{to: CrmLead, kind: one-to-many, via: team_id}]}
+  StockPicking: {fields: [name, picking_type_id, location_id, location_dest_id, state, move_ids, move_line_ids, scheduled_date, date_done, partner_id, origin], relations: [{to: StockMove, kind: one-to-many, via: move_ids}, {to: StockMoveLine, kind: one-to-many, via: move_line_ids}]}
+  StockMove: {fields: [picking_id, product_id, product_uom_qty, quantity, state, location_id, location_dest_id, product_uom, lot_ids, package_id, origin_returned_move_id], relations: [{to: StockPicking, kind: many-to-one, via: picking_id}, {to: StockMoveLine, kind: one-to-many, via: move_id}, {to: StockLot, kind: many-to-many, via: lot_ids}, {to: StockMove, kind: many-to-one, via: origin_returned_move_id}]}
+  StockMoveLine: {fields: [move_id, product_id, qty_done, location_id, location_dest_id, lot_id, package_id, result_package_id, owner_id], relations: [{to: StockMove, kind: many-to-one, via: move_id}, {to: StockLot, kind: many-to-one, via: lot_id}]}
+  StockQuant: {fields: [product_id, location_id, lot_id, package_id, owner_id, quantity, reserved_quantity, inventory_quantity], relations: [{to: StockLot, kind: many-to-one, via: lot_id}]}
+  StockLot: {fields: [name, product_id, ref, expiration_date]}
+  PurchaseOrder: {fields: [name, partner_id, company_id, state, locked, date_order, date_approve, invoice_status, amount_untaxed, amount_total, currency_id, order_line], relations: [{to: PurchaseOrderLine, kind: one-to-many, via: order_line}]}
+  PurchaseOrderLine: {fields: [order_id, product_id, product_qty, qty_received, qty_invoiced, price_unit, discount, tax_ids, date_planned, selected_seller_id], relations: [{to: PurchaseOrder, kind: many-to-one, via: order_id}]}
+  PurchaseOrderLineInvoice: {fields: [line_ids, move_id], relations: [{to: PurchaseOrderLine, kind: many-to-many, via: line_ids}, {to: AccountMove, kind: many-to-one, via: move_id}]}
+  SaleOrder: {fields: [name, partner_id, company_id, state, locked, date_order, commitment_date, origin, payment_term_id, invoice_status, delivery_status, amount_untaxed, amount_total, invoice_ids, currency_id], relations: [{to: SaleOrderLine, kind: one-to-many, via: order_id}, {to: AccountMove, kind: many-to-many, via: invoice_ids}]}
+  SaleOrderLine: {fields: [order_id, product_id, product_uom_qty, qty_delivered, qty_invoiced, qty_to_invoice, price_unit, discount, tax_ids, display_type, customer_lead], relations: [{to: SaleOrder, kind: many-to-one, via: order_id}]}
+  SaleOrderLineInvoice: {fields: [sale_line_ids, move_id], relations: [{to: SaleOrderLine, kind: many-to-many, via: sale_line_ids}, {to: AccountMove, kind: many-to-one, via: move_id}]}
+contracts:
+  sales_confirm:
+    kind: event
+    producer: sales
+    consumers: [inventory, accounting]
+    idempotency: "confirming an order twice is rejected by the state machine (SAL-R02), so downstream demand is created exactly once"
+    on_failure: "a failed demand creation rolls back the confirmation so the order stays in quotation state for retry"
+    rules: [SAL-R01, SAL-R02, SAL-R07, STK-R02, ACC-R08]
+  purchase_confirm:
+    kind: event
+    producer: purchasing
+    consumers: [inventory, accounting]
+    idempotency: "confirmation is guarded by the RFQ/To-Approve states (PUR-R01/R02), so receipt demand is generated once per order"
+    on_failure: "approval-pending orders park in To Approve instead of generating demand, keeping the operation retryable"
+    rules: [PUR-R01, PUR-R02, PUR-R05, PUR-R06, PUR-R07]
+  picking_validate:
+    kind: event
+    producer: inventory
+    consumers: [sales, purchasing, accounting]
+    idempotency: "validation is terminal for the picking (STK-R01); done pickings cannot be revalidated, preventing duplicate stock postings"
+    on_failure: "validation sanity checks reject empty or incomplete pickings before any quant or accounting write (STK-R12)"
+    rules: [STK-R01, STK-R05, STK-R06, STK-R12, STK-R15, PUR-R06]
+  crm_to_sales:
+    kind: http
+    producer: crm
+    consumers: [sales]
+    rules: [CRM-R10]
+  portal_documents:
+    kind: http
+    producer: "portal customers"
+    consumers: [sales]
+    idempotency: "portal reads are scoped to documents linked to the customer partner (SAL-R12); writes reuse the same order state machine"
+    on_failure: "unauthorized access is denied by record rules rather than leaking document existence (NF05)"
+    rules: [SAL-R12, NF05]
+  payment_register:
+    kind: http
+    producer: "accounting users"
+    consumers: [accounting]
+    idempotency: "payment registration is keyed by payment name and partner; duplicate registration is prevented by the draft->paid state machine (ACC-R06)"
+    on_failure: "invalid amounts or types are rejected at draft creation; posting failures leave the payment in draft for correction"
+    rules: [ACC-R05, ACC-R06, ACC-R07, ACC-R13]
+external:
+  - "portal customers"
+  - "accounting users"
+  - "payment gateways"
+  - "email server"
+structure:
+  - "odoo/addons/sale, purchase, stock, account, crm: core business modules"
+  - "odoo/models, odoo/api: ORM, record rules and HTTP/RPC layers"
+  - "PostgreSQL schema with per-company record rule enforcement"

@@ -1,0 +1,92 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Node.js/TypeScript server (src/lib) with Knex query builder over pg"
+  database: "PostgreSQL as the single system of record for flags, strategies, environments and audit events"
+  frontend: "React SPA in frontend/ for project, flag and strategy administration"
+  api: "Admin REST API plus the client feature-evaluation endpoints consumed by SDKs"
+  hosting: "Docker image (unleashorg/unleash-server) with a companion Postgres container"
+decisions:
+  D01:
+    decision: "Strategy writes are validated against resource limits before persistence, inside controller-demarcated transactions that also emit audit events"
+    because: "An update must never push a strategy past constraint or count limits, and audit must be atomic with the write (NF01, NF02, NF03)"
+    rejected: "Persist-then-validate or emitting audit events outside the transaction"
+    accepted_loss: "Validation queries run on every strategy mutation, adding latency"
+    revisit_when: "Strategy mutation volume makes pre-write validation a hotspot"
+  D02:
+    decision: "Enablement and strategy configuration are scoped per feature-environment, and projectId is immutable once a strategy exists"
+    because: "The same flag must toggle independently per environment and strategies must never drift across projects (ENV-R01, ENV-R02, ENV-R05)"
+    rejected: "Global per-flag on/off state shared across environments"
+    accepted_loss: "Every evaluation lookup joins feature, environment and strategy rows"
+    revisit_when: "Evaluation latency requires a denormalized read model"
+  D03:
+    decision: "Archiving is a state flag with dependency protection instead of deletion"
+    because: "Dependent flags and audit history must survive flag retirement; archive keeps rows queryable and revivable (FLG-R03, FLG-R04)"
+    rejected: "Hard delete of retired flags"
+    accepted_loss: "Archived flags accumulate and listings must filter them explicitly (FLG-R05)"
+    revisit_when: "Storage growth from archived flags justifies a purge job"
+data_model:
+  FeatureToggle:
+    fields: [name, project, description, type, archived, archivedAt, impressionData, createdAt]
+    relations:
+      - {to: DependentFeature, kind: one-to-many, via: parent}
+      - {to: FeatureEnvironment, kind: one-to-many, via: featureName}
+  DependentFeature:
+    fields: [parent, child, enabled, variants]
+    relations:
+      - {to: FeatureToggle, kind: many-to-one, via: parent}
+      - {to: FeatureToggle, kind: many-to-one, via: child}
+  Environment:
+    fields: [name, type, protected, enabled, sortOrder]
+    relations:
+      - {to: FeatureEnvironment, kind: one-to-many, via: environment}
+      - {to: ActivationStrategy, kind: one-to-many, via: environment}
+  FeatureEnvironment:
+    fields: [featureName, environment, enabled, variants]
+    relations:
+      - {to: FeatureToggle, kind: many-to-one, via: featureName}
+      - {to: Environment, kind: many-to-one, via: environment}
+      - {to: ActivationStrategy, kind: one-to-many, via: featureName}
+      - {to: Variant, kind: one-to-many, via: variants}
+  ProjectSettings:
+    fields: [project, default_stickiness]
+    relations: []
+  ActivationStrategy:
+    fields: [id, featureName, environment, projectId, name, title, disabled, sortOrder, parameters, constraints, segments, variants]
+    relations:
+      - {to: FeatureToggle, kind: many-to-one, via: featureName}
+      - {to: Environment, kind: many-to-one, via: environment}
+      - {to: Constraint, kind: one-to-many, via: constraints}
+      - {to: Variant, kind: one-to-many, via: variants}
+  Constraint:
+    fields: [contextName, operator, values, inverted, caseInsensitive]
+    relations: []
+  Variant:
+    fields: [name, weight, weightType, stickiness, payload]
+    relations: []
+contracts:
+  admin_api:
+    kind: http
+    producer: Unleash Admin UI
+    consumers: [flags, strategies, environments]
+    idempotency: "Mutations are validated transactions; repeating the same request converges to the same stored state or fails validation"
+    on_failure: "na: synchronous http; limit violations and archived-feature errors return typed error responses"
+    rules: "Flags belong to exactly one project with unique names -> FLG-R01; strategy count and constraint limits are enforced before persistence -> STR-R03, STR-R04"
+  client_features_api:
+    kind: http
+    producer: SDK Client
+    consumers: [flags, environments]
+    idempotency: "Feature configuration reads are pure queries; SDKs cache and evaluate strategies locally"
+    on_failure: "na: synchronous http; unknown flags evaluate to their default/off state"
+    rules: "Flags evaluate independently per environment -> ENV-R01; disabled strategies are skipped without deleting configuration -> STR-R12"
+  audit_event_stream:
+    kind: event
+    producer: flags
+    consumers: [Audit log]
+    idempotency: "Audit events are emitted transactionally with the mutation, so each committed change produces exactly one event (NF02)"
+    on_failure: "Event emission shares the write transaction; a failure rolls back the mutation instead of losing the audit entry"
+    rules: "Mutations on archived flags are rejected -> FLG-R02; batch archive validates the whole set before mutating -> FLG-R10"
+external:
+  - Unleash Admin UI
+  - SDK Client
+  - Audit log
+structure: "src/lib feature modules (feature-toggle, strategy-validation), src/migrations Knex migrations, frontend/ React SPA"

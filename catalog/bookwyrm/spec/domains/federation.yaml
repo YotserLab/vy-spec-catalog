@@ -1,0 +1,105 @@
+domain: federation
+prefix: FED
+summary: "ActivityPub federation: signed inbox/outbox delivery, remote object resolution, account moves, federation kill-switch and scoped event handling."
+patterns: [adapter, observer, template-method, embedded-queue]
+pattern_details:
+  adapter:
+    roles:
+      adapter: ActivitypubMixin
+      methods: [to_activity_dataclass, to_activity]
+      target: activitystreams
+    evidence: ["bookwyrm/models/activitypub_mixin.py", "bookwyrm/activitystreams.py"]
+    note: "models declare activity_serializer and activitypub_field mappings to become ActivityStreams objects"
+  observer:
+    roles:
+      subjects: [ActivitypubMixin.save, ObjectMixin.delete]
+      listeners: [broadcast, broadcast_task]
+    evidence: ["bookwyrm/models/activitypub_mixin.py", "bookwyrm/activitypub/"]
+    note: "save/delete emit Create/Update/Delete activities to remote inboxes when broadcast is enabled"
+  template-method:
+    roles:
+      base: [ActivitypubMixin, OrderedCollectionPageMixin]
+      overrides: [OrderedCollectionMixin.to_activity_dataclass, CollectionItemMixin]
+    evidence: ["bookwyrm/models/activitypub_mixin.py"]
+    note: "collection mixins override the serialization skeleton for ordered collection pages"
+  embedded-queue:
+    roles:
+      worker: app
+      queues: [BROADCAST, CONNECTORS, IMPORTS, SUGGESTED_USERS]
+    evidence: ["bookwyrm/tasks.py", "bookwyrm/connectors/abstract_connector.py"]
+    note: "celery tasks deliver activities, run connector lookups and process imports inside the app"
+entities:
+  Activity:
+  - id
+  - type
+  - actor
+  - object
+  - received_at
+  RemoteObject:
+  - remote_id
+  - local_cache_id
+  Move:
+  - id
+  - user_id
+  - object
+  - origin
+  - target_id
+  MoveUser:
+  - move_id
+  - user_id
+  - target_id
+states:
+  Activity: "received -> processed | rejected | ignored"
+permissions:
+  user:
+  - publish_federated
+  - receive_federated
+  admin:
+  - toggle_federation
+  - manage_federated_servers
+rules:
+  FED-R01: Every federated object is addressed by a unique ActivityPub remote_id URI; local objects live under the instance base URL.
+  FED-R02: Inbound activities arrive at user inbox or shared inbox endpoints and must pass HTTP signature verification against the actor's public key.
+  FED-R03: The site-level disable_federation setting blocks federation send and receive paths when enabled.
+  FED-R04: Outbound activities are broadcast to followers' inboxes through asynchronous Celery tasks after local commit.
+  FED-R05: Remote objects referenced by activities are fetched and cached on demand; resolution failures are tolerated without blocking local state.
+  FED-R06: Deletes propagate as tombstone activities; undo activities remove the corresponding local record.
+  FED-R07: Account migration uses Move/MoveUser activities and requires the target's alsoKnownAs to reference the source account.
+  FED-R08: Remote users are represented with key pairs so their signatures can be verified; usernames normalize to name@domain.
+  FED-R09: The inbox handles Follow, Accept, Reject, Like, Announce, Flag, Create, Update, Delete, Undo, Move and collection activities.
+  FED-R10: Activities targeting unknown objects may be ignored rather than fetched, to bound federation crawl.
+  FED-R11: Each inbound activity type maps to a dedicated handler that validates the payload before mutating local state.
+  FED-R12: Blocked users cannot federate content to or from the blocking instance.
+use_cases:
+  FED-UC01:
+    priority: P1
+    story: Local status is delivered to remote followers
+    rules: [FED-R01, FED-R04, FED-R06]
+    acceptance:
+      - "Given a public status, when created, then Create activities are queued to each follower inbox"
+      - "Given a remote Undo, when received, then the local record is removed and a tombstone left if needed"
+  FED-UC02:
+    priority: P1
+    story: Remote follow request is received and approved
+    rules: [FED-R02, FED-R09, FED-R10]
+    acceptance:
+      - "Given a signed Follow activity, when received, then a follow request is created for the local target"
+      - "Given the target approves, when processed, then an Accept is broadcast back to the origin inbox"
+  FED-UC03:
+    priority: P2
+    story: Remote book and review are ingested
+    rules: [FED-R05, FED-R10, FED-R11]
+    acceptance:
+      - "Given a Create activity for a remote work, when processed, then the object is fetched, cached and linked to its editions"
+      - "Given the remote server is unreachable, when the object fetch fails, then local state is unchanged and the error is logged"
+  FED-UC04:
+    priority: P3
+    story: Admin disables federation on the instance
+    rules: [FED-R03]
+    acceptance:
+      - "Given disable_federation enabled, when federation paths run, then send and receive are blocked while local use continues"
+edge_cases:
+  - "Activity with invalid signature -> FED-R02"
+  - "Activity for unknown object -> FED-R10"
+  - "Move without alsoKnownAs -> FED-R07"
+  - "Federation disabled mid-delivery -> FED-R03"

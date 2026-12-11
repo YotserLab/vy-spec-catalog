@@ -1,0 +1,130 @@
+domain: moderation
+prefix: MOD
+summary: Content flagging workflow, user bans and mutes, reputation-gated posting delays and the moderation post queue.
+patterns: [rbac-matrix, state-machine]
+pattern_details:
+  rbac-matrix:
+    roles:
+      actors: [users, groups]
+      resolver: src\privileges + src\flags
+      matrix: [cid-scoped moderate privileges x flag states]
+    evidence: ["src/privileges/posts.js", "src/flags.js", "src/posts/queue.js"]
+    note: "moderation powers and queue approval gated by group privileges per category"
+  state-machine:
+    roles:
+      context: flags\Flag + posts\queue entries
+      states: [flagged, queued, approved, rejected, purged]
+    evidence: ["src/flags.js", "src/posts/queue.js"]
+    note: "flags and queued posts move through explicit workflow states"
+entities:
+  Flag:
+  - flagId
+  - type
+  - targetId
+  - targetUid
+  - cid
+  - state
+  - assignee
+  - datetime
+  - reports
+  FlagReport:
+  - flagId
+  - uid
+  - reason
+  - timestamp
+  BanRecord:
+  - key
+  - uid
+  - type
+  - timestamp
+  - expire
+  - reason
+  QueueItem:
+  - id
+  - uid
+  - type
+  - data
+  - timestamp
+states:
+  Flag: open -> wip -> resolved | rejected
+  QueueItem: queued -> approved | rejected -> removed
+  BanRecord: active -> expired -> lifted
+permissions:
+  member:
+  - flag_with_reputation
+  - post_within_limits
+  moderator:
+  - update_flag_state
+  - assign_flag
+  - ban_unban_users
+  - mute_users
+  - review_post_queue
+  administrator:
+  - all_moderation_powers
+rules:
+  MOD-R01: Flag states are exactly open, wip, resolved and rejected, and update requests carrying any other state name are ignored.
+  MOD-R02: Flagging a post requires reputation at least min:rep:flag or admin-or-moderator status, and a non-privileged reporter cannot flag a privileged target.
+  MOD-R03: Flagging a target that already has an open flag adds a report to the existing flag and resets its state to open instead of creating a duplicate.
+  MOD-R04: Deleting a flagged post automatically resolves its flag.
+  MOD-R05: Resolving or rejecting a flag rescinds related flag notifications when the corresponding action configuration is set to rescind.
+  MOD-R06: Banning removes the user from every system group except banned-users and joins banned-users; a missing or past until value stores a permanent ban with expire 0.
+  MOD-R07: Unbanning restores only registered-users plus verified-users or unverified-users based on email confirmation; previous moderator or administrator memberships are not restored.
+  MOD-R08: A timed ban whose expire timestamp has passed is treated as expired when user data is read, and a banned user may still log in if the banned-users group or an override grants local:login.
+  MOD-R09: A mute with mutedUntil equal to 0 is indefinite; a future mutedUntil blocks posting and queueing until it passes, and the error reports the remaining minutes or hours.
+  MOD-R10: Accounts younger than initialPostDelay seconds cannot post, every user must wait postDelay seconds between posts and administrators or moderators are exempt.
+  MOD-R11: Users with reputation below newbieReputationThreshold must wait newbiePostDelay seconds between posts unless they belong to a group exempt from new-user restrictions.
+  MOD-R12: When the post queue is enabled, non-privileged users who are below the reputation threshold, have zero posts or submit content with disallowed external links have their topic, reply or crosspost queued instead of published.
+  MOD-R13: Queue entries are validated on submission with the matching create, reply or crosspost privilege plus title, content and tag rules, and queueing enforces the queue-specific post delay.
+  MOD-R14: Rejecting a queued crosspost records its topic id in the rejected set so future crossposts of the same topic are refused with crosspost-already-rejected.
+  MOD-R15: Queue review notifications are pushed to administrators, global moderators and the moderators of the target category.
+use_cases:
+  MOD-UC01:
+    priority: P1
+    story: Member reports an abusive post and moderator resolves the flag
+    rules:
+    - MOD-R02
+    - MOD-R03
+    - MOD-R04
+    acceptance:
+    - Given a member with enough reputation, when they flag a post, then a flag is created in state open and moderators are notified
+    - Given a second member flags the same post, when the report is added, then the existing flag reopens with an additional report rather than duplicating
+    - Given a moderator resolves the flag, when the flag is updated, then its state becomes resolved and related notifications may be rescinded
+    - Given a flagged post is deleted, when the deletion completes, then its flag is automatically resolved
+  MOD-UC02:
+    priority: P1
+    story: Moderator bans a spammer temporarily
+    rules:
+    - MOD-R06
+    - MOD-R08
+    acceptance:
+    - Given a moderator bans a user with a future expiry, when the ban is applied, then the user joins banned-users, leaves other system groups and receives a ban email
+    - Given the expiry passes, when the user's data is next read, then the ban is treated as expired
+    - Given a permanently banned user, when they attempt to log in, then login is denied unless a local:login override exists
+  MOD-UC03:
+    priority: P2
+    story: New member hits posting rate limits and mute
+    rules:
+    - MOD-R09
+    - MOD-R10
+    - MOD-R11
+    acceptance:
+    - Given an account younger than initialPostDelay, when they try to post, then the post is rejected as user-too-new
+    - Given a low-reputation user posting twice within newbiePostDelay, when the second post arrives, then it is rejected with the newbie delay error
+    - Given a muted user, when they attempt to post before mutedUntil, then the post is rejected reporting the remaining mute time
+  MOD-UC04:
+    priority: P2
+    story: Moderator reviews the post queue
+    rules:
+    - MOD-R12
+    - MOD-R13
+    - MOD-R14
+    - MOD-R15
+    acceptance:
+    - Given queue enabled and a low-reputation member submits a topic, when it is submitted, then a queue item is created and moderators plus category moderators are notified
+    - Given a queued crosspost is rejected, when the rejection is recorded, then resubmitting a crosspost for the same topic returns crosspost-already-rejected
+    - Given a queued item is approved, when submission runs, then the stored topic, reply or crosspost payload is published through the normal creation path
+edge_cases:
+- Repeat flags on the same target merge into one flag and reopen it -> MOD-R03
+- Unban intentionally drops moderator memberships; only baseline groups are restored -> MOD-R07
+- Privileged users bypass queueing entirely even when the global queue switch is on -> MOD-R12
+- Guests and remote users skip local post-delay and mute checks -> MOD-R10

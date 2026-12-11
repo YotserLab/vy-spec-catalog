@@ -1,0 +1,112 @@
+domain: checkout
+prefix: CHK
+summary: Cart lifecycle across session and login, shipping and payment selection, checkout validation, taxes and order submission.
+patterns: [strategy, observer, composite, repository]
+pattern_details:
+  strategy:
+    roles:
+      context: checkout
+      strategies: [AbstractShipping carriers, Payment methods]
+      impls: [Free, FlatRate, CashOnDelivery, MoneyTransfer, gateway packages]
+      registry: [Config/carriers.php, Config/payment-methods.php]
+    evidence: ["packages/Webkul/Shipping/src/Carriers/AbstractShipping.php", "packages/Webkul/Shipping/src/Shipping.php", "packages/Webkul/Payment/src/Payment/Payment.php", "packages/Webkul/Shipping/src/Config/carriers.php", "packages/Webkul/Payment/src/Config/payment-methods.php"]
+    note: "each configured carrier calculate()s a rate for the cart; payment methods interchangeable behind Payment base"
+  observer:
+    roles:
+      subjects: cart lifecycle
+      events: [checkout.cart.add.*, checkout.cart.update.*, checkout.cart.delete.*, checkout.cart.collect.totals.*, checkout.cart.validate.items.*, checkout.cart.destroy.*]
+      listeners: [OrderEventsHandler, CustomerEventsHandler]
+    evidence: ["packages/Webkul/Checkout/src/Cart.php", "packages/Webkul/Checkout/src/Listeners/", "packages/Webkul/Checkout/src/Providers/EventServiceProvider.php"]
+    note: "before/after event pairs on every cart mutation; guest-cart merge on login runs through listeners"
+  composite:
+    roles:
+      composite: CartItem
+      children: children()
+      node: parent_id
+    evidence: ["packages/Webkul/Checkout/src/Models/CartItem.php"]
+    note: "bundle products expand into child cart items under the parent's parent_id"
+  repository:
+    roles:
+      base: Webkul\Core\Eloquent\Repository
+      impls: [CartRepository, CartItemRepository, CartAddressRepository, CartPaymentRepository]
+    evidence: ["packages/Webkul/Checkout/src/Repositories/"]
+entities:
+  Cart: [id, customer_id, channel_id, is_active, is_buy_now, coupon_code, applied_cart_rule_ids, cart_currency_code, sub_total, tax_total, discount_amount, grand_total, order_note]
+  CartItem: [id, cart_id, parent_id, product_id, sku, type, quantity, price, base_price, tax_amount, discount_amount, additional]
+  CartAddress: [id, cart_id, address_type, customer_id, country, state, postcode]
+  CartShippingRate: [id, cart_id, cart_address_id, carrier, carrier_title, method, price, base_price, tax_amount]
+  CartPayment: [id, cart_id, method, method_title]
+states:
+  Cart: "active -> deactivated after order placement | deleted when emptied"
+permissions:
+  guest: [add_items, update_items, apply_coupon, checkout]
+  customer: [add_items, update_items, apply_coupon, checkout, save_addresses, save_order_note, move_wishlist]
+  system: [merge_carts, collect_totals, validate_items, calculate_taxes]
+rules:
+  CHK-R01: "On login the guest session cart is merged into the customer's active cart by re-adding each item, items that fail are skipped silently, and the guest cart is deleted."
+  CHK-R02: "Every cart mutation deletes the stored shipping rates so rates are always recalculated from current cart contents."
+  CHK-R03: "Total collection revalidates items: products that became inactive or left the channel are removed and item prices are refreshed when the computed price changed."
+  CHK-R04: "Updating a cart item to zero or negative quantity removes the item, and items of types without a quantity box are always reset to quantity one."
+  CHK-R05: "A cart left with no items is deleted during total collection."
+  CHK-R06: "Shipping rates are computed by every configured carrier for the cart and address; a shipping method can be saved only when it appears among the collected rates."
+  CHK-R07: "Order submission requires a billing address and an available payment method, plus a shipping address and selected shipping rate when the cart has stockable items."
+  CHK-R08: "Guest checkout is allowed only when enabled and the cart contains no downloadable or otherwise account-requiring items."
+  CHK-R09: "Order submission is rejected for suspended customers and for customers whose account is disabled."
+  CHK-R10: "When the minimum-order setting is enabled, checkout is blocked until the measured amount reaches the configured minimum; settings choose whether tax is added or discount subtracted before comparison."
+  CHK-R11: "Cart problems surface as coded errors (cart not found, insufficient quantity, minimum order amount) that block submission until resolved."
+  CHK-R12: "A buy-now cart that already produced an order redirects to the success page instead of creating a duplicate order."
+  CHK-R13: "When order creation fails on a coupon usage limit, the coupon is stripped from the cart and totals are recalculated so the shopper can resubmit."
+  CHK-R14: "Successful order placement deactivates the cart and stores the new order id in session for the success page."
+  CHK-R15: "Item and shipping taxes are recalculated on every total collection from the tax rate matching destination country, state and postcode, applied before or after discount per configuration."
+use_cases:
+  CHK-UC01:
+    priority: P1
+    story: Guest builds a cart and logs in before checkout
+    rules: [CHK-R01]
+    acceptance:
+      - "Given a guest cart with items and a customer with an active cart, when login happens, then guest items are merged into the customer cart and the guest cart is deleted"
+      - "Given a guest item that can no longer be added, when merge runs, then that item is skipped and the rest still merge"
+  CHK-UC02:
+    priority: P1
+    story: Customer submits an order from the one-page checkout
+    rules: [CHK-R06, CHK-R07, CHK-R11, CHK-R14]
+    acceptance:
+      - "Given a valid cart with addresses, shipping rate and payment, when the order is submitted, then an order is created and the cart deactivated"
+      - "Given a cart of stockable items without a selected shipping rate, when the order is submitted, then submission is rejected"
+  CHK-UC03:
+    priority: P1
+    story: Guest tries to checkout a cart containing a downloadable product
+    rules: [CHK-R08]
+    acceptance:
+      - "Given a guest cart with a downloadable item, when checkout proceeds, then sign-in is required"
+      - "Given guest checkout enabled and only shippable guest-allowed items, when checkout proceeds, then no sign-in is required"
+  CHK-UC04:
+    priority: P2
+    story: Merchant enforces a minimum order amount
+    rules: [CHK-R10, CHK-R11]
+    acceptance:
+      - "Given minimum order enabled at 100 and a cart subtotal of 80, when the order is validated, then a minimum-order error blocks submission"
+  CHK-UC05:
+    priority: P2
+    story: Coupon hits its usage limit during order creation
+    rules: [CHK-R13]
+    acceptance:
+      - "Given a coupon exhausted by a concurrent order, when placement throws the usage-limit failure, then the coupon is removed and the shopper can resubmit without it"
+  CHK-UC06:
+    priority: P2
+    story: Admin disables a product already in carts
+    rules: [CHK-R03]
+    acceptance:
+      - "Given a cart item whose product was disabled, when totals collect, then the item is removed and the shopper is informed"
+  CHK-UC07:
+    priority: P3
+    story: Buy-now submission is retried
+    rules: [CHK-R12]
+    acceptance:
+      - "Given a buy-now cart that already has an order, when submission repeats, then the flow redirects to success without a new order"
+edge_cases:
+  - "Quantity update to zero -> CHK-R04"
+  - "Product price changed in admin after item entered the cart -> CHK-R03"
+  - "Shipping method saved for a cart whose contents changed afterward -> CHK-R02"
+  - "Suspended customer attempts to submit -> CHK-R09"
+  - "Two submits of the same buy-now cart -> CHK-R12"

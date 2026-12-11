@@ -1,0 +1,141 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "PHP core library (H5P* classes in the repository root)"
+  storage: "file storage through H5PFileStorageInterface; metadata delegated to the host CMS database"
+  interface: "H5PFrameworkInterface implemented by the host CMS (Drupal, WordPress, custom)"
+  packaging: ".h5p zip validation, whitelist extraction and library installation"
+  hub: "HTTPS REST client for site registration, usage stats and content publish on the H5P Hub"
+  assets: "cached JS/CSS bundles per library version, invalidated on library changes"
+decisions:
+  D01:
+    decision: "Delegate persistence, permissions and user storage to the host CMS through H5PFrameworkInterface"
+    because: "A03 records that the library ships no user store or auth; hasPermission and mayUpdateLibraries keep it CMS-agnostic"
+    rejected: "a built-in database schema and account system inside the library"
+    accepted_loss: "every behavior depends on the correctness of the host implementation"
+    revisit_when: "na: framework delegation is the library's core contract"
+  D02:
+    decision: "Filter content params through library semantics and cache the result with a sha256 filtered_hash"
+    because: "CON-R03 strips disallowed markup via an allowlist and CON-R04 skips refiltering while the hash is unchanged"
+    rejected: "storing and serving raw author params without semantic filtering"
+    accepted_loss: "filtering cost on first save and cache invalidation on library updates"
+    revisit_when: "when semantics coverage needs per-field granularity beyond the allowlist"
+  D03:
+    decision: "Identify libraries by machineName plus major.minor version, upgrading patch versions in place"
+    because: "NF04 keeps one record per minor line so patch releases reuse install state while major/minor changes get new records"
+    rejected: "treating every patch release as a distinct library identity"
+    accepted_loss: "minor-version boundaries force content re-resolution of dependencies"
+    revisit_when: "na: versioning scheme is fixed by the H5P spec"
+  D04:
+    decision: "Validate package archives against whitelists and size limits before extracting any file"
+    because: "NF01 and NF02 bound per-file and total sizes and PAC-R01..R12 reject unsafe entries before they touch storage"
+    rejected: "extract-then-validate or trusting archive contents"
+    accepted_loss: "validation must fully parse h5p.json and every library.json upfront"
+    revisit_when: "na: pre-extraction validation is the shipped security boundary"
+  D05:
+    decision: "Disable hub communication automatically when server requirements fail"
+    because: "NF05 gates hub calls on ZipArchive, mbstring, PHP version, write access and SSL so misconfigured sites fail safe"
+    rejected: "attempting hub calls and surfacing repeated transport errors"
+    accepted_loss: "sites missing requirements silently lose hub features until re-enabled"
+    revisit_when: "when requirement checks become dynamically re-evaluated per request"
+data_model:
+  H5PPackage:
+    fields: [title, language, main_library, embed_types, preloaded_dependencies, dynamic_dependencies, content_type, license]
+    relations:
+      - {to: LibraryPackage, kind: many-to-many, via: preloaded_dependencies}
+      - {to: LibraryPackage, kind: many-to-many, via: dynamic_dependencies}
+  LibraryPackage:
+    fields: [machine_name, title, major_version, minor_version, patch_version, runnable, semantics, language_files, preloaded_js, preloaded_css, core_api]
+    relations:
+      - {to: Library, kind: one-to-one, via: machine_name}
+  ValidationIssue:
+    fields: [code, message, severity]
+  Library:
+    fields: [id, machine_name, title, major_version, minor_version, patch_version, runnable, embed_types, fullscreen, core_api, semantics]
+    relations:
+      - {to: LibraryDependency, kind: one-to-many, via: library_id}
+      - {to: CachedAsset, kind: one-to-many, via: library_id}
+      - {to: Content, kind: one-to-many, via: library}
+  LibraryDependency:
+    fields: [library_id, machine_name, major_version, minor_version, dependency_type, weight]
+    relations:
+      - {to: Library, kind: many-to-one, via: library_id}
+  CachedAsset:
+    fields: [key, library_id, files]
+    relations:
+      - {to: Library, kind: many-to-one, via: library_id}
+  Content:
+    fields: [id, title, library, params, filtered, filtered_hash, slug, metadata, disable, main_library_version]
+    relations:
+      - {to: Library, kind: many-to-one, via: library}
+      - {to: ContentDependency, kind: one-to-many, via: content_id}
+      - {to: ContentExport, kind: one-to-many, via: content_id}
+  ContentDependency:
+    fields: [content_id, library_id, dependency_type, weight]
+    relations:
+      - {to: Content, kind: many-to-one, via: content_id}
+      - {to: Library, kind: many-to-one, via: library_id}
+  ContentExport:
+    fields: [filename, content_id]
+    relations:
+      - {to: Content, kind: many-to-one, via: content_id}
+  DisplayOption:
+    fields: [frame, download, embed, copyright, about, copy]
+  ContentPermission:
+    fields: [download_h5p, embed_h5p, create_restricted, update_libraries, install_recommended, copy_h5p]
+  HubSite:
+    fields: [uuid, hub_secret, platform_name, platform_version, h5p_version, site_type, disabled]
+  HubContent:
+    fields: [hub_id, title, published, files, content_type]
+  ContentTypeCache:
+    fields: [machine_name, metadata, lang, checked_at]
+    relations:
+      - {to: Library, kind: many-to-one, via: machine_name}
+  H5PEvent:
+    fields: [type, sub_type, content_id, content_title, library_name, library_version, created_at]
+    relations:
+      - {to: Content, kind: many-to-one, via: content_id}
+  EventStat:
+    fields: [counter, value]
+contracts:
+  hub_api:
+    kind: http
+    producer: hub
+    consumers: [H5P Hub]
+    idempotency: "site registration and usage stats are re-posted idempotently by site uuid; metadata is cached per language with a checked timestamp"
+    rules: [HUB-R01, HUB-R02, HUB-R03, HUB-R04, HUB-R05, HUB-R09]
+  hub_content_publish:
+    kind: http
+    producer: hub
+    consumers: [H5P Hub]
+    idempotency: "publish posts content data plus files and unpublish PUTs published=0, so repeating either converges to the same hub state"
+    rules: [HUB-R06, HUB-R07, HUB-R08]
+  package_validation_install:
+    kind: job
+    producer: packaging
+    consumers: [libraries]
+    idempotency: "reinstalling the same package version is a no-op; patch upgrades replace in place while major/minor changes create new records"
+    on_failure: "validation failures are reported to the host with stable error codes and nothing is extracted on failure"
+    rules: [PAC-R01, PAC-R02, PAC-R04, PAC-R06, PAC-R08, PAC-R10, LIB-R02, LIB-R03]
+  content_params_filtering:
+    kind: job
+    producer: content
+    consumers: [libraries]
+    idempotency: "filtered params are cached with a sha256 filtered_hash; unchanged input skips refiltering and dependency recomputation"
+    on_failure: "invalid params or missing dependencies are rejected at save time before any state is written"
+    rules: [CON-R02, CON-R03, CON-R04, CON-R05, CON-R11, LIB-R05]
+  event_persistence:
+    kind: job
+    producer: events
+    consumers: [host CMS event store]
+    idempotency: "event records are append-only with created_at timestamps; stats counters increment monotonically per counter name"
+    on_failure: "the configured static log level gates persistence; save failures surface to the host framework"
+    rules: [EVT-R02, EVT-R04, EVT-R06, EVT-R07]
+external:
+  - H5P Hub
+  - host CMS
+  - host CMS event store
+  - viewer browser
+structure:
+  - "repo root (H5P* core PHP classes)"
+  - "js/ and styles/ (client runtime assets)"
+  - "doc/ (library documentation)"

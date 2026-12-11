@@ -1,0 +1,84 @@
+domain: kvcache
+prefix: KVC
+summary: Paged KV-cache manager that allocates fixed-size blocks per request, reuses cached prefix blocks across requests and frees blocks on finish or preemption.
+entities:
+  KVCacheBlock:
+  - block_id
+  - hash
+  - ref_count
+  - group
+  KVCacheBlocks:
+  - block_ids
+  - computed_tokens
+  KVCacheManager:
+  - block_pool
+  - prefix_cache
+  - usage
+  PrefixCacheStats:
+  - hits
+  - misses
+  - computed_tokens
+states:
+  KVCacheBlock: free -> allocated -> cached -> free
+permissions:
+  operator:
+  - configure_block_size
+  - configure_prefix_caching
+  - configure_gpu_memory_utilization
+  api_client:
+  - benefit_from_prefix_cache
+rules:
+  KVC-R01: KV cache is stored in fixed-size blocks; block_size is configurable and must divide any alignment granularity the model requires.
+  KVC-R02: Each request's KV state is a list of block ids grouped per KV-cache group (attention, sliding window, Mamba, etc.).
+  KVC-R03: Block allocation happens per scheduling step for exactly the tokens about to be computed, including lookahead slots for speculative decoding.
+  KVC-R04: Prefix caching hashes block contents so a new request can reuse blocks whose token prefix matches a previously computed sequence.
+  KVC-R05: Prefix-cache hits are only recognized at hash-block boundaries, so reuse granularity equals the configured hash block size.
+  KVC-R06: Cached blocks are reference counted; a block shared by a cached prefix and an in-flight request is freed only when all references are gone.
+  KVC-R07: When free blocks run out during allocation, the manager evicts cached prefix blocks before forcing request preemption.
+  KVC-R08: Freeing a request releases its blocks in reverse order so tail blocks are evicted first.
+  KVC-R09: gpu_memory_utilization caps the fraction of device memory the engine may use for weights, activations and KV cache; unset defaults to a device-dependent value.
+  KVC-R10: kv_cache_memory_bytes, when set, overrides the gpu_memory_utilization-based sizing for the KV cache pool.
+  KVC-R11: Preempted requests free all their KV blocks and lose computed-token progress; cached prefix blocks survive for reuse.
+  KVC-R12: Sliding-window and Mamba-state caches have their own block accounting and cannot share the full-attention prefix hash.
+  KVC-R13: The manager exposes cache usage as a fraction of allocated blocks and prefix hit/miss statistics for metrics.
+  KVC-R14: Encoder (multimodal cross-attention) inputs get separately managed cache entries with encoder-specific eviction.
+use_cases:
+  KVC-UC01:
+    priority: P1
+    story: Shared prompt prefix is computed once
+    rules: [KVC-R04, KVC-R05, KVC-R06, KVC-R13]
+    acceptance:
+      - "Given two requests sharing a long prefix, when the second is scheduled, then its prefix blocks are hits and only the suffix is computed"
+      - "Given a prefix ending mid-block, when the second request arrives, then reuse starts at the last full hash-block boundary"
+  KVC-UC02:
+    priority: P1
+    story: Allocation under memory pressure evicts cache before preempting
+    rules: [KVC-R03, KVC-R07, KVC-R08]
+    acceptance:
+      - "Given all blocks allocated and cached prefixes present, when a new allocation arrives, then cached blocks are evicted to satisfy it"
+      - "Given a finished request, when its blocks are freed, then tail blocks are released first"
+  KVC-UC03:
+    priority: P1
+    story: Preemption releases KV progress
+    rules: [KVC-R11]
+    acceptance:
+      - "Given a preempted request, when it re-enters the queue, then its KV blocks were freed and prefix hits may still apply"
+  KVC-UC04:
+    priority: P2
+    story: Operator sizes the KV pool
+    rules: [KVC-R01, KVC-R09, KVC-R10]
+    acceptance:
+      - "Given gpu_memory_utilization 0.9, when the engine starts, then weights plus KV pool stay within 90 percent of device memory"
+      - "Given kv_cache_memory_bytes set, when sizing runs, then the explicit byte budget wins over the utilization fraction"
+  KVC-UC05:
+    priority: P3
+    story: Mixed attention architectures keep separate accounting
+    rules: [KVC-R02, KVC-R12, KVC-R14]
+    acceptance:
+      - "Given a hybrid model with sliding-window layers, when blocks are allocated, then each cache group is accounted separately"
+edge_cases:
+- Prefix hit shorter than one hash block -> KVC-R05
+- Block shared by cache and running request -> KVC-R06
+- Cache full with no evictable prefix -> KVC-R07
+- Preemption mid-generation -> KVC-R11
+- Encoder cache mismatch -> KVC-R14

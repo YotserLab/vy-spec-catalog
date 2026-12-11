@@ -1,0 +1,61 @@
+domain: webhooks
+prefix: WBK
+summary: Outbound webhooks subscribed to record events, queued delivery in batches with ACL-filtered payloads, HMAC signatures, retry with attempt counting and SSRF protection.
+patterns: [embedded-queue, outbox, observer]
+pattern_details:
+  outbox:
+    roles:
+      producer: Core\Webhook\Manager
+      outbox: Entities\WebhookQueueItem
+      dispatcher: Core\Webhook\Queue
+      sender: Core\Webhook\Sender
+    evidence: ["application/Espo/Core/Webhook/", "application/Espo/Entities/WebhookQueueItem.php"]
+    note: "queue items persisted first, then dispatched by sender job"
+  embedded-queue:
+    roles:
+      scheduler: Core\Job\CronUtil
+      jobs: [webhook_delivery]
+entities:
+  Webhook: [id, name, event, targetEntityType, url, secretKey, isActive, userId, createdAt, modifiedAt, deleted]
+  WebhookEventQueueItem: [id, event, targetType, targetId, createdAt, deleted]
+  WebhookQueueItem: [id, webhookId, number, status, data, processAt, attempts, createdAt, deleted]
+states:
+  WebhookQueueItem: "Pending -> Sent | Failed | deleted-on-success"
+permissions:
+  admin: [create, read, edit, delete]
+  system: [enqueue_event, batch_send, sign_payload, retry_failed]
+rules:
+  WBK-R01: "Webhook events follow entity-type and action combinations such as create, update and delete per target entity type; only active webhooks whose event matches receive queue items."
+  WBK-R02: "System bookkeeping attributes including isFollowed, isStarred, followers, modifiedAt, modifiedBy, streamUpdatedAt and versionNumber never trigger update events by themselves."
+  WBK-R03: "Event queue items are expanded into per-webhook queue items processed in batches sized by configuration, ordered by an auto-increment number and only when processAt is due."
+  WBK-R04: "Payloads are filtered per the webhook owning user's field-level ACL: attributes forbidden to that user are stripped from the delivered data, and queue items for deleted webhooks or missing users are dropped."
+  WBK-R05: "Requests carry HMAC signatures computed from the payload with the webhook secret key, using the current signature scheme plus a legacy signature header for backward compatibility."
+  WBK-R06: "HTTP delivery uses bounded timeouts of 5 seconds to connect and 10 seconds overall, and destination addresses can be restricted to an allowed list to prevent SSRF."
+  WBK-R07: "Failed deliveries increment the attempts counter and reschedule; reaching the configured maximum attempts marks the item failed permanently instead of retrying forever."
+  WBK-R08: "The set of active webhook events is cached and invalidated across application instances through a global update event when webhooks change."
+use_cases:
+  WBK-UC01:
+    priority: P1
+    story: External system mirrors opportunity updates
+    rules: [WBK-R01, WBK-R03, WBK-R05]
+    acceptance:
+      - "Given an active webhook for Opportunity update, when a user edits the stage, then a queue item is created and delivered with valid signature headers"
+      - "Given only stream bookkeeping changed, when the save completes, then no webhook event is emitted"
+  WBK-UC02:
+    priority: P1
+    story: Payload never leaks forbidden fields
+    rules: [WBK-R04]
+    acceptance:
+      - "Given the webhook user cannot read the amount field, when the payload is built, then amount is absent"
+      - "Given the webhook was deleted before processing, when the batch runs, then its pending items are dropped"
+  WBK-UC03:
+    priority: P2
+    story: Flaky receiver exhausts retries
+    rules: [WBK-R06, WBK-R07]
+    acceptance:
+      - "Given repeated 500 responses, when attempts reach the maximum, then the item is marked failed and not retried again"
+      - "Given a private network URL not in the allowed list, when sending, then the request is blocked"
+edge_cases:
+  - "webhook user account deleted -> WBK-R04"
+  - "batch partially delivered before crash -> WBK-R03"
+  - "two application instances editing webhooks concurrently -> WBK-R08"

@@ -1,0 +1,112 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  runtime: "Java 17 with Maven multi-module build (xmppserver, i18n, plugins, distribution)"
+  protocol: "XMPP over TCP/TLS and HTTP-Bind via the Tinder XMPP library and Netty"
+  server: "Openfire XMPP server hosted on embedded Jetty"
+  datastore: "embedded HSQLDB by default or external JDBC database (MySQL, PostgreSQL, Oracle, SQL Server)"
+  admin: "JSP admin console on Jetty plus REST API plugin"
+  extensibility: "runtime-loadable server plugins"
+decisions:
+  D01:
+    decision: "XMPP stanzas as the single wire protocol for client, server and component traffic"
+    because: "federation and interoperability with the XMPP ecosystem require a standard protocol rather than a proprietary one"
+    rejected: "a proprietary messaging protocol"
+    accepted_loss: "XML stanza overhead and parsing cost on every routed message"
+    revisit_when: "a non-XMPP transport becomes dominant in the ecosystem"
+  D02:
+    decision: "User identities resolved through pluggable providers (internal, LDAP, JDBC, POP3, hybrid)"
+    because: "enterprises keep accounts in external directories and need a mapping layer to XMPP usernames"
+    rejected: "a single internal user store only"
+    accepted_loss: "provider-specific mapping quirks and hybrid ordering rules"
+    revisit_when: "a standard provisioning protocol such as SCIM is adopted"
+  D03:
+    decision: "Embedded HSQLDB as zero-install default with external JDBC databases as an option"
+    because: "constraints.infra_allowed lists hsqldb plus the major RDBMS engines; evaluation installs need no external database"
+    rejected: "requiring an external database for every installation"
+    accepted_loss: "HSQLDB limits for very large federations"
+    revisit_when: "the embedded store hits scalability limits in production"
+  D04:
+    decision: "Extensions such as the REST API and monitoring ship as runtime plugins instead of core modules"
+    because: "keeps the XMPP core minimal and lets operators opt in per deployment"
+    rejected: "bundling every integration into the server core"
+    accepted_loss: "plugin compatibility must be maintained across server releases"
+    revisit_when: "plugin API stability becomes a release blocker"
+data_model:
+  UserAccount: {fields: [username, name, email, creation_date, modification_date, name_visible, email_visible, provider], relations: [{to: UserProvider, kind: many-to-one, via: provider}]}
+  UserProperty: {fields: [username, name, value], relations: [{to: UserAccount, kind: many-to-one, via: username}]}
+  UserProvider: {fields: [class_name, property_mapping, hybrid_order]}
+  AdminAccount: {fields: [jid, provider]}
+  SecurityAuditEvent: {fields: [event_type, actor, target, timestamp, details]}
+  SystemProperty: {fields: [name, value, encrypted, sensitive]}
+  SaslMechanism: {fields: [name, channel_binding, scram_family]}
+  AuthToken: {fields: [username, session_id, anonymous], relations: [{to: UserAccount, kind: many-to-one, via: username}]}
+  LockOutFlag: {fields: [username, start_time, end_time, failed_attempts], relations: [{to: UserAccount, kind: many-to-one, via: username}]}
+  ClientSession: {fields: [address, username, resource, auth_token, presence, stream_id], relations: [{to: UserAccount, kind: many-to-one, via: username}]}
+  ServerSession: {fields: [remote_domain, verified]}
+  ComponentSession: {fields: [component_jid, service_domain]}
+  Group: {fields: [name, description, members, administrators, shared_visibility, properties]}
+  GroupJID: {fields: [group_name, host], relations: [{to: Group, kind: many-to-one, via: group_name}]}
+  MUCRoom: {fields: [room_jid, name, subject, members_only, moderated, locked, password_protected, persistent, history_strategy, affiliations, configuration]}
+  MUCOccupant: {fields: [jid, role, affiliation, nickname]}
+  OfflineMessage: {fields: [username, message_xml, creation_date], relations: [{to: UserAccount, kind: many-to-one, via: username}]}
+  StoredPacket: {fields: [recipient_jid, sender_jid, stanza_type]}
+  PrivacyList: {fields: [user_jid, name, is_default, items], relations: [{to: PrivacyItem, kind: one-to-many, via: items}, {to: UserAccount, kind: many-to-one, via: user_jid}]}
+  PrivacyItem: {fields: [type, value, action, order, filter_message, filter_presence_in, filter_presence_out, filter_iq]}
+  PubSubNode: {fields: [node_id, service, node_type, title, access_model, persist_items, max_items, affiliates]}
+  NodeAffiliate: {fields: [node_id, jid, affiliation], relations: [{to: PubSubNode, kind: many-to-one, via: node_id}]}
+  NodeSubscription: {fields: [node_id, jid, state, subscription_id], relations: [{to: PubSubNode, kind: many-to-one, via: node_id}]}
+  PublishedItem: {fields: [node_id, item_id, payload], relations: [{to: PubSubNode, kind: many-to-one, via: node_id}]}
+  RosterItem: {fields: [jid, subscription, ask, recv, nickname, groups, sub_type, server_groups], relations: [{to: UserAccount, kind: many-to-one, via: jid}]}
+contracts:
+  c2s_stanzas:
+    kind: event
+    producer: sessions
+    consumers: [messaging, roster, muc, privacy, pubsub]
+    idempotency: "stanza ids and session resources make re-delivery of the same stanza detectable"
+    on_failure: "undeliverable or unroutable stanzas are bounced or dropped per MSG-R09"
+    rules: [SES-R03, MSG-R01, MSG-R02, ROS-R07]
+  s2s_federation:
+    kind: event
+    producer: sessions
+    consumers: ["federated XMPP servers"]
+    idempotency: "domain verification and stream ids prevent duplicate cross-domain stanza delivery"
+    on_failure: "unverified remote domains are rejected before any stanza is routed per SES-R07"
+    rules: [SES-R07]
+  component_links:
+    kind: event
+    producer: sessions
+    consumers: ["XMPP external components"]
+    idempotency: "component sessions are bound to a service domain so stanzas route deterministically"
+    on_failure: "component session teardown stops stanza delivery to its service domain"
+    rules: [SES-R08, PUB-R10]
+  offline_message_delivery:
+    kind: event
+    producer: messaging
+    consumers: [sessions]
+    idempotency: "stored packets are deleted after successful delivery so they cannot be replayed"
+    on_failure: "unparseable stored messages are never delivered and are always deleted per MSG-R05"
+    rules: [MSG-R05, MSG-R06]
+  admin_console:
+    kind: http
+    producer: admin
+    consumers: [accounts, groups, muc, pubsub, sessions]
+    rules: [ADM-R01, ADM-R04, ADM-R05]
+  user_providers:
+    kind: http
+    producer: accounts
+    consumers: ["LDAP directories", "JDBC user databases", "POP3 servers"]
+    rules: [USR-R11, GRP-R10]
+external:
+  - "XMPP clients"
+  - "federated XMPP servers"
+  - "LDAP directories"
+  - "JDBC user databases"
+  - "POP3 servers"
+  - "XMPP external components"
+  - "admin console browsers"
+  - "REST API plugin clients"
+structure:
+  - "xmppserver/: core server, routing, sessions, providers"
+  - "i18n/: internationalisation resources"
+  - "plugins/: runtime-loadable extensions (REST API, monitoring)"
+  - "distribution/: runnable server home and startup scripts"

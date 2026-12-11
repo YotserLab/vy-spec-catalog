@@ -1,0 +1,217 @@
+stack:
+  language: Go single-binary CLI
+  database: downloaded OCI artifacts (trivy-db, trivy-java-db, checks bundle) unpacked into a local cache dir
+  analyzers: per-ecosystem package detectors for OS and language packages
+  policies: Rego policies evaluated by an embedded OPA engine
+  reports: table, JSON, template, SARIF, CycloneDX, SPDX, GitHub and cosign-vuln formats
+  modes: local scan plus client/server RPC mode
+  cache: filesystem, in-memory or Redis analysis cache
+decisions:
+  D01:
+    decision: Vulnerability, Java and checks databases are distributed as OCI artifacts pulled from GHCR with GCR fallback
+    because: 'VDB-R01: versioned, integrity-checked distribution without a bespoke database server'
+    rejected: a custom vulnerability database API
+    accepted_loss: first run requires registry egress
+    revisit_when: registry availability becomes an operational problem
+  D02:
+    decision: Secret scanning streams files in chunks with an overlap region
+    because: NF01 keeps memory constant regardless of file size
+    rejected: loading whole files into memory
+    accepted_loss: more complex chunk-boundary handling
+    revisit_when: never
+  D03:
+    decision: Misconfiguration checks ship as a downloadable Rego bundle evaluated by an embedded OPA engine
+    because: 'MISC-R02: checks update independently of the binary release'
+    rejected: hard-coded Go checks only
+    accepted_loss: supply-chain trust in the checks bundle
+    revisit_when: the check bundle format changes upstream
+  D04:
+    decision: All findings pass through one ignore-file, severity and VEX filter pipeline before reporting
+    because: 'RES-R07 and RES-R10: suppression must behave uniformly across result kinds'
+    rejected: per-detector filtering logic
+    accepted_loss: the central filter must understand every finding shape
+    revisit_when: a new result kind bypasses the pipeline
+data_model:
+  VulnerabilityDatabase:
+  - path
+  - schema_version
+  - metadata
+  - downloaded_at
+  - next_update
+  JavaDatabase:
+  - path
+  - version
+  - downloaded_at
+  - next_update
+  DatabaseMetadata:
+  - version
+  - next_update
+  - downloaded_at
+  Misconfiguration:
+  - id
+  - avd_id
+  - title
+  - severity
+  - status
+  - namespace
+  - cause_metadata
+  - resolution
+  Check:
+  - id
+  - status
+  - namespace
+  Report:
+    fields:
+    - schema_version
+    - report_id
+    - created_at
+    - artifact_id
+    - artifact_name
+    - artifact_type
+    - metadata
+    - results
+    relations:
+    - to: ArtifactInfo
+      kind: many-to-one
+      via: artifact_id
+  AnalysisCache:
+  - blob_key
+  - artifact_digest
+  - analysis_result
+  IgnoreFinding:
+  - id
+  - paths
+  - purls
+  - expired_at
+  - statement
+  IgnoreConfig:
+    fields:
+    - entries
+    relations:
+    - to: IgnoreFinding
+      kind: one-to-many
+      via: entries
+  VexStatement:
+    fields:
+    - vulnerability_id
+    - status
+    - justification
+    relations:
+    - to: DetectedVulnerability
+      kind: many-to-one
+      via: vulnerability_id
+  DetectedVulnerability:
+  - vulnerability_id
+  - pkg_name
+  - installed_version
+  - fixed_version
+  - severity
+  - severity_source
+  - status
+  - data_source
+  - primary_url
+  DetectedLicense:
+  - pkg_name
+  - category
+  - severity
+  CryptoFinding:
+  - rule_id
+  - asset
+  - severity
+  SecretFinding:
+  - rule_id
+  - category
+  - severity
+  - title
+  - start_line
+  - end_line
+  - match
+  - code
+  SecretRule:
+    fields:
+    - id
+    - category
+    - regex
+    - keywords
+    - path
+    - allow_rules
+    - exclude_block
+    relations:
+    - to: AllowRule
+      kind: many-to-many
+      via: allow_rules
+  AllowRule:
+  - regexes
+  - paths
+  ScanTarget:
+  - kind
+  - name
+  - reference
+  ArtifactInfo:
+  - artifact_id
+  - artifact_type
+  - os
+  - image_metadata
+  - repo_metadata
+  - bom
+  Package:
+  - name
+  - version
+  - ecosystem
+  - pkg_type
+  - file_path
+  - layer
+  OperatingSystem:
+  - family
+  - name
+  - eosl
+contracts:
+  database_sync:
+    kind: job
+    producer: ghcr-oci-registry
+    consumers:
+    - database
+    idempotency: metadata.json freshness and schema version checks prevent redundant downloads (VDB-R02, VDB-R06)
+    on_failure: missing or expired DB triggers re-download; skip-db-update fails fast on unsupported schema (VDB-R04, VDB-R05)
+    rules: VDB-R01, VDB-R02, VDB-R03, VDB-R05, VDB-R06, VDB-R07
+  target_scan:
+    kind: job
+    producer: targets
+    consumers:
+    - scanning
+    - misconfiguration
+    - secrets
+    idempotency: analysis results cached per artifact blob so unchanged layers are not re-analyzed (RPT-R08)
+    on_failure: per-target errors are collected into the report; exit code reflects findings (RPT-R06)
+    rules: TGT-R01, TGT-R02, TGT-R10, SCN-R01, MISC-R01, SEC-R03
+  result_filter_report:
+    kind: job
+    producer: results
+    consumers:
+    - reporting
+    idempotency: filters are deterministic per finding set; suppressed counts reflect each target group (RES-R10)
+    on_failure: Rego evaluation errors are bounded by a configurable limit instead of aborting the scan (MISC-R10)
+    rules: RES-R01, RES-R06, RES-R07, RES-R08, RPT-R01, RPT-R05
+  vex_fetch:
+    kind: http
+    producer: vex-repositories
+    consumers:
+    - results
+    idempotency: VEX documents are fetched lazily once per run and suppress not_affected or fixed vulnerabilities (RES-R07)
+    rules: RES-R07, SCN-R04
+  remote_server_rpc: trivy client/server mode sends the artifact to a remote server over RPC -> RPT-R09, RPT-R10
+  sbom_input: SBOM targets accept CycloneDX and SPDX documents converted into the internal package inventory -> TGT-R08, RPT-R02
+external:
+- ghcr-oci-registry
+- gcr-mirror
+- container-registries
+- git-repositories
+- kubernetes-clusters
+- vex-repositories
+- rego-policy-repos
+- ci-pipelines
+structure:
+- cmd/trivy
+- pkg/
+- examples/
+- docs/

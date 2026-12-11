@@ -1,0 +1,116 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Django 5.2 (Python 3.13) modular monolith — helios, helios_auth, server_ui apps"
+  database: "PostgreSQL 9.5+ via Django ORM; all election data scoped per election UUID"
+  queue: "django-tasks with the django-tasks-db database backend; db_worker process drains the queue"
+  crypto: "pycryptodome homomorphic encryption (ElGamal-style) computed in heliosbooth JS on the voter device"
+  frontend: "heliosbooth (voting) and heliosverifier (ballot verification) static JS apps"
+  email: "django-anymail with SMTP or django-ses backend"
+  auth: "helios_auth pluggable backends: password, Google, Facebook, GitHub, LDAP, CAS"
+decisions:
+  D01:
+    decision: "Encrypt ballots client-side in heliosbooth; the server stores only ciphertexts and hashes"
+    because: "BAL/VOT rules require ballot privacy: the server must never see plaintext votes"
+    rejected: "server-side encryption of submitted plaintext ballots"
+    accepted_loss: "clients must run cryptographic code correctly; malformed ciphertexts need quarantine handling"
+    revisit_when: "client crypto failures exceed quarantine capacity"
+  D02:
+    decision: "Use a single Django application with PostgreSQL and a database-backed task queue (django-tasks-db)"
+    because: "ELE/TAL rules need transactional election state plus asynchronous jobs (emails, tally prep) without extra infrastructure"
+    rejected: "external broker-backed task queues (Celery/RabbitMQ)"
+    accepted_loss: "task throughput is bounded by the db_worker polling loop"
+    revisit_when: "email or tally job volume outgrows a single db_worker"
+  D03:
+    decision: "Tally by homomorphically combining encrypted votes, then have trustees submit decryption factors with zero-knowledge proofs"
+    because: "TAL/TRU rules require a result that is both private during counting and independently verifiable after release"
+    rejected: "trusted-dealer decryption of a central key"
+    accepted_loss: "tally correctness depends on enough honest trustees submitting valid proofs"
+    revisit_when: "a returning institution requires a different trust model"
+  D04:
+    decision: "Publish verifiability artifacts — vote hashes, tiny hashes, audited ballots, election log and result proofs — for public verification"
+    because: "AUD/ELE rules require anyone allowed to see the election to verify casting and counting"
+    rejected: "verification limited to election administrators"
+    accepted_loss: "publication endpoints must stay available for the audit retention period"
+    revisit_when: "privacy rules forbid publishing audited ballots"
+  D05:
+    decision: "Quarantine suspicious cast votes (by cast_ip and signals) instead of rejecting them outright"
+    because: "BAL rules require preserving evidence while protecting election integrity; quarantined votes can be released or invalidated"
+    rejected: "immediate deletion or hard rejection of flagged votes"
+    accepted_loss: "quarantined votes need manual or rule-based review before counting"
+    revisit_when: "quarantine review becomes an operational bottleneck"
+data_model:
+  Election:
+    fields: [uuid, short_name, name, election_type, private_p, openreg, featured_p, use_voter_aliases, randomize_answer_order, questions, eligibility, voting_starts_at, voting_ends_at, voting_extended_until, frozen_at, archived_at, deleted_at, encrypted_tally, result, result_released_at]
+    relations:
+      - {to: CastVote, kind: one-to-many, via: election}
+      - {to: Voter, kind: one-to-many, via: election}
+      - {to: Trustee, kind: one-to-many, via: election}
+      - {to: VoterFile, kind: one-to-many, via: election}
+      - {to: EncryptedTally, kind: one-to-many, via: election}
+      - {to: ElectionResult, kind: one-to-many, via: election}
+      - {to: AuditedBallot, kind: one-to-many, via: election}
+      - {to: ElectionLog, kind: one-to-many, via: election}
+  ElectionLog: {fields: [election, log, at], relations: [{to: Election, kind: many-to-one, via: election}]}
+  SiteAnnouncement: {fields: [text, updated_at]}
+  CastVote:
+    fields: [voter, vote, vote_hash, vote_tinyhash, cast_at, quarantined_p, released_from_quarantine_at, verified_at, invalidated_at, cast_ip]
+    relations: [{to: Voter, kind: many-to-one, via: voter}]
+  AuditedBallot: {fields: [election, raw_vote, vote_hash, added_at], relations: [{to: Election, kind: many-to-one, via: election}]}
+  EmailOptOut: {fields: [email_hash, opted_out_at, user_agent, ip_address]}
+  EncryptedTally: {fields: [election, ciphertexts], relations: [{to: Election, kind: many-to-one, via: election}]}
+  ElectionResult: {fields: [election, counts, result_proof, result_released_at], relations: [{to: Election, kind: many-to-one, via: election}]}
+  Trustee:
+    fields: [uuid, election, name, email, secret, public_key, public_key_hash, secret_key, pok, decryption_factors, decryption_proofs]
+    relations: [{to: Election, kind: many-to-one, via: election}]
+  Voter:
+    fields: [uuid, election, user, voter_login_id, voter_password, voter_name, voter_email, alias, vote, vote_hash, cast_at]
+    relations: [{to: Election, kind: many-to-one, via: election}, {to: CastVote, kind: many-to-one, via: vote}]
+  VoterFile: {fields: [election, voter_file_content, uploaded_at, processing_started_at, processing_finished_at, num_voters, num_skipped], relations: [{to: Election, kind: many-to-one, via: election}]}
+contracts:
+  election_admin_api:
+    kind: http
+    producer: elections
+    consumers: ["app clients"]
+    idempotency: "admin updates are guarded by election state (frozen/deleted); repeated calls converge"
+    rules: [ELE-R01, ELE-R02, ELE-R03, ELE-R04, ELE-R05, ELE-R06, ELE-R07, ELE-R08, ELE-R09, ELE-R10, ELE-R11, ELE-R12, ELE-R13, ELE-R14, ELE-R15]
+  ballot_cast:
+    kind: http
+    producer: ballots
+    consumers: ["voting booth clients (heliosbooth)", "tally", "audit", "voters"]
+    idempotency: "each voter casts at most one ballot; resubmission is rejected by voter state and vote_hash dedupe"
+    rules: [BAL-R01, BAL-R02, BAL-R03, BAL-R04, BAL-R05, BAL-R06, BAL-R07, BAL-R08, BAL-R09, BAL-R10, BAL-R11, BAL-R12, VOT-R01, VOT-R02, VOT-R03, VOT-R04, VOT-R05, VOT-R06, VOT-R07, VOT-R08, VOT-R09, VOT-R10, VOT-R11, VOT-R12, VOT-R13, VOT-R14, VOT-R15]
+  trustee_portal:
+    kind: http
+    producer: trustees
+    consumers: ["trustee clients", "tally"]
+    idempotency: "key upload and decryption factor submission are single-shot per trustee secret"
+    rules: [TRU-R01, TRU-R02, TRU-R03, TRU-R04, TRU-R05, TRU-R06, TRU-R07, TRU-R08, TRU-R09]
+  tally_release:
+    kind: job
+    producer: tally
+    consumers: ["public visitors"]
+    idempotency: "result release is one-shot per election; result_released_at prevents double release"
+    on_failure: "a failed tally job leaves the election unreleased; election admins can rerun after fixing inputs"
+    rules: [TAL-R01, TAL-R02, TAL-R03, TAL-R04, TAL-R05, TAL-R06, TAL-R07, TAL-R08, TAL-R09]
+  voter_comms:
+    kind: event
+    producer: comms
+    consumers: ["SMTP email server"]
+    idempotency: "each voter email is queued once per trigger; opt-out state is checked before send"
+    on_failure: "failed sends stay queued for db_worker retry; opt-outs are honored regardless of send outcome"
+    rules: [COM-R01, COM-R02, COM-R03, COM-R04, COM-R05, COM-R06, COM-R07, COM-R08, COM-R09, COM-R10]
+  audit_publication:
+    kind: http
+    producer: audit
+    consumers: ["public visitors", "ballot verifier clients (heliosverifier)"]
+    idempotency: "audit artifacts are append-only; repeated reads return identical published data"
+    rules: [AUD-R01, AUD-R02, AUD-R03, AUD-R04, AUD-R05, AUD-R06, AUD-R07, AUD-R08]
+external:
+  - "app clients"
+  - "voting booth clients (heliosbooth)"
+  - "ballot verifier clients (heliosverifier)"
+  - "public visitors"
+  - "trustee clients"
+  - "SMTP email server"
+  - "authentication providers (Google, Facebook, GitHub, LDAP, CAS)"
+structure: "na: Django project root (helios, helios_auth, server_ui apps) plus static heliosbooth/heliosverifier JS apps"

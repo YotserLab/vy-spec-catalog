@@ -1,0 +1,145 @@
+domain: requests
+prefix: FRQ
+summary: Freedom of Information requests - creation rules, lifecycle states, computed
+  status, transitions, rate limits and visibility.
+patterns: [state-machine, event-sourcing, category-tree, observer]
+pattern_details:
+  state-machine:
+    roles:
+      subject: InfoRequest
+      module: "InfoRequest::State"
+      transitions: "InfoRequest::State::Transitions"
+      calculator: "InfoRequest::State::Calculator"
+      queries: [AwaitingResponseQuery, CompleteQuery, OverdueQuery, VeryOverdueQuery, ClarificationNeededQuery]
+    evidence: ["app/models/info_request/state.rb", "app/models/info_request/state/transitions.rb", "app/models/info_request/state/calculator.rb"]
+    note: "states enumerated in State.all; transition labels and per-user targets come from Transitions; Calculator derives waiting_classification/overdue from dates"
+  event-sourcing:
+    roles:
+      log: InfoRequestEvent
+      subject: InfoRequest
+      event_types: [sent, resent, followup_sent, edit, hide, report_request]
+      derived_field: described_state
+    evidence: ["app/models/info_request_event.rb", "app/models/info_request.rb"]
+    note: "every state-relevant action appends an event row; described_state is stamped on the last event and reverts are read back from the log"
+  category-tree:
+    roles:
+      node: Category
+      links: CategoryRelationship
+      roots: "Category.roots"
+      categorisable: Categorisable
+    evidence: ["app/models/category.rb", "app/models/category_relationship.rb", "app/models/concerns/categorisable.rb"]
+    note: "categories form parent/child trees through CategoryRelationship; categorisable models get a root and tree"
+  observer:
+    roles:
+      subject: InfoRequest
+      callbacks: [notify_associations, update_counter_cache, reindex_request_events, expire]
+      subscribers: TrackThing
+    evidence: ["app/models/info_request.rb", "app/models/track_thing.rb"]
+    note: "AR callbacks propagate changes; TrackThing rows subscribe users to request-event digests"
+entities:
+  InfoRequest:
+  - id
+  - title
+  - user_id
+  - public_body_id
+  - described_state
+  - awaiting_description
+  - prominence
+  - external_url
+  - allow_new_responses_from
+  - handle_rejected_responses
+  - comments_allowed
+  - idhash
+  - date_response_required_by
+  - date_very_overdue_after
+  - public_token
+  InfoRequestEvent:
+  - id
+  - info_request_id
+  - event_type
+  - created_at
+  - described_state
+  - calculated_state
+states:
+  InfoRequest: "waiting_response -> waiting_clarification | waiting_response_overdue | waiting_response_very_overdue | gone_postal | internal_review | successful | partially_successful | not_held | rejected | user_withdrawn | requires_admin | error_message | attention_requested | vexatious | not_foi | waiting_classification"
+permissions:
+  requester:
+  - create
+  - update_own_state
+  - withdraw_own
+  - comment
+  - view_public
+  admin:
+  - set_any_state
+  - set_admin_states
+  - manage_all
+rules:
+  FRQ-R01: A request title is required, must contain at least one letter and be at least
+    3 characters on creation.
+  FRQ-R02: On creation the title must use mixed capitals, start with a number, or be an
+    acronym of at most 6 characters.
+  FRQ-R03: Titles that are only generic phrases like "FOI request" are rejected.
+  FRQ-R04: Every request must target an authority (public body); anonymous visitors may
+    create requests without an account.
+  FRQ-R05: A request is either internal (linked to a user, no external fields) or external
+    (external_url set, added via API); both cannot be mixed.
+  FRQ-R06: Creation is rate limited per user per day and by short-window creation rates;
+    suspended users are blocked and admins/pro admins are exempt.
+  FRQ-R07: Described states are a fixed set (waiting_response, waiting_clarification,
+    gone_postal, not_held, rejected, successful, partially_successful, internal_review,
+    error_message, requires_admin, user_withdrawn, attention_requested, vexatious, not_foi);
+    themes may add custom states.
+  FRQ-R08: Computed status adds waiting_classification when awaiting_description is set,
+    and derives overdue and very_overdue from the response deadline dates while in
+    waiting_response.
+  FRQ-R09: not_held, partially_successful, successful and rejected are terminal states a
+    request cannot transition out of.
+  FRQ-R10: vexatious and not_foi can only be set by administrators and requests in those
+    states offer no transitions to regular users.
+  FRQ-R11: requires_admin and user_withdrawn transitions are only offered to the owning
+    user when they explicitly ask to update the status.
+  FRQ-R12: Every status change appends an InfoRequestEvent recording old and new described
+    state; calculated states are back-filled onto response events.
+  FRQ-R13: Entering requires_admin, error_message or attention_requested notifies
+    administrators by email.
+  FRQ-R14: Requests have a prominence flag (normal, hidden, embargoed, backpage); hidden
+    and embargoed requests are excluded from public listings, and a public_token grants
+    access to otherwise unlisted requests.
+  FRQ-R15: comments_allowed controls whether visitors may annotate a request; the flag is
+    stored per request.
+use_cases:
+  FRQ-UC01:
+    priority: P1
+    story: Visitor files an FOI request to an authority
+    rules: [FRQ-R01, FRQ-R04, FRQ-R06]
+    acceptance:
+    - "Given a valid authority and a descriptive mixed-case title, when a visitor submits
+      the request, then an InfoRequest is created and a request email is queued to the
+      authority"
+    - "Given a title in all lowercase letters, when submitted, then validation fails
+      asking for mixed capitals"
+    - "Given a user who exceeded the daily request limit, when they try to create another
+      request, then creation is refused"
+  FRQ-UC02:
+    priority: P1
+    story: Requester tracks and updates request status
+    rules: [FRQ-R07, FRQ-R08, FRQ-R09, FRQ-R11, FRQ-R12]
+    acceptance:
+    - "Given a request in waiting_response past its deadline, when viewed, then the
+      computed status shows overdue or very overdue"
+    - "Given a completed request, when the owner opens status options, then only terminal
+      outcomes are offered and no further transitions exist"
+    - "Given a request awaiting description, when viewed, then status shows
+      waiting_classification until the owner describes it"
+  FRQ-UC03:
+    priority: P2
+    story: Admin marks a request as vexatious or not FOI
+    rules: [FRQ-R10]
+    acceptance:
+    - "Given a request flagged by admins, when an admin sets vexatious, then the state is
+      saved and no status transitions are offered to regular users"
+edge_cases:
+- "Response arrives before requester describes state -> FRQ-R08"
+- "Deadline dates missing while waiting_response -> FRQ-R08"
+- "Theme adds custom states -> FRQ-R07"
+- "Anonymous request has no user -> FRQ-R05"

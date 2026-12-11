@@ -1,0 +1,92 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: accounting
+prefix: ACC
+summary: Journal entries and invoices posting balanced debit-credit lines, payment registration and reconciliation.
+patterns: [state-machine, strategy, observer]
+pattern_details:
+  state-machine:
+    roles:
+      context: AccountMove
+      states: [draft, posted, cancel]
+    evidence: ["addons/account/models/account_move.py"]
+    note: "move.state plus payment_state lifecycle; posted moves immutable, hashed"
+  strategy:
+    roles:
+      context: Payment provider dispatch
+      strategy: payment.provider
+      impls: [payment_stripe, payment_paypal, account_payment_custom provider subclasses]
+    evidence: ["addons/payment/models/payment_provider.py", "addons/account_payment/models/payment_provider.py"]
+    note: "providers subclass payment.provider overriding _get_code/_get_redirect_form_view"
+  observer:
+    roles:
+      subject: AccountMove
+      listeners: [mail.thread.main.attachment mixin]
+    evidence: ["addons/mail/models/mail_thread.py", "addons/account/models/account_move.py"]
+    note: "tracked fields post messages to followers on write"
+entities:                   # Entity: [fields]
+  AccountMove: [name, move_type, state, journal_id, partner_id, invoice_date, date, amount_untaxed, amount_tax, amount_total, amount_residual, payment_state, currency_id, line_ids, company_id]
+  AccountMoveLine: [move_id, account_id, partner_id, debit, credit, balance, currency_id, amount_currency, date_maturity, reconciled, tax_ids]
+  AccountPayment: [name, payment_type, partner_type, partner_id, amount, currency_id, state, journal_id, destination_account_id, reconciled_invoice_ids]
+  AccountPartialReconcile: [debit_move_id, credit_move_id, amount, full_reconcile_id]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  AccountMove: "Draft -> Posted | Cancelled"
+  AccountPayment: "Draft -> Paid -> Reconciled | Canceled | Rejected"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  accountant: [create, read, update, post, cancel, reconcile, register_payment]
+  admin: [configure_journals, lock_dates]
+  system: [post_entries, compute_payment_state]
+rules:
+  ACC-R01: "Every accounting document is an account.move in draft, posted or cancelled state, typed as journal entry, customer invoice, customer credit note, vendor bill, vendor credit note, sales receipt or purchase receipt."
+  ACC-R02: "Posting an entry requires total debits equal total credits in company currency; unbalanced entries are rejected, and each posted entry receives an immutable sequence name within its journal."
+  ACC-R03: "Invoice payment status is computed from reconciled amounts and cycles through not_paid, in_payment, partial, paid, reversed and blocked."
+  ACC-R04: "Credit notes reverse an original invoice through the reverse move type mapping and keep the link to the source document."
+  ACC-R05: "Registering a payment creates an account.payment in draft with inbound or outbound type and non-negative amount, which on posting generates the journal entry against the outstanding receivable or payable account."
+  ACC-R06: "Payments move through draft, paid and reconciled states; rejected and canceled are terminal states reachable only before or instead of reconciliation."
+  ACC-R07: "Reconciliation creates partial reconcile records between invoice and payment journal items up to the outstanding amount, and fully reconciled items mark the invoice paid."
+  ACC-R08: "Invoice lines carry tax amounts computed from the product taxes and fiscal position, and amount_untaxed, amount_tax and amount_total are stored per document."
+  ACC-R09: "Documents in foreign currency store both the document currency amount and the company currency equivalent converted at the document rate."
+  ACC-R10: "Entries dated inside locked fiscal periods cannot be posted unless the user holds the lock-date bypass permission."
+  ACC-R11: "Journal entries and invoices share the same balanced-entry machinery, so manual adjustments follow the same debit-equals-credit rule as invoices."
+  ACC-R12: "Posted entries can be reset to draft only when they are not locked by sequence gaps or reconciled payment state, and cancelling posts reversal lines instead of deleting history."
+  ACC-R13: "Payment matching suggests outstanding invoices for a payment, and reconciliation can be partial across multiple invoices and credit notes."
+  ACC-R14: "Duplicate invoices or bills for the same partner and date are flagged by dedicated indexes to warn users before posting."
+  ACC-R15: "Down payment invoices and advances are tracked as dedicated journal items that later reconcile against the final invoice."
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  ACC-UC01:
+    priority: P1
+    story: Accountant posts a customer invoice
+    rules: [ACC-R01, ACC-R02, ACC-R08]
+    acceptance:
+      - "Given a draft customer invoice, when posted, then it receives a journal sequence name and balanced lines"
+      - "Given an invoice whose debits differ from credits, when posted, then the action raises an unbalanced error"
+  ACC-UC02:
+    priority: P1
+    story: Accountant registers and reconciles a customer payment
+    rules: [ACC-R05, ACC-R06, ACC-R07]
+    acceptance:
+      - "Given an unpaid invoice, when an inbound payment is registered and posted, then a journal entry is created against the receivable account"
+      - "Given a paid payment allocated to the invoice, when reconciled, then the invoice payment_state becomes paid"
+  ACC-UC03:
+    priority: P1
+    story: Accountant issues a credit note
+    rules: [ACC-R04]
+    acceptance:
+      - "Given a posted customer invoice, when a credit note is created from it, then the move type is out_refund and the source link is kept"
+  ACC-UC04:
+    priority: P2
+    story: Accountant handles partial payments across invoices
+    rules: [ACC-R07, ACC-R13]
+    acceptance:
+      - "Given one payment covering two invoices partially, when reconciled, then partial reconcile records link each pair and invoice statuses update"
+  ACC-UC05:
+    priority: P2
+    story: Accountant posts in a locked period
+    rules: [ACC-R10]
+    acceptance:
+      - "Given an entry dated inside a locked period, when posted by a regular user, then posting is rejected"
+edge_cases:                 # "situation -> ACC-R01" (each one points to a rule)
+  - "Post entry with unbalanced totals -> ACC-R02"
+  - "Reset posted entry to draft while reconciled -> ACC-R12"
+  - "Payment exceeding invoice outstanding -> ACC-R07"
+  - "Credit note without source invoice -> ACC-R04"

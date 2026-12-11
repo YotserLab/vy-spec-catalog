@@ -1,0 +1,92 @@
+domain: fulfillment
+prefix: FUL
+summary: Pluggable module system for shipping, payment, order totals, customers, orders, jobs and virtual modules with settings and lifecycle hooks.
+patterns: [plugin-architecture, factory, strategy, embedded-queue]
+pattern_details:
+  plugin-architecture:
+    roles:
+      registry: abs_module
+      extension_point: "mod_* module types"
+      plugins: [pm_cod, sm_zone_weight, ot_subtotal, ot_shipping_fee, job_cleaner, job_error_reporter]
+      hooks: [install, uninstall, settings, options, transfer, verify, process]
+    evidence: ["public_html/includes/abstracts/abs_module.inc.php", "public_html/includes/modules/", "public_html/includes/library/lib_vmod.inc.php"]
+    note: "XML vmods patch core files at runtime; mod_* types register pluggable modules with lifecycle hooks"
+  factory:
+    roles:
+      factory: "abs_module::load"
+      products: "module classes named by modules.module_id"
+    evidence: ["public_html/includes/abstracts/abs_module.inc.php"]
+    note: "load() reads the modules table and instantiates each module_id as a class from includes/modules/<type>/"
+  strategy:
+    roles:
+      context: [mod_shipping, mod_payment, mod_order_total]
+      strategy: abs_module
+      impls: [sm_zone_weight, pm_cod, ot_subtotal]
+    evidence: ["public_html/includes/modules/mod_shipping.inc.php", "public_html/includes/modules/mod_payment.inc.php", "public_html/includes/modules/mod_order_total.inc.php"]
+    note: "shipping/payment/order-total options computed by interchangeable enabled modules"
+  embedded-queue:
+    roles:
+      queue: mod_jobs
+      jobs: [job_cleaner, job_error_reporter, job_mysql_optimizer]
+      scheduling: "date_pushed/date_processed on the modules table"
+    evidence: ["public_html/includes/modules/mod_jobs.inc.php", "public_html/includes/modules/jobs/"]
+    note: "job modules are pushed and processed inside the app with run timestamps and captured logs"
+entities:
+  Module: [id, type, name, settings, priority, status]
+  ShippingOption: [module_id, option_id, name, cost, tax_class_id, error, exclude_cheapest]
+  PaymentOption: [module_id, option_id, name, cost, tax_class_id, fee, order_status_id, geo_zones]
+  OrderTotalModule: [id, title, value, tax, calculate]
+states:
+  Module: "installed -> configured -> enabled | disabled | uninstalled"
+permissions:
+  admin: [install_modules, configure_modules, uninstall_modules, reorder_priority]
+  shopper: [view_options, select_option]
+  customer: [view_options, select_option]
+  system: [run_hooks]
+rules:
+  FUL-R01: Modules come in types shipping, payment, order_total, customer, order, job and vmod; each exposes settings schema, install/uninstall and lifecycle hooks.
+  FUL-R02: Module instances are sorted by their priority setting before their options are aggregated into checkout.
+  FUL-R03: Shipping and payment options may be restricted to geo zones matching the customer's shipping address; non-matching modules return no options.
+  FUL-R04: The zone-weight shipping module offers up to three geo-zone rate tables plus a fallback 'zone_x' table used when no zone matches.
+  FUL-R05: Weight rate tables map weight thresholds to costs using a configurable comparison method (<, <=, >, >=) and add a handling fee and tax class.
+  FUL-R06: When no shipping or payment option is selected, the cheapest error-free option not flagged exclude_cheapest is auto-selected.
+  FUL-R07: A previously selected option that disappears or gains an error is cleared; selection of a non-existent or errored option is rejected.
+  FUL-R08: Payment modules run pre_check before order save, transfer to redirect/POST/HTML the customer to the gateway, and verify the result to set paid status, transaction id, receipt url and terms.
+  FUL-R09: Order-total modules append rows to the order; calculate-flagged rows add value plus tax to payment_due and tax to tax_total.
+  FUL-R10: The shipping-fee order-total row charges the selected shipping cost with its tax class; a free-shipping table zeroes it when item subtotal meets a per-country/zone minimum ('XX' matches any country).
+  FUL-R11: The payment-fee module adds a configurable fee with its own tax class when enabled.
+  FUL-R12: Module settings are stored as JSON per module and editable through the admin modules app; uninstall removes the module record.
+use_cases:
+  FUL-UC01:
+    priority: P1
+    story: Shopper selects shipping and payment at checkout
+    rules: [FUL-R02, FUL-R03, FUL-R06, FUL-R07]
+    acceptance:
+      - "Given multiple shipping modules, when options load, then they appear ordered by module priority"
+      - "Given no selection, when options render, then the cheapest valid option is preselected"
+      - "Given a geo-zone-limited payment method, when the address is outside the zone, then the method is not offered"
+  FUL-UC02:
+    priority: P1
+    story: Shopper pays via a payment module
+    rules: [FUL-R08]
+    acceptance:
+      - "Given a selected payment method, when the order is confirmed, then pre_check, transfer and verify hooks run in order"
+      - "Given a verify result with is_paid, when processed, then date_paid and payment_transaction_id are set"
+  FUL-UC03:
+    priority: P2
+    story: Admin configures modules and order totals
+    rules: [FUL-R01, FUL-R04, FUL-R05, FUL-R09, FUL-R10, FUL-R11, FUL-R12]
+    acceptance:
+      - "Given a weight rate table '5:8.95;10:15.95' with method >=, when cart weighs 12, then shipping cost is 15.95"
+      - "Given free shipping threshold met for the country, when totals compute, then a negative free-shipping row offsets the fee"
+  FUL-UC04:
+    priority: P2
+    story: Admin installs and prioritizes modules
+    rules: [FUL-R01, FUL-R02, FUL-R12]
+    acceptance:
+      - "Given a new module, when installed and configured, then its settings persist as JSON and its options join checkout"
+      - "Given two modules, when priorities differ, then lower priority value processes first"
+edge_cases:
+  - "All shipping options errored -> FUL-R06 finds no cheapest; order validation fails with no-method error"
+  - "Cart changes after selection -> FUL-R07 clears stale selections on next options load"
+  - "Module returns option with error flag -> FUL-R07 clears or rejects the selection and FUL-R06 skips it for cheapest"

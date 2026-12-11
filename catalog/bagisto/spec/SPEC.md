@@ -1,0 +1,541 @@
+# Spec (generated; do not edit)
+
+**Laravel ecommerce platform where merchants sell multi-type products across channels, locales and currencies, with promotions, inventory-managed checkout and a full order lifecycle.**  (size M)
+
+**Users:** admin: Merchant staff who manages catalog, promotions, orders, invoices, shipments, refunds and customers; customer: Registered shopper of a channel with account, addresses, wishlist and reviews; guest: Anonymous shopper whose cart lives in session and may checkout when guest checkout is enabled; system: Sequencers, indexers, scheduled jobs and event listeners that maintain indices and post-order bookkeeping
+
+**Scope:** product types and EAV catalog (simple, configurable, bundle, grouped, virtual, downloadable, booking); channels, locales, currencies, exchange rates and inventory sources; catalog price rules and cart rules with coupons, usage limits and shipping discounts; cart lifecycle, guest merge, shipping and payment selection, and checkout validation; order placement, status derivation, invoices, shipments, refunds, cancellation and overdue reminders; customer accounts, groups, addresses, reviews and wishlist
+
+**Out of scope:** payment gateway internals (PayPal, Stripe, Razorpay, PayU, PhonePe, PayGlocal) and shipping carrier implementations; admin ACL roles and DataGrid screens, CMS pages, themes, marketing, SEO and sitemap tooling; GDPR request workflows, RMA, EU-withdrawal and Omnibus price-history compliance modules; booking slot and appointment internals beyond stock and cancellation flags; installer, import/export pipeline, search engine drivers and MagicAI features; email notification templates, layout and delivery infrastructure
+
+## catalog (CAT) - Product types, EAV attributes, channel assignment, stock saleability, price indices and customer group pricing.
+- **Product**: id, sku, type, attribute_family_id, parent_id, status, manage_stock, tax_category_id
+- **Attribute**: id, code, type, value_per_channel, value_per_locale, is_required, is_configurable
+- **AttributeFamily**: id, code, name
+- **BundleOption**: id, product_id, type, is_required
+- **BundleOptionProduct**: id, bundle_option_id, product_id, qty, is_default
+- **GroupedProductLink**: id, product_id, associated_product_id, qty, sort_order
+- **ProductInventory**: id, product_id, inventory_source_id, qty
+- **ProductOrderedInventory**: id, product_id, channel_id, qty
+- **ProductInventoryIndex**: id, product_id, channel_id, qty
+- **ProductPriceIndex**: id, product_id, channel_id, customer_group_id, min_price, regular_min_price, max_price, regular_max_price
+- **ProductCustomerGroupPrice**: id, product_id, customer_group_id, qty, value, value_type
+- **ProductDownloadableLink**: id, product_id, title, price, downloads
+- `CAT-R01` Product types are simple, configurable, bundle, grouped, virtual, downloadable and booking; each type supplies its own cart-preparation, stock and pricing behavior.
+- `CAT-R02` Attribute values are stored as EAV rows governed by the product's attribute family and can be scoped per channel and per locale according to the attribute definition.
+- `CAT-R03` A product can be added to a cart only when it is assigned to the cart's channel.
+- `CAT-R04` A product is saleable only when enabled and able to satisfy a quantity of one under its type's stock rules.
+- `CAT-R05` When manage_stock is off a product always has sufficient quantity; otherwise sufficiency requires the channel inventory index to cover the requested quantity, unless the back_orders setting is enabled.
+- `CAT-R06` A configurable product is saleable when any of its variants is saleable, and its cart line price is the selected variant's final price.
+- `CAT-R07` Adding a configurable product requires a selected variant that is one of its children and creates a parent cart line plus a child line for the variant.
+- `CAT-R08` A bundle is quantity-sufficient only when every required option group contains at least one option product able to cover bundle quantity times option quantity.
+- `CAT-R09` Bundle option products must be of type simple, and the bundle's cart line accumulates each selected option product's total into its price and weight.
+- `CAT-R10` A grouped product is a set of associated products; it is saleable when enabled and any associated product is saleable, and catalog price rules do not apply to it.
+- `CAT-R11` A product with required customizable options cannot be added to the cart without option values.
+- `CAT-R12` Storefront display and cart pricing read the product price index row for the current channel and customer group, which holds minimum, maximum and regular prices.
+- `CAT-R13` Selective price reindexing reprocesses only products whose special-price or catalog-rule date boundary just elapsed, plus the composite parents built from them.
+- `CAT-R14` Customer group prices define quantity-tiered fixed or percentage values per product and group; the applicable tier is the highest tier whose quantity does not exceed the requested quantity.
+- `CAT-R15` Downloadable and virtual products are not stockable, so they hold no inventory and never require a shipping address or shipment.
+
+**Stories:**
+- `CAT-UC01` [P1] Shopper buys a configurable product with per-variant stock and price (CAT-R04, CAT-R05, CAT-R06, CAT-R07)
+  - Given a configurable whose variant B is out of stock with back orders off, when a shopper adds variant B, then the add is rejected as insufficient inventory
+  - Given variant A in stock, when a shopper adds it, then the cart holds a parent line priced at A's final price plus a child line for A
+- `CAT-UC02` [P1] Shopper buys a bundle requiring option selection (CAT-R08, CAT-R09)
+  - Given a required bundle option group whose option products are all out of stock, when sufficiency is checked, then the bundle is not quantity-sufficient
+  - Given selected simple options with stock, when the bundle is added, then the parent line price accumulates each option product total
+- `CAT-UC03` [P1] Shopper adds a product that is not available in the cart channel (CAT-R03)
+  - Given a product not assigned to the current channel, when a shopper adds it to the cart, then the add is rejected as inactive
+- `CAT-UC04` [P2] Wholesale customer sees quantity-tier pricing (CAT-R14)
+  - Given a group price tier at qty 5 and a shopper in that group, when the shopper views qty 6, then the unit price uses the qty-5 tier
+  - Given a shopper in another group without tiers, when they view any quantity, then the regular product price applies
+- `CAT-UC05` [P2] Shopper buys a downloadable product (CAT-R15, CAT-R04)
+  - Given a downloadable product that is enabled, when a shopper checks out, then no shipping address or shipping method is required for it
+
+## channels (CHN) - Channel resolution by hostname, locale and currency selection, exchange rates, maintenance mode and inventory sources.
+- **Channel**: id, code, hostname, theme, default_locale_id, base_currency_id, root_category_id, is_maintenance_on, allowed_ips
+- **Locale**: id, code, name, direction
+- **Currency**: id, code, name, symbol
+- **CurrencyExchangeRate**: id, target_currency, rate
+- **InventorySource**: id, code, name, status, country, state, city, postcode
+- `CHN-R01` The current channel is resolved from the request hostname matched against channel hostname values and falls back to the first channel when nothing matches.
+- `CHN-R02` The default channel is the one whose code matches application configuration, falling back to the first channel.
+- `CHN-R03` Each channel owns its own locales, currencies, inventory sources, root category and theme.
+- `CHN-R04` A requested locale is honored only when it belongs to the channel's locales; otherwise the channel default locale applies.
+- `CHN-R05` The current currency is the channel base currency unless another channel currency was selected for the session.
+- `CHN-R06` Price conversion multiplies a base amount by the target currency exchange rate and returns the amount unchanged when no rate row exists.
+- `CHN-R07` Converting an order-currency amount back to base divides by the exchange rate, and a missing or zero rate leaves the amount unchanged.
+- `CHN-R08` A channel in maintenance mode serves only requests from configured allowed IPs.
+- `CHN-R09` Only inventory sources enabled on the order's channel count toward stock availability.
+- `CHN-R10` A scheduled job refreshes exchange rates from the configured external service only when the exchange-rate schedule setting is enabled.
+- `CHN-R11` Orders snapshot the base currency, channel currency and order currency codes at placement so later rate changes do not alter them.
+
+**Stories:**
+- `CHN-UC01` [P1] Storefront resolves the right channel, locale and currency for a request (CHN-R01, CHN-R04, CHN-R05)
+  - Given a hostname matching channel B, when a shopper visits, then channel B scopes products, prices and cart
+  - Given a requested locale not in the channel's locales, when the page renders, then the channel default locale is used
+- `CHN-UC02` [P1] Shopper buys in a secondary currency (CHN-R05, CHN-R06, CHN-R11)
+  - Given a EUR exchange rate of 1.2 against base USD, when a shopper selects EUR, then displayed prices multiply base amounts by 1.2
+  - Given the order is placed in EUR, when it is stored, then base USD amounts and the EUR order currency code are both recorded
+- `CHN-UC03` [P2] Merchant puts a channel under maintenance (CHN-R08)
+  - Given maintenance mode on and a visitor whose IP is not allowed, when they request the storefront, then the maintenance page is served
+- `CHN-UC04` [P2] Operator keeps exchange rates fresh automatically (CHN-R10)
+  - Given the exchange-rate schedule enabled with service configured, when the scheduled run executes, then stored rates are refreshed from the service
+  - Given the schedule disabled, when the run executes, then no rates are fetched
+
+## promotions (PRM) - Catalog price rules indexed per product, channel and customer group, plus cart rules with coupons, action types, usage limits and shipping discounts.
+- **CatalogRule**: id, name, status, starts_from, ends_till, sort_order, action_type, discount_amount, end_other_rules, conditions
+- **CatalogRuleProduct**: id, catalog_rule_id, product_id, channel_id, customer_group_id, action_type, discount_amount, end_other_rules
+- **CatalogRuleProductPrice**: id, catalog_rule_id, product_id, channel_id, customer_group_id, rule_date, price, starts_from, ends_till
+- **CartRule**: id, name, status, coupon_type, starts_from, ends_till, sort_order, action_type, discount_amount, discount_quantity, discount_step, free_shipping, apply_to_shipping, end_other_rules, usage_per_customer, times_used, conditions
+- **CartRuleCoupon**: id, cart_rule_id, code, usage_limit, usage_per_customer, times_used, is_primary
+- **CartRuleCouponUsage**: id, cart_rule_coupon_id, customer_id, times_used
+- **CartRuleCustomer**: id, cart_rule_id, customer_id, times_used
+- `PRM-R01` Cart rules apply only when enabled, within their optional starts_from and ends_till window, and assigned to the cart's channel and the shopper's customer group, evaluated in sort_order.
+- `PRM-R02` Cart rule action types are by_percent, by_fixed, cart_fixed and buy_x_get_y; by_percent is capped at 100 percent and an item's total discount never exceeds its line total.
+- `PRM-R03` A cart_fixed rule spreads its fixed amount across eligible items pro-rata to each item's base total.
+- `PRM-R04` A buy_x_get_y rule is skipped when its free quantity exceeds its buy step; otherwise each full buy-plus-free period grants the free quantity and leftover items above the step grant additional free units.
+- `PRM-R05` When a cart rule has end_other_rules set, no lower-priority rules are applied to that item or shipping rate afterward.
+- `PRM-R06` A coupon-type rule applies only when the cart's coupon code matches a coupon of that rule that is under its global and per-customer usage limits.
+- `PRM-R07` A rule's usage_per_customer blocks application once the shopper's recorded usage count reaches the limit.
+- `PRM-R08` Rules flagged apply_to_shipping discount the selected shipping rate by percent or fixed amount, capped at the shipping price.
+- `PRM-R09` A free_shipping rule zeroes the selected shipping rate entirely when any cart item matches its conditions.
+- `PRM-R10` After order placement each applied cart rule and coupon increments its times_used and the per-customer usage row under a row lock, and exceeding a limit aborts the order.
+- `PRM-R11` A coupon code left on the cart that does not map to an applied rule is removed from the cart during total collection.
+- `PRM-R12` Catalog rules are indexed into per product, channel and customer group rows with computed rule prices for the previous, current and next day.
+- `PRM-R13` Catalog rule action types are to_fixed (price becomes the lower of amount and price), to_percent (price times amount percent), by_fixed (price minus amount, floored at zero) and by_percent (price reduced by percent).
+- `PRM-R14` When several catalog rules hit the same product key the computed price stacks on the previous result, and end_other_rules stops lower-priority rules for that product and date.
+
+**Stories:**
+- `PRM-UC01` [P1] Shopper applies a limited-use coupon to the cart (PRM-R01, PRM-R06, PRM-R10, PRM-R11)
+  - Given a valid coupon under its usage limit, when totals collect, then the matching rule discounts eligible items
+  - Given a coupon whose usage limit was consumed by a concurrent order, when order placement runs, then the order is aborted and the coupon is removed from the cart
+- `PRM-UC02` [P1] Merchant runs a percent-off campaign restricted to a customer group (PRM-R01, PRM-R02)
+  - Given a by_percent rule for the wholesale group, when a wholesale shopper's cart collects totals, then eligible items are discounted by the percent
+  - Given the same rule and a guest cart, when totals collect, then no discount is applied
+- `PRM-UC03` [P1] Catalog rule lowers storefront prices for a date window (PRM-R12, PRM-R13, PRM-R14)
+  - Given a by_percent catalog rule valid today, when rule prices are indexed, then the product's rule price for today is reduced and shown as the final price
+  - Given a rule whose ends_till passed, when index rows are read, then no rule price applies for later dates
+- `PRM-UC04` [P2] Promotion grants free shipping (PRM-R08, PRM-R09)
+  - Given a free_shipping rule matching a cart item, when totals collect, then the selected shipping rate becomes zero
+  - Given an apply_to_shipping by_fixed rule, when totals collect, then the shipping rate is discounted but never below zero
+- `PRM-UC05` [P2] Two cart rules interact through end_other_rules (PRM-R05)
+  - Given a high-priority rule with end_other_rules, when it applies to an item, then lower sort_order rules add no further discount to that item
+
+## checkout (CHK) - Cart lifecycle across session and login, shipping and payment selection, checkout validation, taxes and order submission.
+- **Cart**: id, customer_id, channel_id, is_active, is_buy_now, coupon_code, applied_cart_rule_ids, cart_currency_code, sub_total, tax_total, discount_amount, grand_total, order_note
+- **CartItem**: id, cart_id, parent_id, product_id, sku, type, quantity, price, base_price, tax_amount, discount_amount, additional
+- **CartAddress**: id, cart_id, address_type, customer_id, country, state, postcode
+- **CartShippingRate**: id, cart_id, cart_address_id, carrier, carrier_title, method, price, base_price, tax_amount
+- **CartPayment**: id, cart_id, method, method_title
+- States Cart: active -> deactivated after order placement | deleted when emptied
+- `CHK-R01` On login the guest session cart is merged into the customer's active cart by re-adding each item, items that fail are skipped silently, and the guest cart is deleted.
+- `CHK-R02` Every cart mutation deletes the stored shipping rates so rates are always recalculated from current cart contents.
+- `CHK-R03` Total collection revalidates items: products that became inactive or left the channel are removed and item prices are refreshed when the computed price changed.
+- `CHK-R04` Updating a cart item to zero or negative quantity removes the item, and items of types without a quantity box are always reset to quantity one.
+- `CHK-R05` A cart left with no items is deleted during total collection.
+- `CHK-R06` Shipping rates are computed by every configured carrier for the cart and address; a shipping method can be saved only when it appears among the collected rates.
+- `CHK-R07` Order submission requires a billing address and an available payment method, plus a shipping address and selected shipping rate when the cart has stockable items.
+- `CHK-R08` Guest checkout is allowed only when enabled and the cart contains no downloadable or otherwise account-requiring items.
+- `CHK-R09` Order submission is rejected for suspended customers and for customers whose account is disabled.
+- `CHK-R10` When the minimum-order setting is enabled, checkout is blocked until the measured amount reaches the configured minimum; settings choose whether tax is added or discount subtracted before comparison.
+- `CHK-R11` Cart problems surface as coded errors (cart not found, insufficient quantity, minimum order amount) that block submission until resolved.
+- `CHK-R12` A buy-now cart that already produced an order redirects to the success page instead of creating a duplicate order.
+- `CHK-R13` When order creation fails on a coupon usage limit, the coupon is stripped from the cart and totals are recalculated so the shopper can resubmit.
+- `CHK-R14` Successful order placement deactivates the cart and stores the new order id in session for the success page.
+- `CHK-R15` Item and shipping taxes are recalculated on every total collection from the tax rate matching destination country, state and postcode, applied before or after discount per configuration.
+
+**Stories:**
+- `CHK-UC01` [P1] Guest builds a cart and logs in before checkout (CHK-R01)
+  - Given a guest cart with items and a customer with an active cart, when login happens, then guest items are merged into the customer cart and the guest cart is deleted
+  - Given a guest item that can no longer be added, when merge runs, then that item is skipped and the rest still merge
+- `CHK-UC02` [P1] Customer submits an order from the one-page checkout (CHK-R06, CHK-R07, CHK-R11, CHK-R14)
+  - Given a valid cart with addresses, shipping rate and payment, when the order is submitted, then an order is created and the cart deactivated
+  - Given a cart of stockable items without a selected shipping rate, when the order is submitted, then submission is rejected
+- `CHK-UC03` [P1] Guest tries to checkout a cart containing a downloadable product (CHK-R08)
+  - Given a guest cart with a downloadable item, when checkout proceeds, then sign-in is required
+  - Given guest checkout enabled and only shippable guest-allowed items, when checkout proceeds, then no sign-in is required
+- `CHK-UC04` [P2] Merchant enforces a minimum order amount (CHK-R10, CHK-R11)
+  - Given minimum order enabled at 100 and a cart subtotal of 80, when the order is validated, then a minimum-order error blocks submission
+- `CHK-UC05` [P2] Coupon hits its usage limit during order creation (CHK-R13)
+  - Given a coupon exhausted by a concurrent order, when placement throws the usage-limit failure, then the coupon is removed and the shopper can resubmit without it
+- `CHK-UC06` [P2] Admin disables a product already in carts (CHK-R03)
+  - Given a cart item whose product was disabled, when totals collect, then the item is removed and the shopper is informed
+- `CHK-UC07` [P3] Buy-now submission is retried (CHK-R12)
+  - Given a buy-now cart that already has an order, when submission repeats, then the flow redirects to success without a new order
+
+## orders (ORD) - Order numbering, quantity-driven status derivation, invoices, shipments, refunds, cancellation, stock reservation and overdue reminders.
+- **Order**: id, increment_id, status, channel_id, customer_id, is_guest, cart_id, coupon_code, applied_cart_rule_ids, grand_total, base_grand_total, order_currency_code, base_currency_code
+- **OrderItem**: id, order_id, parent_id, product_id, type, qty_ordered, qty_invoiced, qty_shipped, qty_canceled, qty_refunded, price, base_price, tax_amount, discount_amount
+- **OrderPayment**: id, order_id, method
+- **OrderAddress**: id, order_id, address_type
+- **Invoice**: id, increment_id, order_id, state, total_qty, grand_total, reminders, next_reminder_at
+- **InvoiceItem**: id, invoice_id, order_item_id, parent_id, qty, price, tax_amount, discount_amount
+- **Shipment**: id, order_id, total_qty, total_weight, carrier_title, track_number, inventory_source_id, inventory_source_name
+- **ShipmentItem**: id, shipment_id, order_item_id, qty, weight
+- **Refund**: id, order_id, state, total_qty, adjustment_refund, adjustment_fee, shipping_amount, grand_total
+- **RefundItem**: id, refund_id, order_item_id, parent_id, qty
+- **OrderTransaction**: id, order_id, payment_method, amount, status, type
+- **DownloadableLinkPurchased**: id, order_item_id, product_id, status, downloads_bought, downloads_used
+- States Order: pending -> processing -> completed | pending_payment -> processing | canceled | closed | fraud
+- States Invoice: pending -> paid | pending_payment -> paid | overdue | refunded
+- States DownloadableLinkPurchased: pending -> available -> expired
+- `ORD-R01` Order statuses are pending, pending_payment, processing, completed, canceled, closed and fraud, and the status is rederived from item quantities after every invoice, shipment, refund and cancellation.
+- `ORD-R02` An order is canceled when canceled quantity equals ordered, closed when refunded plus canceled cover ordered, completed when invoiced plus canceled cover ordered and shipped covers invoiced, and processing otherwise.
+- `ORD-R03` Order and invoice numbers come from a sequencer producing prefix, zero-padded next id and suffix, each configurable per document type with a pluggable generator class.
+- `ORD-R04` Item remaining quantities are qty_to_invoice = ordered minus invoiced minus canceled, qty_to_ship (stockable only) = ordered minus shipped minus refunded minus canceled, qty_to_cancel = ordered minus canceled minus invoiced, and qty_to_refund = invoiced minus refunded.
+- `ORD-R05` Invoicing, shipping, cancellation and refund are allowed only while some item still permits the action and the order status is neither closed nor fraud.
+- `ORD-R06` Invoice creation caps each item at qty_to_invoice, pro-rates tax and discount per unit, and defaults the invoice to paid state.
+- `ORD-R07` Shipping amount, shipping tax and shipping discount are charged on the first invoice of an order only; subsequent invoices zero them.
+- `ORD-R08` Non-stockable items that show a quantity box have their inventory deducted at invoice time instead of shipment time.
+- `ORD-R09` Shipment creation caps quantity at qty_to_ship, decrements the chosen inventory source and the channel ordered-inventory floored at zero, and flips the order to pending_payment while an open invoice exists.
+- `ORD-R10` Cancellation releases reserved ordered-inventory, returns shipped stockable quantities to the shipment's inventory source, and expires purchased downloadable links on the item.
+- `ORD-R11` A refund caps item quantity at qty_to_refund, pro-rates tax and discount, returns stockable quantities to inventory, and computes its total as items plus tax plus shipping plus adjustment refund minus adjustment fee minus discount.
+- `ORD-R12` An order is refundable while any item has refundable quantity or the invoiced total minus refunded minus adjustment fees remains positive.
+- `ORD-R13` Invoice states are pending, pending_payment, paid, overdue and refunded; overdue invoices receive reminder emails on a daily schedule until the configured reminder limit, spaced by the configured interval.
+- `ORD-R14` An order item snapshotting a no-cancellation policy cannot be canceled by a customer, while an admin force-cancel overrides the policy.
+- `ORD-R15` Order placement reserves stock by incrementing channel ordered-inventory after checking availability across the channel's enabled sources, and insufficient stock aborts placement without retry.
+
+**Stories:**
+- `ORD-UC01` [P1] Admin invoices and then ships an order fully (ORD-R02, ORD-R04, ORD-R06, ORD-R07, ORD-R09)
+  - Given an order with stockable items, when an invoice for all quantities is created, then item quantities are invoiced and the invoice carries the order shipping amount
+  - Given a second invoice for remaining items, when totals collect, then shipping charges are zero on it
+  - Given all items invoiced and shipped, when the shipment is created, then the order status becomes completed
+- `ORD-UC02` [P1] Customer cancels a pending order (ORD-R02, ORD-R04, ORD-R05, ORD-R10)
+  - Given a pending order with uninvoiced items, when the customer cancels, then reserved ordered-inventory is released and status becomes canceled
+  - Given a closed order, when cancel is requested, then it is refused
+- `ORD-UC03` [P1] Admin refunds a shipped item with an adjustment fee (ORD-R02, ORD-R04, ORD-R11, ORD-R12)
+  - Given a shipped stockable item, when a refund with adjustment fee is created, then the fee reduces the refund total and stock returns to inventory
+  - Given every item refunded or canceled, when the refund completes, then the order becomes closed
+- `ORD-UC04` [P2] Shipment is created before the invoice (ORD-R09)
+  - Given an order with an open invoice, when a shipment is created, then the order status becomes pending_payment
+- `ORD-UC05` [P2] Overdue invoice reminders run on schedule (ORD-R13)
+  - Given an overdue invoice under the reminder limit, when the daily run executes, then a reminder is queued and next_reminder_at advances by the interval
+  - Given an invoice that reached the reminder limit, when the run executes, then no reminder is sent
+- `ORD-UC06` [P2] Customer cannot cancel a booking-flagged item but admin can (ORD-R14, ORD-R05)
+  - Given an order item flagged non-cancelable, when the customer cancels, then the item is refused
+  - Given the same item, when an admin force-cancels, then the cancellation proceeds
+- `ORD-UC07` [P3] Order placement fails on exhausted stock (ORD-R15)
+  - Given availability minus already-ordered below the requested quantity with back orders off, when placement runs, then the order rolls back without retry
+
+## customers (CUS) - Customer registration and verification, groups driving pricing, addresses, reviews, wishlist, account deletion and reorder.
+- **Customer**: id, first_name, last_name, email, password, status, is_verified, is_suspended, customer_group_id, channel_id, subscribed_to_news_letter, token
+- **CustomerGroup**: id, code, name
+- **CustomerAddress**: id, customer_id, first_name, last_name, address, country, state, postcode, default_address
+- **CustomerNote**: id, customer_id, note, customer_notified
+- **WishlistItem**: id, customer_id, channel_id, product_id, additional
+- **CompareItem**: id, customer_id, product_id
+- **ProductReview**: id, product_id, customer_id, title, rating, comment, status
+- **Subscriber**: id, email, customer_id, channel_id, is_subscribed, token
+- States ProductReview: pending -> approved | disapproved
+- States Customer: unverified -> verified | suspended
+- `CUS-R01` Registration assigns the configured default customer group, stamps the current channel, and marks the account verified only when email verification is disabled.
+- `CUS-R02` Login succeeds only for enabled and verified accounts; an unverified login is rejected and offered a verification resend.
+- `CUS-R03` A suspended customer cannot place orders even though the account record remains active.
+- `CUS-R04` Account deletion requires the current password and is refused while the customer has pending or processing orders.
+- `CUS-R05` The shopper's customer group decides price indices, customer group prices and cart rules; anonymous shoppers resolve to the guest group.
+- `CUS-R06` Product reviews are created in pending status and are publicly visible only after approval.
+- `CUS-R07` Moving a wishlist item to the cart runs the normal add-to-cart path and removes the wishlist entry on success.
+- `CUS-R08` Reorder is refused for guest orders, skips booking items, and fails when any remaining item is no longer saleable.
+- `CUS-R09` Subscribing during registration links the subscription record to the new customer and current channel.
+- `CUS-R10` Customer addresses are reusable account records, and the default address is preselected at checkout.
+
+**Stories:**
+- `CUS-UC01` [P1] Shopper registers with email verification enabled (CUS-R01, CUS-R02)
+  - Given verification enabled, when a shopper registers, then the account is created unverified and login is refused until the token verifies it
+  - Given verification disabled, when a shopper registers, then the account is immediately verified
+- `CUS-UC02` [P1] Customer deletes their account (CUS-R04)
+  - Given a correct password and a pending order, when deletion is requested, then it is refused
+  - Given a correct password and no open orders, when deletion is requested, then the account is deleted
+- `CUS-UC03` [P1] Customer review is moderated before display (CUS-R06)
+  - Given a submitted review, when it is pending, then it does not appear on the product page
+  - Given an approved review, when the product page renders, then it is listed
+- `CUS-UC04` [P2] Suspended customer attempts to order (CUS-R03)
+  - Given a suspended customer, when they submit an order, then placement is rejected
+- `CUS-UC05` [P2] Customer moves a wishlist product into the cart (CUS-R07)
+  - Given a saleable wishlist product, when moved to cart, then a cart item exists and the wishlist entry is gone
+  - Given an unsaleable wishlist product, when moved to cart, then the wishlist entry is kept
+- `CUS-UC06` [P2] Customer reorders a past order (CUS-R08)
+  - Given a customer order whose items are still saleable, when reorder runs, then a new cart with those items is created
+  - Given a guest order, when reorder is requested, then it is refused
+
+## Non-functional
+- `NF01` Amounts are stored in base currency beside currency codes, order records keep both order-currency and base amounts, and display conversion multiplies by the stored exchange rate.
+- `NF02` Order placement runs inside a database transaction retried up to the configured maximum attempts, but coupon-limit and insufficient-inventory failures are never retried.
+- `NF03` Sellability and storefront prices are read from precomputed indices per channel and customer group, refreshed by indexer jobs rather than computed on each request.
+- `NF04` Commerce data is channel-scoped: products, cart rules, catalog rules, price indices, ordered inventory and orders are resolved and recorded per channel.
+
+## Assumptions (assumed, not confirmed)
+- `A01` Spec describes upstream bagisto/bagisto at commit c9dcaa1c4342abfe03b07e7cfdd696d0ebb65186 on branch 2.5; coverage is partial.
+- `A02` Admin users are modeled as a single actor; fine-grained ACL resource permissions are out of scope.
+- `A03` Core-config keys such as back_orders, allow_guest_checkout and minimum_order are named where they change behavior; their administration screens are out of scope.
+- `A04` The booking product type is covered only for its stock and cancellation flags; slot scheduling internals are excluded.
+
+## Constraints
+- **team**: upstream community (bagisto/bagisto), open-source ecommerce platform
+- **deadline**: na: community project with no delivery deadline
+- **budget_monthly**: na: free self-hosted software; no commercial budget
+- **infra_allowed**: ['mysql database', 'optional redis for queues and cache', 'optional elasticsearch for catalog search', 'single-node php-fpm behind a web server']
+- **infra_forbidden**: ['kafka', 'service-mesh']
+
+## Technical plan
+- **backend**: PHP 8.4 Laravel monolith; Webkul packages under packages/ provide domain modules
+- **database**: MySQL via Eloquent; schema managed by Laravel migrations
+- **queue**: Laravel queues (sync default, redis/database drivers); scheduled jobs via console kernel
+- **cache**: Laravel cache with file/redis drivers
+- **search**: optional Elasticsearch driver; storefront search also via database
+- **frontend**: Blade templates + Vue components bundled with Vite (public themes)
+- **payments**: payment gateway packages (PayPal, Stripe, Razorpay, etc.) invoked at checkout
+- **shipping**: carrier packages computing rates per cart and address
+- `D01` Laravel monolith with Webkul packages as in-process modules
+  - because: upstream ships a single deployable per constraints.infra_allowed; transactions and EAV queries need one database
+  - rejected: a microservices split per commerce domain
+  - accepted_loss: module coupling inside one deployable and shared request lifecycle
+  - revisit_when: storefront traffic forces service separation
+- `D02` EAV attribute storage governed by attribute families for catalog data
+  - because: one product model must serve simple, configurable, bundle, grouped, virtual and downloadable types (CAT-R01, CAT-R02)
+  - rejected: fixed columns per product type
+  - accepted_loss: attribute queries are indirect and index tables are mandatory (NF03)
+  - revisit_when: attribute query latency outgrows the index tables
+- `D03` Precomputed price and inventory indices per channel and customer group, refreshed by indexer jobs
+  - because: NF03 requires sellability and prices without per-request computation across channels (NF04)
+  - rejected: computing prices and stock on every storefront request
+  - accepted_loss: index staleness between refreshes and extra write amplification
+  - revisit_when: index refresh lag becomes visible to shoppers
+- `D04` Order placement inside a retried database transaction with sequencer-generated numbers
+  - because: NF02 requires atomic stock reservation and totals; ORD-R03 fixes numbering
+  - rejected: multi-step saga across services
+  - accepted_loss: long transactions under contention and coupon/inventory failures exempt from retry
+  - revisit_when: checkout concurrency makes transaction retries insufficient
+
+## Data model
+- **Product**: id, sku, type, attribute_family_id, parent_id, status, manage_stock, tax_category_id
+  - attribute_family_id -> AttributeFamily (many-to-one)
+  - parent_id -> Product (many-to-one)
+  - product_id -> BundleOption (one-to-many)
+  - product_id -> GroupedProductLink (one-to-many)
+  - product_id -> ProductInventory (one-to-many)
+  - product_id -> ProductOrderedInventory (one-to-many)
+  - product_id -> ProductInventoryIndex (one-to-many)
+  - product_id -> ProductPriceIndex (one-to-many)
+  - product_id -> ProductCustomerGroupPrice (one-to-many)
+  - product_id -> ProductDownloadableLink (one-to-many)
+  - product_id -> CartItem (one-to-many)
+  - product_id -> OrderItem (one-to-many)
+  - product_id -> WishlistItem (one-to-many)
+  - product_id -> CompareItem (one-to-many)
+  - product_id -> ProductReview (one-to-many)
+  - product_id -> DownloadableLinkPurchased (one-to-many)
+- **Attribute**: id, code, type, value_per_channel, value_per_locale, is_required, is_configurable
+- **AttributeFamily**: id, code, name
+  - attribute_family_id -> Product (one-to-many)
+- **BundleOption**: id, product_id, type, is_required
+  - product_id -> Product (many-to-one)
+  - bundle_option_id -> BundleOptionProduct (one-to-many)
+- **BundleOptionProduct**: id, bundle_option_id, product_id, qty, is_default
+  - bundle_option_id -> BundleOption (many-to-one)
+  - product_id -> Product (many-to-one)
+- **GroupedProductLink**: id, product_id, associated_product_id, qty, sort_order
+  - product_id -> Product (many-to-one)
+  - associated_product_id -> Product (many-to-one)
+- **ProductInventory**: id, product_id, inventory_source_id, qty
+  - product_id -> Product (many-to-one)
+  - inventory_source_id -> InventorySource (many-to-one)
+- **ProductOrderedInventory**: id, product_id, channel_id, qty
+  - product_id -> Product (many-to-one)
+  - channel_id -> Channel (many-to-one)
+- **ProductInventoryIndex**: id, product_id, channel_id, qty
+  - product_id -> Product (many-to-one)
+  - channel_id -> Channel (many-to-one)
+- **ProductPriceIndex**: id, product_id, channel_id, customer_group_id, min_price, regular_min_price, max_price, regular_max_price
+  - product_id -> Product (many-to-one)
+  - channel_id -> Channel (many-to-one)
+  - customer_group_id -> CustomerGroup (many-to-one)
+- **ProductCustomerGroupPrice**: id, product_id, customer_group_id, qty, value, value_type
+  - product_id -> Product (many-to-one)
+  - customer_group_id -> CustomerGroup (many-to-one)
+- **ProductDownloadableLink**: id, product_id, title, price, downloads
+  - product_id -> Product (many-to-one)
+- **Channel**: id, code, hostname, theme, default_locale_id, base_currency_id, root_category_id, is_maintenance_on, allowed_ips
+  - default_locale_id -> Locale (many-to-one)
+  - base_currency_id -> Currency (many-to-one)
+  - channel_id -> Cart (one-to-many)
+  - channel_id -> Order (one-to-many)
+  - channel_id -> Customer (one-to-many)
+  - channel_id -> ProductOrderedInventory (one-to-many)
+  - channel_id -> ProductInventoryIndex (one-to-many)
+  - channel_id -> ProductPriceIndex (one-to-many)
+  - channel_id -> CatalogRuleProduct (one-to-many)
+  - channel_id -> CatalogRuleProductPrice (one-to-many)
+- **Locale**: id, code, name, direction
+- **Currency**: id, code, name, symbol
+  - target_currency -> CurrencyExchangeRate (one-to-many)
+- **CurrencyExchangeRate**: id, target_currency, rate
+- **InventorySource**: id, code, name, status, country, state, city, postcode
+  - inventory_source_id -> ProductInventory (one-to-many)
+  - inventory_source_id -> Shipment (one-to-many)
+- **Cart**: id, customer_id, channel_id, is_active, is_buy_now, coupon_code, applied_cart_rule_ids, cart_currency_code, sub_total, tax_total, discount_amount, grand_total, order_note
+  - customer_id -> Customer (many-to-one)
+  - channel_id -> Channel (many-to-one)
+  - cart_id -> CartItem (one-to-many)
+  - cart_id -> CartAddress (one-to-many)
+  - cart_id -> CartShippingRate (one-to-many)
+  - cart_id -> CartPayment (one-to-one)
+  - cart_id -> Order (one-to-one)
+- **CartItem**: id, cart_id, parent_id, product_id, sku, type, quantity, price, base_price, tax_amount, discount_amount, additional
+  - cart_id -> Cart (many-to-one)
+  - parent_id -> CartItem (many-to-one)
+  - product_id -> Product (many-to-one)
+- **CartAddress**: id, cart_id, address_type, customer_id, country, state, postcode
+  - cart_id -> Cart (many-to-one)
+  - cart_address_id -> CartShippingRate (one-to-many)
+- **CartShippingRate**: id, cart_id, cart_address_id, carrier, carrier_title, method, price, base_price, tax_amount
+  - cart_id -> Cart (many-to-one)
+  - cart_address_id -> CartAddress (many-to-one)
+- **CartPayment**: id, cart_id, method, method_title
+  - cart_id -> Cart (many-to-one)
+- **Customer**: id, first_name, last_name, email, password, status, is_verified, is_suspended, customer_group_id, channel_id, subscribed_to_news_letter, token
+  - customer_group_id -> CustomerGroup (many-to-one)
+  - channel_id -> Channel (many-to-one)
+  - customer_id -> Cart (one-to-many)
+  - customer_id -> Order (one-to-many)
+  - customer_id -> CustomerAddress (one-to-many)
+  - customer_id -> CustomerNote (one-to-many)
+  - customer_id -> WishlistItem (one-to-many)
+  - customer_id -> CompareItem (one-to-many)
+  - customer_id -> ProductReview (one-to-many)
+  - customer_id -> Subscriber (one-to-many)
+  - customer_id -> CartRuleCouponUsage (one-to-many)
+  - customer_id -> CartRuleCustomer (one-to-many)
+- **CustomerGroup**: id, code, name
+  - customer_group_id -> Customer (one-to-many)
+  - customer_group_id -> ProductPriceIndex (one-to-many)
+  - customer_group_id -> ProductCustomerGroupPrice (one-to-many)
+  - customer_group_id -> CatalogRuleProduct (one-to-many)
+  - customer_group_id -> CatalogRuleProductPrice (one-to-many)
+- **CustomerAddress**: id, customer_id, first_name, last_name, address, country, state, postcode, default_address
+  - customer_id -> Customer (many-to-one)
+- **CustomerNote**: id, customer_id, note, customer_notified
+  - customer_id -> Customer (many-to-one)
+- **WishlistItem**: id, customer_id, channel_id, product_id, additional
+  - customer_id -> Customer (many-to-one)
+  - channel_id -> Channel (many-to-one)
+  - product_id -> Product (many-to-one)
+- **CompareItem**: id, customer_id, product_id
+  - customer_id -> Customer (many-to-one)
+  - product_id -> Product (many-to-one)
+- **ProductReview**: id, product_id, customer_id, title, rating, comment, status
+  - product_id -> Product (many-to-one)
+  - customer_id -> Customer (many-to-one)
+- **Subscriber**: id, email, customer_id, channel_id, is_subscribed, token
+  - customer_id -> Customer (many-to-one)
+  - channel_id -> Channel (many-to-one)
+- **Order**: id, increment_id, status, channel_id, customer_id, is_guest, cart_id, coupon_code, applied_cart_rule_ids, grand_total, base_grand_total, order_currency_code, base_currency_code
+  - channel_id -> Channel (many-to-one)
+  - customer_id -> Customer (many-to-one)
+  - cart_id -> Cart (many-to-one)
+  - order_id -> OrderItem (one-to-many)
+  - order_id -> OrderPayment (one-to-many)
+  - order_id -> OrderAddress (one-to-many)
+  - order_id -> Invoice (one-to-many)
+  - order_id -> Shipment (one-to-many)
+  - order_id -> Refund (one-to-many)
+  - order_id -> OrderTransaction (one-to-many)
+- **OrderItem**: id, order_id, parent_id, product_id, type, qty_ordered, qty_invoiced, qty_shipped, qty_canceled, qty_refunded, price, base_price, tax_amount, discount_amount
+  - order_id -> Order (many-to-one)
+  - parent_id -> OrderItem (many-to-one)
+  - product_id -> Product (many-to-one)
+  - order_item_id -> InvoiceItem (one-to-many)
+  - order_item_id -> ShipmentItem (one-to-many)
+  - order_item_id -> RefundItem (one-to-many)
+  - order_item_id -> DownloadableLinkPurchased (one-to-one)
+- **OrderPayment**: id, order_id, method
+  - order_id -> Order (many-to-one)
+- **OrderAddress**: id, order_id, address_type
+  - order_id -> Order (many-to-one)
+- **Invoice**: id, increment_id, order_id, state, total_qty, grand_total, reminders, next_reminder_at
+  - order_id -> Order (many-to-one)
+  - invoice_id -> InvoiceItem (one-to-many)
+- **InvoiceItem**: id, invoice_id, order_item_id, parent_id, qty, price, tax_amount, discount_amount
+  - invoice_id -> Invoice (many-to-one)
+  - order_item_id -> OrderItem (many-to-one)
+  - parent_id -> InvoiceItem (many-to-one)
+- **Shipment**: id, order_id, total_qty, total_weight, carrier_title, track_number, inventory_source_id, inventory_source_name
+  - order_id -> Order (many-to-one)
+  - inventory_source_id -> InventorySource (many-to-one)
+  - shipment_id -> ShipmentItem (one-to-many)
+- **ShipmentItem**: id, shipment_id, order_item_id, qty, weight
+  - shipment_id -> Shipment (many-to-one)
+  - order_item_id -> OrderItem (many-to-one)
+- **Refund**: id, order_id, state, total_qty, adjustment_refund, adjustment_fee, shipping_amount, grand_total
+  - order_id -> Order (many-to-one)
+  - refund_id -> RefundItem (one-to-many)
+- **RefundItem**: id, refund_id, order_item_id, parent_id, qty
+  - refund_id -> Refund (many-to-one)
+  - order_item_id -> OrderItem (many-to-one)
+  - parent_id -> RefundItem (many-to-one)
+- **OrderTransaction**: id, order_id, payment_method, amount, status, type
+  - order_id -> Order (many-to-one)
+- **DownloadableLinkPurchased**: id, order_item_id, product_id, status, downloads_bought, downloads_used
+  - order_item_id -> OrderItem (many-to-one)
+  - product_id -> Product (many-to-one)
+- **CatalogRule**: id, name, status, starts_from, ends_till, sort_order, action_type, discount_amount, end_other_rules, conditions
+  - catalog_rule_id -> CatalogRuleProduct (one-to-many)
+  - catalog_rule_id -> CatalogRuleProductPrice (one-to-many)
+- **CatalogRuleProduct**: id, catalog_rule_id, product_id, channel_id, customer_group_id, action_type, discount_amount, end_other_rules
+  - catalog_rule_id -> CatalogRule (many-to-one)
+  - product_id -> Product (many-to-one)
+  - channel_id -> Channel (many-to-one)
+  - customer_group_id -> CustomerGroup (many-to-one)
+- **CatalogRuleProductPrice**: id, catalog_rule_id, product_id, channel_id, customer_group_id, rule_date, price, starts_from, ends_till
+  - catalog_rule_id -> CatalogRule (many-to-one)
+  - product_id -> Product (many-to-one)
+  - channel_id -> Channel (many-to-one)
+  - customer_group_id -> CustomerGroup (many-to-one)
+- **CartRule**: id, name, status, coupon_type, starts_from, ends_till, sort_order, action_type, discount_amount, discount_quantity, discount_step, free_shipping, apply_to_shipping, end_other_rules, usage_per_customer, times_used, conditions
+  - cart_rule_id -> CartRuleCoupon (one-to-many)
+  - cart_rule_id -> CartRuleCustomer (one-to-many)
+  - applied_cart_rule_ids -> Cart (many-to-many)
+- **CartRuleCoupon**: id, cart_rule_id, code, usage_limit, usage_per_customer, times_used, is_primary
+  - cart_rule_id -> CartRule (many-to-one)
+  - cart_rule_coupon_id -> CartRuleCouponUsage (one-to-many)
+- **CartRuleCouponUsage**: id, cart_rule_coupon_id, customer_id, times_used
+  - cart_rule_coupon_id -> CartRuleCoupon (many-to-one)
+  - customer_id -> Customer (many-to-one)
+- **CartRuleCustomer**: id, cart_rule_id, customer_id, times_used
+  - cart_rule_id -> CartRule (many-to-one)
+  - customer_id -> Customer (many-to-one)
+
+## Contracts
+- Contract `storefront-api` [http] ['catalog', 'channels', 'promotions', 'checkout', 'customers'] -> storefront clients (CHN-R01, CHN-R04, CAT-R03, CAT-R04, CHK-R03)
+  - idempotency: catalog reads are idempotent; cart mutations recompute totals every call (CHK-R03)
+- Contract `cart-checkout` [http] checkout -> storefront clients -> orders (CHK-R07, CHK-R08, CHK-R09, CHK-R12, CHK-R14)
+  - idempotency: repeated checkout attempts either create one order or fail validation; buy-now redirects after success (CHK-R12, CHK-R14)
+- Contract `order-placement` [http] checkout -> orders (CHK-R13, ORD-R03, ORD-R15, NF02)
+  - idempotency: order creation runs in a retried DB transaction; coupon-limit and insufficient-stock failures are never retried (NF02)
+- Contract `order-lifecycle` [event] orders -> catalog -> promotions (ORD-R04, ORD-R05, ORD-R09, ORD-R10, ORD-R11, PRM-R10)
+  - idempotency: invoice, shipment, cancellation and refund events update quantities idempotently per order item (ORD-R04, ORD-R05)
+  - on_failure: failed lifecycle side effects are retried by queued listeners; order state remains the source of truth
+- Contract `scheduled-jobs` [job] orders -> customers -> SMTP servers (ORD-R13, CHN-R10)
+  - idempotency: overdue invoice reminders run on next_reminder_at schedule; each run sends once (ORD-R13)
+  - on_failure: a failed reminder run leaves next_reminder_at unchanged for the next scheduler tick
+- Contract `catalog-indexing` [job] ['catalog', 'promotions'] -> catalog (CAT-R12, CAT-R13, PRM-R12, PRM-R14, NF03)
+  - idempotency: index rows are recomputed per product/channel/group; reindexing converges to the same values (CAT-R13, PRM-R12)
+  - on_failure: indexer failure leaves previous index rows; storefront falls back to stale-but-consistent prices (NF03)
+- Contract `payment-gateway` [http] orders -> payment gateways (CHK-R07, ORD-R03)
+  - idempotency: transactions recorded per order with status; gateway callbacks reconcile OrderTransaction rows
+  - on_failure: failed payment leaves the order in pending_payment; customer can retry checkout
+- Contract `shipping-rates` [http] checkout -> shipping carriers (CHK-R02, CHK-R06)
+  - idempotency: rates recomputed whenever cart contents or address change (CHK-R02, CHK-R06)
+  - on_failure: carrier failure yields no rate for that method; checkout proceeds with remaining methods
+- Contract `exchange-rate-sync` [job] channels -> exchange rate APIs (CHN-R06, CHN-R10)
+  - idempotency: scheduled refresh overwrites rates per target currency (CHN-R10)
+  - on_failure: failed refresh keeps last stored rates; storefront conversion unchanged (CHN-R06)
+- Contract `newsletter-subscription` [http] customers -> SMTP servers (CUS-R09)
+  - idempotency: subscription linked once per customer/channel with token (CUS-R09)
+  - on_failure: delivery failure leaves the subscription record intact for retry
+- Contract `admin-api` [http] ['catalog', 'channels', 'promotions', 'checkout', 'orders', 'customers'] -> admin panel (CAT-R15, PRM-R01, ORD-R03)
+  - idempotency: admin CRUD is entity-scoped; rule and product writes invalidate affected index rows
+
+---
+Gate status: OK

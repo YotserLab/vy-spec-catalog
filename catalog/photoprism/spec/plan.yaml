@@ -1,0 +1,174 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "Go monolith exposing REST API, WebDAV and OAuth2 endpoints"
+  orm: "native SQL layer over MariaDB/MySQL with migrations"
+  media: "filesystem originals plus generated thumbnails and video sidecars via ffmpeg"
+  vision: "ONNX runtime models for labels, face detection/clustering, NSFW and captions"
+  jobs: "in-process background scheduler for indexing, import, cleanup and vision tasks"
+decisions:
+  D01:
+    decision: "Single Go monolith serving API, WebDAV and background workers"
+    because: "one binary keeps self-hosted installs simple and shares the index in memory"
+    rejected: "microservices split per media pipeline stage"
+    accepted_loss: "indexing, vision and API share one process and its memory budget"
+    revisit_when: "library size or vision throughput exceeds single-node capacity"
+  D02:
+    decision: "In-process job scheduler instead of an external broker"
+    because: "indexing and cleanup are sequential per library and an external queue adds ops cost"
+    rejected: "external message broker for internal jobs"
+    accepted_loss: "jobs pause during restarts and upgrades"
+    revisit_when: "multi-node cluster mode needs distributed job claiming"
+  D03:
+    decision: "Content-addressed file layout with hash-based duplicate detection"
+    because: "exact duplicates are keyed by file name, root, content hash, size and mod time (PHO-R07)"
+    rejected: "perceptual-hash-only deduplication"
+    accepted_loss: "visually identical files with different bytes are not deduplicated"
+    revisit_when: "users demand near-duplicate detection"
+data_model:
+  User:
+    fields: [uid, name, email, role, scope, superAdmin, canLogin, expiresAt, webdav, mcp, basePath, uploadPath, verifiedAt]
+    relations:
+    - {to: Session, kind: one-to-many, via: userUid}
+    - {to: Client, kind: one-to-many, via: userUid}
+    - {to: UserShare, kind: one-to-many, via: userUid}
+    - {to: AlbumUser, kind: one-to-many, via: userUid}
+    - {to: Album, kind: one-to-many, via: createdBy}
+  Session:
+    fields: [id, userUid, clientUid, authProvider, authMethod, authScope, grantType, expires, timeout, lastActive, loginIp]
+    relations:
+    - {to: User, kind: many-to-one, via: userUid}
+    - {to: Client, kind: many-to-one, via: clientUid}
+  Client:
+    fields: [uid, userUid, name, role, type, url, authProvider, authScope, authExpires, secretHash]
+    relations:
+    - {to: User, kind: many-to-one, via: userUid}
+  UserShare:
+    fields: [userUid, shareUid, perm, expiresAt]
+    relations:
+    - {to: User, kind: many-to-one, via: userUid}
+    - {to: Album, kind: many-to-one, via: shareUid}
+  Passcode:
+    fields: [hash, enabled]
+    relations: []
+  Album:
+    fields: [uid, parentUid, slug, path, type, title, filter, order, state, favorite, private, thumb, createdBy, publishedAt, deletedAt]
+    relations:
+    - {to: Album, kind: many-to-one, via: parentUid}
+    - {to: User, kind: many-to-one, via: createdBy}
+    - {to: PhotoAlbum, kind: one-to-many, via: albumUid}
+    - {to: UserShare, kind: one-to-many, via: shareUid}
+    - {to: AlbumUser, kind: one-to-many, via: uid}
+  PhotoAlbum:
+    fields: [photoUid, albumUid]
+    relations:
+    - {to: Photo, kind: many-to-one, via: photoUid}
+    - {to: Album, kind: many-to-one, via: albumUid}
+  AlbumUser:
+    fields: [uid, userUid, teamUid, perm]
+    relations:
+    - {to: User, kind: many-to-one, via: userUid}
+    - {to: Album, kind: many-to-one, via: uid}
+  File:
+    fields: [uid, photoUid, fileName, fileType, fileRoot, fileSidecar, fileMissing, fileHash, fileSize, filePrimary, fileCodec]
+    relations:
+    - {to: Photo, kind: many-to-one, via: photoUid}
+  Job:
+    fields: [kind, status, progress]
+    relations: []
+  ImportJob:
+    fields: [path, move, removeExisting]
+    relations: []
+  Thumb:
+    fields: [sizeName, width, height, url]
+    relations: []
+  Photo:
+    fields: [uid, uuid, takenAt, takenSrc, photoType, typeSrc, title, titleSrc, caption, favorite, private, scan, stack, placeId, cellId, country, year, month, day, quality, faces, indexedAt, checkedAt, deletedAt]
+    relations:
+    - {to: File, kind: one-to-many, via: photoUid}
+    - {to: PhotoLabel, kind: one-to-many, via: photoUid}
+    - {to: PhotoAlbum, kind: one-to-many, via: photoUid}
+    - {to: Place, kind: many-to-one, via: placeId}
+    - {to: Cell, kind: many-to-one, via: cellId}
+  Details:
+    fields: [cameraId, lensId, iso, exposure, focalLength, resolution, duration]
+    relations:
+    - {to: Photo, kind: one-to-one, via: photoUid}
+  Duplicate:
+    fields: [fileName, fileRoot, fileHash, fileSize, modTime]
+    relations: []
+  Label:
+    fields: [uid, slug, customSlug, name, favorite, priority, nsfw, description, notes, photoCount, deletedAt]
+    relations:
+    - {to: PhotoLabel, kind: one-to-many, via: labelUid}
+  PhotoLabel:
+    fields: [photoUid, labelUid, uncertainty, labelSrc]
+    relations:
+    - {to: Photo, kind: many-to-one, via: photoUid}
+    - {to: Label, kind: many-to-one, via: labelUid}
+  Subject:
+    fields: [uid, type, src, slug, name, alias, birthday, about, favorite, hidden, private, excluded, verified, photoCount, deletedAt]
+    relations:
+    - {to: Face, kind: one-to-many, via: subjUid}
+  Face:
+    fields: [id, src, kind, hidden, subjUid, samples, collisions, embedModel, matchedAt]
+    relations:
+    - {to: Subject, kind: many-to-one, via: subjUid}
+  Place:
+    fields: [uid, name, countryCode]
+    relations:
+    - {to: Photo, kind: one-to-many, via: placeId}
+    - {to: Cell, kind: one-to-many, via: cellId}
+  Cell:
+    fields: [id, center, radius]
+    relations:
+    - {to: Photo, kind: one-to-many, via: cellId}
+contracts:
+  rest-api:
+    kind: http
+    producer: photos
+    consumers: [photoprism web client, WebDAV clients]
+    idempotency: "GET endpoints are read-only; mutations use uid-keyed resources and reject duplicates"
+    rules: [PHO-R01, PHO-R05, ALB-R06, AUT-R08]
+  webdav:
+    kind: http
+    producer: access-control
+    consumers: [WebDAV clients]
+    idempotency: "WebDAV verbs are gated per user by the webdav flag plus role resource permissions"
+    rules: [AUT-R04, AUT-R09]
+  oauth2-clients:
+    kind: http
+    producer: OAuth2/OIDC providers
+    consumers: [access-control]
+    idempotency: "clients authenticate via OAuth2 grants; session records store provider, method, scope and grant type"
+    rules: [AUT-R02, AUT-R03, AUT-R10]
+  indexing-job:
+    kind: job
+    producer: media-pipeline
+    consumers: [photos]
+    idempotency: "IndexedAt is set once and never reset; re-checks only refresh CheckedAt (PHO-R05)"
+    on_failure: "insufficient disk space aborts index and import runs early; cleanup removes orphaned entries (MED-R07, MED-R08)"
+    rules: [PHO-R05, MED-R03, MED-R04, MED-R07, MED-R08]
+  vision-jobs:
+    kind: job
+    producer: subjects
+    consumers: [photos]
+    idempotency: "vision tasks skip photos that already have model-generated labels unless regeneration is forced (PHO-R09)"
+    on_failure: "jobs wait for face-model migrations to finish before touching face data (MED-R09)"
+    rules: [PHO-R09, PHO-R11, SUB-R01, SUB-R03, MED-R09]
+  album-shares:
+    kind: http
+    producer: albums
+    consumers: [photoprism web client]
+    idempotency: "share links carry a permission bitmask and expiry; permission checks resolve through the ACL rules matrix"
+    rules: [ALB-R04, ALB-R05, AUT-R05]
+external:
+- photoprism web client
+- WebDAV clients
+- OAuth2/OIDC providers
+- MCP clients
+- SMTP server
+structure:
+- cmd: application entry points and subcommands
+- internal/api: REST, WebDAV and OAuth2 HTTP handlers
+- internal/store: MariaDB/MySQL persistence and migrations
+- internal/vision: ONNX model inference for labels, faces and captions

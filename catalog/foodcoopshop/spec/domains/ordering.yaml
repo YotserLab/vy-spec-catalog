@@ -1,0 +1,76 @@
+domain: ordering
+prefix: ORD
+summary: Cart lifecycle with three cart types, checkout validation against live catalog state, pickup-day assignment and order detail creation.
+patterns: [embedded-queue]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: Queue.QueuedJobs
+      dispatchers: CartService
+      jobs: [AppEmailTask]
+    evidence: ["src/Services/CartService.php", "src/Queue/Task/AppEmailTask.php"]
+    note: "checkout completion enqueues order confirmation emails per cart type via addToQueue instead of sending synchronously"
+entities:
+  Cart: [id_cart, id_customer, cart_type, status]
+  CartProduct: [id, product_id, product_attribute_id, amount, pickup_day, deposit, price]
+  OrderDetail: [id_order_detail, product_id, product_attribute_id, product_name, product_amount, prices, tax, order_state, pickup_day, deposit]
+  OrderDetailUnit: [unit_name, unit_amount, quantity_in_units, product_quantity_in_units, price_incl_per_unit, mark_as_saved]
+  PickupDay: [customer_id, pickup_day, comment]
+states:
+  Cart: "open -> saved -> converted to order details"
+permissions:
+  member: [add_to_cart, checkout, select_pickup_day_when_enabled]
+  manufacturer: [add_to_cart, checkout_for_own_products]
+  self_service_customer: [add_to_cart, checkout_self_service]
+  staff: [order_for_customer, cancel_order_details, edit_order_details]
+  system: [run_checkout_validation]
+rules:
+  ORD-R01: Three cart types exist — weekly rhythm, instant order and self-service — each with its own finish flow, notifications and invoicing behavior.
+  ORD-R02: Lines with amount zero are removed from the cart before checkout validation runs.
+  ORD-R03: In cashless payment mode the customer's credit balance minus the current cart sum must stay at or above the configured minimal credit balance at checkout.
+  ORD-R04: Adding a product to cart checks the buyer's credit balance covers the product gross price when cashless payment is active and the buyer shops at selling price.
+  ORD-R05: "Checkout re-validates every line against live state: stock availability, active product and manufacturer, delivery breaks, bulk-order deadlines, purchase-price presence and attribute existence."
+  ORD-R06: A product that gained attributes after being added without one, or lost its attribute, produces a per-line cart error that blocks order placement.
+  ORD-R07: For stock-tracked products of stock-managing manufacturers, available quantity minus the reserved quantity_limit bounds the orderable amount; non-stock or always-available items skip the check.
+  ORD-R08: Order details are created with product name, amounts, tax rate, prices incl/excl tax, pickup day and deposit, all in state OPEN.
+  ORD-R09: The pickup day of a line comes from the product's delivery rhythm, or from the customer-selected pickup day when that feature is enabled; per-day order comments are stored and notified to the owner.
+  ORD-R10: Unit-based products store quantity_in_units and price_incl_per_unit on the order detail unit; mark_as_saved flags returnable containers.
+  ORD-R11: Deposits are computed per product via its deposit product and accumulate into the cart deposit sum shown at checkout.
+  ORD-R12: On successful finish, order details and decreased stock are saved, pickup-day entities are persisted, the cart is marked saved and a confirmation email grouped by pickup day is queued.
+  ORD-R13: Finishing a cart writes an action log entry (customer_order_finished, instant_order_added or self_service_order_added) with actor and cart sum.
+  ORD-R14: Staff ordering for a different customer keeps the original staff identity in session and suppresses or redirects customer-facing emails accordingly.
+  ORD-R15: Self-service checkout can auto-generate an invoice (HelloCash or PDF) depending on configuration and marks paid-in-cash for anonymous self-service buyers.
+use_cases:
+  ORD-UC01:
+    priority: P1
+    story: Member builds a weekly-rhythm cart and checks out
+    rules: [ORD-R02, ORD-R05, ORD-R07, ORD-R08, ORD-R12]
+    acceptance:
+      - "Given a cart with valid lines, when checkout runs, then order details are created in state OPEN with snapshots and stock is decreased"
+      - "Given a line exceeding available stock, when checkout runs, then a per-line error blocks the order"
+  ORD-UC02:
+    priority: P1
+    story: Member orders with credit balance in cashless mode
+    rules: [ORD-R03, ORD-R04]
+    acceptance:
+      - "Given credit below the configured minimum after the cart sum, when checkout validates, then a global error blocks the order"
+      - "Given a product whose gross price exceeds remaining credit, when adding to cart, then the add is rejected with a credit message"
+  ORD-UC03:
+    priority: P2
+    story: Customer selects pickup day and comments per day
+    rules: [ORD-R09, ORD-R10, ORD-R11]
+    acceptance:
+      - "Given pickup-day selection enabled, when the customer picks a day, then all order details store that pickup_day"
+      - "Given a deposit product, when ordered, then the deposit amount is included in the cart deposit sum"
+  ORD-UC04:
+    priority: P2
+    story: Staff places an order for a member
+    rules: [ORD-R14, ORD-R15]
+    acceptance:
+      - "Given order-for-different-customer mode, when staff checks out, then the action log credits the staff member and customer emails follow the configured suppression"
+edge_cases:
+  - "Product deactivated after add -> ORD-R05 blocks checkout with per-line error"
+  - "Global or manufacturer delivery break active -> ORD-R05 rejects affected products"
+  - "Rhythm-triggered delivery break -> ORD-R05 tells the customer the product can be ordered next week"
+  - "Purchase price missing in PP mode -> ORD-R05 blocks the line"
+  - "Credit balance insufficient at add time -> ORD-R04 rejects before checkout"

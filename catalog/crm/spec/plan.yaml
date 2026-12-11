@@ -1,0 +1,191 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  framework: "Frappe Framework v15 (Python) with DocType-per-entity data model"
+  database: "MariaDB via Frappe ORM"
+  cache_queue: "Redis with RQ background workers for sync, SLA and enrichment jobs"
+  frontend: "Vue 3 CRM frontend and Frappe Desk"
+  integrations: "Server-side adapters for Facebook Lead Ads, Twilio/Exotel telephony, WhatsApp and ERPNext"
+decisions:
+  D01:
+    decision: "Every business entity is a Frappe DocType with controllers, permissions and hooks rather than a bespoke schema"
+    because: "constraints allow the Frappe/MariaDB stack; DocTypes give CRUD, permissions, comments and timeline for free"
+    rejected: "Custom relational schema or a separate ORM layer"
+    accepted_loss: "DocType metadata drives behavior, so rules are scattered across hooks and controllers"
+    revisit_when: "DocType overhead or metadata-driven behavior becomes a bottleneck"
+  D02:
+    decision: "Territories and sales hierarchy are nested-set trees ordered by lft/rgt with cached subtree lookups invalidated on write"
+    because: "TER-R01 through TER-R06 require efficient subtree visibility for permission scoping"
+    rejected: "Adjacency-list parent pointers only, or materialized path strings"
+    accepted_loss: "Every hierarchy write must renumber lft/rgt ranges and drop cached subtrees"
+    revisit_when: "Trees grow deep enough that range updates become a contention point"
+  D03:
+    decision: "Lead conversion runs as a serialized server-side transaction that creates or reuses Contact and CRM Organization before the Deal"
+    because: "LEA-R11 forbids duplicate conversion under concurrency and LEA-R12 defines the reuse matching rules"
+    rejected: "Client-orchestrated multi-step conversion"
+    accepted_loss: "Conversion is all-or-nothing; partial progress is rolled back"
+    revisit_when: "Incremental or resumable conversion becomes a product requirement"
+  D04:
+    decision: "Only provider-verified telephony callbacks count as SLA responses; webhook bodies alone never qualify"
+    because: "ACT-R05 and INT-R06 prevent spoofed webhooks from closing SLA clocks"
+    rejected: "Trusting caller-supplied call status in webhook payloads"
+    accepted_loss: "Legitimate calls without provider verification do not count toward SLA"
+    revisit_when: "A provider offers a verifiable callback signature scheme"
+  D05:
+    decision: "Lead, deal and communication statuses are configurable master data with type and probability, not hard-coded enums"
+    because: "MAS-R01 and MAS-R02 seed tenant-customizable pipelines; Lost-type statuses drive lost_reason validation"
+    rejected: "Fixed status enum in code"
+    accepted_loss: "Status semantics depend on master data being correctly configured"
+    revisit_when: "Pipeline semantics need stronger type guarantees"
+data_model:
+  CRMOrganization:
+    fields: [organization_name, website, industry, territory, currency, exchange_rate, annual_revenue, no_of_employees, organization_logo, address]
+    relations:
+      - {to: CRMTerritory, kind: many-to-one, via: territory}
+  Contact:
+    fields: [first_name, last_name, email_id, mobile_no, phone, company_name]
+    relations: []
+  CRMContacts:
+    fields: [contact, is_primary, full_name, email, mobile_no, phone]
+    relations:
+      - {to: Contact, kind: many-to-one, via: contact}
+  CRMCallLog:
+    fields: [id, caller, receiver, type, status, duration, from_number, to, start_time, end_time, note, recording_url, medium, telephony_medium, reference_doctype, reference_docname, links]
+    relations: []
+  CRMTask:
+    fields: [reference_doctype, reference_docname, allocated_to, status, date]
+    relations: []
+  FCRMNote:
+    fields: [reference_doctype, reference_docname, content]
+    relations: []
+  Communication:
+    fields: [communication_medium, sent_or_received, subject]
+    relations: []
+  CRMDeal:
+    fields: [deal_name, organization, organization_name, contact, contacts, lead, status, deal_owner, deal_value, expected_deal_value, expected_closure_date, closed_date, probability, currency, exchange_rate, annual_revenue, industry, territory, source, next_step, lost_reason, lost_notes, products, total, net_total, sla, sla_status, communication_status, status_change_log]
+    relations:
+      - {to: CRMOrganization, kind: many-to-one, via: organization}
+      - {to: Contact, kind: many-to-one, via: contact}
+      - {to: CRMLead, kind: many-to-one, via: lead}
+      - {to: CRMDealStatus, kind: many-to-one, via: status}
+      - {to: CRMTerritory, kind: many-to-one, via: territory}
+      - {to: CRMContacts, kind: one-to-many, via: contacts}
+      - {to: CRMStatusChangeLog, kind: one-to-many, via: status_change_log}
+  CRMDealStatus:
+    fields: [deal_status, type, probability, position, color]
+    relations: []
+  CRMLead:
+    fields: [lead_name, first_name, middle_name, last_name, salutation, organization, email, mobile_no, phone, website, source, status, lead_owner, territory, industry, lost_reason, lost_notes, converted, lead_temperature, lead_score, products, total, net_total, sla, sla_status, communication_status, last_inbound_at, last_outbound_at, awaiting_reply_since, status_change_log]
+    relations:
+      - {to: CRMOrganization, kind: many-to-one, via: organization}
+      - {to: CRMLeadStatus, kind: many-to-one, via: status}
+      - {to: CRMTerritory, kind: many-to-one, via: territory}
+      - {to: CRMStatusChangeLog, kind: one-to-many, via: status_change_log}
+  CRMLeadStatus:
+    fields: [lead_status, type, position, color]
+    relations: []
+  CRMCommunicationStatus:
+    fields: [status]
+    relations: []
+  CRMLostReason:
+    fields: [lost_reason, description]
+    relations: []
+  CRMLeadSource:
+    fields: [source_name, details]
+    relations: []
+  CRMIndustry:
+    fields: [industry]
+    relations: []
+  CRMProduct:
+    fields: [product_name, product_code, standard_rate]
+    relations: []
+  CRMServiceLevelAgreement:
+    fields: [name, apply_on, enabled, condition, start_date, end_date, default]
+    relations:
+      - {to: CRMServiceLevelPriority, kind: one-to-many, via: priority}
+  CRMServiceLevelPriority:
+    fields: [priority, parent]
+    relations:
+      - {to: CRMServiceLevelAgreement, kind: many-to-one, via: parent}
+  CRMStatusChangeLog:
+    fields: [parent, parenttype, from_status, to_status, from_type, to_type, from_date, to_date, duration, log_owner]
+    relations: []
+  CRMTerritory:
+    fields: [territory_name, parent_crm_territory, is_group, territory_manager, lft, rgt]
+    relations:
+      - {to: CRMTerritory, kind: many-to-one, via: parent_crm_territory}
+  CRMSalesHierarchy:
+    fields: [user, reports_to, is_group, enabled, full_name, lft, rgt]
+    relations:
+      - {to: CRMSalesHierarchy, kind: many-to-one, via: reports_to}
+  LeadSyncSource:
+    fields: [type, enabled, access_token, facebook_lead_form, facebook_page, background_sync_frequency, last_synced_at]
+    relations: []
+  FailedLeadSyncLog:
+    fields: [lead_sync_source, lead_data, type, traceback]
+    relations:
+      - {to: LeadSyncSource, kind: many-to-one, via: lead_sync_source}
+  CRMBooking:
+    fields: [reference_doctype, reference_docname]
+    relations: []
+contracts:
+  website-lead-capture:
+    kind: http
+    producer: Website Forms
+    consumers: [leads]
+    idempotency: "Submissions are enriched then inserted; duplicates handled by upstream form source markers (LEA-R14)"
+    rules: [LEA-R14, INT-R04]
+  facebook-lead-sync:
+    kind: job
+    producer: integrations
+    consumers: [leads]
+    idempotency: "A lead whose facebook_lead_id already exists is skipped (INT-R05)"
+    on_failure: "Failed pulls write a FailedLeadSyncLog row with the traceback; the next scheduled run retries the window"
+    rules: [INT-R01, INT-R02, INT-R03, INT-R04, INT-R05]
+  lead-conversion:
+    kind: job
+    producer: leads
+    consumers: [accounts, deals]
+    idempotency: "Conversion is serialized and repeat conversions follow the if_converted mode (LEA-R11, LEA-R13)"
+    on_failure: "The transaction rolls back; the lead stays unconverted and the error surfaces to the user"
+    rules: [LEA-R11, LEA-R12, LEA-R13, LEA-R14]
+  telephony-call-webhook:
+    kind: http
+    producer: Twilio
+    consumers: [activities]
+    idempotency: "Verified callbacks deduplicate by call id; unmatched numbers create no records (ACT-R06)"
+    rules: [INT-R06, ACT-R05, ACT-R06, ACT-R07]
+  sla-evaluation:
+    kind: job
+    producer: masters
+    consumers: [leads, deals]
+    idempotency: "SLA selection prefers priority matches inside the date window and the default last (LEA-R09, MAS-R04)"
+    on_failure: "A failed evaluation leaves the previous sla_status; the next save or tick re-evaluates"
+    rules: [LEA-R09, MAS-R04, MAS-R08, ACT-R05]
+  erpnext-customer-sync:
+    kind: event
+    producer: deals
+    consumers: [ERPNext]
+    idempotency: "Automation events deduplicate by deal id on the ERPNext side (INT-R08)"
+    on_failure: "Failed ERPNext customer creation is retried by the automation runner; the deal save is not blocked"
+    rules: [INT-R08]
+  territory-visibility-scope:
+    kind: http
+    producer: territories
+    consumers: [leads, deals, accounts]
+    idempotency: "Read scoping is deterministic: hierarchy subtree when enabled, ownership otherwise (TER-R05..TER-R09)"
+    rules: [TER-R05, TER-R06, TER-R07, TER-R08, TER-R09]
+  activity-timeline:
+    kind: screen
+    producer: activities
+    consumers: [Frappe Desk UI]
+    idempotency: "Timeline merge is read-only over calls, notes, tasks, SLA events, emails and comments (ACT-R10)"
+    rules: [ACT-R03, ACT-R04, ACT-R10]
+external:
+  - Facebook Lead Ads
+  - Twilio
+  - Exotel
+  - WhatsApp
+  - ERPNext
+  - Website Forms
+  - Frappe Desk UI
+structure: "Frappe app: crm/doctype/*, crm/api, crm/overrides, frontend Vue app"

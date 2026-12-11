@@ -1,0 +1,240 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Laravel 10 / PHP 8 monolith exposing REST endpoints plus Inertia-driven admin screens"
+  frontend_admin: "Vue 3 SPA served under /admin"
+  frontend_portal: "Blade templates for the public customer portal under /{company:slug}/customer"
+  database: "MySQL/MariaDB via Eloquent ORM"
+  queue: "Laravel queue workers (database/redis driver) for PDF regeneration and scheduled jobs"
+  auth: "Laravel Sanctum tokens for API clients; session guards for admin and customer portal"
+decisions:
+  D01:
+    decision: "Multi-tenancy is resolved per request from the 'company' header and enforced by a whereCompany global scope on every tenantable model"
+    because: "NF02 requires company_id on every tenantable row and per-company numbering; a header plus global scope gives isolation without separate databases"
+    rejected: "Row-level policies or per-company schemas"
+    accepted_loss: "A missing or foreign header silently falls back to the user's first company (NF03), so misconfigured clients see the wrong tenant's data"
+    revisit_when: "A customer requires hard tenant isolation guarantees or per-tenant database routing"
+  D02:
+    decision: "Money is stored as integer cents and totals sent by the admin client are persisted as sent; only base-currency equivalents are derived server-side"
+    because: "NF01 avoids float drift; trusting client totals keeps the API contract simple for the Vue admin"
+    rejected: "Server-side recomputation of every document total"
+    accepted_loss: "A buggy or malicious client can persist inconsistent sub_total/tax/total (A04)"
+    revisit_when: "Totals must be auditable or clients other than the bundled SPA are supported"
+  D03:
+    decision: "Recurring invoices and daily overdue/expiry flagging run as cron-scheduled Laravel jobs inside the same deployment"
+    because: "constraints allow only a single-node PHP/MySQL deployment; no external scheduler or queue infrastructure is required"
+    rejected: "External workflow engine or dedicated scheduler service"
+    accepted_loss: "Scheduling granularity is limited to cron and jobs share the web deployment's resources"
+    revisit_when: "Volume or scheduling precision outgrows a single node"
+  D04:
+    decision: "Public document access (PDFs, estimate accept/reject) uses per-document unique_hash in the URL instead of customer accounts for documents"
+    because: "NF05 lets customers review documents without portal login; hash acts as an unguessable capability token"
+    rejected: "Requiring portal authentication for every public document route"
+    accepted_loss: "Anyone holding the hash URL can view the document until it is rotated"
+    revisit_when: "Documents need revocation, expiry or audit of public access"
+data_model:
+  Item:
+    fields: [id, company_id, name, description, price, unit_id, creator_id]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+      - {to: Unit, kind: many-to-one, via: unit_id}
+      - {to: User, kind: many-to-one, via: creator_id}
+  Unit:
+    fields: [id, company_id, name]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+  TaxType:
+    fields: [id, company_id, name, percent, type, collective_tax]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+  Currency:
+    fields: [id, name, code, symbol, precision]
+    relations: []
+  ExchangeRateProvider:
+    fields: [id, company_id, driver, driver_config, active]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+  ExchangeRateLog:
+    fields: [id, company_id, base_currency_id, currency_id, exchange_rate]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+      - {to: Currency, kind: many-to-one, via: base_currency_id}
+      - {to: Currency, kind: many-to-one, via: currency_id}
+  PaymentMethod:
+    fields: [id, company_id, name]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+  CustomField:
+    fields: [id, company_id, model_type, label, type, options, is_required]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+  Note:
+    fields: [id, company_id, name, notes, type]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+  Company:
+    fields: [id, name, slug, logo, owner_id]
+    relations:
+      - {to: User, kind: many-to-one, via: owner_id}
+  User:
+    fields: [id, name, email, password, phone]
+    relations: []
+  UserCompany:
+    fields: [user_id, company_id]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Company, kind: many-to-one, via: company_id}
+  Role:
+    fields: [id, name, company_id]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+  Setting:
+    fields: [company_id, option, value]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+  Customer:
+    fields: [id, company_id, name, email, contact_name, phone, website, currency_id, prefix, enable_portal, password, creator_id]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+      - {to: Currency, kind: many-to-one, via: currency_id}
+      - {to: User, kind: many-to-one, via: creator_id}
+  Address:
+    fields: [id, type, name, address_street_1, city, state, country_id, zip]
+    relations: []
+  Estimate:
+    fields: [id, company_id, customer_id, creator_id, estimate_date, expiry_date, estimate_number, status, template_name, discount, discount_type, discount_val, sub_total, tax, total, currency_id, exchange_rate, base_sub_total, base_discount_val, base_tax, base_total, unique_hash]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+      - {to: Customer, kind: many-to-one, via: customer_id}
+      - {to: User, kind: many-to-one, via: creator_id}
+      - {to: Currency, kind: many-to-one, via: currency_id}
+  EstimateItem:
+    fields: [id, estimate_id, item_id, name, description, quantity, price, discount_type, discount_val, total, tax]
+    relations:
+      - {to: Estimate, kind: many-to-one, via: estimate_id}
+      - {to: Item, kind: many-to-one, via: item_id}
+  EstimateTax:
+    fields: [id, estimate_id, estimate_item_id, tax_type_id, percent, amount]
+    relations:
+      - {to: Estimate, kind: many-to-one, via: estimate_id}
+      - {to: EstimateItem, kind: many-to-one, via: estimate_item_id}
+      - {to: TaxType, kind: many-to-one, via: tax_type_id}
+  Invoice:
+    fields: [id, company_id, customer_id, creator_id, recurring_invoice_id, invoice_date, due_date, invoice_number, status, paid_status, overdue, sent, viewed, due_amount, template_name, discount, discount_type, discount_val, sub_total, tax, total, currency_id, exchange_rate, base_sub_total, base_discount_val, base_tax, base_total, base_due_amount, unique_hash]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+      - {to: Customer, kind: many-to-one, via: customer_id}
+      - {to: User, kind: many-to-one, via: creator_id}
+      - {to: RecurringInvoice, kind: many-to-one, via: recurring_invoice_id}
+      - {to: Currency, kind: many-to-one, via: currency_id}
+  InvoicePaidStatus:
+    fields: [invoice_id, value]
+    relations:
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+  InvoiceItem:
+    fields: [id, invoice_id, item_id, name, description, quantity, price, discount_type, discount_val, total, tax]
+    relations:
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+      - {to: Item, kind: many-to-one, via: item_id}
+  InvoiceTax:
+    fields: [id, invoice_id, invoice_item_id, tax_type_id, percent, amount]
+    relations:
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+      - {to: InvoiceItem, kind: many-to-one, via: invoice_item_id}
+      - {to: TaxType, kind: many-to-one, via: tax_type_id}
+  RecurringInvoice:
+    fields: [id, company_id, customer_id, creator_id, starts_at, frequency, next_invoice_at, limit_by, limit_count, limit_date, status, send_automatically, sub_total, tax, total, currency_id, exchange_rate, due_amount]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+      - {to: Customer, kind: many-to-one, via: customer_id}
+      - {to: User, kind: many-to-one, via: creator_id}
+      - {to: Currency, kind: many-to-one, via: currency_id}
+  Payment:
+    fields: [id, company_id, customer_id, creator_id, invoice_id, payment_method_id, payment_date, payment_number, payment_mode, amount, currency_id, exchange_rate, base_amount, notes, unique_hash]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+      - {to: Customer, kind: many-to-one, via: customer_id}
+      - {to: User, kind: many-to-one, via: creator_id}
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+      - {to: PaymentMethod, kind: many-to-one, via: payment_method_id}
+      - {to: Currency, kind: many-to-one, via: currency_id}
+  Expense:
+    fields: [id, company_id, customer_id, creator_id, expense_category_id, payment_method_id, expense_date, amount, currency_id, exchange_rate, base_amount, notes]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+      - {to: Customer, kind: many-to-one, via: customer_id}
+      - {to: User, kind: many-to-one, via: creator_id}
+      - {to: ExpenseCategory, kind: many-to-one, via: expense_category_id}
+      - {to: PaymentMethod, kind: many-to-one, via: payment_method_id}
+      - {to: Currency, kind: many-to-one, via: currency_id}
+  ExpenseCategory:
+    fields: [id, company_id, name, description]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+  Transaction:
+    fields: [id, company_id, type, amount, transaction_uuid]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+contracts:
+  tenant-resolution:
+    kind: http
+    producer: companies
+    consumers: [customers, catalog, estimates, invoices, payments]
+    idempotency: "Read endpoints are idempotent; the company header fallback is deterministic per user (CMP-R03)"
+    rules: [CMP-R01, CMP-R02, CMP-R10]
+  document-lifecycle:
+    kind: http
+    producer: invoices
+    consumers: [payments, estimates]
+    idempotency: "Status and paid_status transitions are guarded per endpoint; bulk deletes are idempotent on id lists (INV-R08)"
+    rules: [INV-R02, INV-R04, INV-R09, INV-R11]
+  payment-application:
+    kind: http
+    producer: payments
+    consumers: [invoices]
+    idempotency: "Update restores then re-applies due_amount so repeated updates converge (PAY-R05)"
+    rules: [PAY-R04, PAY-R05, PAY-R06, PAY-R08]
+  estimate-conversion:
+    kind: http
+    producer: estimates
+    consumers: [invoices]
+    idempotency: "Conversion is guarded by the estimate status; estimate_convert_action controls the source state (EST-R09)"
+    rules: [EST-R07, EST-R08, EST-R09]
+  recurring-invoice-scheduler:
+    kind: job
+    producer: invoices
+    consumers: [invoices]
+    idempotency: "Each ACTIVE recurring invoice owns one cron registration; next_invoice_at bounds duplicate generation (INV-R14)"
+    on_failure: "Failed generation leaves next_invoice_at for the next cron tick; job errors are logged, not retried inline"
+    rules: [INV-R12, INV-R13, INV-R14, INV-R15]
+  overdue-and-expiry-flags:
+    kind: job
+    producer: invoices
+    consumers: [invoices, estimates]
+    idempotency: "Daily flagging is idempotent: overdue and EXPIRED are boolean/date-derived flags (INV-R09, EST-R05)"
+    on_failure: "A failed run is retried on the next daily schedule; flags are recomputed from dates, not events"
+    rules: [INV-R09, EST-R05, EST-R06]
+  payment-pdf-job:
+    kind: job
+    producer: payments
+    consumers: [PDF Storage]
+    idempotency: "Regeneration overwrites the same PDF artifact per payment (PAY-R07)"
+    on_failure: "Queue failure leaves the previous PDF in place; the job can be re-dispatched manually"
+    rules: [PAY-R07]
+  customer-portal:
+    kind: screen
+    producer: customers
+    consumers: [Customer Portal]
+    rules: [CUS-R06, CUS-R07, CUS-R09]
+  public-document-access:
+    kind: http
+    producer: invoices
+    consumers: [Customer Portal]
+    idempotency: "Hash URLs are read-only GETs; estimate accept/reject updates status once (EST-R11)"
+    rules: [EST-R10, INV-R10, CUS-R07]
+external:
+  - Admin SPA
+  - Customer Portal
+  - PDF Storage
+  - Mail Driver
+  - Exchange Rate API
+structure: "Laravel app under app/, resources/js Vue admin, resources/views portal, database/migrations"

@@ -1,0 +1,370 @@
+stack:
+  language: TypeScript pnpm + Turborepo monorepo
+  api: Remix 2 webapp (apps/webapp) exposing the REST API and dashboard
+  database: PostgreSQL via Prisma (internal-packages/database)
+  queue: Redis-backed run queue consumed by Run Engine 2.0 (@internal/run-engine)
+  analytics: ClickHouse for run analytics
+  storage: S3-compatible object storage (MinIO) for payloads and deployment index snapshots
+  workers: supervisor app launching task containers on Docker or Kubernetes
+  scheduling: durable cron schedule-engine with deterministic phase spread
+decisions:
+  D01:
+    decision: Run Engine 2.0 keeps run state transitions transactional in PostgreSQL with Redis as the dispatch queue
+    because: NF03 requires persisted status transitions so retries and resumes never lose state; Redis provides low-latency dequeue
+    rejected: the retired v1 engine (MarXS queue + Graphile worker)
+    accepted_loss: two stores whose consistency must be managed
+    revisit_when: a Postgres-only queue proves sufficient at scale
+  D02:
+    decision: Task code executes in supervisor-managed containers, Docker by default with Kubernetes for scale-out
+    because: constraints.infra_allowed permits a Docker or Kubernetes worker runtime and untrusted user code needs isolation
+    rejected: in-process task execution inside the webapp
+    accepted_loss: container orchestration complexity for self-hosters
+    revisit_when: upstream matures a simpler worker runtime
+  D03:
+    decision: API keys are stored as SHA-256 hashes only
+    because: 'NF01: plaintext is shown once at creation and never recoverable'
+    rejected: reversible encryption of stored keys
+    accepted_loss: no key recovery; rotation is the only remedy
+    revisit_when: never
+  D04:
+    decision: Schedules are durable rows fired by a schedule engine with deterministic phase spread
+    because: cron fires must survive restarts and spread load across the window (SCH-R10, SCH-R11)
+    rejected: in-memory timers per schedule
+    accepted_loss: an extra table and engine to operate
+    revisit_when: never
+data_model:
+  WorkerDeployment:
+    fields:
+    - id
+    - friendly_id
+    - short_code
+    - version
+    - content_hash
+    - status
+    - type
+    - project_id
+    - environment_id
+    - worker_id
+    - image_reference
+    - index_object_key
+    - index_sha256
+    - runtime
+    - cli_version
+    - commit_sha
+    - external_id
+    - initiated_by_credential
+    - started_at
+    - installed_at
+    - built_at
+    - deployed_at
+    - failed_at
+    - canceled_at
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: RuntimeEnvironment
+      kind: many-to-one
+      via: environment_id
+  WorkerDeploymentMachine:
+    fields:
+    - id
+    - deployment_id
+    - machine_id
+    - image_reference
+    - template_key
+    relations:
+    - to: WorkerDeployment
+      kind: many-to-one
+      via: deployment_id
+  WorkerDeploymentPromotion:
+    fields:
+    - id
+    - label
+    - deployment_id
+    - environment_id
+    relations:
+    - to: WorkerDeployment
+      kind: many-to-one
+      via: deployment_id
+    - to: RuntimeEnvironment
+      kind: many-to-one
+      via: environment_id
+  BackgroundWorkerTask:
+    fields:
+    - id
+    - slug
+    - worker_id
+    - project_id
+    - runtime_environment_id
+    - retry_config
+    - queue_config
+    - machine_config
+    - gates
+    - max_duration_in_seconds
+    - ttl
+    - trigger_source
+    - payload_schema
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: RuntimeEnvironment
+      kind: many-to-one
+      via: runtime_environment_id
+  Project:
+  - id
+  - slug
+  - name
+  - external_ref
+  - organization_id
+  - deleted_at
+  - default_runtime
+  - version
+  - engine
+  RuntimeEnvironment:
+    fields:
+    - id
+    - slug
+    - shortcode
+    - type
+    - api_key
+    - paused
+    - archived_at
+    - maximum_concurrency_limit
+    - concurrency_limit_burst_factor
+    - parent_environment_id
+    - branch_name
+    - project_id
+    - organization_id
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: RuntimeEnvironment
+      kind: many-to-one
+      via: parent_environment_id
+  ApiKey:
+  - id
+  - name
+  - key_hash
+  - last_four
+  - scopes
+  - preset_id
+  - allowed_ip_ranges
+  - expires_at
+  - revoked_at
+  - quarantined_at
+  - quarantine_expires_at
+  - last_used_at
+  RevokedApiKey:
+    fields:
+    - id
+    - api_key
+    - runtime_environment_id
+    - expires_at
+    - quarantined_at
+    relations:
+    - to: ApiKey
+      kind: many-to-one
+      via: api_key
+    - to: RuntimeEnvironment
+      kind: many-to-one
+      via: runtime_environment_id
+  TaskQueue:
+    fields:
+    - id
+    - friendly_id
+    - name
+    - type
+    - role
+    - version
+    - concurrency_version
+    - concurrency_limit
+    - concurrency_limit_base
+    - concurrency_limit_override_percent
+    - total_concurrency_limit
+    - total_concurrency_limit_base
+    - rate_limit
+    - paused
+    - archived_at
+    - project_id
+    - runtime_environment_id
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: RuntimeEnvironment
+      kind: many-to-one
+      via: runtime_environment_id
+  TaskRun:
+    fields:
+    - id
+    - friendly_id
+    - number
+    - status
+    - status_reason
+    - task_identifier
+    - payload
+    - queue
+    - worker_queue
+    - concurrency_key
+    - gates
+    - delay_until
+    - queued_at
+    - ttl
+    - expired_at
+    - max_attempts
+    - locked_retry_config
+    - idempotency_key
+    - idempotency_key_expires_at
+    - debounce
+    - run_tags
+    - priority_ms
+    - attempt_number
+    - parent_task_run_id
+    - batch_id
+    - runtime_environment_id
+    - project_id
+    - created_at
+    - started_at
+    - executed_at
+    - completed_at
+    - is_test
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: RuntimeEnvironment
+      kind: many-to-one
+      via: runtime_environment_id
+    - to: BatchTaskRun
+      kind: many-to-one
+      via: batch_id
+    - to: TaskRun
+      kind: many-to-one
+      via: parent_task_run_id
+  TaskRunAttempt:
+    fields:
+    - id
+    - task_run_id
+    - attempt_number
+    - status
+    - error
+    relations:
+    - to: TaskRun
+      kind: many-to-one
+      via: task_run_id
+  BatchTaskRun:
+    fields:
+    - id
+    - friendly_id
+    - status
+    - sealed
+    - expected_count
+    - completed_count
+    - run_ids
+    relations:
+    - to: TaskRun
+      kind: many-to-many
+      via: run_ids
+  TaskSchedule:
+    fields:
+    - id
+    - friendly_id
+    - type
+    - task_identifier
+    - deduplication_key
+    - user_provided_deduplication_key
+    - generator_expression
+    - timezone
+    - window_duration_seconds
+    - window_percentage
+    - default_window_duration_seconds
+    - minimum_window_duration_seconds
+    - external_id
+    - active
+    - project_id
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  TaskScheduleInstance:
+    fields:
+    - id
+    - task_schedule_id
+    - environment_id
+    - project_id
+    - schedule_phase
+    - active
+    relations:
+    - to: TaskSchedule
+      kind: many-to-one
+      via: task_schedule_id
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: RuntimeEnvironment
+      kind: many-to-one
+      via: environment_id
+contracts:
+  run_trigger:
+    kind: http
+    producer: sdk-clients
+    consumers:
+    - runs
+    idempotency: idempotency key unique per environment, task and key returns the existing run (RUN-R02, RUN-R03)
+    rules: RUN-R01, RUN-R02, RUN-R03, RUN-R06
+  run_dispatch:
+    kind: queue
+    producer: runs
+    consumers:
+    - queues
+    idempotency: dequeue locks the run and records one TaskRunAttempt per try (RUN-R08)
+    on_failure: retriable errors retry with exponential backoff until maxAttempts; non-retriable errors fail fast (RUN-R09, RUN-R10)
+    rules: RUN-R08, RUN-R09, RUN-R10, RUN-R15, QUE-R03, QUE-R08
+  schedule_fire:
+    kind: job
+    producer: schedules
+    consumers:
+    - runs
+    idempotency: deterministic schedule phase plus deduplication key prevent duplicate fires (SCH-R03, SCH-R11)
+    on_failure: inactive schedules or instances and archived environments skip the fire (SCH-R07, SCH-R08, SCH-R09)
+    rules: SCH-R01, SCH-R02, SCH-R03, SCH-R11, SCH-R12
+  deployment_register:
+    kind: http
+    producer: cli-clients
+    consumers:
+    - deployments
+    idempotency: deployment version unique per environment; index snapshot deduplicated by sha256 (DEP-R01, DEP-R03)
+    rules: DEP-R01, DEP-R02, DEP-R03, DEP-R05
+  api_key_auth:
+    kind: http
+    producer: api-clients
+    consumers:
+    - projects
+    idempotency: every request re-validates key hash, expiry, revocation, quarantine and IP ranges (PRJ-R03, PRJ-R05, PRJ-R06, PRJ-R07)
+    rules: PRJ-R02, PRJ-R03, PRJ-R06, PRJ-R07, PRJ-R08
+  task_execution:
+    kind: job
+    producer: deployments
+    consumers:
+    - task-workers
+    idempotency: deploy-time retry, queue and machine defaults are locked onto the run at dequeue (DEP-R09)
+    on_failure: OOM failures retry on the configured machine; TTL expiry marks the run EXPIRED (RUN-R11, RUN-R12)
+    rules: DEP-R09, RUN-R08, RUN-R11, RUN-R12
+external:
+- sdk-clients
+- api-clients
+- cli-clients
+- task-workers
+- github-actions
+structure:
+- apps/webapp
+- apps/supervisor
+- internal-packages/run-engine
+- internal-packages/database
+- internal-packages/redis
+- internal-packages/schedule-engine
+- internal-packages/clickhouse
+- packages

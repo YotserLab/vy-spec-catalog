@@ -1,0 +1,122 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Java 21 + Spring MVC 6.2 (WAR on Tomcat), Hibernate/JPA, Maven build"
+  database: "PostgreSQL 14+ via JPA/Hibernate; Liquibase changelogs for schema"
+  frontend: "React 17 + Carbon Design System, Vite build, React Intl i18n"
+  interoperability: "HAPI FHIR R4 server (separate container) plus hapi-fhir-client sync"
+  analyzers: "Analyzer Bridge service as separate process (docker-compose.analyzers.yml)"
+  deployment: "Docker Compose: app WAR + PostgreSQL + HAPI FHIR + Nginx reverse proxy"
+  notifications: "SMTP email and JSMPP SMPP gateway for SMS alerts"
+  extensibility: "openelis-spi module API for plugins"
+decisions:
+  D01:
+    decision: "Strict five-layer backend (valueholder, DAO, service, controller, form) with transactions opened in services"
+    because: "upstream constitution mandates the layering so controllers never traverse lazy entity graphs and every write is transactional"
+    rejected: "anemic CRUD with business logic in controllers or DAOs"
+    accepted_loss: "more boilerplate per feature and no controller-level shortcuts"
+    revisit_when: "a framework migration such as Spring Boot is adopted upstream"
+  D02:
+    decision: "Expose and sync clinical data through HL7 FHIR R4 and IHE profiles"
+    because: "national health information exchanges in 30+ countries require standards-based interoperability, not proprietary APIs"
+    rejected: "custom JSON APIs as the external integration contract"
+    accepted_loss: "every externally exposed entity needs a fhir_uuid column and transform mapping"
+    revisit_when: "FHIR version or national profile requirements change"
+  D03:
+    decision: "Country and laboratory variation implemented via database-driven configuration"
+    because: "the product serves 30+ countries with different accession formats, validation patterns and languages; config avoids code forks"
+    rejected: "per-country code branches or separate forks"
+    accepted_loss: "the configuration matrix grows with each new country requirement"
+    revisit_when: "configuration combinations become unmanageable or contradictory"
+  D04:
+    decision: "Instrument integration through a separate Analyzer Bridge process instead of in-process drivers"
+    because: "analyzer protocols (ASTM, HL7, serial/TCP) are heterogeneous and unstable; isolation protects the LIS core"
+    rejected: "per-analyzer drivers embedded in the web application"
+    accepted_loss: "an extra deployment component and a network hop for every analyzer exchange"
+    revisit_when: "bridge latency or protocol coverage stalls instrument onboarding"
+  D05:
+    decision: "Single PostgreSQL database with Hibernate/JPA and Liquibase migrations inside one WAR"
+    because: "constraints.infra_allowed lists postgresql and tomcat war deployment; labs need one transactional store of record"
+    rejected: "per-module databases or non-relational stores for clinical data"
+    accepted_loss: "vertical scaling ceiling of a single database server"
+    revisit_when: "multi-site or federated deployment requirements emerge"
+data_model:
+  Patient: {fields: [id, patient_id, first_name, last_name, birth_date, gender, person_id]}
+  Sample: {fields: [id, fhir_uuid, accession_number, patient_id, requester_id, status, order_priority, collection_date, received_timestamp, entered_date, released_date, referring_id, bar_code], relations: [{to: Patient, kind: many-to-one, via: patient_id}]}
+  SampleItem: {fields: [id, sample_id, test_id, status_id, sequence_number, completed_date], relations: [{to: Sample, kind: many-to-one, via: sample_id}, {to: Test, kind: many-to-one, via: test_id}]}
+  Test: {fields: [id, name, description, status, method_id, test_unit_id, is_active], relations: [{to: TestMethod, kind: many-to-one, via: method_id}, {to: UnitOfMeasure, kind: many-to-one, via: test_unit_id}]}
+  Analyte: {fields: [id, name, description, is_calculated, is_reflex, is_replicable]}
+  TestAnalyte: {fields: [id, test_id, analyte_id, sort_order], relations: [{to: Test, kind: many-to-one, via: test_id}, {to: Analyte, kind: many-to-one, via: analyte_id}]}
+  TestMethod: {fields: [id, name, is_active]}
+  UnitOfMeasure: {fields: [id, name]}
+  TypeOfTestResult: {fields: [id, name, is_system]}
+  Dictionary: {fields: [id, category, value, name, is_system]}
+  Analysis: {fields: [id, sample_item_id, test_id, status_id, completed_date, entered_date], relations: [{to: SampleItem, kind: many-to-one, via: sample_item_id}, {to: Test, kind: many-to-one, via: test_id}]}
+  Result: {fields: [id, analysis_id, test_result_id, result_type, entered_value, normalized_value, is_validated, is_abnormal, entered_date, complete_date], relations: [{to: Analysis, kind: many-to-one, via: analysis_id}, {to: TypeOfTestResult, kind: many-to-one, via: test_result_id}]}
+  ResultSignature: {fields: [id, result_id, signature_type, is_revised, reviewer_name], relations: [{to: Result, kind: many-to-one, via: result_id}]}
+  Referral: {fields: [id, sample_item_id, referral_set_id, referral_reason_id, status], relations: [{to: SampleItem, kind: many-to-one, via: sample_item_id}]}
+  ReferralResult: {fields: [id, referral_id, result_value, referred_report_date], relations: [{to: Referral, kind: many-to-one, via: referral_id}]}
+  QCControlLot: {fields: [id, analyte_id, reagent_lot_id, expiration_date, mean, std_dev], relations: [{to: Analyte, kind: many-to-one, via: analyte_id}]}
+  QCResult: {fields: [id, control_lot_id, test_id, value, run_date, verdict], relations: [{to: QCControlLot, kind: many-to-one, via: control_lot_id}, {to: Test, kind: many-to-one, via: test_id}]}
+  QCStatistics: {fields: [id, control_lot_id, calculation_date, mean, standard_deviation, num_values, calculation_method, validity_start, validity_end], relations: [{to: QCControlLot, kind: many-to-one, via: control_lot_id}]}
+  WestgardRuleConfig: {fields: [id, rule_name, enabled]}
+  QCRuleViolation: {fields: [id, run_id, rule_id, details], relations: [{to: QCResult, kind: many-to-one, via: run_id}, {to: WestgardRuleConfig, kind: many-to-one, via: rule_id}]}
+  QcHold: {fields: [id, scope, reason, created_by]}
+  Analyzer: {fields: [id, name, active, status, bridge_connection_id, test_unit_ids, last_activated_date]}
+  AnalyzerMapping: {fields: [id, analyzer_id, test_id, external_code], relations: [{to: Analyzer, kind: many-to-one, via: analyzer_id}, {to: Test, kind: many-to-one, via: test_id}]}
+  AnalyzerActivationRecord: {fields: [id, analyzer_id, activated_at, activated_by], relations: [{to: Analyzer, kind: many-to-one, via: analyzer_id}]}
+  AnalyzerResults: {fields: [id, analyzer_id, accession_number, result_payload, imported_at], relations: [{to: Analyzer, kind: many-to-one, via: analyzer_id}]}
+  AnalyzerDeliveryBundle: {fields: [id, analyzer_id, status, delivered_at], relations: [{to: Analyzer, kind: many-to-one, via: analyzer_id}]}
+  BatchWorkplan: {fields: [id, name, analyzer_id, status, created_by, created_date], relations: [{to: Analyzer, kind: many-to-one, via: analyzer_id}]}
+  BatchWorkplanItem: {fields: [id, workplan_id, sample_item_id, analysis_id], relations: [{to: BatchWorkplan, kind: many-to-one, via: workplan_id}, {to: SampleItem, kind: many-to-one, via: sample_item_id}, {to: Analysis, kind: many-to-one, via: analysis_id}]}
+  BatchQcStatus: {fields: [id, workplan_id, status], relations: [{to: BatchWorkplan, kind: many-to-one, via: workplan_id}]}
+  BatchQcRelease: {fields: [id, workplan_id, released_by, released_at], relations: [{to: BatchWorkplan, kind: many-to-one, via: workplan_id}]}
+  BatchWorkplanQcRelease: {fields: [id, workplan_id, qc_run_id], relations: [{to: BatchWorkplan, kind: many-to-one, via: workplan_id}, {to: QCResult, kind: many-to-one, via: qc_run_id}]}
+  SystemUser: {fields: [id, first_name, last_name, login_name, is_active, is_employee, external_id, initials]}
+  Role: {fields: [id, name, description, grouping_role, grouping_parent, active, editable]}
+  UserRole: {fields: [system_user_id, role_id], relations: [{to: SystemUser, kind: many-to-one, via: system_user_id}, {to: Role, kind: many-to-one, via: role_id}]}
+  SystemUserModule: {fields: [system_user_id, system_module_id, has_select, has_add, has_update, has_delete], relations: [{to: SystemUser, kind: many-to-one, via: system_user_id}]}
+  RoleModule: {fields: [role_id, system_module_id, has_select, has_add, has_update, has_delete], relations: [{to: Role, kind: many-to-one, via: role_id}]}
+contracts:
+  fhir_sync:
+    kind: http
+    producer: results
+    consumers: ["HAPI FHIR R4 server", "national health information exchanges (IHE/FHIR)"]
+    rules: [RES-R01, RES-R09, SMP-R05]
+  analyzer_result_import:
+    kind: http
+    producer: "Analyzer Bridge service"
+    consumers: [analyzers, results]
+    rules: [ANZ-R05, ANZ-R06, RES-R01]
+  worklist_delivery:
+    kind: job
+    producer: batches
+    consumers: [analyzers, "Analyzer Bridge service"]
+    idempotency: "delivery bundles are keyed by workplan and re-deliverable without duplicating queued analyses"
+    on_failure: "failed deliveries are recorded on the bundle and surfaced for staff reconciliation per ANZ-R08"
+    rules: [BAT-R04, ANZ-R07, ANZ-R08]
+  qc_alerts:
+    kind: event
+    producer: quality-control
+    consumers: [users-access, "SMTP email gateway", "SMPP SMS gateway"]
+    idempotency: "alert fan-out is per violation/run so repeated evaluations do not re-notify the same contacts"
+    on_failure: "notification failure is logged while the QC hold still blocks batch release"
+    rules: [QCL-R08, QCL-R10, BAT-R04]
+  order_entry_screens:
+    kind: screen
+    producer: samples
+    consumers: [tests, results, users-access]
+    rules: [SMP-R05, TST-R09, RES-R01]
+external:
+  - "HAPI FHIR R4 server"
+  - "Analyzer Bridge service"
+  - "national health information exchanges (IHE/FHIR)"
+  - "SMTP email gateway"
+  - "SMPP SMS gateway"
+  - "LDAP identity provider"
+  - "reference laboratories receiving referrals"
+structure:
+  - "src/main/java/org/openelisglobal: valueholder/dao/service/controller/form layers"
+  - "src/main/resources/liquibase: schema changelogs"
+  - "frontend/: React 17 + Carbon SPA"
+  - "fhir/: HAPI FHIR server container config"
+  - "nginx-proxy/: reverse proxy and SSL termination"

@@ -1,0 +1,211 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Elixir/Phoenix + Ecto (postgrex) on PostgreSQL"
+  jobs: "Oban queues on PostgreSQL: mailer, system_mailer, campaign_renderer, campaign_scheduler, system"
+  frontend: "Phoenix LiveView + HEEx templates"
+  mail: "Swoosh sender adapters: SMTP, SES via ExAws, Mailgun, Postmark, SendGrid, local test"
+  storage: "local filesystem storage adapter; Solid/ETS for cache and rate-limit state"
+  tracking: "Phoenix controller endpoints for open pixel, click redirect, unsubscribe links and provider webhooks"
+decisions:
+  D01:
+    decision: "Use a single PostgreSQL repository for relational data and Oban queues"
+    because: "credits, segments, messages and tracking need relational integrity while Oban runs on the same database (constraints.infra_allowed; NF01-NF03)"
+    rejected: "document store plus a separate external queue broker"
+    accepted_loss: "PostgreSQL is a hard runtime dependency"
+    revisit_when: "write throughput outgrows a single PostgreSQL instance"
+  D02:
+    decision: "Run all async work (render, delivery, scheduling, pruners) as Oban jobs on PostgreSQL"
+    because: "self-hosters get reliable background processing without operating Redis or another broker (constraints.infra_allowed)"
+    rejected: "external job broker such as Sidekiq or a message queue"
+    accepted_loss: "job throughput is bounded by PostgreSQL"
+    revisit_when: "delivery volume requires dedicated queue infrastructure"
+  D03:
+    decision: "Abstract outbound mail behind Swoosh sender adapters"
+    because: "one behaviour covers SMTP, SES, Mailgun, Postmark and SendGrid so each self-hoster picks a provider (constraints.infra_allowed; DLV-R02)"
+    rejected: "a single hard-coded email service provider"
+    accepted_loss: "per-adapter verification and rate-limit quirks to maintain"
+    revisit_when: "a provider API change breaks the adapter contract"
+  D04:
+    decision: "Sign public opt-in and unsubscribe links with HMAC instead of stored tokens"
+    because: "links must verify without session state or a token table lookup (NF04)"
+    rejected: "opaque single-use tokens persisted server-side"
+    accepted_loss: "links cannot be revoked individually before their signature window ends"
+    revisit_when: "compliance requires instant revocation of outstanding links"
+data_model:
+  Campaign:
+    fields: ["subject: string", "preview_text: string", "template_id: uuid", "sender_id: uuid", "segment_id: uuid", "scheduled_for: timestamp", "sent_at: timestamp", "public_link_enabled: boolean", "data: json"]
+    relations:
+      - {to: Template, kind: many-to-one, via: template_id}
+      - {to: Sender, kind: many-to-one, via: sender_id}
+      - {to: Segment, kind: many-to-one, via: segment_id}
+      - {to: CampaignSettings, kind: one-to-one}
+      - {to: Message, kind: one-to-many}
+  CampaignSettings:
+    fields: ["send_at: timestamp", "track_opens: boolean", "track_clicks: boolean"]
+    relations:
+      - {to: Campaign, kind: one-to-one}
+  Contact:
+    fields: ["email: string", "external_id: string", "first_name: string", "last_name: string", "status: string", "data: json", "double_opt_in_at: timestamp"]
+    relations:
+      - {to: TrackingEvent, kind: one-to-many, via: contact_id}
+      - {to: Message, kind: one-to-many, via: recipient_email}
+  Segment:
+    fields: ["name: string", "filter: json"]
+    relations:
+      - {to: Campaign, kind: one-to-many, via: segment_id}
+  Form:
+    fields: ["name: string", "field_settings: json", "settings: json", "sender_id: uuid"]
+    relations:
+      - {to: Sender, kind: many-to-one, via: sender_id}
+      - {to: FormParams, kind: one-to-many}
+  FormParams:
+    fields: ["email: string", "params: json", "ip: string", "cancelled_at: timestamp"]
+    relations:
+      - {to: Form, kind: many-to-one}
+  Message:
+    fields: ["recipient_email: string", "subject: string", "html_body: string", "text_body: string", "status: string", "priority: int", "render_attempt: int", "sent_at: timestamp", "receipt: json"]
+    relations:
+      - {to: Contact, kind: many-to-one, via: recipient_email}
+      - {to: TrackingEvent, kind: one-to-many, via: message_id}
+      - {to: Click, kind: one-to-many, via: message_id}
+      - {to: Link, kind: one-to-many, via: message_id}
+  Sender:
+    fields: ["name: string", "from_email: string", "from_name: string", "reply_to: string", "verified_from_email: string", "config: json"]
+    relations:
+      - {to: Campaign, kind: one-to-many, via: sender_id}
+      - {to: Form, kind: one-to-many, via: sender_id}
+      - {to: RateLimiterState, kind: one-to-one, via: sender_id}
+  SharedSender:
+    fields: ["name: string", "adapter: string", "config: json"]
+  RateLimiterState:
+    fields: ["sender_id: uuid", "tokens: float", "updated_at: timestamp"]
+    relations:
+      - {to: Sender, kind: many-to-one, via: sender_id}
+  File:
+    fields: ["uuid: uuid", "project_id: uuid", "filename: string", "media_type: string", "size: int", "adapter: string", "adapter_data: json"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+  User:
+    fields: ["email: string", "password_hash: string", "given_name: string", "family_name: string", "locale: string", "activated_at: timestamp"]
+    relations:
+      - {to: Group, kind: many-to-many}
+      - {to: Token, kind: one-to-many}
+      - {to: ApiKey, kind: one-to-many}
+      - {to: AuthEvent, kind: one-to-many, via: user_id}
+      - {to: AuthEvent, kind: one-to-many, via: actor_id}
+  Group:
+    fields: ["name: string", "parent: uuid"]
+    relations:
+      - {to: Group, kind: many-to-one, via: parent}
+      - {to: Project, kind: one-to-many, via: group_id}
+  Role:
+    fields: ["name: string", "permissions: list", "inherited: list"]
+    relations:
+      - {to: Permission, kind: many-to-many, via: permissions}
+      - {to: Role, kind: many-to-many, via: inherited}
+  Permission:
+    fields: ["name: string"]
+    relations:
+      - {to: Role, kind: many-to-many, via: permissions}
+  Token:
+    fields: ["scope: string", "user_id: uuid", "expires_at: timestamp"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  ApiKey:
+    fields: ["user_id: uuid", "project_id: uuid", "name: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Project, kind: many-to-one, via: project_id}
+  AuthEvent:
+    fields: ["type: string", "user_id: uuid", "actor_id: uuid", "ip: string", "data: json"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: User, kind: many-to-one, via: actor_id}
+  Project:
+    fields: ["name: string", "group_id: uuid"]
+    relations:
+      - {to: Group, kind: many-to-one, via: group_id}
+      - {to: CreditTransaction, kind: one-to-many, via: account_id}
+      - {to: File, kind: one-to-many}
+      - {to: ApiKey, kind: one-to-many}
+  CreditTransaction:
+    fields: ["account_id: uuid", "amount: int", "valid_from: timestamp", "expires_at: timestamp"]
+    relations:
+      - {to: Project, kind: many-to-one, via: account_id}
+  Template:
+    fields: ["name: string", "type: string", "styles: string", "assigns: json", "html_body: string", "text_body: string", "mjml_body: string"]
+    relations:
+      - {to: Campaign, kind: one-to-many, via: template_id}
+  TrackingEvent:
+    fields: ["type: string", "contact_id: uuid", "message_id: uuid", "data: json"]
+    relations:
+      - {to: Contact, kind: many-to-one, via: contact_id}
+      - {to: Message, kind: many-to-one, via: message_id}
+  Click:
+    fields: ["message_id: uuid", "link_id: uuid", "clicked_at: timestamp"]
+    relations:
+      - {to: Message, kind: many-to-one, via: message_id}
+      - {to: Link, kind: many-to-one, via: link_id}
+  Link:
+    fields: ["url: string", "message_id: uuid"]
+    relations:
+      - {to: Message, kind: many-to-one, via: message_id}
+contracts:
+  campaign-render-delivery:
+    kind: job
+    producer: campaigns
+    consumers: [delivery]
+    idempotency: "delivery inserts one unrendered message per active contact; re-runs are bounded by message status and render_attempt (DLV-R01, CMP-R04)"
+    on_failure: "Oban rescue workers retry failed renders; a failed delivery clears scheduled_for so the campaign returns to unscheduled (DLV-R07, CMP-R06)"
+    rules: [CMP-R02, CMP-R03, CMP-R04, CMP-R05, CMP-R06, DLV-R01, DLV-R07]
+  scheduled-campaign-scan:
+    kind: job
+    producer: campaigns
+    consumers: [delivery]
+    idempotency: "the scheduler cron re-evaluates scheduled_for each minute; sent campaigns are rejected by the delivery lock (CMP-R03, CMP-R04)"
+    on_failure: "Oban Lifeline rescues stuck jobs; failed delivery resets scheduled_for (CMP-R06, DLV-R07)"
+    rules: [CMP-R03, CMP-R04, CMP-R06]
+  subscribe-double-opt-in:
+    kind: http
+    producer: contacts
+    consumers: ["Anonymous subscriber"]
+    idempotency: "form submission upserts by email; unsubscribe is idempotent on timestamp (CON-R03, CON-R10)"
+    rules: [CON-R03, CON-R04, CON-R05, CON-R06, CON-R08]
+  tracking-endpoints:
+    kind: http
+    producer: tracking
+    consumers: ["Email recipient"]
+    idempotency: "only the first open/click sets timestamps and logs events; unsubscribe requires confirmation for recent sends (TRK-R01, TRK-R02, TRK-R04)"
+    rules: [TRK-R01, TRK-R02, TRK-R03, TRK-R04]
+  provider-webhooks:
+    kind: http
+    producer: "Email provider webhook"
+    consumers: [tracking, contacts]
+    idempotency: "SNS webhook accepted only with valid signature; SubscriptionConfirmation auto-confirmed (TRK-R05)"
+    rules: [TRK-R05, TRK-R06, CON-R11]
+  public-campaign-archive:
+    kind: http
+    producer: campaigns
+    consumers: ["Public visitor"]
+    idempotency: "archive is publicly viewable only when public_link_enabled is set (CMP-R09)"
+    rules: [CMP-R09, TRK-R07]
+  project-api:
+    kind: http
+    producer: identity
+    consumers: ["API client", "Web UI user"]
+    idempotency: "per-project API keys scope access; cross-project references are rejected (IDT-R05, PRJ-R02)"
+    rules: [IDT-R05, PRJ-R01, PRJ-R02]
+  file-uploads:
+    kind: http
+    producer: files
+    consumers: ["Web UI user"]
+    idempotency: "upload stores adapter_data keyed by uuid; delete removes through the configured adapter (FIL-R01, FIL-R02)"
+    rules: [FIL-R01, FIL-R02, FIL-R03, FIL-R04, FIL-R05]
+external:
+  - "Anonymous subscriber"
+  - "Email recipient"
+  - "Public visitor"
+  - "API client"
+  - "Web UI user"
+  - "Email provider webhook"
+structure: "mix.exs umbrella-style app: lib/keila/{accounts,auth,contacts,files,instance,mailings,projects,templates,tracking}; config/, priv/repo migrations"

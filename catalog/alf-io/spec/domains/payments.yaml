@@ -1,0 +1,133 @@
+domain: payments
+prefix: PAY
+summary: Online and offline payment processing, transaction states, refunds and billing documents.
+patterns: [ports-and-adapters, state-machine, embedded-queue]
+pattern_details:
+  ports-and-adapters:
+    roles:
+      port: PaymentProvider
+      selector: PaymentProxy
+      adapters: [StripeCreditCardManager, StripeWebhookPaymentManager, PayPalManager, MollieConnectManager, MollieWebhookPaymentManager, SaferpayManager, BankTransferManager, DeferredBankTransferManager, RevolutBankTransferManager, OnSiteManager, CustomOfflinePaymentManager]
+      context: [PaymentSpecification, PaymentContext, TransactionRequest]
+    evidence: ["src/main/java/alfio/model/transaction/PaymentProvider.java", "src/main/java/alfio/model/transaction/PaymentProxy.java", "src/main/java/alfio/manager/payment/", "src/main/java/alfio/manager/PaymentManager.java"]
+    note: "all providers implement PaymentProvider; PaymentManager injects the provider list and selects by proxy and capabilities"
+  state-machine:
+    roles:
+      subject: "Transaction.Status"
+      states: [PENDING, OFFLINE_MATCHING_PAYMENT_FOUND, OFFLINE_PENDING_REVIEW, OFFLINE_DISABLE_MATCH, COMPLETE, FAILED, CANCELLED, INVALID]
+    evidence: ["src/main/java/alfio/model/transaction/Transaction.java"]
+    note: "offline matching and review states gate whether a transaction counts as paid"
+  embedded-queue:
+    roles:
+      queue: admin_job_queue
+      executors: [BillingDocumentJobExecutor]
+      jobs: [CHECK_OFFLINE_PAYMENTS, SEND_OFFLINE_PAYMENT_TO_ORGANIZER, SEND_OFFLINE_PAYMENT_REMINDER]
+    evidence: ["src/main/java/alfio/manager/system/AdminJobExecutor.java", "src/main/java/alfio/job/Jobs.java"]
+entities:
+  Transaction:
+  - id
+  - transaction_id
+  - payment_id
+  - reservation_id
+  - timestamp
+  - price_in_cents
+  - currency
+  - description
+  - payment_proxy
+  - platform_fee
+  - gateway_fee
+  - status
+  - metadata
+  BillingDocument:
+  - id
+  - event_id
+  - number
+  - reservation_id
+  - type
+  - model
+  - generation_timestamp
+  - status
+  InvoiceSequence:
+  - organization_id
+  - sequence
+states:
+  Transaction: pending -> complete | failed | cancelled | invalid | offline_matching_payment_found | offline_pending_review | offline_disable_match
+permissions:
+  payment_provider:
+  - confirm
+  - fail
+  - refund
+  attendee:
+  - pay
+  - request_invoice
+  organizer:
+  - confirm_offline_payment
+  - issue_credit_note
+  - view_documents
+rules:
+  PAY-R01: A transaction has status pending, complete, failed, cancelled, invalid or one of the offline
+    matching states; only complete transactions count toward a paid reservation.
+  PAY-R02: Confirming an offline payment requires the paid amount to equal the reservation total exactly;
+    mismatched amounts are rejected.
+  PAY-R03: When a payment is confirmed the reservation moves toward complete and its tickets become acquired;
+    free reservations complete without a payment.
+  PAY-R04: Billing documents are of type invoice, receipt or credit note with status valid or not valid; a
+    document is generated per reservation and stored with its model data.
+  PAY-R05: Invoice numbers come from a per-organization sequence incremented under lock when the attendee
+    requests an invoice; credit notes get their own per-organization sequence.
+  PAY-R06: Cancelling a reservation that has an invoice generates a credit note and marks the reservation
+    credit_note_issued.
+  PAY-R07: A failed online payment leaves the reservation alive and grants a minimum additional timeout
+    (default 10 minutes) before expiry.
+  PAY-R08: Refunds are processed through the payment provider abstraction; refunded amounts reduce the
+    reservation pending sum and can trigger credit notes.
+  PAY-R09: Payment gateway fees and platform fees are recorded per transaction in cents alongside the charged
+    amount.
+  PAY-R10: Payment methods are filtered by the ticket categories and event configuration; an event with only
+    free categories completes without payment.
+use_cases:
+  PAY-UC01:
+    priority: P1
+    story: Attendee pays a reservation online through a payment provider
+    rules:
+    - PAY-R01
+    - PAY-R03
+    - PAY-R07
+    acceptance:
+    - Given a pending reservation with paid categories, when the provider confirms the payment, then the
+      transaction is complete, the reservation completes and tickets are acquired
+    - Given the provider reports failure, when the reservation deadline logic runs, then the reservation stays
+      alive for at least the minimum post-failure timeout
+  PAY-UC02:
+    priority: P1
+    story: Organizer confirms an offline payment (bank transfer, on-site)
+    rules:
+    - PAY-R02
+    - PAY-R03
+    acceptance:
+    - Given an offline reservation whose paid amount equals the total, when the organizer confirms, then the
+      payment is recorded and the reservation completes
+    - Given a paid amount different from the total, when the organizer tries to confirm, then it is rejected
+  PAY-UC03:
+    priority: P2
+    story: Attendee requests an invoice for a paid reservation
+    rules:
+    - PAY-R04
+    - PAY-R05
+    acceptance:
+    - Given a paid reservation with invoice requested, when billing documents are generated, then an invoice
+      with the next organization sequence number is produced
+  PAY-UC04:
+    priority: P2
+    story: Organizer cancels a paid reservation and issues a credit note
+    rules:
+    - PAY-R06
+    - PAY-R08
+    acceptance:
+    - Given a paid reservation with an invoice, when the organizer cancels it, then a credit note is generated
+      and the reservation is marked credit_note_issued
+edge_cases:
+- Payment confirmed after reservation expired -> PAY-R07
+- Partial offline payment amount -> PAY-R02
+- Two invoices requested concurrently -> PAY-R05
+- Refund exceeds remaining paid amount -> PAY-R08

@@ -1,0 +1,104 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "Go services (cmd/, internal/services) — chi/echo HTTP REST under /api/v1 plus ConnectRPC/gRPC endpoints (NF04)"
+  database: "PostgreSQL as both durability store and message queue (SERVER_MSGQUEUE_KIND=postgres)"
+  engine: "internal/ scheduler + dispatcher assigning task runs to workers in bulk"
+  expressions: "CEL (cel-go) evaluated server-side for filters, concurrency, rate limits, idempotency (NF03)"
+  scheduling: "gocronutils-based cron scheduler for CronTrigger/ScheduledRun"
+  observability: "OpenTelemetry traces/metrics via otel exporters"
+  frontend: "separate SPA (frontend/) — out of spec scope"
+decisions:
+  D01:
+    decision: "Use PostgreSQL tables as the message queue and durability layer instead of a dedicated broker"
+    because: "NF01 and NF02 require durable, recoverable task state; upstream sets SERVER_MSGQUEUE_KIND=postgres and documents Postgres-backed durability as the differentiator"
+    rejected: "Kafka/RabbitMQ/NATS as the queue backbone"
+    accepted_loss: "throughput ceiling around 10k tasks/second and heavier DB load than broker-based queues"
+    revisit_when: "measured throughput exceeds what PostgreSQL-backed queues sustain"
+  D02:
+    decision: "Evaluate all dynamic expressions (CEL) server-side: event filters, concurrency keys, rate-limit keys, idempotency and max-runs"
+    because: "NF03 requires consistent server-side evaluation with failures recorded as observability events"
+    rejected: "client-side or SDK-side expression evaluation"
+    accepted_loss: "CEL evaluation latency on the dispatch path"
+    revisit_when: "expression evaluation shows up in dispatcher latency profiles"
+  D03:
+    decision: "Expose both a versioned REST API (/api/v1, OpenAPI) and ConnectRPC/gRPC services for SDK workers and event ingestion"
+    because: "NF04 documents the dual surface: REST for management, gRPC for worker streaming and ingestion"
+    rejected: "REST-only or gRPC-only API"
+    accepted_loss: "two API surfaces to keep contract-compatible"
+    revisit_when: "one surface stops being used by SDKs"
+  D04:
+    decision: "Dispatch task assignments in bulk per dispatcher with worker slot/label matching and stickiness"
+    because: "WRK rules require slot accounting, label selectors and sticky reassignment to keep workers efficient"
+    rejected: "one-message-per-task round trips to workers"
+    accepted_loss: "assignment batches can delay tail tasks behind bulk sends"
+    revisit_when: "tail latency complaints appear under low load"
+  D05:
+    decision: "Pin each WorkflowRun to the WorkflowVersion that triggered it; new pushes create new versions"
+    because: "RUN rules require runs to execute the exact task graph they started with while definitions evolve"
+    rejected: "mutable workflow definitions resolved at execution time"
+    accepted_loss: "version retention and storage growth"
+    revisit_when: "version storage cost becomes significant"
+data_model:
+  Tenant: {fields: [tenant_id, name, entitlements, alerting, analytics_opt_out], relations: [{to: TenantMember, kind: one-to-many, via: tenant_id}, {to: TenantInvite, kind: one-to-many, via: tenant_id}, {to: ApiToken, kind: one-to-many, via: tenant_id}, {to: Worker, kind: one-to-many, via: tenant_id}]}
+  TenantMember: {fields: [user_id, tenant_id, role], relations: [{to: Tenant, kind: many-to-one, via: tenant_id}]}
+  TenantInvite: {fields: [email, role, status, expires_at, tenant_id], relations: [{to: Tenant, kind: many-to-one, via: tenant_id}]}
+  ApiToken: {fields: [token_id, tenant_id, capabilities, read_only, next_alert_at], relations: [{to: Tenant, kind: many-to-one, via: tenant_id}]}
+  WorkflowVersion: {fields: [name, version, tasks, event_triggers, cron_triggers, on_failure_task, concurrency, idempotency, requires_auth]}
+  WorkflowRun:
+    fields: [external_id, workflow_name, status, priority, input, additional_metadata, parent_run_id, child_index, child_key, idempotency_key]
+    relations: [{to: WorkflowRun, kind: many-to-one, via: parent_run_id}, {to: TaskRun, kind: one-to-many, via: workflow_run_id}]
+  TaskRun:
+    fields: [external_id, readable_id, workflow_run_id, status, retry_count, error, output, parents, worker_id]
+    relations: [{to: WorkflowRun, kind: many-to-one, via: workflow_run_id}, {to: Worker, kind: many-to-one, via: worker_id}, {to: TaskAssignment, kind: one-to-many, via: task_id}]
+  ConcurrencyStrategy: {fields: [expression, max_runs, limit_strategy, name, is_tenant_scoped, max_runs_expression, slots, workflow_run_id], relations: [{to: WorkflowRun, kind: many-to-one, via: workflow_run_id}]}
+  RateLimit: {fields: [key, units, key_expr, units_expr, duration]}
+  WorkerSlotConfig: {fields: [slot_type, count]}
+  UserEvent: {fields: [event_id, key, payload, additional_metadata, scope, priority, seen_at, tenant_id]}
+  EventTrigger: {fields: [event_key, filters, scope]}
+  CronTrigger: {fields: [name, expression, input, additional_metadata, enabled]}
+  ScheduledRun: {fields: [workflow_name, scheduled_at, input]}
+  TaskConditions: {fields: [wait_for, skip_if, cancel_if]}
+  Worker:
+    fields: [worker_id, tenant_id, slots, slot_config, labels, max_runs, is_active, last_heartbeat, dispatcher_id]
+    relations: [{to: Tenant, kind: many-to-one, via: tenant_id}, {to: TaskRun, kind: one-to-many, via: worker_id}, {to: TaskAssignment, kind: one-to-many, via: worker_id}]
+  DesiredWorkerLabels: {fields: [value, required, comparator, weight]}
+  TaskAssignment: {fields: [task_id, worker_id, retry_count, dispatcher_id], relations: [{to: Worker, kind: many-to-one, via: worker_id}]}
+contracts:
+  run_api:
+    kind: http
+    producer: runs
+    consumers: ["app clients", "SDK clients (Python, TypeScript, Go, Ruby)"]
+    idempotency: "workflow runs accept idempotency keys; retried triggers dedupe by key"
+    rules: [RUN-R01, RUN-R02, RUN-R03, RUN-R04, RUN-R05, RUN-R06, RUN-R07, RUN-R08, RUN-R09, RUN-R10, RUN-R11, RUN-R12, RUN-R13, RUN-R14, LIM-R01, LIM-R02, LIM-R03, LIM-R04, LIM-R05, LIM-R06, LIM-R07, LIM-R08, LIM-R09, LIM-R10, LIM-R11, LIM-R12]
+  worker_dispatch:
+    kind: event
+    producer: runs
+    consumers: [workers]
+    idempotency: "task assignments are persisted in the PostgreSQL queue; workers resync assignments on reconnect"
+    on_failure: "unacknowledged assignments return to the queue after dispatcher timeout and are reassigned to another worker"
+    rules: [WRK-R01, WRK-R02, WRK-R03, WRK-R04, WRK-R05, WRK-R06, WRK-R07, WRK-R08, WRK-R09, WRK-R10, WRK-R11, WRK-R12]
+  event_ingestion:
+    kind: event
+    producer: triggers
+    consumers: [runs]
+    idempotency: "user events carry event_id; duplicate ingestion is deduplicated by key and scope"
+    on_failure: "failed CEL filter evaluation is recorded as an observability event; the event remains visible for inspection"
+    rules: [TRG-R01, TRG-R02, TRG-R03, TRG-R04, TRG-R05, TRG-R06, TRG-R07, TRG-R08, TRG-R09, TRG-R10, TRG-R11, TRG-R12]
+  cron_schedule:
+    kind: job
+    producer: triggers
+    consumers: [runs]
+    idempotency: "scheduled runs are keyed by workflow name and scheduled_at; missed ticks coalesce per cron rules"
+    on_failure: "a failed schedule tick is retried on the next tick; the ScheduledRun row records the outcome"
+    rules: [TRG-R01, TRG-R02, TRG-R03, TRG-R04, TRG-R05, TRG-R06, TRG-R07, TRG-R08, TRG-R09, TRG-R10, TRG-R11, TRG-R12]
+  tenant_api:
+    kind: http
+    producer: tenants
+    consumers: ["app clients"]
+    idempotency: "member, invite and token operations are idempotent per tenant and identifier"
+    rules: [TEN-R01, TEN-R02, TEN-R03, TEN-R04, TEN-R05, TEN-R06, TEN-R07, TEN-R08, TEN-R09, TEN-R10, TEN-R11, TEN-R12, TEN-R13, TEN-R14]
+external:
+  - "SDK clients (Python, TypeScript, Go, Ruby)"
+  - "app clients"
+  - "webhook endpoints"
+structure: "na: upstream monorepo (cmd, internal, pkg, sdks, frontend); spec tracks the orchestration engine server"

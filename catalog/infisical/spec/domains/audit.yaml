@@ -1,0 +1,103 @@
+domain: audit
+prefix: AUD
+summary: Append-only audit event recording with plan-gated retention and buffered
+  asynchronous ingestion into Postgres or ClickHouse.
+patterns: [embedded-queue, outbox, factory, ports-and-adapters, observer]
+pattern_details:
+  embedded-queue:
+    roles:
+      buffer: "Redis stream audit-log-stream"
+      recorder: auditLogRecorderService
+      drain: auditLogIngestionService
+      jobs: ["QueueJobs.AuditLogPrune", "audit-log-clickhouse-batch"]
+    evidence: ["backend/src/ee/services/audit-log/audit-log-queue.ts", "backend/src/domains/platform/audit-log/ee/services/audit-log-ingestion/service.ts", "backend/src/domains/platform/audit-log/ce/services/audit-log-recorder/service.ts"]
+    note: "entries buffered on a Redis stream; drain stores then trims, failure leaves buffer untrimmed"
+  outbox:
+    roles:
+      outbox: auditLogStreamOutbox
+      flush: auditLogStreamOutboxQueue
+      statuses: AuditLogStreamOutboxStatus
+    evidence: ["backend/src/ee/services/audit-log-stream-outbox/audit-log-stream-outbox-service.ts", "backend/src/ee/services/audit-log-stream-outbox/audit-log-stream-outbox-queue.ts", "backend/src/ee/services/audit-log-stream-outbox/audit-log-stream-outbox-dal.ts"]
+    note: "stream deliveries written to an outbox table with status, flushed by a worker"
+  factory:
+    roles:
+      factory: LOG_STREAM_FACTORY_MAP
+      products: [AzureProviderFactory, DatadogProviderFactory, SplunkProviderFactory, CustomProviderFactory, CriblProviderFactory, SumoLogicProviderFactory]
+    evidence: ["backend/src/ee/services/audit-log-stream/audit-log-stream-factory.ts"]
+    note: "provider factories selected from a LogProvider-keyed map"
+  ports-and-adapters:
+    roles:
+      ports: [TAuditLogConsumer, TLogStreamFactory]
+      adapters: [postgres-audit-log-storage, clickhouse, azure, cribl, custom, datadog, splunk, sumo-logic]
+    evidence: ["backend/src/domains/platform/audit-log/ee/clients/clickhouse/client.ts", "backend/src/domains/platform/audit-log/ee/services/postgres-audit-log-storage/service.ts", "backend/src/ee/services/audit-log-stream/"]
+    note: "storage backends and stream providers behind domain types"
+  observer:
+    roles:
+      subject: auditLogIngestionService
+      listeners: [TAuditLogConsumer, eventBusServiceFactory]
+    evidence: ["backend/src/domains/platform/audit-log/ee/services/audit-log-ingestion/service.ts", "backend/src/ee/services/event-bus/event-bus-service.ts"]
+    note: "each stored batch is pushed to registered consumers; the event bus bridges containers via Redis"
+entities:
+  AuditLogEntry:
+  - id
+  - orgId
+  - projectId
+  - event
+  - actor
+  - metadata
+  - expiresAt
+  AuditLogPolicy:
+  - planRetention
+  - projectRetention
+  - eventClassSwitches
+states:
+  AuditLogEntry: recorded -> stored
+permissions:
+  org_admin: [read, configure_retention]
+  org_member: [read]
+  project_admin: [read]
+  project_member: [read]
+  machine_identity: [read]
+  system: [record, ingest, deliver]
+rules:
+  AUD-R01: Domains record events through a single recorder; record never throws to the
+    caller, failures are logged and counted as dropped.
+  AUD-R02: recordOrThrow exists for callers that retry; events are recorded only after the
+    caller's transaction commits.
+  AUD-R03: An event is kept only when the plan keeps audit logs and its event class switch
+    is on; management and data-access events never consult the switches.
+  AUD-R04: A project id belonging to another organization is refused and counted, so a wrong
+    id cannot write into another tenant's log.
+  AUD-R05: Entry retention is the project's retention bounded by the plan's retention and
+    capped for the ClickHouse backend.
+  AUD-R06: Ingestion drains a buffered stream into Postgres or ClickHouse idempotently on
+    entry id; a failed store leaves the buffer untrimmed so the next drain retries.
+  AUD-R07: Buffered entries that are corrupt or missing orgId or expiresAt are skipped and
+    trimmed without blocking the batch.
+  AUD-R08: Postgres audit storage can be disabled per batch by instance config while
+    consumers still receive the batch, keeping log streams working.
+use_cases:
+  AUD-UC01:
+    priority: P1
+    story: Sensitive action is durably logged without slowing the request
+    rules: [AUD-R01, AUD-R02, AUD-R04]
+    acceptance:
+    - Given a secret deletion by an org member, when the transaction commits, then an audit
+      entry is appended asynchronously
+    - Given a recorder failure, when the action completes, then the request still succeeds
+      and the drop is counted
+    - Given a project id from another org, when recording is attempted, then it is refused
+  AUD-UC02:
+    priority: P2
+    story: Operator disables Postgres audit storage but keeps streams alive
+    rules: [AUD-R06, AUD-R07, AUD-R08]
+    acceptance:
+    - Given the disable flag is on, when a batch drains, then nothing lands in Postgres but
+      consumers still receive it
+    - Given a corrupt buffered entry, when the batch drains, then it is skipped and the rest
+      is stored
+edge_cases:
+- Recorder throws inside caller transaction -> AUD-R02
+- Cross-org project id in event -> AUD-R04
+- Batch store failure mid-drain -> AUD-R06
+- Entry missing expiresAt -> AUD-R07

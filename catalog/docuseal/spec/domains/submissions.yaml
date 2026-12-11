@@ -1,0 +1,93 @@
+domain: submissions
+prefix: SUB
+summary: A submission instantiates a template for concrete parties, drives invite ordering and tracks pending/completed/expired lifecycle.
+patterns: [state-machine, prototype, soft-delete, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      entity: Submitter
+      states: [awaiting, sent, opened, completed, declined]
+      guard: ProcessSubmissionExpiredJob
+    evidence: ["app/models/submitter.rb", "app/jobs/process_submission_expired_job.rb"]
+    note: "Submitter#status derives named states from sent_at/opened_at/completed_at/declined_at; the expiry job re-verifies every guard before emitting submission.expired"
+  prototype:
+    roles:
+      prototype: Template
+      clone: Submission
+      copier: Submissions
+    evidence: ["lib/submissions.rb"]
+    note: "update_template_fields! copies template fields/schema/submitters onto the submission snapshot at creation"
+  soft-delete:
+    roles:
+      flag: archived_at
+      scopes: [active, archived]
+    evidence: ["app/models/submission.rb"]
+  embedded-queue:
+    roles:
+      jobs: [ProcessSubmissionExpiredJob, ProcessSubmitterCompletionJob, SendSubmitterInvitationEmailJob]
+      backend: Sidekiq
+    evidence: ["app/jobs/process_submission_expired_job.rb", "app/jobs/process_submitter_completion_job.rb"]
+    note: "Sidekiq jobs drive expiry checks, completion side effects and ordered invitations"
+entities:
+  Submission: [id, account_id, template_id, created_by_user_id, slug, source, submitters_order, expire_at, archived_at, completed_at, template_fields, template_schema, template_submitters, variables, preferences, created_at, updated_at]
+  Submitter: [id, submission_id, account_id, uuid, slug, name, email, phone, external_id, values, preferences, sent_at, opened_at, completed_at, declined_at, is_viewer-implicit, created_at, updated_at]
+  SubmissionSnapshot: [template_fields, template_schema, template_submitters, variables_schema]
+states:
+  Submission: "pending -> completed | expired | declined | archived"
+  Submitter: "awaiting -> sent -> opened -> completed | declined"
+permissions:
+  sender: [create, send, archive, resend, view]
+  signer: [view_own, fill, complete, decline]
+  api_client: [create, read, archive]
+rules:
+  SUB-R01: Creating a submission snapshots the template's fields, schema, submitter roles and variables_schema onto the submission record so later template edits do not alter in-flight submissions.
+  SUB-R02: Each submission has a unique slug used for dashboard URLs and its source is one of invite, bulk, api, embed, mcp, link or self.
+  SUB-R03: Submitters are matched to template roles first by explicit uuid, then by case-insensitive role name, then by index; unmatched roles are left pending with a generated name from the role.
+  SUB-R04: submitters_order defaults to random; preserved means parties are invited strictly one after another, while explicit role order values group parties so the whole group must finish before the next group is invited.
+  SUB-R05: "At creation, sent_at is stamped only on parties who must be invited now: all submitters for random order, or only the first-order group / first non-viewer submitter for preserved order, and only when the party has an email and send_email is not disabled."
+  SUB-R06: expire_at defaults to the template's default_expire_at (fixed date or configured duration) and a scheduled expiry job is enqueued for that exact timestamp.
+  SUB-R07: The expiry job only emits submission.expired when the submission is still pending, not archived, its template is not archived, no submitter declined, and the stored expire_at still equals the timestamp the job was scheduled with.
+  SUB-R08: completed_at is written atomically (single update) to the maximum submitter completed_at only when no non-viewer submitter remains incomplete; viewer parties never block completion.
+  SUB-R09: A submission is declined when any non-viewer submitter declines; the submission stays listable but is treated as closed for signing.
+  SUB-R10: Archiving sets archived_at, removes the submission from default listings and may trigger the submission.archived webhook.
+  SUB-R11: Inviting multiple roles to one signer (roles array > 1) merges the roles into a single submitter whose uuid is a deterministic UUIDv5 over the sorted role uuids; fields of merged roles all land on that signer.
+  SUB-R12: mark_as_sent flows (e.g. created from an email list) stamp sent_at on all created submitters without sending invitations.
+  SUB-R13: A submission created via bulk/batch keeps an individual record per recipient email; email addresses are normalized (lowercased, common typo-domain fixes like @gmail -> @gmail.com) before assignment.
+  SUB-R14: Submitters may be re-ordered or pinned to a role's template order index when the party list does not match the template exactly.
+  SUB-R15: Delegation (delegate_form) transfers a submitter's pending fields to another party without creating a new submission.
+use_cases:
+  SUB-UC01:
+    priority: P1
+    story: Sender sends one submission to several parties in a strict signing order.
+    rules: [SUB-R04, SUB-R05]
+    acceptance:
+      - "Given submitters_order preserved with roles A then B, when the submission is created, then only A receives the invite and B is invited after A completes"
+  SUB-UC02:
+    priority: P1
+    story: API client creates a submission from the template with an expiry.
+    rules: [SUB-R01, SUB-R02, SUB-R06, SUB-R07]
+    acceptance:
+      - "Given a template and two roles, when the API creates a submission with expire_at in 3 days, then the submission snapshots template fields and an expiry job is scheduled for that timestamp"
+  SUB-UC03:
+    priority: P1
+    story: Last signer completes and the submission is marked completed.
+    rules: [SUB-R08]
+    acceptance:
+      - "Given two pending signers and one viewer, when the second signer submits, then submission.completed_at equals that signer's completed_at even though the viewer never finished"
+  SUB-UC04:
+    priority: P2
+    story: Sender archives a finished submission.
+    rules: [SUB-R10]
+    acceptance:
+      - "Given a completed submission, when archived, then it leaves default listings and the archived webhook fires if configured"
+  SUB-UC05:
+    priority: P2
+    story: Sender merges two roles into one signer for a joint-party contract.
+    rules: [SUB-R11]
+    acceptance:
+      - "Given roles 'Buyer 1' and 'Buyer 2' assigned to the same email with roles [buyer1, buyer2], when created, then one submitter exists whose uuid is UUIDv5 of both role uuids and it owns both roles' fields"
+edge_cases:
+- "expire_at changed after creation -> SUB-R07 (stale expiry job is a no-op because stored timestamp differs)"
+- "All parties are viewers -> SUB-R08 (completion computed ignoring viewers; submission completes when signers complete)"
+- "Signer declines midway in preserved order -> SUB-R09 (next parties are not invited)"
+- "Submitter email missing and send_email disabled -> SUB-R05 (no sent_at, pending until sender acts)"

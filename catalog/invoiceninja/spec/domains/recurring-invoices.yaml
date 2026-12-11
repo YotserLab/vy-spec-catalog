@@ -1,0 +1,97 @@
+domain: recurring-invoices
+prefix: REC
+summary: Recurring invoice lifecycle, due scheduling, invoice generation, auto-email and auto-bill orchestration.
+patterns: [state-machine, embedded-queue, observer, repository]
+pattern_details:
+  state-machine:
+    roles:
+      context: RecurringInvoice
+      states: [draft, active, paused, completed, pending]
+    evidence: ["app/Models/RecurringInvoice.php", "app/Jobs/RecurringInvoice/", "app/Http/Controllers/RecurringInvoiceController.php"]
+    note: "start/stop/pause transitions gate generation; next_send_date scheduling drives the lifecycle"
+  embedded-queue:
+    roles:
+      queue: Laravel queue (Jobs/*)
+      producers: [Cron scheduler, RecurringInvoiceController]
+      consumers: Jobs/RecurringInvoice handlers
+    evidence: ["app/Jobs/RecurringInvoice/", "app/Jobs/Cron/", "app/Services/Scheduler/"]
+    note: "invoice generation and auto-bill run as queued jobs dispatched by cron and manual triggers inside the app"
+  observer:
+    roles:
+      subject: RecurringInvoice model events
+      listeners: [RecurringInvoice listeners]
+    evidence: ["app/Listeners/RecurringInvoice/", "app/Providers/EventServiceProvider.php"]
+    note: "recurring invoice events trigger generated-invoice mail and billing side effects"
+  repository:
+    roles:
+      repository: RecurringInvoiceRepository
+      base: BaseRepository
+    evidence: ["app/Repositories/RecurringInvoiceRepository.php", "app/Repositories/BaseRepository.php"]
+    note: "recurring invoice persistence goes through the repository layer"
+
+entities:
+  RecurringInvoice: [id, client_id, company_id, status_id, frequency_id, next_send_date, next_send_date_client, last_sent_date, remaining_cycles, auto_bill, line_items, amount, balance, is_deleted, deleted_at]
+  GeneratedInvoiceLink: [recurring_id, invoice_id]
+states:
+  RecurringInvoice: "draft -> active | paused; active -> paused | completed; paused -> active; active with a future send date is exposed as pending"
+permissions:
+  owner: [create, update, start, stop, send_now, delete]
+  staff_user: [create, update, start, stop, send_now]
+  scheduler: [generate]
+  api_client: [create, update, start, stop]
+rules:
+  REC-R01: "Recurring invoice statuses are draft, active, paused and completed; pending is a derived display status for an active schedule whose next send date is in the future."
+  REC-R02: "Starting a recurring invoice is a no-op when remaining cycles is zero or the record is deleted; otherwise a soft-deleted record is restored and status becomes active."
+  REC-R03: "Stopping sets status to paused only when the current numeric status is below paused, so completed records are not reopened by stop."
+  REC-R04: "The scheduler selects only active, non-deleted recurring invoices with nonzero remaining cycles and a due next_send_date, whose client and company are active and whose account is not flagged."
+  REC-R05: "When company stop_on_unpaid_recurring is enabled, generation is skipped while a non-deleted generated invoice in sent or partial status still has positive balance."
+  REC-R06: "Generation copies the recurring invoice into a standard invoice, sets invoice date in the client timezone, calculates due date from that date and stores the recurring invoice id on the generated invoice."
+  REC-R07: "When client auto_email_invoice is enabled, the generated invoice is marked sent and numbered; otherwise it remains a draft filled with defaults."
+  REC-R08: "Recurring auto_bill always enables auto-billing on generated invoices, off disables it, while optin and optout leave the generated invoice setting unchanged."
+  REC-R09: "Generated invoice invitations are copied only from recurring invoice invitations, preserving the linked client contact and can_sign flag."
+  REC-R10: "After generation, next send dates advance according to frequency using month-no-overflow arithmetic, remaining cycles decrement except endless minus one, and zero remaining cycles marks the schedule completed with no next send date."
+  REC-R11: "Frequency support covers daily, weekly, two weeks, four weeks, monthly, two, three, four and six months, annually, two years and three years."
+  REC-R12: "Auto-bill dispatch occurs only for generated non-draft invoices when auto-billing is enabled and either the setting is on_send_date or on_due_date with a due date reached."
+  REC-R13: "Automatic recurring emails are skipped for clients using Peppol when skip_automatic_email_with_peppol is enabled."
+  REC-R14: "Manual send_now can start a draft recurring invoice and generate immediately, but the triggered action path only permits send_now when the recurring invoice has no generated invoices yet."
+use_cases:
+  REC-UC01:
+    priority: P1
+    story: Scheduler generates a due recurring invoice
+    rules: [REC-R04, REC-R06, REC-R07, REC-R09, REC-R10]
+    acceptance:
+      - "Given an active due schedule, when the cron runs, then a standard invoice linked by recurring_id is generated"
+      - "Given auto_email enabled, when generation runs, then the invoice is marked sent and its contacts receive invitations"
+      - "Given finite cycles, when generation completes, then remaining_cycles decrements and the next send date advances"
+  REC-UC02:
+    priority: P1
+    story: Scheduler pauses generation behind unpaid invoices
+    rules: [REC-R05]
+    acceptance:
+      - "Given stop_on_unpaid enabled and a prior sent invoice with positive balance, when the cron reaches the schedule, then no new invoice is generated"
+  REC-UC03:
+    priority: P1
+    story: Owner starts and stops a recurring schedule
+    rules: [REC-R01, REC-R02, REC-R03]
+    acceptance:
+      - "Given remaining cycles zero, when start is requested, then the schedule remains unchanged"
+      - "Given an active schedule, when stop is requested, then status becomes paused"
+  REC-UC04:
+    priority: P2
+    story: Auto-billing follows recurring and client settings
+    rules: [REC-R07, REC-R08, REC-R12]
+    acceptance:
+      - "Given auto_bill always and on_send_date, when an invoice is generated and sent, then auto-bill dispatch is queued"
+      - "Given auto_email disabled, when generation runs, then auto-bill is not dispatched because the invoice remains draft"
+  REC-UC05:
+    priority: P2
+    story: Monthly schedule crosses short months without date overflow
+    rules: [REC-R10, REC-R11]
+    acceptance:
+      - "Given a monthly schedule near month end, when next date is calculated, then month-no-overflow arithmetic is used"
+edge_cases:
+  - "Endless recurrence uses remaining_cycles minus one -> REC-R10"
+  - "Active invoice due tomorrow appears pending in listings -> REC-R01"
+  - "Completed schedule receives stop request -> REC-R03"
+  - "Soft-deleted recurring invoice is started -> REC-R02"
+  - "Recurring invoice has no invitations before generation -> REC-R09"

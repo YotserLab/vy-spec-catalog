@@ -1,0 +1,103 @@
+domain: refunds
+prefix: REF
+summary: Refund lifecycle validating cumulative amounts against captured totals and tracking connector refund outcomes.
+patterns: [state-machine, repository, embedded-queue, ports-and-adapters]
+pattern_details:
+  state-machine:
+    roles:
+      entity: Refund
+      states: [RefundStatus]
+      guard: "terminal vs non-terminal status semantics on the enum"
+    evidence: ["crates/common_enums/src/enums.rs", "crates/router/src/core/refunds.rs"]
+    note: "refund status moves through connector-reported outcomes until a terminal state"
+  repository:
+    roles:
+      interfaces: [RefundInterface]
+      impls: [RouterStore, KVRouterStore, KafkaStore, MockDb]
+    evidence: ["crates/router/src/db/refund.rs", "crates/router/src/db.rs"]
+    note: "refund persistence is an interface with per-store implementations"
+  embedded-queue:
+    roles:
+      jobs: [RefundRouterWorkflow]
+      queue: ProcessTracker
+    evidence: ["crates/router/src/workflows/refund_router.rs", "crates/scheduler/src/consumer.rs"]
+    note: "refund status syncs are scheduled as process tracker tasks"
+  ports-and-adapters:
+    roles:
+      ports: "refund flow traits on ConnectorIntegration"
+      adapters: "hyperswitch_connectors::connectors::*"
+    evidence: ["crates/hyperswitch_interfaces/src/api.rs", "crates/hyperswitch_connectors/src/connectors/"]
+    note: "each connector adapts its refund API behind the shared flow interface"
+entities:
+  Refund:
+  - id
+  - payment_id
+  - attempt_id
+  - merchant_id
+  - amount
+  - currency
+  - refund_amount
+  - refund_surcharge_amount
+  - net_refund_amount
+  - status
+  - reason
+  - connector_refund_id
+  - metadata
+  RefundAttempt:
+  - id
+  - refund_id
+  - status
+  - error_code
+states:
+  Refund: pending -> success | failure | transaction_failure | manual_review
+permissions:
+  merchant:
+  - create_refund
+  - retrieve_refund
+  - list_refunds
+  - update_refund_metadata
+rules:
+  REF-R01: A refund requires a payment id and amount; refunds can only be created against payments that reached a successful captured state.
+  REF-R02: Cumulative refund amounts including surcharge never exceed the payment amount captured minus previously refunded amounts.
+  REF-R03: The number of refund attempts per payment is bounded by a configurable maximum; exceeding it is rejected.
+  REF-R04: Refund status starts pending and resolves to success, failure, transaction-failure or manual-review based on connector response.
+  REF-R05: Surcharge refunds validate the requested order amount against the original order and track a separate surcharge amount added to
+    the net refund.
+  REF-R06: Refund integrity checks compare the connector refund id and amounts; mismatches surface as integrity errors rather than silent
+    acceptance.
+  REF-R07: Successful refunds emit a refund-succeeded webhook event and failed or review refunds emit refund-failed or refund-review events.
+  REF-R08: Refunds are scoped to the owning merchant; retrieving or listing another merchant's refunds is denied.
+use_cases:
+  REF-UC01:
+    priority: P1
+    story: Merchant refunds a captured payment
+    rules:
+    - REF-R01
+    - REF-R02
+    - REF-R04
+    acceptance:
+    - "Given a succeeded payment, when a refund within the captured amount is created, then a refund attempt is routed and status becomes
+      success"
+    - "Given refunds already totaling the captured amount, when another refund is requested, then it is rejected"
+  REF-UC02:
+    priority: P2
+    story: Partial and surcharge refunds
+    rules:
+    - REF-R02
+    - REF-R05
+    acceptance:
+    - "Given a partially refunded payment, when a refund for the remainder is requested, then it succeeds within remaining refundable amount"
+    - "Given a surcharge refund, when created, then net refund amount includes the surcharge component"
+  REF-UC03:
+    priority: P3
+    story: Failed refund enters review or failure
+    rules:
+    - REF-R04
+    - REF-R06
+    - REF-R07
+    acceptance:
+    - "Given a connector refund failure, when processed, then refund status becomes failure and a refund-failed event is emitted"
+edge_cases:
+  - "Refund exceeding remaining amount -> REF-R02"
+  - "Maximum refund count reached -> REF-R03"
+  - "Connector amount mismatch -> REF-R06"

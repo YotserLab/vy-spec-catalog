@@ -1,0 +1,144 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "NestJS REST API with Prisma ORM over SQLite"
+  client: "Next.js frontend served separately from the API"
+  auth: "JWT access tokens (15 min) with refresh-token sessions, LDAP bind and OAuth2/OIDC providers, TOTP step-up"
+  storage: "pluggable LOCAL filesystem or S3-compatible object storage per share"
+  jobs: "node-cron style scheduled cleanup of expired shares plus async ClamAV scan on share completion"
+decisions:
+  D01:
+    decision: "NestJS API with Prisma over SQLite as the default datastore"
+    because: "zero-config self-hosting: a single file database matches the single-instance deployment model"
+    rejected: "requiring a separate database server for small installs"
+    accepted_loss: "SQLite limits concurrent writers on very large instances"
+    revisit_when: "multi-instance or high-concurrency deployments appear"
+  D02:
+    decision: "Chunked base64 uploads with strict index sequencing"
+    because: "resumable uploads over plain HTTP without multipart temp-file handling (FIL-R01)"
+    rejected: "single-shot multipart uploads"
+    accepted_loss: "base64 inflates payload size by roughly a third"
+    revisit_when: "very large files make the overhead unacceptable"
+  D03:
+    decision: "JWT access tokens plus long-lived refresh tokens with rotation on sign-out"
+    because: "short-lived access tokens limit exposure while refresh tokens carry the session duration (ACC-R06, ACC-R07)"
+    rejected: "session cookies as the only credential"
+    accepted_loss: "clients must implement token refresh"
+    revisit_when: "browser-only clients make cookie sessions preferable"
+  D04:
+    decision: "Pluggable storage provider recorded per share (LOCAL or S3)"
+    because: "operators choose disk or object storage without code changes (FIL-R05)"
+    rejected: "single hard-coded storage backend"
+    accepted_loss: "provider-specific edge cases must be handled per backend"
+    revisit_when: "additional providers (e.g. WebDAV) are requested"
+data_model:
+  User:
+    fields: [id, username, email, password, isAdmin, ldapDN, totpEnabled, totpSecret]
+    relations:
+    - {to: RefreshToken, kind: one-to-many, via: userId}
+    - {to: LoginToken, kind: one-to-many, via: userId}
+    - {to: ResetPasswordToken, kind: one-to-many, via: userId}
+    - {to: OAuthUser, kind: one-to-many, via: userId}
+    - {to: Share, kind: one-to-many, via: creatorId}
+    - {to: ReverseShare, kind: one-to-many, via: creatorId}
+  RefreshToken:
+    fields: [id, token, expiresAt, userId, oauthIDToken]
+    relations:
+    - {to: User, kind: many-to-one, via: userId}
+  LoginToken:
+    fields: [token, expiresAt, userId, used]
+    relations:
+    - {to: User, kind: many-to-one, via: userId}
+  ResetPasswordToken:
+    fields: [token, expiresAt, userId]
+    relations:
+    - {to: User, kind: many-to-one, via: userId}
+  OAuthUser:
+    fields: [id, provider, providerUserId, userId]
+    relations:
+    - {to: User, kind: many-to-one, via: userId}
+  Config:
+    fields: [name, category, type, defaultValue, value, obscured, secret, locked, order]
+    relations: []
+  File:
+    fields: [id, name, size, shareId, createdAt]
+    relations:
+    - {to: Share, kind: many-to-one, via: shareId}
+  Share:
+    fields: [id, name, uploadLocked, isZipReady, views, expiration, description, removedReason, creatorId, reverseShareId, storageProvider]
+    relations:
+    - {to: User, kind: many-to-one, via: creatorId}
+    - {to: ReverseShare, kind: many-to-one, via: reverseShareId}
+    - {to: File, kind: one-to-many, via: shareId}
+    - {to: ShareSecurity, kind: one-to-one, via: shareId}
+    - {to: ShareRecipient, kind: one-to-many, via: shareId}
+  ShareSecurity:
+    fields: [password, maxViews]
+    relations:
+    - {to: Share, kind: one-to-one, via: shareId}
+  ShareRecipient:
+    fields: [email, shareId]
+    relations:
+    - {to: Share, kind: many-to-one, via: shareId}
+  ReverseShare:
+    fields: [token, shareExpiration, maxShareSize, sendEmailNotification, remainingUses, simplified, publicAccess, creatorId]
+    relations:
+    - {to: User, kind: many-to-one, via: creatorId}
+    - {to: Share, kind: one-to-many, via: reverseShareId}
+contracts:
+  rest-api:
+    kind: http
+    producer: shares
+    consumers: [pingvin-share web client]
+    idempotency: "share tokens embed id and creation timestamp; chunk indexes must match expected sequence"
+    rules: [SHR-R01, SHR-R09, ACC-R06, ACC-R07]
+  chunked-upload:
+    kind: http
+    producer: files
+    consumers: [pingvin-share web client]
+    idempotency: "each chunk index must equal the expected index; the last chunk finalizes the File record"
+    rules: [FIL-R01, FIL-R02, FIL-R03, FIL-R04]
+  malware-scan:
+    kind: job
+    producer: files
+    consumers: [ClamAV daemon]
+    idempotency: "scan runs once per completed share; infected shares are deleted entirely"
+    on_failure: "scan findings remove all share files and set removedReason; scan errors leave the share pending"
+    rules: [FIL-R10, SHR-R12]
+  scheduled-cleanup:
+    kind: job
+    producer: shares
+    consumers: [files]
+    idempotency: "hourly cron deletes expired shares and shares uncompleted for more than 1 day"
+    on_failure: "failed runs retry on the next hourly tick; affected shares remain until cleaned"
+    rules: [SHR-R10, RVS-R08, FIL-R08]
+  ldap-auth:
+    kind: http
+    producer: LDAP directory
+    consumers: [accounts]
+    idempotency: "LDAP users are upserted by distinguished name; admin flag comes from group membership"
+    rules: [ACC-R03, ACC-R04]
+  oauth-login:
+    kind: http
+    producer: OAuth2/OIDC providers
+    consumers: [accounts]
+    idempotency: "external identities link to local users by provider plus providerUserId; duplicates rejected"
+    rules: [ACC-R05, ACC-R11]
+  notification-email:
+    kind: job
+    producer: reverse-shares
+    consumers: [SMTP server]
+    idempotency: "one email per event; reverse shares can flag sendEmailNotification"
+    on_failure: "email delivery failures are logged but do not roll back share completion (A02)"
+    rules: [ACC-R12, RVS-R01]
+external:
+- pingvin-share web client
+- LDAP directory
+- OAuth2/OIDC providers
+- ClamAV daemon
+- SMTP server
+- S3-compatible object storage
+structure:
+- backend/src: NestJS modules for auth, shares, files, reverse shares and admin config
+- backend/prisma: database schema and migrations
+- frontend: Next.js share and admin UI
+- reverse-proxy: nginx configuration examples

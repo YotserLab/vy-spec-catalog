@@ -1,0 +1,198 @@
+# Technical plan for MediaCMS (spec_version 2). Business rules stay in domains/.
+stack:
+  backend: "Django 5 + Django REST Framework modular monolith"
+  database: "PostgreSQL with django-mptt trees and tsvector full-text search"
+  task_queue: "Celery with Redis broker (short_tasks and long_tasks queues)"
+  media_pipeline: "ffmpeg, Bento4 mp4hls and whisper.cpp binaries invoked by Celery tasks"
+  file_serving: "nginx auth_request x-accel for protected media files"
+  frontend: "Django templates plus React admin UI"
+decisions:
+  D01:
+    decision: "Long videos are remuxed into fixed-length MKV chunks, then each chunk is encoded per active EncodeProfile"
+    because: "NF03 queue priorities and bounded memory per task require chunked work units; the preview profile is exempt from chunking."
+    rejected: "Single-pass whole-file transcoding cannot be retried per chunk and holds large inputs in memory."
+    accepted_loss: "An extra remux step and temporary chunk storage on disk."
+    revisit_when: "ffmpeg capabilities or storage constraints change."
+  D02:
+    decision: "Protected files are served through an nginx auth_request endpoint backed by an access-version-keyed cache"
+    because: "NF02 requires authorization decisions to be cheap and invalidated on RBAC changes (ACC-R09)."
+    rejected: "Streaming every protected byte through Django would not scale."
+    accepted_loss: "The deployment requires nginx in front of the app server."
+    revisit_when: "A deployment without nginx becomes a supported target."
+  D03: "listable is a derived flag recomputed on every save from state, encoding_status and is_reviewed (MED-R02)"
+  D04: "Engagement signals are append-only MediaAction rows deduplicated by user-or-session plus IP (ENG-R06)"
+data_model:
+  RBACGroup:
+    fields: ["uid: string pk", "name: string", "description: text", "identity_provider: string", "categories: m2m Category"]
+  RBACMembership:
+    fields: ["user: fk User", "rbac_group: fk RBACGroup", "role: enum member|contributor|manager", "joined_at: timestamp"]
+    relations:
+      - {to: RBACGroup, kind: many-to-one, via: rbac_group}
+      - {to: User, kind: many-to-one, via: user}
+  MediaPermission:
+    fields: ["owner_user: fk User", "user: fk User", "media: fk Media", "permission: enum viewer|editor|owner", "source: string"]
+    relations:
+      - {to: Media, kind: many-to-one, via: media}
+      - {to: User, kind: many-to-one, via: user}
+  UserFlags:
+    fields: ["is_superuser: boolean", "is_staff: boolean", "is_editor: boolean", "is_manager: boolean", "advancedUser: boolean", "is_approved: boolean"]
+    relations:
+      - {to: User, kind: one-to-one, via: user}
+  User:
+    fields: ["username: string", "email: string", "name: string", "advancedUser: boolean", "is_approved: boolean", "is_editor: boolean", "is_manager: boolean", "is_superuser: boolean", "is_staff: boolean", "logo: string"]
+    relations:
+      - {to: Channel, kind: one-to-many, via: user}
+      - {to: Category, kind: one-to-many, via: user}
+      - {to: Media, kind: one-to-many, via: user}
+  Channel:
+    fields: ["title: string", "description: text", "user: fk User", "subscribers: m2m User", "friendly_token: string", "banner_logo: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+      - {to: Media, kind: one-to-many, via: channel}
+  IdentityProviderUserLog:
+    fields: ["identity_provider: string", "user: fk User", "created_at: timestamp", "logs: json"]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+  IdentityProviderGlobalRole:
+    fields: ["identity_provider: string", "name: string", "map_to: string"]
+  IdentityProviderGroupRole:
+    fields: ["identity_provider: string", "name: string", "map_to: string"]
+  IdentityProviderCategoryMapping:
+    fields: ["identity_provider: string", "name: string", "map_to: string"]
+    relations:
+      - {to: Category, kind: many-to-one, via: map_to}
+  LoginOption:
+    fields: ["title: string", "url: string", "ordering: int", "active: boolean"]
+  Category:
+    fields: ["uid: string pk", "title: string", "description: text", "user: fk User", "is_global: boolean", "is_rbac_category: boolean", "identity_provider: string", "is_lms_course: boolean", "lti_platform: string", "lti_context_id: string", "media_count: int", "thumbnail: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+      - {to: Media, kind: one-to-many, via: category}
+      - {to: RBACGroup, kind: many-to-many, via: categories}
+  Tag:
+    fields: ["title: string", "user: fk User", "media_count: int", "listings_thumbnail: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+      - {to: Media, kind: many-to-many, via: tags}
+  Playlist:
+    fields: ["uid: string pk", "friendly_token: string", "title: string", "description: text", "user: fk User", "media: m2m Media"]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+      - {to: PlaylistMedia, kind: one-to-many, via: playlist}
+  PlaylistMedia:
+    fields: ["playlist: fk Playlist", "media: fk Media", "ordering: int"]
+    relations:
+      - {to: Playlist, kind: many-to-one, via: playlist}
+      - {to: Media, kind: many-to-one, via: media}
+  RatingCategory:
+    fields: ["title: string", "description: text", "enabled: boolean"]
+    relations:
+      - {to: Rating, kind: one-to-many, via: rating_category}
+  EncodeProfile:
+    fields: ["name: string", "extension: string", "resolution: int", "codec: string", "active: boolean", "description: text"]
+    relations:
+      - {to: Encoding, kind: one-to-many, via: profile}
+  Encoding:
+    fields: ["media: fk Media", "profile: fk EncodeProfile", "status: enum", "progress: int", "retries: int", "chunk: int", "chunk_file_path: string", "chunks_info: json", "task_id: string", "worker: string", "commands: json", "logs: text"]
+    relations:
+      - {to: Media, kind: many-to-one, via: media}
+      - {to: EncodeProfile, kind: many-to-one, via: profile}
+  TranscriptionRequest:
+    fields: ["media: fk Media", "status: enum", "translate_to_english: boolean", "logs: text"]
+    relations:
+      - {to: Media, kind: many-to-one, via: media}
+  VideoTrimRequest:
+    fields: ["media: fk Media", "status: enum", "video_action: string", "trim_style: string", "timestamps: json"]
+    relations:
+      - {to: Media, kind: many-to-one, via: media}
+  VideoChapterData:
+    fields: ["media: fk Media", "data: json"]
+    relations:
+      - {to: Media, kind: many-to-one, via: media}
+  Comment:
+    fields: ["uid: string pk", "media: fk Media", "parent: fk Comment nullable", "text: text", "user: fk User", "add_date: timestamp"]
+    relations:
+      - {to: Media, kind: many-to-one, via: media}
+      - {to: Comment, kind: many-to-one, via: parent}
+      - {to: User, kind: many-to-one, via: user}
+  Rating:
+    fields: ["user: fk User", "media: fk Media", "rating_category: fk RatingCategory", "score: int", "add_date: timestamp"]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+      - {to: Media, kind: many-to-one, via: media}
+      - {to: RatingCategory, kind: many-to-one, via: rating_category}
+  MediaAction:
+    fields: ["user: fk User nullable", "session_key: string", "action: string", "extra_info: json", "remote_ip: string", "action_date: timestamp"]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+  Notification:
+    fields: ["user: fk User", "action: string", "notify: boolean", "method: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+  Media:
+    fields: ["uid: string pk", "friendly_token: string", "title: string", "description: text", "media_type: string", "state: enum", "encoding_status: enum", "listable: boolean", "is_reviewed: boolean", "user: fk User", "category: fk Category", "tags: m2m Tag", "channel: fk Channel nullable", "duration: int", "views: int", "likes: int", "dislikes: int", "reported_times: int", "media_file: string", "thumbnail: string", "poster: string", "sprites: string", "hls_file: string", "preview_file_path: string", "allow_download: boolean", "enable_comments: boolean", "featured: boolean", "user_featured: boolean", "password: string", "add_date: timestamp", "edit_date: timestamp"]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+      - {to: Category, kind: many-to-one, via: category}
+      - {to: Channel, kind: many-to-one, via: channel}
+      - {to: Tag, kind: many-to-many, via: tags}
+      - {to: Encoding, kind: one-to-many, via: media}
+      - {to: Comment, kind: one-to-many, via: media}
+      - {to: Rating, kind: one-to-many, via: media}
+      - {to: MediaPermission, kind: one-to-many, via: media}
+      - {to: PlaylistMedia, kind: one-to-many, via: media}
+contracts:
+  media_upload:
+    kind: http
+    producer: accounts
+    consumers: [media]
+    idempotency: "Upload requires the CAN_ADD_MEDIA policy and per-user caps; detected disallowed types are deleted"
+    rules: [MED-R03, MED-R04, MED-R08, USR-R04]
+  xaccel_authorization:
+    kind: http
+    producer: access
+    consumers: [nginx]
+    idempotency: "Decisions resolve the owning media uid from the decoded path and are cached keyed by the access-version counter"
+    rules: [ACC-R02, ACC-R05, ACC-R09]
+  encode_pipeline:
+    kind: job
+    producer: encoding
+    consumers: [media, ffmpeg]
+    idempotency: "Duplicate encodings for the same media, profile and chunk are discarded when force is false"
+    on_failure: "A failed task marks the Encoding fail, kills the ffmpeg process and refreshes media encoding_status via post-encode actions"
+    rules: [ENC-R01, ENC-R02, ENC-R04, ENC-R05, ENC-R08]
+  hls_packaging:
+    kind: job
+    producer: encoding
+    consumers: [media, bento4]
+    idempotency: "HLS output is keyed by media uid; only successful non-chunk h264 mp4 encodings are packaged"
+    on_failure: "Packaging failures leave encoding_status reflecting the underlying encodings; no partial master.m3u8 is published"
+    rules: [ENC-R06]
+  engagement_events:
+    kind: event
+    producer: engagement
+    consumers: [media]
+    idempotency: "Repeated like, dislike or report by the same actor is rejected; watch re-counts only after the media duration elapsed"
+    on_failure: "Email notifications are sent without blocking on failure; counters are only mutated through recorded actions"
+    rules: [ENG-R06, ENG-R07, ENG-R08, ENG-R09, MED-R14]
+  sso_login:
+    kind: http
+    producer: identity-provider
+    consumers: [accounts, access]
+    idempotency: "Per-provider global and group role mappings are re-applied on each login; user log entries are appended per login"
+    rules: [USR-R06, USR-R07, USR-R08, ACC-R11]
+  lti_launch:
+    kind: http
+    producer: lti-platform
+    consumers: [accounts, access]
+    idempotency: "LTI launches grant MediaPermission rows flagged as LTI-embed sourced, unique per user and media"
+    rules: [USR-R10, ACC-R08]
+external:
+  - nginx
+  - ffmpeg
+  - bento4
+  - whisper-cli
+  - identity-provider
+  - lti-platform
+  - smtp
+structure: "na: spec mirrors the upstream Django app layout (cms/, cms/media, cms/encoding); no new target layout is prescribed"

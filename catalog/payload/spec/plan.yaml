@@ -1,0 +1,266 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+# Migrated to spec_version 2 (constraints, ADR-lite decisions, structured data_model/contracts).
+stack:
+  runtime: Node.js / TypeScript inside the host application
+  api: REST, GraphQL and local API over one operation pipeline
+  database: 'adapter pattern: mongoose (MongoDB) or Drizzle (Postgres, SQLite, D1)'
+  storage: local filesystem or S3-compatible via storage adapters
+  jobs: database-backed jobs queue with scheduled tasks
+  auth: 'per-collection auth config: JWT sessions, API keys, strategies'
+decisions:
+  D01:
+    decision: Run every transport (REST, GraphQL, local) through one collection operation pipeline
+    because: NF01 requires validation, access checks and hooks to behave identically across entry points
+    rejected: separate per-transport implementations
+    accepted_loss: every operation pays the full pipeline cost even for trusted local calls (mitigated
+      by overrideAccess)
+    revisit_when: a transport needs divergent semantics upstream
+  D02:
+    decision: Store versions as full-document snapshots and drafts as _status on the version
+    because: DOC-R04 and DOC-R05 capture complete history so restoreVersion needs no diff replay
+    rejected: a change-log model storing only deltas
+    accepted_loss: storage grows linearly with versions; maxVersions pruning bounds it
+    revisit_when: version storage cost forces a diff format
+  D03:
+    decision: Keep db and storage behind pluggable adapters so core stays storage-agnostic
+    because: the db-mongodb, db-postgres, db-sqlite, db-d1-sqlite and plugin-cloud-storage packages prove
+      the adapter boundary upstream
+    rejected: a single hardcoded database and filesystem
+    accepted_loss: adapter feature gaps (transactions, indexes, mime probing) must be reimplemented per
+      backend
+    revisit_when: a required feature cannot be expressed in one adapter
+data_model:
+  AccessPolicy:
+    fields:
+    - operation
+    - scope
+    - result
+    relations:
+    - to: CollectionDef
+      kind: many-to-one
+      via: scope
+  FieldAccess:
+    fields:
+    - field
+    - operation
+    - result
+    relations:
+    - to: FieldDef
+      kind: many-to-one
+      via: field
+  CollectionDef:
+    fields:
+    - slug
+    - fields
+    - auth
+    - upload
+    - versions
+    - trash
+    - hooks
+    - access
+    - dbName
+    - admin
+    relations:
+    - to: FieldDef
+      kind: one-to-many
+      via: fields
+    - to: HookDef
+      kind: one-to-many
+      via: hooks
+    - to: AccessPolicy
+      kind: one-to-many
+      via: access
+  FieldDef:
+    fields:
+    - name
+    - type
+    - required
+    - unique
+    - defaultValue
+    - localized
+    - validate
+    - index
+    - access
+    - hooks
+  GlobalDef:
+    fields:
+    - slug
+    - fields
+    - versions
+    - access
+    - hooks
+    relations:
+    - to: FieldDef
+      kind: one-to-many
+      via: fields
+    - to: HookDef
+      kind: one-to-many
+      via: hooks
+  Document:
+    fields:
+    - id
+    - createdAt
+    - updatedAt
+    - _status
+    - deletedAt
+    - data
+    relations:
+    - to: Version
+      kind: one-to-many
+  Version:
+    fields:
+    - id
+    - parent
+    - version
+    - latest
+    - autosave
+    - updatedAt
+    relations:
+    - to: Document
+      kind: many-to-one
+      via: parent
+  ScheduledPublishJob:
+    fields:
+    - doc
+    - global
+    - locale
+    - user
+    relations:
+    - to: Document
+      kind: many-to-one
+      via: doc
+    - to: GlobalDef
+      kind: many-to-one
+      via: global
+  HookDef:
+    fields:
+    - event
+    - scope
+    - handler
+    relations:
+    - to: CollectionDef
+      kind: many-to-one
+      via: scope
+  MediaFile:
+    fields:
+    - id
+    - filename
+    - mimeType
+    - filesize
+    - width
+    - height
+    - url
+    - focalX
+    - focalY
+    - sizes
+    - doc
+    relations:
+    - to: Document
+      kind: many-to-one
+      via: doc
+  AuthUser:
+    fields:
+    - id
+    - email
+    - username
+    - hash
+    - salt
+    - loginAttempts
+    - lockUntil
+    - _verified
+    - apiKeyIndex
+    - sessions
+  PasswordResetToken:
+    fields:
+    - user
+    - token
+    - expiration
+    relations:
+    - to: AuthUser
+      kind: many-to-one
+      via: user
+  ApiKey:
+    fields:
+    - user
+    - index
+    - last4
+    relations:
+    - to: AuthUser
+      kind: many-to-one
+      via: user
+contracts:
+  content-api:
+    kind: http
+    producer: collections
+    consumers:
+    - REST/GraphQL clients
+    idempotency: find/create/update keyed by collection slug and id; drafts and versions make writes convergent
+    rules:
+    - COL-R01
+    - COL-R02
+    - COL-R04
+    - DOC-R01
+    - DOC-R02
+    - DOC-R03
+    - DOC-R04
+    - DOC-R07
+  auth-api:
+    kind: http
+    producer: users
+    consumers:
+    - admin users
+    - api clients
+    idempotency: login issues a JWT per session; reset tokens are single-use; API keys are HMAC-indexed
+    rules:
+    - USR-R01
+    - USR-R02
+    - USR-R04
+    - USR-R05
+    - USR-R06
+    - USR-R07
+    - USR-R10
+    - USR-R11
+  file-upload-api:
+    kind: http
+    producer: uploads
+    consumers:
+    - admin users
+    - api clients
+    idempotency: multipart, URL and base64 inputs converge on one pipeline; filename dedupe is deterministic
+    rules:
+    - MED-R01
+    - MED-R02
+    - MED-R04
+    - MED-R05
+    - MED-R07
+    - MED-R08
+    - MED-R10
+  access-enforcement:
+    kind: http
+    producer: access
+    consumers:
+    - collections
+    - documents
+    idempotency: access functions are pure evaluations; the same request yields the same decision
+    rules:
+    - ACC-R01
+    - ACC-R02
+    - ACC-R03
+    - ACC-R04
+    - ACC-R05
+    - ACC-R06
+  scheduled-publish:
+    kind: job
+    producer: documents
+    consumers:
+    - documents
+    idempotency: the job flips _status once at the scheduled time; reruns are no-ops after publish
+    on_failure: a failed job retries via the jobs queue; the document stays in draft until published
+    rules:
+    - DOC-R11
+external:
+- REST/GraphQL clients
+- admin users
+- api clients
+- S3-compatible storage
+- database adapters (MongoDB/Postgres/SQLite)

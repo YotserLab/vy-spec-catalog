@@ -1,0 +1,139 @@
+domain: accounts
+prefix: ACC
+summary: User accounts, invites, authentication and tokens, the single implicit admin, silencing and bulk moderation, plus ActivityPub remote followers.
+patterns: [strategy, adapter]
+pattern_details:
+  strategy:
+    roles:
+      context: oauthHandler
+      strategy: oauthClient
+      impls: [slackOauthClient, writeAsOauthClient, gitlabOauthClient, giteaOauthClient, genericOauthClient]
+    evidence: ["oauth.go", "oauth_slack.go", "oauth_writeas.go", "oauth_gitlab.go", "oauth_gitea.go", "oauth_generic.go"]
+    note: "each OAuth provider is a client behind the shared oauthClient interface, wired by configure*Oauth routes"
+  adapter:
+    roles:
+      adapter: ActivityPub inbox/outbox handlers
+      adaptee: RemoteUser, RemoteFollow
+      target: ActivityStreams actors and collections
+    evidence: ["activitypub.go", "database_activitypub.go"]
+    note: "bridges local blogs/posts and remote actors to the ActivityPub protocol"
+entities:
+  User:
+  - id
+  - username
+  - password_hash
+  - email
+  - created
+  - status
+  AccessToken:
+  - token
+  - user_id
+  - one_time
+  - sudo
+  - expires
+  - created
+  UserInvite:
+  - id
+  - owner_id
+  - max_uses
+  - created
+  - expires
+  - inactive
+  RemoteUser:
+  - id
+  - actor_id
+  - inbox
+  - shared_inbox
+  - url
+  - created
+  RemoteFollow:
+  - collection_id
+  - remote_user_id
+  - created
+states:
+  User: registered -> active ; active -> silenced | deleted ; silenced -> active
+  UserInvite: active -> exhausted | expired | inactive
+permissions:
+  admin:
+  - silence_user
+  - delete_user
+  - reset_user_password
+  - run_bulk_moderation
+  - create_invite
+  user:
+  - login
+  - create_invite
+  - update_settings
+  - request_email_login
+  visitor:
+  - register
+  - login
+  - view_invite
+  remote_user:
+  - follow_collection
+  - like_post
+  - undo_activity
+rules:
+  ACC-R01: A username must be at least min_username_len characters (default 3), contain only letters, digits and hyphens starting with a letter or digit, and must not collide with a reserved page name.
+  ACC-R02: Successful signup automatically creates a personal blog whose alias equals the new username.
+  ACC-R03: The instance has exactly one implicit admin, the user whose ID is 1; no flag or role can make another user an admin.
+  ACC-R04: User status is a bitmask where silenced equals 1; a silenced user cannot post, claim posts or create invites, and their public content is hidden from non-owners.
+  ACC-R05: Registration is possible without an invite only when open_registration is set; otherwise an unknown invite code is rejected with forbidden and an inactive invite with an expired error.
+  ACC-R06: An invite is a 6-character code drawn from an unambiguous alphabet, with optional max_uses and an expiry expressed in minutes; it stops working once expired or once recorded uses reach max_uses.
+  ACC-R07: "Invite creation depends on the user_invites setting: empty allows nobody, admin allows only the admin, and any other value allows all users; silenced users can never create invites."
+  ACC-R08: Login accepts a username with a password or a one-time token passed as the with parameter; accounts that have no password or no email get dedicated errors, and when disable_password_auth is set password signup and login are blocked instance-wide.
+  ACC-R09: Password login attempts are throttled to one attempt per 3 seconds per username through an in-memory map, which is skipped in development mode.
+  ACC-R10: Access tokens are 16-byte binary values with one_time and sudo flags and an optional expiry; expired tokens are rejected, and an API login without a User-Agent header returns the most recent valid token instead of issuing a new one.
+  ACC-R11: User email addresses are stored encrypted at rest using the instance email key.
+  ACC-R12: Deleting a user through the admin panel requires typing the exact username as confirmation and clears the timeline cache; the admin can instead reset the password to a generated pronounceable password shown once in a flash message.
+  ACC-R13: The bulk moderation CLI can list, silence or delete users filtered by signup window, missing invite, missing OAuth or post count; admins are listed but never silenced or deleted, and the action requires interactive confirmation.
+  ACC-R14: Federation runs only when it is enabled and the instance is not private; an inbound Follow is automatically answered with Accept and stored as a remote follow linking the remote user to the collection.
+  ACC-R15: Remote users are keyed by actor ID with inbox and shared inbox endpoints and each blog holds a generated actor keypair; post create, update and delete activities go to the collection followers only when the post is in a collection and not scheduled in the future.
+use_cases:
+  ACC-UC01:
+    priority: P1
+    story: Visitor registers on a closed instance with an invite
+    rules:
+    - ACC-R01
+    - ACC-R02
+    - ACC-R05
+    - ACC-R06
+    acceptance:
+    - Given closed registration and a valid active invite, when the visitor submits an allowed unique username and password, then the user and a blog with the same alias are created and the invite use is recorded
+    - Given an unknown invite code, when registration is attempted on a closed instance, then it is rejected as closed
+    - Given an expired or exhausted invite, when registration is attempted, then it is rejected as an expired invite link
+  ACC-UC02:
+    priority: P1
+    story: User logs in with a password
+    rules:
+    - ACC-R08
+    - ACC-R09
+    - ACC-R10
+    acceptance:
+    - Given valid credentials, when the user logs in, then a session or access token is issued
+    - Given a second login attempt within 3 seconds for the same username, when it arrives, then it is throttled
+    - Given an API login request without a User-Agent, when credentials are valid, then the most recent valid token is returned instead of a new one
+  ACC-UC03:
+    priority: P2
+    story: Admin silences a spammer
+    rules:
+    - ACC-R03
+    - ACC-R04
+    acceptance:
+    - Given the admin user ID 1, when they toggle a user status, then the user becomes silenced and can no longer post or create invites
+    - Given a silenced user, when a non-owner opens their blog or posts, then the content is hidden or shown as silenced
+  ACC-UC04:
+    priority: P2
+    story: Remote actor follows a blog over ActivityPub
+    rules:
+    - ACC-R14
+    - ACC-R15
+    acceptance:
+    - Given federation enabled on a non-private instance, when a Follow reaches the collection inbox, then an Accept is sent and a remote follow is recorded
+    - Given a recorded remote follower, when a post in that collection is published, then a Create activity is delivered to the follower inbox
+    - Given a private instance, when federation events occur, then nothing is delivered
+edge_cases:
+- An invite that reaches max_uses stops working even before its expiry time (ACC-R06)
+- Silencing a user mid-session blocks their next post or invite creation without deleting existing content (ACC-R04)
+- The only admin is excluded from bulk silence and delete actions even when filters match (ACC-R13)
+- An inbound Follow is accepted automatically without any local approval step (ACC-R14)

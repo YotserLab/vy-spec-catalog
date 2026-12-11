@@ -1,0 +1,133 @@
+domain: access
+prefix: ACC
+summary: Memberships, built-in and custom roles, grants, privileges, folder grants and
+  temporary access that decide what each actor can do in an org or project.
+patterns: [rbac-matrix, cache, repository]
+pattern_details:
+  rbac-matrix:
+    roles:
+      actors: [org_admin, org_member, project_admin, project_member, machine_identity]
+      resolvers: [orgPermissionService, projectPermissionService]
+      matrix: [OrgRoles, ActorGrants, ActorPermission, TemporaryAccess]
+      stores: [MembershipStore, RoleStore, PrivilegeStore]
+    evidence: ["backend/src/domains/platform/organizations/ce/models/permissions/org-permission-set.ts", "backend/src/domains/platform/organizations/ce/services/org-permission/service.ts", "backend/src/domains/platform/projects/ce/services/project-permission/service.ts", "backend/src/domains/platform/access-control/ce/models/"]
+    note: "CASL abilities built per request from memberships, grants and privileges (@casl/ability)"
+  cache:
+    roles:
+      caches: [ActorOrgCache, ProjectCache]
+      source: [MembershipStore, ProjectStore]
+    evidence: ["backend/src/domains/platform/organizations/ce/data-access/actor-org-cache.ts", "backend/src/domains/platform/projects/ce/data-access/project-cache.ts"]
+    note: "per-process actor org and project row caches; actor grants cached in Access Control"
+  repository:
+    roles:
+      stores: [MembershipStore, RoleStore, PrivilegeStore, GroupStore]
+      consumers: [membershipService, rolesService, privilegesService, actorGrantsService]
+    evidence: ["backend/src/domains/platform/access-control/ce/data-access/"]
+entities:
+  Membership:
+  - id
+  - scope
+  - scopeOrgId
+  - scopeProjectId
+  - actorType
+  - actorId
+  - status
+  Role:
+  - id
+  - slug
+  - name
+  - rules
+  - isCustom
+  Grant:
+  - id
+  - membershipId
+  - role
+  - customRoleId
+  - isTemporary
+  - startsAt
+  - endsAt
+  Privilege:
+  - id
+  - actorType
+  - actorId
+  - projectId
+  - name
+  - permissions
+  FolderGrant:
+  - id
+  - folderId
+  - role
+states:
+  Membership: invited -> active -> removed
+  Grant: active -> expired -> removed
+permissions:
+  org_admin: [manage_members, manage_roles, manage_privileges, manage_groups]
+  org_member: [read]
+  project_admin: [manage_members, manage_roles, manage_privileges, manage_folder_grants]
+  project_member: [read]
+  machine_identity: [read]
+  system: [expire_grants]
+rules:
+  ACC-R01: Actor grants resolve memberships at org, project and resource scopes with groups
+    expanded; expired temporary roles and privileges are dropped on every read.
+  ACC-R02: Rule precedence is deny-last-match, cannot rules from any role are evaluated
+    after allows so one role's deny is not undone by another's allow.
+  ACC-R03: Custom roles have a slug unique per owner, rules that may only template
+    identity attributes, and cannot be deleted while a membership role still uses them.
+  ACC-R04: A membership must hold at least one permanent role; temporary roles require a
+    start time and an end range after the start.
+  ACC-R05: An actor added to a project must still effectively reach its parent organization;
+    otherwise the membership write is refused.
+  ACC-R06: An actor cannot grant privileges or assign roles exceeding what they themselves
+    hold; boundary violations fail with permission denied.
+  ACC-R07: The last-admin guard serializes on a lock, counts remaining admins, then writes,
+    so concurrent demotions cannot remove the final administrator.
+  ACC-R08: Folder grants are additional privileges pinned to an exact folder path and
+    environment, never apply below that path, and place their deny rules before allows.
+  ACC-R09: Built-in admin membership ignores folder grants entirely; a custom role merely
+    slugged admin is not treated as built-in.
+  ACC-R10: Role slugs resolve to built-in roles or the scope owner's custom roles; an
+    unknown slug is refused unless the caller explicitly ignores unresolved roles.
+  ACC-R11: Removing a membership emits a removal event inside the same transaction as the
+    delete.
+  ACC-R12: Privilege names are unique per actor and project; deleting a privilege also
+    revokes the approval grant behind it.
+  ACC-R13: A project membership listing is reachable only for projects in orgs where the
+    actor holds an active org membership, directly or through a group.
+use_cases:
+  ACC-UC01:
+    priority: P1
+    story: Admin grants a member folder-scoped access without widening project rights
+    rules: [ACC-R08, ACC-R09, ACC-R02]
+    acceptance:
+    - Given a folder grant for path /prod/db, when the member reads secrets elsewhere in
+      prod, then only that folder's rules apply
+    - Given a built-in admin, when folder grants exist, then they do not restrict the admin
+    - Given one grant denies edit and another allows it at the same folder, when rules are
+      built, then the deny wins
+  ACC-UC02:
+    priority: P1
+    story: Admin creates a custom role and assigns it to a member
+    rules: [ACC-R03, ACC-R06, ACC-R10]
+    acceptance:
+    - Given a custom role slug already used in the org, when a duplicate is created, then
+      it fails
+    - Given a rule templating a non-identity attribute, when the role is saved, then it is
+      rejected
+    - Given an actor without the privileges being granted, when assignment is attempted,
+      then it fails the boundary check
+  ACC-UC03:
+    priority: P2
+    story: Admin issues temporary access that expires automatically
+    rules: [ACC-R01, ACC-R04, ACC-R07]
+    acceptance:
+    - Given a temporary grant with start and end, when the end passes, then reads no longer
+      include it
+    - Given the last admin is demoted concurrently, when both writes reach the guard, then
+      one fails
+edge_cases:
+- Grant expired but still cached -> ACC-R01
+- Custom role slugged admin expecting built-in behavior -> ACC-R09
+- Folder grant for deleted folder -> ACC-R08
+- Unknown role slug in assignment -> ACC-R10
+- Temporary role without end range -> ACC-R04

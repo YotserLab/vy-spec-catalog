@@ -1,0 +1,161 @@
+domain: federation
+prefix: FED
+summary: ActivityPub federation - signed inbound processing, outbound delivery with retries, domain availability tracking and allowlist mode.
+patterns: [ports-and-adapters, command]
+pattern_details:
+  ports-and-adapters:
+    roles:
+      adapter: ActivityPub::Adapter
+      target: ActivityPub::Parser
+      impls: [ActivityPub::Activity::Create, ActivityPub::Activity::Follow, ActivityPub::Activity::Accept]
+    evidence: ["app/lib/activitypub/adapter.rb", "app/lib/activitypub/parser/", "app/lib/activitypub/activity/", "app/workers/activitypub/processing_worker.rb"]
+    note: "inbound signed activities parsed into domain objects; outbound objects serialized by the AP adapter"
+  command:
+    roles:
+      invoker: [PostStatusService, FollowService]
+      command: [ActivityPub::DeliveryWorker, ActivityPub::ProcessingWorker]
+      receiver: [ActivityPub::Activity, remote inbox]
+    evidence: ["app/workers/activitypub/delivery_worker.rb", "app/workers/activitypub/processing_worker.rb", "app/services/post_status_service.rb"]
+    note: "federation sends and receives run as queued worker jobs"
+entities:
+  Keypair:
+  - id
+  - actor_id
+  - actor_type
+  - private_key
+  - public_key
+  DomainAllow:
+  - id
+  - domain
+  UnavailableDomain:
+  - id
+  - domain
+  - created_at
+  Relay:
+  - id
+  - inbox_url
+  - follow_activity_id
+  - state
+  - direction
+  Instance:
+  - id
+  - domain
+  - accounts_count
+  - statuses_count
+states:
+  Relay: idle -> pending -> accepted | rejected ; accepted -> idle
+  UnavailableDomain: available -> unavailable -> available
+permissions:
+  remote_actor:
+  - deliver_activity
+  - fetch_objects
+  - sign_requests
+  admin:
+  - allow_domain
+  - subscribe_relay
+  - unsubscribe_relay
+  user:
+  - interact_federated
+rules:
+  FED-R01: Every inbound activity must carry a valid HTTP signature; a missing or invalid signature answers 401, a
+    malformed header answers 400 and an unreachable key source answers 503.
+  FED-R02: An inbound payload larger than 1 megabyte is rejected with 413 before processing, and a Delete or Update
+    activity whose actor is unknown is skipped silently with 202.
+  FED-R03: Activities are processed asynchronously after signature checks, and payloads whose attributed actor differs
+    from the HTTP signer are honored only when the inner document carries a verified LD signature or integrity proof.
+  FED-R04: An activity attributed to a suspended or local account, or without a resolvable actor, is ignored after
+    signature verification.
+  FED-R05: Outgoing activities are delivered per recipient inbox URL through a retrying worker with 16 attempts and a
+    circuit breaker that opens after 10 consecutive failures.
+  FED-R06: A host failing deliveries on 7 distinct days is recorded as an unavailable domain and removed from outbound
+    targeting; any successful delivery clears the record immediately.
+  FED-R07: In limited federation mode only domains present in the allow list may federate; otherwise domains with a
+    suspend-severity block are refused inbound and outbound.
+  FED-R08: In authorized-fetch or limited federation mode, fetching public ActivityPub representations also requires a
+    valid HTTP signature from a known actor.
+  FED-R09: Local actors hold a generated RSA keypair whose private key signs outbound deliveries and fetches and whose
+    public key is published on the actor document for remote verification.
+  FED-R10: A private status distribution carries a followers-synchronization digest header unless the author has 25000
+    or more followers, letting receivers reconcile their follower copies.
+  FED-R11: A remote account whose public key fails verification is re-fetched once for a key refresh before the inbound
+    activity is rejected, and repeated fetch failures trip the stoplight for 5 minutes.
+  FED-R12: Deleting a local account or suspending it distributes a signed Delete or Update activity to every inbox the
+    account could reach.
+  FED-R13: A relay subscription transitions idle to pending on subscribing and to accepted or rejected on the remote
+    answer; a bidirectional relay receives and sends, a broadcast relay only receives.
+  FED-R14: Instance-level activities such as forwarded reports are signed by the dedicated instance actor account
+    instead of a user key.
+  FED-R15: Remote objects and accounts are fetched through a dereferencer that validates scheme and content type, and
+    remote statuses keep untrusted remote interaction counters separately from locally verified counts.
+use_cases:
+  FED-UC01:
+    priority: P1
+    story: Remote instance delivers a signed activity
+    rules:
+    - FED-R01
+    - FED-R02
+    - FED-R03
+    - FED-R04
+    acceptance:
+    - Given a correctly signed Create activity, when it arrives at the inbox, then it is accepted and queued for
+      processing
+    - Given an unsigned activity, when it arrives, then the inbox answers 401
+    - Given a 2 megabyte payload, when it arrives, then the inbox answers 413 without processing
+    - Given a relayed activity signed only by the relay, when it arrives, then it is processed as the relay actor only
+      if the inner proof verifies
+  FED-UC02:
+    priority: P1
+    story: Local status is distributed to remote followers
+    rules:
+    - FED-R05
+    - FED-R09
+    - FED-R10
+    acceptance:
+    - Given followers on three remote inboxes, when a status posts, then one signed delivery is queued per inbox
+    - Given a private status by an author under 25000 followers, when it distributes, then a followers-synchronization
+      header is attached
+  FED-UC03:
+    priority: P1
+    story: Delivery survives a flaky remote host
+    rules:
+    - FED-R05
+    - FED-R06
+    acceptance:
+    - Given a delivery failure, when the worker retries, then up to 16 attempts are made before the job is dropped from
+      the queue
+    - Given failures on 7 distinct days, when the tracker runs, then the domain is marked unavailable and stops
+      receiving deliveries
+    - Given one successful delivery, when it lands, then the failure record for that domain is cleared
+  FED-UC04:
+    priority: P2
+    story: Admin restricts federation to an allowlist
+    rules:
+    - FED-R07
+    - FED-R08
+    acceptance:
+    - Given limited federation mode, when an activity from a non-allowed domain arrives, then it is refused
+    - Given limited federation mode, when an unsigned fetch of a public status arrives, then it requires a signature
+  FED-UC05:
+    priority: P2
+    story: Instance subscribes to a relay
+    rules:
+    - FED-R13
+    acceptance:
+    - Given an idle relay, when the admin subscribes, then a Follow activity is sent and the state becomes pending
+    - Given the relay accepts, when the Accept arrives, then the state becomes accepted and content flows per its
+      direction
+  FED-UC06:
+    priority: P3
+    story: Inbound actor key needs refreshing
+    rules:
+    - FED-R11
+    acceptance:
+    - Given a signature that fails with the stored key, when verification runs, then the actor's key is refetched once
+      and verification retried
+    - Given repeated fetch failures, when another activity arrives, then the stoplight returns 503 without a new fetch
+edge_cases:
+- Delete or Update for a never-seen actor is acknowledged with 202 instead of failing, avoiding useless retries -> FED-R02
+- A relayed announcement whose inner signature verifies is attributed to the inner actor, not the relay -> FED-R03
+- Followers synchronization is skipped for accounts with 25000 or more followers to bound digest cost -> FED-R10
+- A suspended remote actor's activity is dropped after signature verification, not before -> FED-R04
+- Federation forwards use the instance actor so forwarded reports do not carry a user's key -> FED-R14

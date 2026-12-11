@@ -1,0 +1,106 @@
+domain: payments
+prefix: PAY
+summary: Manual and gateway payment application, refund allocation, cancellation and deletion side effects.
+patterns: [strategy, state-machine, polymorphic-relation, repository, observer]
+pattern_details:
+  strategy:
+    roles:
+      strategy: AbstractPaymentDriver
+      impls: [BaseDriver, PayPalRestPaymentDriver, StripePaymentDriver, MolliePaymentDriver, BTCPayPaymentDriver, GoCardlessPaymentDriver]
+      context: CompanyGateway
+    evidence: ["app/PaymentDrivers/AbstractPaymentDriver.php", "app/PaymentDrivers/BaseDriver.php", "app/PaymentDrivers/"]
+    note: "each payment gateway plugs in as a driver resolved per company gateway configuration"
+  state-machine:
+    roles:
+      context: Payment
+      states: [pending, completed, failed, cancelled, partially_refunded, refunded]
+    evidence: ["app/Models/Payment.php", "app/Services/Payment/"]
+    note: "payment status advances through apply/refund services that mutate applied/refunded totals"
+  polymorphic-relation:
+    roles:
+      relation: Paymentable
+      type_column: paymentable_type
+      id_column: paymentable_id
+    evidence: ["app/Models/Payment.php", "app/Services/Payment/ApplyPaymentAmount.php"]
+    note: "payments apply to invoices/credits/etc. through a (type, id) paymentable join with per-row refund amounts"
+  repository:
+    roles:
+      repository: PaymentRepository
+      base: BaseRepository
+    evidence: ["app/Repositories/PaymentRepository.php", "app/Repositories/BaseRepository.php"]
+    note: "payment persistence goes through the repository layer"
+  observer:
+    roles:
+      subject: Payment model events
+      listeners: [PaymentObserver, Payment listeners]
+    evidence: ["app/Observers/PaymentObserver.php", "app/Listeners/Payment/", "app/Providers/EventServiceProvider.php"]
+    note: "payment creation/update events trigger invoice balance sync, mail and gateway callbacks"
+
+entities:
+  Payment: [id, company_id, client_id, user_id, number, status_id, amount, applied, refunded, currency_id, exchange_rate, exchange_currency_id, transaction_reference, date, type_id, is_manual, is_deleted, deleted_at]
+  Paymentable: [id, payment_id, paymentable_type, paymentable_id, amount, refunded, created_at, deleted_at]
+states:
+  Payment: "pending -> completed | failed | cancelled; completed -> partially_refunded | refunded"
+permissions:
+  owner: [create_manual, apply, refund, delete, reverse]
+  staff_user: [create_manual, apply, refund, delete]
+  api_client: [create_manual, apply]
+  client_contact: [pay_online]
+rules:
+  PAY-R01: "Payment status values are pending, cancelled, failed, completed, partially refunded and refunded; refund state is derived from cumulative refunded amount."
+  PAY-R02: "Marking an invoice paid is idempotent for an already paid invoice and otherwise locks the invoice row inside a transaction before creating a completed manual payment."
+  PAY-R03: "When a draft invoice is marked paid, it is first transitioned through sent semantics including invoice balance, number, due date, reminders and invitations before payment creation."
+  PAY-R04: "Manual payment application creates a completed payment in the client currency, applies at most the invoice balance, attaches a paymentable row and uses manual_entry as reference when no reference is supplied."
+  PAY-R05: "Applying an amount smaller than invoice balance makes the invoice partial, applying exactly the balance makes it paid, and overpayment is capped at invoice balance while excess remains unapplied on the payment."
+  PAY-R06: "Payment and invoice exchange rates are filled only when client currency differs from company currency, using the payment or invoice date and recording the company currency as exchange currency."
+  PAY-R07: "A refund total is the sum of explicit per-invoice refund amounts when present, otherwise the standalone refund amount supplied by the caller."
+  PAY-R08: "A refund becomes refunded when the refund total equals payment amount or cumulative refunded equals amount; otherwise it becomes partially refunded."
+  PAY-R09: "Per-invoice refunds consume paymentable rows oldest first and never beyond amount minus already refunded; a remaining unallocatable refund greater than a small cent-level tolerance raises an error."
+  PAY-R10: "When a gateway voids a transaction, the refund operation rewrites allocation to reverse every invoice attached to the payment, preventing a partial refund after a full void."
+  PAY-R11: "Refunding an invoice payment increases invoice balance, decreases invoice and client paid_to_date, sets invoice status sent if full amount is again open or partial otherwise, and disables future auto-billing for that invoice."
+  PAY-R12: "If gateway refund processing reports failure, the refund workflow throws PaymentRefundFailed after recording the failure state rather than silently succeeding."
+  PAY-R13: "Deleting a payment runs inside a transaction with the payment row locked, marks it cancelled and deleted, reverses credit and invoice allocations, deletes paymentables, and unlinks bank transactions back to unmatched status."
+  PAY-R14: "Payment deletion restores each non-cancelled invoice balance by the non-refunded applied amount and reduces paid_to_date; for cancelled invoices it reduces paid_to_date without changing invoice balance."
+  PAY-R15: "Reversed invoices linked to a deleted payment do not reopen and suppress the client paid-to-date adjustment for that payment allocation."
+use_cases:
+  PAY-UC01:
+    priority: P1
+    story: Staff user marks an invoice fully paid manually
+    rules: [PAY-R02, PAY-R03, PAY-R04, PAY-R05, PAY-R06]
+    acceptance:
+      - "Given a sent invoice with balance 100, when marked paid, then a completed manual payment of 100 is attached and invoice balance becomes zero"
+      - "Given the invoice is already paid, when marked paid again, then no second payment is created"
+  PAY-UC02:
+    priority: P1
+    story: Staff user applies a partial manual payment
+    rules: [PAY-R04, PAY-R05]
+    acceptance:
+      - "Given balance 100 and payment amount 40, when applied, then invoice balance is 60 and invoice status is partial"
+      - "Given balance 100 and payment amount 140, when applied, then invoice application is capped at 100 and 40 remains unapplied"
+  PAY-UC03:
+    priority: P1
+    story: Staff user refunds part of a completed payment
+    rules: [PAY-R07, PAY-R08, PAY-R09, PAY-R11, PAY-R12]
+    acceptance:
+      - "Given a 100 payment and 25 invoice refund, when refund succeeds, then payment status is partially refunded and invoice balance increases by 25"
+      - "Given a refund allocation larger than remaining payment applications, when refund runs, then allocation fails instead of over-refunding"
+      - "Given the gateway rejects refund, when processing finishes, then PaymentRefundFailed is thrown"
+  PAY-UC04:
+    priority: P2
+    story: Operator deletes an incorrect payment
+    rules: [PAY-R13, PAY-R14, PAY-R15]
+    acceptance:
+      - "Given a payment applied to an active invoice, when deleted, then the invoice balance increases by the non-refunded applied amount"
+      - "Given a payment applied to a cancelled invoice, when deleted, then the cancelled invoice balance remains zero while paid_to_date is reduced"
+  PAY-UC05:
+    priority: P2
+    story: Gateway void forces all linked invoices to reverse
+    rules: [PAY-R10, PAY-R11]
+    acceptance:
+      - "Given a partial refund request and a gateway void response, when allocation is calculated, then every linked invoice uses its full applied amount"
+edge_cases:
+  - "Double click mark paid -> PAY-R02, NF01"
+  - "Zero amount manual application -> PAY-R04"
+  - "Refund across multiple paymentable rows for same invoice -> PAY-R09"
+  - "Payment deleted concurrently with invoice payment -> PAY-R13, NF01"
+  - "Refund restores an archived invoice temporarily for mutation -> PAY-R11"

@@ -1,0 +1,85 @@
+domain: order-processing
+prefix: OPS
+summary: Order detail lifecycle from open to billed, cancellations with stock restore, admin edits, invoicing and feedback.
+patterns: [state-machine, embedded-queue, adapter]
+pattern_details:
+  state-machine:
+    roles:
+      subject: OrderDetail
+      states: [STATE_OPEN, STATE_ORDER_LIST_SENT_TO_MANUFACTURER, STATE_BILLED_CASHLESS, STATE_BILLED_CASH]
+      transitions: [OrderDetailsTable]
+    evidence: ["src/Model/Entity/OrderDetail.php", "src/Model/Table/OrderDetailsTable.php"]
+    note: "order_state integer drives lifecycle: open -> order list sent -> billed cashless/cash; billed states are excluded from edits and cancellations revert toward open"
+  embedded-queue:
+    roles:
+      queue: Queue.QueuedJobs
+      dispatchers: [OrderDetailCancellationService, SendInvoiceToCustomerService, SendInvoicesToCustomersCommand]
+      jobs: [AppEmailTask, GenerateInvoiceForManufacturerTask]
+    evidence: ["src/Services/OrderDetailCancellationService.php", "src/Services/Invoice/SendInvoiceToCustomerService.php", "src/Queue/Task/"]
+    note: "cancellation and invoice notification emails are enqueued rather than sent synchronously"
+  adapter:
+    roles:
+      adapter: HelloCashService
+      adaptee: Cake\Http\Client
+      target: SendInvoiceToCustomerService
+    evidence: ["src/Services/HelloCash/HelloCashService.php", "src/Services/Invoice/SendInvoiceToCustomerService.php"]
+    note: "wraps the HelloCash cash-register REST API so invoice issuance/cancellation can hit the fiscal endpoint or fall back"
+entities:
+  OrderDetail: [id_order_detail, order_state, product snapshot, amounts, pickup_day]
+  OrderDetailUnit: [unit fields, mark_as_saved]
+  OrderDetailFeedback: [order_detail_id, feedback]
+  Invoice: [id, customer_id, filename, amounts]
+  InvoiceTax: [invoice_id, tax breakdown]
+  Payment: [type, amount, customer_id]
+  ActionLog: [type, user_id, entity, message]
+states:
+  OrderDetail: "open -> order_list_sent_to_manufacturer -> billed_cashless | billed_cash"
+permissions:
+  staff: [change_order_state, cancel_order_details, edit_amount, edit_pickup_day, edit_price, edit_customer]
+  manufacturer: [view_own_order_details, limited_edits]
+  member: [view_own_orders, give_feedback]
+  system: [send_invoices, send_order_lists, send_reminders]
+rules:
+  OPS-R01: Order details move through states OPEN, ORDER_LIST_SENT_TO_MANUFACTURER, BILLED_CASHLESS and BILLED_CASH; cashless orders track the cashless subset of states.
+  OPS-R02: Cancelling an order detail deletes it, restores the reserved stock quantity, and logs an action entry.
+  OPS-R03: Cancellation emails the customer when they opted in, and emails the manufacturer only when the detail was already sent to them and the manufacturer enabled that notification.
+  OPS-R04: Editing an order detail amount or pickup day by staff or manufacturer updates totals; amount changes on already-sent details notify the manufacturer when enabled.
+  OPS-R05: Changing an order detail's pickup day resets its state back to OPEN so it re-enters the unprocessed pool.
+  OPS-R06: Invoices are generated per customer for a pickup day, either as PDF files or via the HelloCash API when enabled, and can be sent to customers and manufacturers by cron commands.
+  OPS-R07: Order details can carry customer feedback records linked to the order line.
+  OPS-R08: Admin edits to order details (amount, price, pickup day, customer, name) write action log entries and trigger configured notifications.
+  OPS-R09: Stock restore on cancellation adds back the ordered quantity, converted through unit quantities when the line is unit-based.
+  OPS-R10: Delivery notes summarizing orders per pickup day are generated and sent to manufacturers by command.
+use_cases:
+  OPS-UC01:
+    priority: P1
+    story: Staff processes weekly orders through billing states
+    rules: [OPS-R01, OPS-R05, OPS-R08]
+    acceptance:
+      - "Given open order details for a pickup day, when staff sends order lists, then details move to ORDER_LIST_SENT_TO_MANUFACTURER"
+      - "Given a detail whose pickup day is edited, when saved, then its state resets to OPEN"
+  OPS-UC02:
+    priority: P1
+    story: Staff cancels an order line
+    rules: [OPS-R02, OPS-R03, OPS-R09]
+    acceptance:
+      - "Given an order detail, when cancelled with a reason, then it is deleted, stock is restored and an action log entry is written"
+      - "Given a customer with cancellation emails enabled, when the detail is cancelled, then they receive a notification email"
+  OPS-UC03:
+    priority: P2
+    story: System generates and delivers invoices
+    rules: [OPS-R06, OPS-R10]
+    acceptance:
+      - "Given a pickup day with orders, when the invoice cronjob runs, then per-customer invoices are generated as PDF or HelloCash receipts"
+      - "Given the send-invoices command, when executed, then invoices go to customers and manufacturers per configuration"
+  OPS-UC04:
+    priority: P3
+    story: Member leaves feedback on an order line
+    rules: [OPS-R07]
+    acceptance:
+      - "Given a delivered order detail, when the member submits feedback, then it is stored against that order detail"
+edge_cases:
+  - "Cancel detail already sent to manufacturer -> OPS-R03 notifies manufacturer only if enabled"
+  - "Amount edit on OPEN detail -> OPS-R04 updates totals without manufacturer notification"
+  - "Unit-based line cancellation -> OPS-R09 restores quantity via product_quantity_in_units"
+  - "Pickup day edit on billed detail -> OPS-R05 forces it back to OPEN for reprocessing"

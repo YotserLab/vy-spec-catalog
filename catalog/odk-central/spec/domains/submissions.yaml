@@ -1,0 +1,96 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: submissions
+prefix: SUB
+summary: Submission intake as versioned XML documents with upsert semantics, review states, soft delete/restore, attachments and draft-test support.
+patterns: [state-machine, soft-delete, repository, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      context: Submission
+      states: [hasIssues, needsReview, approved, rejected]
+    evidence: ["server/lib/model/migrations/20210219-01-add-review-state.js", "server/lib/model/frames/submission.js"]
+    note: "reviewState constrained by DB trigger; edits force needsReview"
+  soft-delete:
+    roles:
+      subject: Submission
+    evidence: ["server/lib/model/frames/submission.js", "server/lib/resources/submissions.js"]
+    note: "deletedAt marks removal; restore endpoint clears it"
+  repository:
+    roles:
+      repository: Submission frame
+      impls: [model/frames/submission.js, model/query/submissions.js]
+    evidence: ["server/lib/model/frames/submission.js"]
+    note: "submissions/submission_defs tables via Frame field maps"
+  embedded-queue:
+    roles:
+      invoker: workerQueue
+      command: jobMap[event.action]
+      receiver: worker/submission.js handlers
+    evidence: ["server/lib/worker/worker.js", "server/lib/worker/submission.js"]
+    note: "in-process worker maps submission events to jobs (attachments, analytics)"
+entities:
+  Submission: [id, formId, instanceId, submitterId, deviceId, draft, reviewState, userAgent, createdAt, updatedAt, deletedAt]
+  SubmissionDef: [id, submissionId, formDefId, instanceId, instanceName, submitterId, localKey, encDataAttachmentName, signature, createdAt, root, current, xml, deviceId, userAgent]
+  SubmissionAttachment: [id, submissionDefId, name, blobId, index, isClientAudit]
+states:
+  Submission: "active -> soft-deleted (deletedAt) -> restored ; reviewState null/received -> hasIssues | edited | approved | rejected"
+  SubmissionDef: "current -> superseded by newer version (current=false)"
+permissions:
+  project_manager: [create, read, update, delete, restore, list, export]
+  data_collector: [create_own, read_open]
+  project_viewer: [read, list]
+  public_form_user: [create_via_link, read_via_link]
+rules:
+  SUB-R01: Every submission XML must carry a model instance id attribute; if absent the server generates a UUID v4, and encrypted submissions without an instanceId are rejected because decryption requires it.
+  SUB-R02: A submission whose (form, instanceId) already exists and is current is treated as an attachment upsert only when the uploaded XML is byte-identical; different XML with the same instanceId is rejected as an XML conflict.
+  SUB-R03: "Editing a submission uses the deprecatedId mechanism: the client uploads XML referencing the deprecated instance id, and the server creates a new current def while marking the old one non-current and setting reviewState to edited."
+  SUB-R04: PUT /submissions/:instanceId performs the same edit flow but requires the deprecatedId inside the XML to match the current instanceId, otherwise it is rejected as deprecating an old submission.
+  SUB-R05: New submissions are rejected on forms whose state is closed, but drafts always accept submissions regardless of form state.
+  SUB-R06: Draft submissions are flagged draft=true when created against a draft form def; publishing a form or creating a new draft deletes them via soft delete.
+  SUB-R07: Deleting a submission is a soft delete (deletedAt); restore brings back a soft-deleted submission by instanceId and requires the submission.restore verb.
+  SUB-R08: Review state is a writable field on the submission with observed values null (received), hasIssues, edited, approved and rejected; creating a new version automatically sets it to edited.
+  SUB-R09: Submissions to a form version that is not the current published def require the exact version in the request; a missing version resolves to formVersionNotFound.
+  SUB-R10: Multipart uploads must contain a field named xml_submission_file; missing or unparseable multipart bodies are rejected with a multipart parsing error.
+  SUB-R11: Submission attachments declared as binary fields in the form schema are stored as blobs; attachment upsert on an existing submission reuses the deprecated attachments as the baseline.
+  SUB-R12: A collector with only submission.create may upload a missing attachment only for their own root submission def that was not edited by someone else; otherwise submission.update is required.
+  SUB-R13: Submission metadata records deviceId (ODK client header allowed, truncated to 255 chars) and userAgent prefixed with the ODK client identifier.
+  SUB-R14: Briefcase/CSV exports include system columns for review state, submission date, updatedAt, submitterId, deletedAt and instanceId alongside form fields.
+use_cases:
+  SUB-UC01:
+    priority: P1
+    story: Collector submits a filled form for the first time
+    rules: [SUB-R01, SUB-R05, SUB-R10, SUB-R13]
+    acceptance:
+      - "Given an open published form, when a collector uploads XML with a new instanceId, then a submission and current def are created"
+      - "Given a closed form, when a submission upload is attempted, then it is rejected as not accepting submissions"
+  SUB-UC02:
+    priority: P1
+    story: Collector edits a previously submitted instance
+    rules: [SUB-R03, SUB-R04, SUB-R08]
+    acceptance:
+      - "Given a current submission, when the client uploads XML whose deprecatedId matches, then a new current def is created, the old def is superseded and reviewState becomes edited"
+  SUB-UC03:
+    priority: P1
+    story: Manager reviews and deletes a bad submission
+    rules: [SUB-R07, SUB-R08]
+    acceptance:
+      - "Given a submission, when the manager sets reviewState to hasIssues or deletes it, then the state is stored or the submission is soft-deleted and restorable"
+  SUB-UC04:
+    priority: P2
+    story: Offline client retries the same submission upload
+    rules: [SUB-R02]
+    acceptance:
+      - "Given an existing current submission, when the same XML is uploaded again, then it is treated as an attachment upsert rather than a duplicate"
+      - "Given an existing current submission, when different XML arrives with the same instanceId, then it is rejected as an XML conflict"
+  SUB-UC05:
+    priority: P2
+    story: Collector fills a draft form during testing
+    rules: [SUB-R05, SUB-R06]
+    acceptance:
+      - "Given a form in draft, when a submission is uploaded to the draft endpoint, then it is stored flagged as draft and later removed on publish"
+edge_cases:
+  - "Encrypted submission XML without instanceId -> SUB-R01"
+  - "Upload with deprecatedId pointing at an already superseded version -> SUB-R03"
+  - "PUT edit where deprecatedId does not match current instanceId -> SUB-R04"
+  - "Collector uploads attachment for a submission edited by a manager -> SUB-R12"

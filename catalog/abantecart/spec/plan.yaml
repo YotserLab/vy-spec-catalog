@@ -1,0 +1,91 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP 8.2+ custom MVC engine (admin/controller/model + core engine) on Apache/nginx with PHP-FPM"
+  storefront: "Mustache-themed storefront under public_html driven by the same PHP runtime"
+  admin_ui: "admin/ controller+view panels rendered by the same PHP engine"
+  database: "MySQL 8 / MariaDB 10.5+ via PDO"
+  integrations: "extension plugins for payment, shipping and tax providers plus Symfony Mailer transports"
+decisions:
+  D01:
+    decision: "Compute order totals through a pipeline of enabled total extensions executed in ascending configured calculation order"
+    because: "NF02 requires a deterministic totals pipeline where each extension may mutate accumulated totals and taxes; this mirrors the upstream OpenCart-derived engine"
+    rejected: "hard-coded subtotal/shipping/tax/total formulas in a single function"
+    accepted_loss: "extension ordering bugs can silently change totals; mitigated by the configured calculation sort"
+    revisit_when: "a second totals engine or external tax provider needs to bypass the pipeline"
+  D02:
+    decision: "Persist per-store serialized carts inside the customer record instead of a separate cart table"
+    because: "NF03 and upstream design keep one account usable across multiple stores with a cart per store id"
+    rejected: "a dedicated cart table keyed by session"
+    accepted_loss: "cart reads require loading the customer row and unserializing PHP data"
+    revisit_when: "cart size or query patterns outgrow serialized blobs"
+  D03:
+    decision: "Store passwords as iterated salted SHA1 with a legacy MD5-plus-salt comparison kept for migrated stores"
+    because: "NF04 preserves upstream hash compatibility so existing customer passwords keep working"
+    rejected: "immediate bcrypt migration of all stored hashes"
+    accepted_loss: "SHA1 iterated hashing is weaker than modern KDFs; legacy rows migrate lazily"
+    revisit_when: "a forced password-reset migration or security audit requires stronger hashing"
+  D04:
+    decision: "Snapshot addresses, product rows and method keys into the order at build time instead of referencing live records"
+    because: "ORD-R01 to ORD-R04 require orders to remain immutable when catalog or customer data later changes"
+    rejected: "order rows that join to live product/customer tables at read time"
+    accepted_loss: "order history duplicates catalog data and cannot reflect later catalog edits"
+    revisit_when: "regulatory reporting needs live references to current catalog state"
+data_model:
+  Product: {fields: [id, model, sku, quantity, minimum, maximum, subtract, stock_checkout, stock_status_id, date_available, manufacturer_id, shipping, ship_individually, free_shipping, shipping_price, price, cost, weight, length, width, height, status, tax_class_id, sort_order, call_to_order], relations: [{to: TaxClass, kind: many-to-one, via: tax_class_id}]}
+  ProductOption: {fields: [id, product_id, type, required], relations: [{to: Product, kind: many-to-one, via: product_id}]}
+  ProductOptionValue: {fields: [id, product_option_id, option_id, quantity, subtract, price, price_prefix], relations: [{to: ProductOption, kind: many-to-one, via: product_option_id}]}
+  ProductSpecial: {fields: [id, product_id, customer_group_id, quantity, priority, price_prefix, price, date_start, date_end], relations: [{to: Product, kind: many-to-one, via: product_id}, {to: CustomerGroup, kind: many-to-one, via: customer_group_id}]}
+  ProductDiscount: {fields: [id, product_id, customer_group_id, quantity, priority, price_prefix, price, date_start, date_end], relations: [{to: Product, kind: many-to-one, via: product_id}, {to: CustomerGroup, kind: many-to-one, via: customer_group_id}]}
+  Category: {fields: [id, parent_id, status], relations: [{to: Category, kind: many-to-one, via: parent_id}]}
+  CartLine: {fields: [key, product_id, qty, options], relations: [{to: Product, kind: many-to-one, via: product_id}]}
+  VirtualProduct: {fields: [key, data]}
+  Coupon: {fields: [id, code, type, discount, shipping, total, uses_total, uses_customer, logged, status, date_start, date_end]}
+  CouponProduct: {fields: [coupon_id, product_id], relations: [{to: Coupon, kind: many-to-one, via: coupon_id}, {to: Product, kind: many-to-one, via: product_id}]}
+  CouponCategory: {fields: [coupon_id, category_id], relations: [{to: Coupon, kind: many-to-one, via: coupon_id}, {to: Category, kind: many-to-one, via: category_id}]}
+  Order: {fields: [id, store_id, customer_id, customer_group_id, order_status_id, firstname, lastname, email, telephone, shipping_fields, payment_fields, shipping_method, payment_method, coupon_id, comment, total, currency, value, language_id, ip, invoice_id, invoice_prefix, date_added], relations: [{to: Customer, kind: many-to-one, via: customer_id}, {to: CustomerGroup, kind: many-to-one, via: customer_group_id}, {to: Coupon, kind: many-to-one, via: coupon_id}]}
+  OrderProduct: {fields: [id, order_id, product_id, name, model, quantity, price, total, tax, weight, dimensions], relations: [{to: Order, kind: many-to-one, via: order_id}, {to: Product, kind: many-to-one, via: product_id}]}
+  OrderOption: {fields: [id, order_product_id, name, value, price], relations: [{to: OrderProduct, kind: many-to-one, via: order_product_id}]}
+  OrderTotal: {fields: [id, order_id, code, title, value, sort_order], relations: [{to: Order, kind: many-to-one, via: order_id}]}
+  OrderHistory: {fields: [id, order_id, order_status_id, notify, comment, date_added], relations: [{to: Order, kind: many-to-one, via: order_id}]}
+  Customer: {fields: [id, loginname, email, password, salt, status, approved, customer_group_id, cart, ip], relations: [{to: CustomerGroup, kind: many-to-one, via: customer_group_id}]}
+  CustomerGroup: {fields: [id, name, approval]}
+  CustomerTransaction: {fields: [id, customer_id, order_id, type, amount, description, date_added], relations: [{to: Customer, kind: many-to-one, via: customer_id}, {to: Order, kind: many-to-one, via: order_id}]}
+  TaxRate: {fields: [id, tax_class_id, country_id, zone_id, rate, rate_prefix, threshold, threshold_condition, priority, tax_exempt_groups, status], relations: [{to: TaxClass, kind: many-to-one, via: tax_class_id}]}
+  TaxClass: {fields: [id, title]}
+contracts:
+  storefront_cart_flow:
+    kind: http
+    producer: cart
+    consumers: [catalog, promotion, tax, customer]
+    rules: [CRT-R01, CRT-R04, CRT-R07, CRT-R09, CAT-R01, CAT-R07, PRM-R01, TAX-R01, CUS-R06]
+  checkout_order_build:
+    kind: http
+    producer: order
+    consumers: [cart, customer, promotion, tax]
+    rules: [ORD-R01, ORD-R04, ORD-R05, ORD-R07, ORD-R10, CRT-R10, PRM-R05, TAX-R02]
+  coupon_validation:
+    kind: http
+    producer: promotion
+    consumers: [cart, order]
+    rules: [PRM-R01, PRM-R02, PRM-R03, PRM-R04, ORD-R11]
+  customer_auth_and_cart_merge:
+    kind: http
+    producer: customer
+    consumers: [cart, order]
+    rules: [CUS-R01, CUS-R03, CUS-R05, CUS-R06, ORD-R07, ORD-R08]
+  admin_catalog_management:
+    kind: http
+    producer: catalog
+    consumers: [cart, promotion]
+    rules: [CAT-R01, CAT-R02, CAT-R03, CAT-R04, CAT-R08, CAT-R09]
+external:
+  - "MySQL 8 / MariaDB database"
+  - "payment provider extensions (Stripe, PayPal, bank transfer, card gateways)"
+  - "shipping carrier extensions (FedEx, UPS, USPS, flat rate)"
+  - "tax calculation services (e.g. AvaTax)"
+  - "SMTP mail transports via Symfony Mailer"
+  - "reCAPTCHA service"
+structure:
+  - "public_html/core: framework engine, database, cache, extension loader"
+  - "public_html/admin: back-office controllers, models and views"
+  - "public_html extensions/: payment, shipping and tax provider plugins"

@@ -1,0 +1,102 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "JavaScript with TypeScript 5.3 typings; source in src/, bundles via webpack + gulp"
+  runtime: "Browser-first; also usable in Node for SSR/tests; no server component"
+  core_engine: "@formio/core JSON processor engine for validation and logic evaluation"
+  persistence: "None in the SDK; submissions go through the Form.io-compatible REST API or declared action URLs (see NF01)"
+  storage: "Pluggable file providers: url, s3, azure, googledrive, indexeddb, base64"
+  distribution: "@formio/js 5.7.0 published as CJS/ESM/UMD bundles"
+decisions:
+  D01:
+    decision: "One generic schema-driven renderer interprets the JSON components tree for both webform and wizard"
+    because: "Form definitions are data; a single renderer with a component registry covers ~40 built-in types without codegen (see FRM-R02)"
+    rejected: "Per-type generated form code - cannot support runtime schema editing by the builder"
+    accepted_loss: "Complexity concentrated in the component registry and path-addressing logic"
+    revisit_when: "Custom component types outgrow the registry extension points"
+  D02:
+    decision: "The SDK persists nothing itself; all state flows through the configured Form.io API or action URLs"
+    because: "Keeps the library embeddable anywhere and pushes tenancy, auth and audit to the server (see NF01)"
+    rejected: "Bundling a local storage/database - duplicates server concerns and breaks multi-tenant deployments"
+    accepted_loss: "Offline-first forms are impossible without an integrator-provided provider"
+    revisit_when: "Demand for offline-capable forms justifies a pluggable offline store"
+  D03:
+    decision: "Validation semantics are delegated to the @formio/core process engine"
+    because: "The same processor powers server-side validation, keeping client and server rules aligned (see A02)"
+    rejected: "A bespoke client-only validator - rule drift between client and server"
+    accepted_loss: "Processor internals are opaque to this spec; only observable semantics are contracted"
+    revisit_when: "The processor package is replaced or its license changes"
+  D04:
+    decision: "File uploads go through pluggable storage providers selected per deployment"
+    because: "Deployments differ in storage (S3, Azure, Drive, browser IndexedDB, inline base64) and the SDK cannot assume one (see FRM-R11)"
+    rejected: "Single hard-coded upload endpoint - breaks non-Form.io storage integrations"
+    accepted_loss: "Each provider needs its own auth and failure handling path"
+    revisit_when: "A dominant provider emerges that could replace the abstraction"
+data_model:
+  FormSchema:
+    fields: ["id: string", "title: string", "name: string", "display: string", "components: json tree", "settings: json", "action: string", "properties: json"]
+    relations: [{to: Component, kind: one-to-many, via: components}, {to: WizardForm, kind: one-to-one, via: id}]
+  Component:
+    fields: ["key: string unique", "type: string", "input: bool", "label: string", "hidden: bool", "clearOnHide: bool", "calculateValue: bool", "defaultValue: variant", "persistent: string", "validate: json", "validateOn: string", "customConditional: string", "logic: json", "allowMultipleMasks: bool", "tableView: bool"]
+    relations: [{to: Component, kind: one-to-many, via: components}]
+  Submission:
+    fields: ["data: json", "state: enum(draft|submitted)", "_id: string", "owner: string", "metadata: json", "_vnote: string"]
+    relations: [{to: SubmissionMetadata, kind: one-to-one, via: metadata}]
+  SubmissionMetadata:
+    fields: ["timezone: string", "offset: int", "origin: string", "referrer: string", "browserName: string", "userAgent: string", "pathName: string", "onLine: bool", "language: string"]
+    relations: [{to: Submission, kind: many-to-one, via: submission_id}]
+  WizardForm:
+    fields: ["pages: list", "page: int", "enabledIndex: int", "submission: object", "component: object"]
+    relations: [{to: FormSchema, kind: one-to-one, via: form_id}, {to: Component, kind: one-to-many, via: pages}, {to: Submission, kind: one-to-one, via: submission}]
+  BuilderState:
+    fields: ["form: object", "selectedComponent: object", "components: list", "webform: object"]
+    relations: [{to: FormSchema, kind: one-to-one, via: form}, {to: Component, kind: many-to-one, via: selectedComponent}]
+  ComponentPropertyForm:
+    fields: ["schema: json", "key: string", "type: string", "validate: json", "properties: json"]
+    relations: [{to: Component, kind: many-to-one, via: type}]
+contracts:
+  submission_save:
+    kind: http
+    producer: submissions
+    consumers: [Form.io server API]
+    idempotency: "Draft autosave reuses the returned _id; repeated saves update the same draft row (SUB-R08)"
+    on_failure: "Server validation errors map back onto components by path; submitError fires and data is retained client-side"
+    rules: [SUB-R05, SUB-R08, SUB-R10]
+  action_url_submit:
+    kind: http
+    producer: submissions
+    consumers: [integrator-defined endpoint]
+    idempotency: "PUT vs POST is chosen by whether the submission _id already appears in the action URL (SUB-R04)"
+    on_failure: "Submit failure emits submitError; integrator hooks can intercept beforeSubmit to abort"
+    rules: [SUB-R03, SUB-R04, SUB-R12]
+  draft_restore:
+    kind: http
+    producer: submissions
+    consumers: [Form.io server API]
+    idempotency: "Restore reads the latest draft sorted -created for the authenticated owner; read-only, no writes"
+    on_failure: "Restore errors emit restoreDraftError and the form starts empty"
+    rules: [SUB-R09]
+  file_upload_storage:
+    kind: http
+    producer: forms
+    consumers: [S3 storage, Azure Blob storage, Google Drive, IndexedDB, url storage]
+    idempotency: "Duplicate original filenames within a component are rejected before upload (FRM-R12)"
+    on_failure: "Upload errors surface on the file component; in-flight duplicates are blocked"
+    rules: [FRM-R11, FRM-R12]
+  schema_save_from_builder:
+    kind: http
+    producer: builder
+    consumers: [Form.io server API]
+    idempotency: "Builder serializes form JSON minus runtime fields; integrators persist via saveForm"
+    on_failure: "Change events let integrators retry or discard the edited schema"
+    rules: [BLD-R05, BLD-R06, BLD-R09]
+external:
+  - Form.io server API
+  - S3 storage
+  - Azure Blob storage
+  - Google Drive
+  - IndexedDB
+  - url storage
+  - integrator-defined endpoint
+structure:
+  - src/ (core SDK: Webform, Wizard, Components registry, FormBuilder)
+  - dist bundles (CJS/ESM/UMD), types/, webpack.config.js, gulpfile

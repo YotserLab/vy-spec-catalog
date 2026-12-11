@@ -1,0 +1,105 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: storage
+prefix: STOR
+summary: "Append-only partition logs: record batches, segment files and indexes, retention by time and size, and background log compaction."
+patterns: [composite, ports-and-adapters]
+pattern_details:
+  composite:
+    roles:
+      composite: [UnifiedLog, LocalLog]
+      leaf: [LogSegment]
+    evidence: ["storage/src/main/java/org/apache/kafka/storage/internals/log/UnifiedLog.java", "storage/src/main/java/org/apache/kafka/storage/internals/log/LocalLog.java", "storage/src/main/java/org/apache/kafka/storage/internals/log/LogSegment.java"]
+    note: "a partition log is an ordered collection of LogSegments iterated and addressed uniformly across local and remote tiers"
+  ports-and-adapters:
+    roles:
+      port: [RemoteStorageManager, RemoteLogMetadataManager]
+      adapters: [remote.log.storage.manager.impl, custom remote backends]
+    evidence: ["storage/api/src/main/java/org/apache/kafka/server/log/remote/storage/RemoteStorageManager.java", "storage/api/src/main/java/org/apache/kafka/server/log/remote/storage/RemoteLogMetadataManager.java"]
+    note: "tiered storage backends are loaded by class name behind stable SPI interfaces"
+entities:                   # Entity: [fields]
+  PartitionLog:
+  - partition
+  - segments
+  - log_start_offset
+  LogSegment:
+  - base_offset
+  - size_bytes
+  - max_timestamp
+  - index_interval
+  RecordBatch:
+  - base_offset
+  - producer_id
+  - sequence
+  - records
+  IndexEntry:
+  - offset
+  - position
+  DeleteMarker:
+  - key
+  - offset
+  - timestamp
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  LogSegment: "active -> sealed -> deleted"
+  PartitionLog: "open -> deleted"
+  RecordBatch: "appended -> compacted -> removed"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  broker:
+  - append_records
+  - fetch_records
+  - compact_log
+  - delete_log
+rules:
+  STOR-R01: Each partition log is an append-only sequence of record batches identified by monotonically increasing base offsets.
+  STOR-R02: Records inside a batch carry individual keys, values, headers and timestamps and the batch may be compressed per configured codec.
+  STOR-R03: The log is split into segment files that roll when they reach log.segment.bytes default 1 GiB or when log.roll.hours default 168 hours elapses.
+  STOR-R04: Each segment maintains sparse offset and time indexes built at log.index.interval.bytes default 4096 bytes to bound index size.
+  STOR-R05: A segment becomes immutable once a newer segment is active; only the active segment receives appends.
+  STOR-R06: Retention deletes whole segments older than log.retention.hours default 168 hours or exceeding log.retention.bytes default unlimited, checked every 300000 ms.
+  STOR-R07: cleanup.policy may combine delete and compact; delete drops whole segments by retention while compact keeps the latest record per key.
+  STOR-R08: Compaction rewrites segments keeping only the latest record per key and drops delete markers older than delete.retention.ms default 86400000 ms.
+  STOR-R09: The log cleaner runs in the background on a schedule and never blocks produce or fetch on the active segment.
+  STOR-R10: A single record larger than message.max.bytes default about 1 MiB is rejected, and requests above socket.request.max.bytes default 100 MiB are refused.
+  STOR-R11: On startup each log is recovered by validating segment checksums and truncating to the last valid offset.
+  STOR-R12: Deleting a topic removes all its log directories before the metadata cleanup completes.
+  STOR-R13: The log start offset advances as retention deletes segments, and consumers below it are reset per their auto.offset.reset policy.
+  STOR-R14: Time-index lookups let offset queries resolve timestamp-based offsets without scanning the whole log.
+  STOR-R15: Idempotent producer batches keep sequence numbers so the broker can deduplicate retried writes within its retained window.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  STOR-UC01:
+    priority: P1
+    story: Records are appended to a partition in offset order
+    rules: [STOR-R01, STOR-R02, STOR-R05]
+    acceptance:
+    - "Given a partition, when records are produced, then each batch gets the next base offset and only the active segment grows"
+    - "Given a sealed segment, when new records arrive, then they go to the new active segment"
+  STOR-UC02:
+    priority: P1
+    story: Retention bounds disk usage per partition
+    rules: [STOR-R03, STOR-R06, STOR-R13]
+    acceptance:
+    - "Given retention.hours default 168, when a segment is entirely older, then the retention check deletes it"
+    - "Given log.retention.bytes set, when the log exceeds it, then oldest segments are deleted first"
+  STOR-UC03:
+    priority: P2
+    story: Compacted topic keeps only latest value per key
+    rules: [STOR-R07, STOR-R08, STOR-R09]
+    acceptance:
+    - "Given cleanup.policy compact and repeated keys, when the cleaner runs, then only the newest record per key remains"
+    - "Given a delete marker older than delete.retention.ms, when compaction runs, then the marker and its tombstoned record are removed"
+  STOR-UC04:
+    priority: P2
+    story: Broker restart recovers logs safely
+    rules: [STOR-R11]
+    acceptance:
+    - "Given a crash mid-append, when the broker restarts, then it truncates the corrupt tail and resumes appending at the last valid offset"
+  STOR-UC05:
+    priority: P3
+    story: Timestamp-based offset lookup resolves quickly
+    rules: [STOR-R04, STOR-R14]
+    acceptance:
+    - "Given a ListOffsets request by timestamp, when the broker answers, then it uses the time index instead of scanning all records"
+edge_cases:
+- "Oversized record in a produce request -> STOR-R10"
+- "Consumer offset below the advanced log start offset -> STOR-R13"
+- "Compaction of the active segment -> STOR-R05"

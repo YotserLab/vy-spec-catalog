@@ -1,0 +1,83 @@
+domain: permissions
+prefix: PER
+summary: Casbin-backed permission model translating users, groups, roles, resources, actions and effects into persisted policies with runtime grouping, wildcards and automatic expiration.
+patterns: [rbac-matrix, adapter, embedded-queue]
+pattern_details:
+  rbac-matrix:
+    roles:
+      resolver: [casbin.Enforcer, getEnforcer]
+      matrix: [Permission, Role, CasbinRule]
+      actors: [users, groups, roles]
+    evidence: ["object/permission.go", "object/enforcer.go", "object/role.go"]
+    note: "subject x resource x action combinations materialize into Casbin p policies; g rows rebuilt from roles at enforcement"
+  adapter:
+    roles:
+      adapter: [Adapter, xormadapter.Adapter]
+      adaptee: [xorm.Engine]
+    evidence: ["object/adapter.go"]
+    note: "Adapter entities configure which database/table a Casbin enforcer reads its policies from"
+  embedded-queue:
+    roles:
+      scheduler: [cron.Cron, cronMap]
+      jobs: [ExpirePermissions, cleanupTokens, cleanupRecords, syncerCron]
+    evidence: ["object/permission_expire.go", "object/token_cleanup.go", "object/record_cleanup.go", "object/syncer_cron.go", "main.go"]
+    note: "robfig/cron jobs inside the app expire permissions and clean tokens/records on schedules"
+entities:
+  Permission: [owner, name, users, groups, roles, domains, model, adapter, resourceType, resources, actions, effect, isEnabled, expireTime, state, submitter, approver]
+  Role: [owner, name, roles, isEnabled]
+  CasbinPolicy: [ptype, subject, domain, resource, action, effect, permissionId]
+states:
+  Permission: "created -> enabled -> disabled -> expired"
+permissions:
+  global_admin: [create_permission, update_permission, delete_permission]
+  org_admin: [manage_own_permissions]
+rules:
+  PER-R01: "Every subject, resource, action and optionally domain combination of a permission materializes into one Casbin policy row carrying the lowercased effect and the permission ID in the sixth field."
+  PER-R02: "Group subjects are stored in policies with a group prefix; the wildcard group subject resolves to the owner-scoped asterisk form."
+  PER-R03: "Persisted enforcer state contains only p rules; g grouping rows are rebuilt in memory from roles at enforcement time rather than being stored."
+  PER-R04: "Enforcement loads only enabled permissions, and policies referencing disabled roles are removed in memory during enforcement without deleting them from storage."
+  PER-R05: "Role resolution is recursive: a role inherits the roles nested in its own roles list, and cycle detection through a visited set prevents infinite recursion."
+  PER-R06: "A role or group wildcard asterisk entry matches when the user has any role or group respectively; a users entry of asterisk matches everyone."
+  PER-R07: "A permission whose model has no role definition cannot carry roles, and one whose model has no domain definition cannot carry domains; validation strips the unsupported fields."
+  PER-R08: "Application-typed permissions require a model that exists and whose policy definition has exactly three elements; otherwise the write is rejected."
+  PER-R09: "Adding, updating or deleting a permission synchronizes the Casbin adapter policies for the affected model and adapter pairs; batch updates build each distinct enforcer only once."
+  PER-R10: "Permission validation adds candidate policies to an auto-save-disabled enforcer before writing, so policies the model rejects never reach the database."
+  PER-R11: "A permission with a non-empty expireTime in RFC3339 format is automatically revoked once the time passes: its policies are removed and isEnabled is set to false by a job that runs at startup and every minute."
+  PER-R12: "Permissions with empty or null expireTime are never candidates for expiration, including rows created before expiration support existed."
+  PER-R13: "A user's effective permissions include permissions granted directly to the user plus those granted through their groups and roles, with source groups and roles recorded on the resolved permission."
+  PER-R14: "The permission expiration job parses expireTime strictly; unparseable values log an error and are treated as non-expiring rather than revoked."
+  PER-R15: "User entries match either exact owner/name identity or an organization-scoped asterisk matching every user of that organization."
+use_cases:
+  PER-UC01:
+    priority: P1
+    story: Admin grants time-limited resource access to users and roles
+    rules: [PER-R01, PER-R11, PER-R12]
+    acceptance:
+      - "Given two users, two resources and two actions, when the permission is saved, then eight policy rows carry the permission ID"
+      - "Given expireTime in the past, when the expiration job runs, then policies are removed and the permission is disabled"
+  PER-UC02:
+    priority: P1
+    story: Enforcement respects runtime role and group resolution
+    rules: [PER-R03, PER-R04, PER-R05, PER-R06]
+    acceptance:
+      - "Given a role hierarchy, when enforcement runs, then nested roles contribute grouping rows computed in memory"
+      - "Given a disabled role in a policy, when enforcement runs, then its policies are ignored without being deleted"
+  PER-UC03:
+    priority: P1
+    story: Model constraints are validated before persistence
+    rules: [PER-R07, PER-R08, PER-R10]
+    acceptance:
+      - "Given a model without role definition, when roles are submitted, then they are stripped"
+      - "Given an application permission with a nonexistent model, when saved, then it is rejected"
+  PER-UC04:
+    priority: P2
+    story: Resolved permissions expose assignment provenance
+    rules: [PER-R13, PER-R15]
+    acceptance:
+      - "Given a permission granted through a group, when resolved for the user, then sourceGroups records the group"
+      - "Given a direct user assignment, when resolved, then both source lists are empty"
+edge_cases:
+  - "Cyclic role nesting -> PER-R05 recursion stops at visited roles"
+  - "Unparseable expireTime -> PER-R14 never revoked"
+  - "Batch permission update -> PER-R09 each enforcer constructed once"
+  - "Organization asterisk user entry -> PER-R15 matches all users of the organization"

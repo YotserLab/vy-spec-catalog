@@ -1,0 +1,105 @@
+domain: passkeys
+prefix: PKY
+summary: WebAuthn passkeys and security keys - creation options, attestation verification, assertion verification, MFA-only credentials, backup state and signature counter enforcement.
+patterns: [repository, state-machine, adapter]
+pattern_details:
+  repository:
+    roles:
+      store: Persister
+      impls: [webauthnCredentialPersister, webauthnCredentialUserHandlePersister, webauthnSessionDataPersister]
+    evidence: ["backend/persistence/persister.go", "backend/persistence/webauthn_credential_persister.go", "backend/persistence/webauthn_session_data_persister.go"]
+    note: "credentials, user handles and ceremony session data persisted via dedicated persisters"
+  state-machine:
+    roles:
+      context: WebauthnSessionData
+      states: [created, consumed, expired]
+      transitions: [verifyAttestationResponse, verifyAssertionResponse]
+    evidence: ["backend/persistence/models/webauthn_session_data.go", "backend/flow_api/services/webauthn.go"]
+    note: "ceremony session data is single-use and deleted after successful verification"
+  adapter:
+    roles:
+      adapter: webauthnService
+      adaptee: go-webauthn/webauthn
+      target: WebauthnService
+    evidence: ["backend/flow_api/services/webauthn.go", "backend/dto/intern/WebauthnUser.go"]
+    note: "WebauthnService wraps the go-webauthn library behind an interface consumed by flow actions"
+entities:
+  WebauthnCredential:
+  - id
+  - user_id
+  - public_key
+  - attestation_type
+  - transports
+  - backup_eligible
+  - backup_state
+  - sign_count
+  - user_handle
+  - mfa_only
+  - last_used_at
+  - tenant_id
+  WebauthnSessionData:
+  - id
+  - challenge
+  - operation
+  - allowed_credential_ids
+  - user_id
+  - expires_at
+  - tenant_id
+states:
+  WebauthnSessionData: created -> consumed | expired
+  WebauthnCredential: created -> active -> (backup_state may flip on assertion)
+permissions:
+  end_user:
+  - create_passkey
+  - create_security_key
+  - use_passkey
+  - use_security_key_mfa
+rules:
+  PKY-R01: Every WebAuthn ceremony begins by persisting WebauthnSessionData (challenge, operation type registration or authentication, allowed credential IDs, expiry) scoped to the tenant; the session data ID is required to verify the response.
+  PKY-R02: Passkey creation options require a resident key (discoverable credential) and apply the configured user-verification requirement and attestation preference.
+  PKY-R03: Security-key creation options discourage resident keys, allow a configured authenticator attachment, and mark the resulting credential mfa_only so it cannot be used as a first factor.
+  PKY-R04: Attestation verification parses the credential creation response, validates it against the stored session data via the WebAuthn handler, and deletes the session data on success; failure leaves the credential uncreated.
+  PKY-R05: When registering an additional credential for an existing user, creation options exclude already-registered credential IDs to prevent duplicate authenticators.
+  PKY-R06: Assertion options for passkeys use discoverable login (no allowed-credential list) unless a specific user is known; security-key (MFA) requests always restrict allowed credentials to the user's registered authenticators.
+  PKY-R07: Assertion verification requires a stored credential matching the credential ID and a WebAuthnSessionData record; unknown credentials and MFA-only credentials used outside an MFA context are rejected.
+  PKY-R08: On each successful assertion the credential's last_used_at, backup_eligible and backup_state are refreshed from authenticator flags, and the stored sign counter is updated.
+  PKY-R09: If both stored and received signature counters are non-zero, the received counter must be strictly greater than the stored one; equality or regression rejects the assertion as a cloned-authenticator signal.
+  PKY-R10: A credential carrying a custom user_handle uses that handle as the WebAuthn user ID during validation so discoverable logins resolve the correct user.
+  PKY-R11: WebAuthn session data is single-use - it is deleted after a successful attestation or assertion verification.
+use_cases:
+  PKY-UC01:
+    priority: P1
+    story: User registers a new passkey
+    rules:
+    - PKY-R01
+    - PKY-R02
+    - PKY-R04
+    - PKY-R11
+    acceptance:
+    - Given a generation of creation options, when the authenticator returns a valid attestation response, then a WebauthnCredential is persisted and the session data is deleted
+    - Given a second attestation for an already-registered authenticator, when options are generated, then the credential ID is excluded
+  PKY-UC02:
+    priority: P1
+    story: User logs in with a passkey (discoverable)
+    rules:
+    - PKY-R01
+    - PKY-R06
+    - PKY-R07
+    - PKY-R08
+    - PKY-R09
+    acceptance:
+    - Given assertion options without allowed credentials, when a valid assertion arrives, then the owning user is resolved and the credential counters update
+    - Given a cloned authenticator replaying an old counter, when the assertion is verified, then it is rejected
+  PKY-UC03:
+    priority: P2
+    story: User completes MFA with a security key
+    rules:
+    - PKY-R03
+    - PKY-R06
+    - PKY-R07
+    acceptance:
+    - Given an mfa_only credential, when used in a first-factor assertion, then it is rejected; when used in the MFA step, then it is accepted
+edge_cases:
+- Assertion arrives with session data ID that was already consumed -> rejected, since session data is single-use -> PKY-R11
+- Backup-eligible flag flips after assertion -> credential record updated so future policy decisions see current state -> PKY-R08
+- Authenticator reports counter 0 -> counter check skipped, matching WebAuthn guidance for authenticators without counters -> PKY-R09

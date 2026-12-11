@@ -1,0 +1,80 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: images
+prefix: IMG
+summary: Image store and image lifecycle - image name resolution to descriptors, pull/push/tag operations, transfer service jobs, and unpacking into snapshots.
+patterns: [repository, strategy]
+pattern_details:
+  repository:
+    roles:
+      store: images.Store
+      metadata: metadata image store
+    evidence: ["core/images/image.go", "core/metadata/images.go", "plugins/services/images/"]
+    note: "image name -> descriptor records kept in bolt buckets behind images.Store"
+  strategy:
+    roles:
+      context: Transferrer
+      strategy: Transferrer
+      impls: [localTransferService, registry transfer, archive importer/exporter]
+    evidence: ["core/transfer/transfer.go", "core/transfer/local/", "core/transfer/registry/registry.go", "core/transfer/archive/"]
+    note: "pull/push/tag/archive transfers run through pluggable Transferrer implementations reporting Progress"
+entities:
+  ImageRecord:
+  - name
+  - target_descriptor
+  - labels
+  - created_at
+  - updated_at
+  TransferJob:
+  - operation
+  - progress
+  - status
+  - error
+  RemoteImage:
+  - ref
+  - descriptor
+  - platform
+states:
+  ImageRecord: absent -> created -> updated -> removed
+  TransferJob: created -> running -> completed | failed
+permissions:
+  client_application: [pull_image, push_image, tag_image, list_images, remove_image, unpack_image, create_transfer_job]
+  kubelet: [pull_image_via_cri]
+rules:
+  IMG-R01: An image name (e.g. docker.io/library/redis:5.0.9) resolves to a descriptor via the configured resolver; the descriptor may be a manifest or an index.
+  IMG-R02: When the descriptor is an index, the platform matching the host os/architecture is selected and its manifest descriptor used.
+  IMG-R03: Pulling stores all referenced blobs (config, layers) in the content store, records the image name -> target descriptor in the image store, and unpacks into snapshots unless skipped.
+  IMG-R04: Image records carry labels including GC references to their target content so the image protects blobs from collection.
+  IMG-R05: Tagging creates a new image name record pointing at the same target descriptor; untagging removes only that name.
+  IMG-R06: Pushing uploads blobs referenced by the descriptor, skipping content the registry already has, then pushes the manifest/index last.
+  IMG-R07: The transfer service executes pull/push/copy jobs between registries and local content with progress reporting and resumable ingest refs.
+  IMG-R08: Removing an image deletes the name record; underlying content persists until garbage collection finds it unreferenced.
+  IMG-R09: "Unpack is idempotent per snapshotter - already-unpacked layers are skipped based on snapshot existence checks."
+  IMG-R10: Image names are namespaced; the same image name may exist independently in different namespaces.
+  IMG-R11: Registry authentication uses configured hosts credentials (hosts.toml / Docker config compatible) resolved per registry host.
+  IMG-R12: Image verification plugins may validate descriptors/signatures during pull before content is committed.
+use_cases:
+  IMG-UC01:
+    priority: P1
+    story: Client pulls an image by name
+    rules: [IMG-R01, IMG-R02, IMG-R03, IMG-R09]
+    acceptance:
+    - "Given ref redis:5.0.9, when pulled on linux/amd64, then the matching manifest is fetched, blobs stored and image record created in the namespace"
+    - "Given the same image pulled twice, when unpack runs again, then existing snapshots are skipped"
+  IMG-UC02:
+    priority: P2
+    story: Client copies an image between registries via the transfer service
+    rules: [IMG-R06, IMG-R07]
+    acceptance:
+    - "Given a registry-to-registry copy job, when it runs, then blobs are streamed through content ingest and the destination manifest is pushed last with progress events"
+  IMG-UC03:
+    priority: P2
+    story: Client tags and removes image names without touching content
+    rules: [IMG-R05, IMG-R08]
+    acceptance:
+    - "Given image app:v1, when tagged app:latest, then both names resolve to the same descriptor; removing app:v1 leaves app:latest and the content intact"
+edge_cases:
+- Index without matching platform -> IMG-R02
+- Push interrupted mid-blob -> IMG-R06
+- Registry requires auth -> IMG-R11
+- Image removed while container uses its snapshots -> IMG-R08, CNT-R06

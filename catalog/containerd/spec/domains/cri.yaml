@@ -1,0 +1,91 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: cri
+prefix: CRI
+summary: CRI plugin - the Kubernetes-facing service that translates kubelet RuntimeService and ImageService requests into containerd operations for pod sandboxes, containers and images.
+patterns: [adapter, facade]
+pattern_details:
+  adapter:
+    roles:
+      adapter: criService
+      adaptee: containerd client services
+      target: kubelet CRI gRPC API
+    evidence: ["plugins/cri/cri.go", "plugins/cri/runtime/plugin.go", "plugins/cri/images/plugin.go"]
+    note: "CRI plugin adapts Kubernetes RuntimeService/ImageService calls to containerd operations"
+  facade:
+    roles:
+      facade: criService
+      subsystems: [containers, images, snapshots, content, leases]
+    evidence: ["plugins/cri/cri.go", "plugins/cri/runtime/", "plugins/cri/images/"]
+    note: "single CRI service facade fronts the containerd service set for kubelet"
+entities:
+  PodSandbox:
+  - id
+  - name
+  - namespace
+  - metadata
+  - linux/netns
+  - state
+  Container:
+  - id
+  - sandbox_id
+  - name
+  - image
+  - state
+  ContainerConfig:
+  - sandbox_id
+  - name
+  - image
+  - command
+  - mounts
+  - resources
+states:
+  PodSandbox: SANDBOX_READY -> NOTREADY -> DEAD
+  Container: created -> running -> exited | unknown
+permissions:
+  kubelet: [run_podsandbox, stop_podsandbox, create_container, start_container, stop_container, remove_container, exec_sync, attach, port_forward, pull_image, image_status, update_runtime_config]
+  daemon_operator: [configure_cri_plugin, configure_cni]
+rules:
+  CRI-R01: The CRI plugin implements the Kubernetes CRI RuntimeService and ImageService gRPC APIs consumed by kubelet.
+  CRI-R02: RunPodSandbox creates the pod network namespace and configures it via CNI before starting the pause/sandbox container inside it.
+  CRI-R03: Each pod sandbox runs a pause container that holds the pod's namespaces and cgroups; app containers join the sandbox's namespaces.
+  CRI-R04: CreateContainer builds an OCI spec from the CRI ContainerConfig (image, command, env, mounts, resources, security context) inside the target sandbox.
+  CRI-R05: StopPodSandbox stops all containers in the sandbox then removes the sandbox; RemovePodSandbox deletes sandbox state and CNI network resources.
+  CRI-R06: ImageService PullImage delegates to the image store with registry auth and platform selection; ImageStatus reports local presence and digests.
+  CRI-R07: ExecSync runs a process in a container and returns combined output; attach streams stdin/stdout/stderr over the CRI attach endpoint.
+  CRI-R08: ContainerStatus and sandbox status are reported to kubelet including exit codes, ready state and labels/annotations.
+  CRI-R09: UpdateRuntimeConfig applies runtime-level settings (e.g. cgroup driver, default runtime) without restarting containers.
+  CRI-R10: CRI resources are namespaced internally (typically under the 'k8s.io' or 'moby' namespace depending on configuration).
+  CRI-R11: PodSandboxConfig carries metadata, hostname, DNS, security context and Linux namespace options that shape the sandbox's namespaces and mounts.
+  CRI-R12: CRI image garbage collection is driven by kubelet image GC requests; the plugin marks images in use by sandboxes/containers to protect them.
+use_cases:
+  CRI-UC01:
+    priority: P1
+    story: Kubelet creates and starts a pod
+    rules: [CRI-R01, CRI-R02, CRI-R03, CRI-R04, CRI-R05]
+    acceptance:
+    - "Given a PodSandboxConfig, when RunPodSandbox is called, then CNI configures the netns and a pause container runs in SANDBOX_READY state"
+    - "Given the sandbox ready, when CreateContainer+StartContainer run, then the app container executes inside the pod namespaces"
+  CRI-UC02:
+    priority: P1
+    story: Kubelet pulls an image for a container
+    rules: [CRI-R06, CRI-R12]
+    acceptance:
+    - "Given an image ref, when PullImage is called, then content is fetched, unpacked and ImageStatus reports it present with its digest"
+  CRI-UC03:
+    priority: P2
+    story: Kubelet execs into a running container
+    rules: [CRI-R07]
+    acceptance:
+    - "Given a running container, when ExecSync is called with a command, then output and exit code are returned synchronously"
+  CRI-UC04:
+    priority: P2
+    story: Kubelet tears down a completed pod
+    rules: [CRI-R05, CRI-R08]
+    acceptance:
+    - "Given a pod with exited containers, when StopPodSandbox then RemovePodSandbox run, then containers stop, sandbox state is removed and CNI resources are released"
+edge_cases:
+- Pod sandbox netns setup fails -> CRI-R02
+- Image pull on private registry -> CRI-R06
+- Exec into exited container -> CRI-R07
+- Sandbox removed while containers running -> CRI-R05

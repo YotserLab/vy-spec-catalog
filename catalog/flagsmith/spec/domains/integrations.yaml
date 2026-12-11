@@ -1,0 +1,64 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per line, no repeating another rule.
+domain: integrations
+prefix: INT
+summary: Outbound webhooks and third-party integration providers triggered by flag and audit events.
+patterns: [plugin-architecture, observer, embedded-queue]
+pattern_details:
+  plugin-architecture:
+    roles:
+      registry: IDENTITY_INTEGRATIONS
+      plugin: IntegrationConfig
+      implementations: [AmplitudeWrapper, HeapWrapper, MixpanelWrapper, RudderstackWrapper, SegmentWrapper, WebhookWrapper]
+      contract: AbstractBaseIdentityIntegrationWrapper
+    evidence: ["api/integrations/integration.py", "api/integrations/common/wrapper.py"]
+    note: "each provider registers a relation_name and wrapper; identify_integrations dispatches user data to every configured plugin"
+  observer:
+    roles:
+      subject: [FeatureState, AuditLog]
+      listeners: [call_environment_webhooks, call_organisation_webhooks]
+    evidence: ["api/webhooks/webhooks.py", "api/webhooks/tasks.py"]
+    note: "WebhookEventType flag updates and audit log creation fan out to enabled environment and organisation webhooks"
+  embedded-queue:
+    roles:
+      queue: task_processor
+      jobs: [call_environment_webhooks, call_organisation_webhooks, call_webhook_with_failure_mail_after_retries]
+      decorator: register_task_handler
+    evidence: ["api/webhooks/tasks.py", "api/app/settings/common.py", "api/app/urls.py"]
+    note: "webhook delivery runs as DB-backed task_processor jobs with retries via .delay"
+entities:
+  Webhook: [id, environmentId, url, secret, enabled, triggers]
+  OrganisationWebhook: [id, organisationId, name, url, secret, enabled]
+  Integration: [id, organisationId, provider, config, enabled]
+states:
+  Webhook: "enabled -> disabled"
+permissions:
+  organisation_admin: [read, write]
+  organisation_user: [read]
+rules:
+  INT-R01: Webhook event types are FLAG_UPDATED, FLAG_DELETED, AUDIT_LOG_CREATED and NEW_VERSION_PUBLISHED.
+  INT-R02: Webhooks exist at environment level and organisation level; each has a URL, optional secret and enabled flag.
+  INT-R03: When a webhook has a secret, the payload is HMAC-signed so receivers can verify authenticity.
+  INT-R04: Webhook delivery retries up to 3 times by default and failures are logged; a failure email can be sent after retries are exhausted.
+  INT-R05: Only enabled webhooks receive events; disabled webhooks are skipped at trigger time.
+  INT-R06: Integration providers (e.g. segment/analytics destinations, GitHub/GitLab comments) are configured per organisation and react to feature lifecycle hooks.
+  INT-R07: Deleting or archiving a feature triggers provider callbacks such as GitHub/GitLab comments when the project is linked.
+  INT-R08: Webhook payloads carry the event data mapping for the triggering change; organisation webhooks receive org-scoped events.
+  INT-R09: Webhook calls are dispatched asynchronously through registered task handlers so API responses are not blocked.
+use_cases:
+  INT-UC01:
+    priority: P1
+    story: Admin configures an environment webhook for flag updates
+    rules: [INT-R01, INT-R02, INT-R03, INT-R05]
+    acceptance:
+      - "Given an enabled webhook subscribed to FLAG_UPDATED, when a flag state changes, then the endpoint receives a signed POST"
+      - "Given the webhook disabled, when a flag changes, then no call is made"
+  INT-UC02:
+    priority: P2
+    story: Receiver endpoint is down and retries exhaust
+    rules: [INT-R04]
+    acceptance:
+      - "Given a failing webhook endpoint, when delivery is attempted, then it retries up to 3 times and a failure notification path exists"
+edge_cases:
+  - "Webhook without secret -> unsigned payload (INT-R03)"
+  - "Provider not configured for project -> INT-R07"

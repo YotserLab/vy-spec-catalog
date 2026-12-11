@@ -1,0 +1,202 @@
+domain: posts
+prefix: PST
+summary: Post lifecycle - media albums, captions, visibility, replies, shares, edits, polls and entity limits.
+patterns: [observer, embedded-queue, soft-delete]
+pattern_details:
+  observer:
+    roles:
+      subject: [Status, StatusHashtag]
+      listeners: [StatusObserver, StatusHashtagObserver]
+    evidence: ["app/Observers/StatusObserver.php", "app/Observers/StatusHashtagObserver.php", "app/Providers/AppServiceProvider.php"]
+    note: "StatusObserver maintains profile counters and dispatches feed-removal jobs on delete"
+  embedded-queue:
+    roles:
+      queue: Laravel queue (ShouldQueue jobs)
+      jobs: [StatusPipeline\NewStatusPipeline, StatusPipeline\StatusActivityPubDeliver, StatusPipeline\StatusDelete, StatusPipeline\StatusReplyPipeline, StatusPipeline\StatusTagsPipeline]
+    evidence: ["app/Jobs/StatusPipeline/"]
+    note: "post creation, federation delivery, replies and hashtag tagging run as queued pipelines"
+  soft-delete:
+    roles:
+      mechanism: Illuminate\Database\Eloquent\SoftDeletes
+      entities: [Status, Media, Mention, Like, Notification]
+    evidence: ["app/Models/Status.php", "app/Models/Media.php"]
+    note: "posts and related rows are soft-deleted and restorable"
+entities:
+  Status:
+  - id
+  - profile_id
+  - caption
+  - rendered
+  - type
+  - scope
+  - visibility
+  - in_reply_to_id
+  - in_reply_to_profile_id
+  - reblog_of_id
+  - reply
+  - is_nsfw
+  - cw_summary
+  - comments_disabled
+  - likes_count
+  - reblogs_count
+  - reply_count
+  - local
+  - uri
+  - object_url
+  - edited_at
+  - deleted_at
+  Media:
+  - id
+  - profile_id
+  - status_id
+  - mime
+  - media_path
+  - cdn_url
+  - filter_class
+  - caption
+  - license
+  - order
+  - is_nsfw
+  - processed_at
+  StatusEdit:
+  - id
+  - status_id
+  - caption
+  - created_at
+  Poll:
+  - id
+  - status_id
+  - profile_id
+  - poll_options
+  - cached_tallies
+  - multiple
+  - hide_totals
+  - expires_at
+  - votes_count
+  PollVote:
+  - id
+  - poll_id
+  - profile_id
+  - choice
+  Like:
+  - id
+  - profile_id
+  - status_id
+  Hashtag:
+  - id
+  - name
+  - slug
+  - is_banned
+  - is_nsfw
+  - can_trend
+states:
+  Status: published -> deleted
+  Media: uploaded -> processed -> attached
+  Poll: open -> expired
+permissions:
+  user:
+  - create
+  - reply
+  - share
+  - like
+  - bookmark
+  - edit_own
+  - delete_own
+  - vote
+  remote_actor:
+  - create_remote_status
+  - favourite_remote
+  visitor:
+  - read_public
+rules:
+  PST-R01: A post's visibility is one of public, unlisted, private or direct.
+  PST-R02: A post's type is one of text, photo, photo:album, video, video:album, photo:video:album, share, reply, story,
+    story:reply, story:reaction, story:live or loop.
+  PST-R03: A post requires at least one media attachment and holds at most 4; every attachment must belong to the
+    author, be unattached to another status and not bound to a direct message.
+  PST-R04: Each media file is limited to the configured photo size (default 15000KB), must match an allowed mime type
+    (default jpeg, jpg, png, gif), and avatars are limited to 2000KB.
+  PST-R05: A caption is limited to 500 characters, a bio to 125 characters and a display name to 30 characters.
+  PST-R06: A post may carry at most 20 mentions, 60 hashtags and 5 links.
+  PST-R07: The combined mime types of an album must resolve to a supported composition such as photo, video or
+    photo:album; an unresolvable mix is rejected with an invalid album error.
+  PST-R08: Replying to a post with comments disabled is rejected, and replying to a post whose author blocked the
+    replier is rejected.
+  PST-R09: A reply's visibility is clamped so it is never more public than its parent's scope.
+  PST-R10: A share is a post of type share pointing at the original; creating it is idempotent per profile and target,
+    and sharing a migrated author's post is rejected.
+  PST-R11: Only the author may edit or delete a post; deletion is a soft delete, each significant edit is stored as a
+    status edit and stamps edited_at.
+  PST-R12: A post's public thumbnail is served only from non-sensitive media on public or unlisted posts; everything
+    else resolves to a placeholder no-preview image.
+  PST-R13: Like, reblog and reply counters are denormalized onto the post row as likes_count, reblogs_count and
+    reply_count.
+  PST-R14: A remote parent's reply reference uses its object id, never its permalink, so replies stay attached to the
+    thread on other implementations.
+  PST-R15: A poll on a post records per-profile votes, supports single or multiple choice and hidden totals, and closes
+    to new votes after its expiry.
+use_cases:
+  PST-UC01:
+    priority: P1
+    story: User publishes a photo album post
+    rules:
+    - PST-R03
+    - PST-R04
+    - PST-R05
+    - PST-R07
+    acceptance:
+    - Given 3 owned unprocessed-to-processed media ids and a caption under the limit, when the user posts, then the
+      album is saved as photo:album
+    - Given 5 media ids, when the user posts, then only up to the album limit are attached or the request is rejected
+    - Given a media id owned by another profile, when the user posts, then the request is rejected as invalid media
+    - Given an attachment already bound to a status, when the user posts, then the request is rejected
+  PST-UC02:
+    priority: P1
+    story: User replies to a post
+    rules:
+    - PST-R08
+    - PST-R09
+    - PST-R14
+    acceptance:
+    - Given a public post, when the user replies with private visibility, then the reply is stored threaded under it
+    - Given a post with comments disabled, when the user replies, then it is rejected with a comments-disabled error
+    - Given a reply to a remote post, when it is saved, then the parent reference uses the parent's object id
+    - Given the parent author blocked the replier, when they reply, then it is rejected
+  PST-UC03:
+    priority: P1
+    story: User shares a post to followers
+    rules:
+    - PST-R10
+    acceptance:
+    - Given a shareable post, when the user shares it twice, then a single share status exists and fan-out ran once
+    - Given a post by a migrated account, when the user shares it, then the share is rejected
+  PST-UC04:
+    priority: P2
+    story: Author edits a published post
+    rules:
+    - PST-R11
+    acceptance:
+    - Given an owned post, when the author changes its caption, then a status edit is recorded and edited_at is stamped
+    - Given another account, when they try to edit the post, then access is denied
+  PST-UC05:
+    priority: P2
+    story: Reader sees media respecting sensitivity
+    rules:
+    - PST-R12
+    acceptance:
+    - Given a public post with non-sensitive images, when its thumbnail is requested, then the media preview is served
+    - Given a sensitive or private post, when its thumbnail is requested, then the no-preview placeholder is served
+  PST-UC06:
+    priority: P3
+    story: User attaches a poll to a post
+    rules:
+    - PST-R15
+    acceptance:
+    - Given a poll with options and an expiry, when the post publishes, then profiles can vote until the poll expires
+    - Given an expired poll, when a profile votes, then the vote is rejected
+edge_cases:
+- An album whose mimes resolve to an unsupported mix is rejected rather than partially attached -> PST-R07
+- A reply to a remote parent without an object id must not emit the permalink as inReplyTo -> PST-R14
+- Re-sharing the same post returns the existing share and skips the fan-out pipeline -> PST-R10
+- A share whose boosted status was deleted renders as a broken share and is filtered from feeds -> PST-R10
+- Posts over the mention, hashtag or link entity caps are trimmed or rejected at extraction time -> PST-R06

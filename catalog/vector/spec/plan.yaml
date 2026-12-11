@@ -1,0 +1,143 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Rust"
+  runtime: "single daemon process running an in-process component graph (sources -> transforms -> sinks)"
+  config: "TOML, YAML, JSON or HCL files merged by component id; VRL for transform programs"
+  buffering: "per-sink-input memory buffers by default (500 events, when_full block), optional disk stages under data_dir"
+  api: "gRPC introspection API (component events, throughput, health) plus vector top CLI"
+  resilience: "Fibonacci-backoff retries, adaptive concurrency, end-to-end acknowledgements"
+decisions:
+  D01:
+    decision: "Single-binary Rust daemon with an in-process topology instead of orchestrated microservices"
+    because: "Vector is a pipeline daemon; constraints forbid a mandatory control plane and the topology is defined by one config file (CFG-R01..R06)"
+    rejected: "Sidecar-per-pipeline or service-mesh deployment as the core model"
+    accepted_loss: "One process is a single failure domain for the whole pipeline"
+    revisit_when: "Deployments need pipeline sharding beyond one process's throughput"
+  D02:
+    decision: "VRL as the transform language instead of Lua or JavaScript"
+    because: "Remap/filter/route transforms (TRF-R01..R06) need memory-safe, fast-compiling per-event programs"
+    rejected: "Embedded Lua or QuickJS runtimes"
+    accepted_loss: "Smaller transform ecosystem; operators must learn VRL"
+    revisit_when: "VRL expressiveness gaps force workarounds in production configs"
+  D03:
+    decision: "Sink-side buffers with block backpressure as the default reliability model"
+    because: "NF01/NF02 and TOP-R01..R04 make lossless-by-default the contract; disk stages cover restart durability"
+    rejected: "Drop-on-full or unbounded in-memory queues"
+    accepted_loss: "Slow sinks backpressure the whole upstream path"
+    revisit_when: "Latency-sensitive pipelines prefer explicit drop policies per sink"
+  D04:
+    decision: "Kafka-compatible brokers supported as first-class source and sink components"
+    because: "constraints.infra_allowed lists message brokers as configured endpoints; SRC-R10 and sink contracts treat Kafka as a core integration, not an optional plugin"
+    rejected: "Requiring an external collector (e.g. Logstash) for broker ingestion"
+    accepted_loss: "Vector must track broker client semantics (offsets, consumer groups) itself"
+    revisit_when: "Broker protocol coverage is delegated to a dedicated connector project"
+data_model:
+  Component:
+    fields: ["type: enum source|transform|sink", "id: string unique per type", "inputs: list component ids", "outputs: list component ids", "config: map"]
+    relations:
+      - {to: Component, kind: many-to-many, via: inputs}
+  ConfigFile:
+    fields: ["format: enum toml|yaml|json|hcl", "path: string", "merged_sources: list", "merged_transforms: list", "merged_sinks: list"]
+    relations:
+      - {to: Component, kind: one-to-many, via: merged_sources}
+      - {to: Component, kind: one-to-many, via: merged_transforms}
+      - {to: Component, kind: one-to-many, via: merged_sinks}
+  LogEvent:
+    fields: ["timestamp: timestamp", "message: string", "host: string", "file: string path"]
+    relations: []
+  MetricEvent:
+    fields: ["name: string", "kind: enum gauge|counter|...", "value: number", "tags: map"]
+    relations:
+      - {to: ScrapeTarget, kind: many-to-one, via: url}
+  Checkpoint:
+    fields: ["fingerprint: string checksum|device+inode", "byte_offset: integer", "inode: integer"]
+    relations: []
+  ScrapeTarget:
+    fields: ["url: string", "interval: duration", "labels: map"]
+    relations:
+      - {to: MetricEvent, kind: one-to-many, via: url}
+  Event:
+    fields: ["timestamp: timestamp", "log: LogEvent optional", "metric: MetricEvent optional", "trace: map optional"]
+    relations:
+      - {to: LogEvent, kind: one-to-one, via: log}
+      - {to: MetricEvent, kind: one-to-one, via: metric}
+  VrlProgram:
+    fields: ["source: string VRL code", "drop_on_error: bool", "drop_on_abort: bool", "reroute_dropped: bool"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event}
+  Condition:
+    fields: ["expression: string VRL", "type: enum filter|route"]
+    relations: []
+  BufferStage:
+    fields: ["type: enum memory|disk", "max_size: bytes", "max_events: integer", "when_full: enum block|drop_newest|overflow", "data_dir: path"]
+    relations:
+      - {to: Batch, kind: one-to-many, via: buffer}
+  Batch:
+    fields: ["max_events: integer", "max_bytes: bytes", "timeout: duration secs"]
+    relations:
+      - {to: BufferStage, kind: many-to-one, via: buffer}
+  RetryPolicy:
+    fields: ["attempts: integer unlimited default", "initial_backoff: seconds", "max_duration: seconds cap", "jitter: bool"]
+    relations: []
+  SinkRequest:
+    fields: ["uri: string", "method: enum", "headers: map", "body: bytes", "encoding: serializer+framer", "compression: enum"]
+    relations:
+      - {to: EncodedEvent, kind: one-to-one, via: encoding}
+      - {to: RetryPolicy, kind: many-to-one, via: retry_strategy}
+  EncodedEvent:
+    fields: ["serializer: string", "framer: string", "transformer: string"]
+    relations: []
+contracts:
+  config_load:
+    kind: job
+    producer: operator_cli
+    consumers: configuration
+    idempotency: "config load is read-only validation; merged files are deterministic per component id (CFG-R02)"
+    on_failure: "any validation error aborts startup before the topology runs (CFG-R10)"
+    rules: [CFG-R01, CFG-R02, CFG-R03, CFG-R10, CFG-R11]
+  telemetry_pipeline:
+    kind: event
+    producer: sources
+    consumers: [transforms, sinks]
+    idempotency: "events are at-least-once; end-to-end acknowledgements let capable sources checkpoint only after sink success (TOP-R13, SNK-R08)"
+    on_failure: "buffer when_full policies govern backpressure or drops (TOP-R03); transform errors drop or reroute per TRF-R02..R04"
+    rules: [SRC-R01, TRF-R01, TRF-R02, SNK-R01, TOP-R01, TOP-R13]
+  http_server_source:
+    kind: http
+    producer: log_shippers
+    consumers: sources
+    idempotency: "POSTed events are independent; clients may retry without dedup guarantees beyond Vector's ack response (SRC-R07)"
+    rules: [SRC-R07, SRC-R08]
+  kafka_source:
+    kind: queue
+    producer: kafka_brokers
+    consumers: sources
+    idempotency: "consumer-group offsets commit per partition after downstream acknowledgement (SRC-R10)"
+    on_failure: "uncommitted offsets are redelivered on restart; sink retries run per TOP-R07"
+    rules: [SRC-R10]
+  downstream_delivery:
+    kind: queue
+    producer: sinks
+    consumers: [downstream_systems]
+    idempotency: "sink requests are retried with Fibonacci backoff until success or process shutdown; acknowledgements propagate upstream (SNK-R08, TOP-R07)"
+    on_failure: "failed requests retry per TOP-R07/TOP-R08; oversized events are dropped with a logged error (SNK-R11)"
+    rules: [SNK-R01, SNK-R02, SNK-R03, SNK-R08, TOP-R05, TOP-R07, TOP-R08]
+  component_api:
+    kind: http
+    producer: operator_cli
+    consumers: topology
+    idempotency: "read-only gRPC stream of component metrics and health (TOP-R12)"
+    rules: [TOP-R12, SRC-R13]
+external:
+  - operator_cli
+  - log_shippers
+  - kafka_brokers
+  - prometheus_targets
+  - downstream_systems
+  - cloud_providers
+structure:
+  - "src/sources/, src/transforms/, src/sinks/: component implementations"
+  - "src/config/, src/topology/: config loading, validation and component graph"
+  - "lib/vector-buffers, lib/vector-core: event model, buffers, acknowledgements"
+  - "lib/codecs, lib/enrichment: encoding and lookup tables"
+  - "distribution/: docker, kubernetes and systemd packaging (deployment only)"

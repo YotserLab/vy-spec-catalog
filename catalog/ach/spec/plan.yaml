@@ -1,0 +1,81 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  library: "Go package github.com/moov-io/ach with fixed-width record types for every Nacha record kind"
+  api: "server/ package: gorilla/mux HTTP API over an in-memory repository of stored files and batches"
+  serialization: "encoding.go fixed 94-char record writer/reader plus JSON converters for import/export"
+  tooling: "cmd/ helpers, openapi.yaml contract and Docker image for the REST service"
+decisions:
+  D01:
+    decision: "Fix every written record at 94 characters with record size 094, blocking factor 10 and format code 1"
+    because: "NF01: Nacha files are fixed-width; padding and blocking rules are part of the format and validation"
+    rejected: "configurable record sizes or variable-width layouts"
+    accepted_loss: "the library cannot emit non-Nacha fixed-width variants without a new writer"
+    revisit_when: "a different fixed-width standard (e.g. a non-US format) is supported"
+  D02:
+    decision: "Store money as integer cents in the model and serialize to 10- or 12-digit Nacha fields on write"
+    because: "NF02 avoids float rounding in financial amounts and matches the fixed-width output format"
+    rejected: "float64 dollars end to end"
+    accepted_loss: "callers must convert decimal dollars at the JSON boundary"
+    revisit_when: "a currency with more than two decimals is supported"
+  D03:
+    decision: "Keep the REST service repository in memory instead of a database"
+    because: "upstream server/repository.go holds stored files and batches in process memory; the service is a thin transformation layer over the library"
+    rejected: "persistent SQL storage for files"
+    accepted_loss: "stored files are lost on restart; the service is not a system of record"
+    revisit_when: "users need durable file storage or multi-instance sharing"
+  D04:
+    decision: "Implement file operations (reversal, segment, merge, flatten, offset) as pure library functions over parsed File structures"
+    because: "OPS rules operate on in-memory file graphs and produce new files; no I/O keeps them testable and embeddable"
+    rejected: "operation endpoints that mutate stored files in place"
+    accepted_loss: "large files are processed fully in memory"
+    revisit_when: "file sizes exceed comfortable memory budgets"
+data_model:
+  File: {fields: [id, header, batches, iat_batches, control, adv_control, notification_of_change, return_entries], relations: [{to: FileHeader, kind: one-to-one, via: header}, {to: FileControl, kind: one-to-one, via: control}, {to: Batch, kind: one-to-many, via: batches}, {to: IATBatch, kind: one-to-many, via: iat_batches}]}
+  FileHeader: {fields: [priority_code, immediate_destination, immediate_origin, file_creation_date, file_creation_time, file_id_modifier, record_size, blocking_factor, format_code, destination_name, origin_name, reference_code]}
+  FileControl: {fields: [batch_count, block_count, entry_addenda_count, entry_hash, total_debit_entry_dollar_amount, total_credit_entry_dollar_amount]}
+  Batch: {fields: [header, control, entries, adv_entries], relations: [{to: BatchHeader, kind: one-to-one, via: header}, {to: BatchControl, kind: one-to-one, via: control}, {to: EntryDetail, kind: one-to-many, via: entries}]}
+  BatchHeader: {fields: [service_class_code, company_name, company_discretionary_data, company_identification, standard_entry_class_code, company_entry_description, company_descriptive_date, effective_entry_date, settlement_date, originator_status_code, odfi_identification, batch_number]}
+  BatchControl: {fields: [service_class_code, company_identification, odfi_identification, batch_number, entry_addenda_count, entry_hash, total_credit_entry_dollar_amount, total_debit_entry_dollar_amount]}
+  IATBatch: {fields: [header, entries, control], relations: [{to: IATEntryDetail, kind: one-to-many, via: entries}]}
+  EntryDetail: {fields: [transaction_code, rdfi_identification, check_digit, dfi_account_number, amount, identification_number, individual_name, discretionary_data, receiving_company, trace_number, category, addenda02, addenda05, addenda98, addenda99], relations: [{to: Addenda02, kind: one-to-one, via: addenda02}, {to: Addenda05, kind: one-to-one, via: addenda05}, {to: Addenda98, kind: one-to-one, via: addenda98}, {to: Addenda99, kind: one-to-one, via: addenda99}]}
+  IATEntryDetail: {fields: [transaction_code, amount, foreign_amount, exchange_rate, foreign_trace_number]}
+  Addenda02: {fields: [payment_related_information, addenda_type_code]}
+  Addenda05: {fields: [payment_related_information, sequence_number, entry_detail_sequence_number]}
+  Addenda10: {fields: [transaction_type_code, receiving_company_id]}
+  Addenda11: {fields: [check_truncation_fields]}
+  Addenda98: {fields: [notification_of_change_fields]}
+  Addenda99: {fields: [return_reason_code, original_trace_number]}
+  Offset: {fields: [routing_number, account_number, account_type, description]}
+  Conditions: {fields: [max_lines, max_dollar_amount]}
+  StoredFile: {fields: [id, file, created_at], relations: [{to: File, kind: one-to-one, via: file}]}
+  StoredBatch: {fields: [id, file_id, batcher], relations: [{to: StoredFile, kind: many-to-one, via: file_id}, {to: Batch, kind: many-to-one, via: batcher}]}
+contracts:
+  files_api:
+    kind: http
+    producer: api
+    consumers: [files, batches, entries, operations]
+    rules: [API-R01, API-R02, API-R03, API-R04, API-R05, FIL-R01, FIL-R05, BAT-R01, ENT-R01, OPS-R01]
+  nacha_parse_and_validate:
+    kind: http
+    producer: api
+    consumers: [files, entries, batches]
+    rules: [FIL-R02, FIL-R03, FIL-R06, FIL-R13, ENT-R02, ENT-R10, BAT-R05, BAT-R11]
+  batch_transform:
+    kind: http
+    producer: api
+    consumers: [batches, operations]
+    rules: [BAT-R08, BAT-R12, OPS-R02, OPS-R03, OPS-R04, OPS-R05]
+  json_import_export:
+    kind: http
+    producer: api
+    consumers: [files, entries]
+    rules: [FIL-R09, FIL-R10, FIL-R11, FIL-R12, ENT-R13, ENT-R14]
+external:
+  - "ODFI/RDFI banking networks (transmission is out of scope)"
+  - "JSON HTTP clients of the REST service"
+  - "achgateway-style downstream ACH processors"
+structure:
+  - "*.go record types per Nacha record kind at repo root"
+  - "server/: in-memory REST API (files, batches, validate)"
+  - "examples/ and cmd/: usage samples and helper binaries"
+  - "openapi.yaml: REST contract"

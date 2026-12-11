@@ -1,0 +1,129 @@
+domain: orders
+prefix: ORD
+summary: Session-based checkout that creates orders with booking fees, tax and payment-gateway or offline-payment completion, plus cancellation and refund flows driven by selected attendees.
+patterns: [factory, facade, template-method, value-object, embedded-queue, soft-delete]
+pattern_details:
+  factory:
+    roles:
+      factory: Services\PaymentGateway\Factory
+      products: [Dummy, Stripe, StripeSCA]
+    evidence: ["app/Services/PaymentGateway/Factory.php"]
+    note: "creates a named Omnipay-backed gateway wrapper from config"
+  facade:
+    roles:
+      facade: [Dummy, Stripe, StripeSCA]
+      subsystem: Omnipay\Gateway
+    evidence: ["app/Services/PaymentGateway/Stripe.php", "app/Services/PaymentGateway/StripeSCA.php", "app/Services/PaymentGateway/Dummy.php"]
+    note: "each gateway class wraps an Omnipay implementation exposing purchase/refund calls"
+  template-method:
+    roles:
+      skeleton: OrderRefundAbstract
+      overrides: [OrderRefund, OrderCancel]
+      context: OrderCancellation
+    evidence: ["app/Cancellation/OrderRefundAbstract.php", "app/Cancellation/OrderRefund.php", "app/Cancellation/OrderCancel.php", "app/Cancellation/OrderCancellation.php"]
+    note: "refund-amount algorithm fixed in the abstract class; cancel and refund specialize the outcome"
+  value-object:
+    roles:
+      types: [Money]
+      fields: [refundAmount, organiserAmount, refundedAmount]
+    evidence: ["app/Cancellation/OrderRefundAbstract.php"]
+    note: "amounts carried as moneyphp Money objects with currency"
+  embedded-queue:
+    roles:
+      jobs: [SendOrderConfirmationJob, SendOrderNotificationJob, GenerateTicketsJob, GenerateTicketJob]
+      contract: ShouldQueue
+    evidence: ["app/Jobs/SendOrderConfirmationJob.php", "app/Jobs/GenerateTicketsJob.php"]
+    note: "order confirmation and ticket generation dispatched onto the Laravel queue"
+  soft-delete:
+    roles:
+      base: MyBaseModel
+      flagged: [Order, Attendee, Event, Ticket]
+      field: deleted_at
+    evidence: ["app/Models/MyBaseModel.php", "app/Models/Order.php"]
+    note: "all Eloquent models soft-delete through the shared base model"
+entities:
+  Order:
+  - id
+  - event_id
+  - account_id
+  - order_reference
+  - order_status_id
+  - first_name
+  - last_name
+  - email
+  - amount
+  - booking_fee
+  - organiser_booking_fee
+  - discount
+  - taxamt
+  - amount_refunded
+  - is_payment_received
+  - is_cancelled
+  - is_refunded
+  - is_partially_refunded
+  - transaction_id
+  - payment_gateway_id
+  - payment_intent
+  OrderItem:
+  - id
+  - order_id
+  - title
+  - quantity
+  - unit_price
+  - unit_booking_fee
+states:
+  Order: 'awaiting_payment -> completed | cancelled; completed -> refunded | partially_refunded | cancelled'
+permissions:
+  organiser:
+  - view
+  - edit
+  - cancel
+  - mark_payment_received
+  - message
+  - export
+  buyer:
+  - create
+  - view_own
+rules:
+  ORD-R01: Checkout state lives in the buyer session under a per-event key; ticket selection first clears the session's previous ReservedTickets rows and stores the order payload server-side, never trusting client-computed totals.
+  ORD-R02: For each selected ticket the buyer must provide first name, last name and email per attendee unit, plus answers to required enabled custom questions.
+  ORD-R03: The order records amount as the ticket subtotal, booking_fee as the buyer booking fees total, organiser_booking_fee as the organiser fees total and discount as zero in this version.
+  ORD-R04: Grand total equals amount plus booking fees plus tax, where tax is (amount + booking fees) * organiser tax rate percent and is only applied when the organiser has charge_tax enabled.
+  ORD-R05: An order requiring payment is created awaiting payment with is_payment_received false when the buyer chooses offline payment; otherwise a successful gateway return completes it with is_payment_received true.
+  ORD-R06: An order not requiring payment completes immediately; in all cases completion generates a unique order_reference, increments each ticket's quantity_sold and sales_volume, creates OrderItems and one Attendee per unit, then clears the session reservations.
+  ORD-R07: Completion updates daily event statistics (tickets_sold, sales_volume, organiser_fees_volume) and queues order and attendee ticket emails.
+  ORD-R08: An awaiting-payment order can be marked payment received by the organiser, which sets order_status completed and is_payment_received true.
+  ORD-R09: "Cancelling an order awaiting payment performs no gateway refund: it marks attendees cancelled and the order cancelled while decrementing ticket sold counters and event stats."
+  ORD-R10: Cancelling a paid order first attempts a gateway refund when the order's payment gateway supports refunds; attendees are always marked cancelled and ticket counters decremented regardless of refund success path taken for awaiting-payment orders.
+  ORD-R11: The refund amount is computed per selected attendee as (ticket price + organiser fee) times (1 + organiser tax rate); the maximum refundable is organiser_amount minus amount_refunded and exceeding it is rejected.
+  ORD-R12: After a refund the order becomes refunded when nothing refundable remains, otherwise partially_refunded; is_cancelled is set only on the awaiting-payment cancel path.
+  ORD-R13: Order details and ticket downloads are public by order_reference; editing an order by the organiser can adjust attendee details and amounts within validation rules.
+use_cases:
+  ORD-UC01:
+    priority: P1
+    story: Buyer completes a paid checkout
+    rules: [ORD-R01, ORD-R02, ORD-R05, ORD-R06, ORD-R07]
+    acceptance:
+    - Given tickets reserved in session, when payment succeeds at the gateway, then the order completes with attendees created and reservations cleared
+    - Given a required question unanswered, when checkout is submitted, then validation fails
+  ORD-UC02:
+    priority: P1
+    story: Buyer pays offline
+    rules: [ORD-R04, ORD-R05, ORD-R08]
+    acceptance:
+    - Given offline payments enabled, when the buyer chooses pay offline, then the order is awaiting payment and later marked completed by the organiser
+  ORD-UC03:
+    priority: P1
+    story: Organiser cancels an order and refunds attendees
+    rules: [ORD-R09, ORD-R10, ORD-R11, ORD-R12]
+    acceptance:
+    - Given a completed paid order, when the organiser cancels all attendees, then a gateway refund is attempted, attendees are cancelled and ticket counters decrement
+    - Given the same order awaiting payment, when cancelled, then no gateway call is made and the order is cancelled
+  ORD-UC04:
+    priority: P2
+    story: Partial refund of one attendee
+    rules: [ORD-R11, ORD-R12]
+    acceptance:
+    - Given a 2-attendee order, when one attendee is cancelled, then refund covers that attendee's price plus fee plus tax and order becomes partially_refunded
+
+edge_cases: []

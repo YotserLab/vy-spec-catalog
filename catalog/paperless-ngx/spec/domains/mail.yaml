@@ -1,0 +1,144 @@
+domain: mail
+prefix: MAIL
+summary: Scheduled fetching of email attachments and whole mails through per-account rules with post-processing actions
+  and processed-mail deduplication.
+entities:
+  MailAccount:
+  - name
+  - imap_server
+  - imap_port
+  - imap_security
+  - username
+  - password
+  - is_token
+  - account_type
+  - refresh_token
+  - expiration
+  - character_set
+  - owner_id
+  MailRule:
+  - name
+  - order
+  - account_id
+  - enabled
+  - folder
+  - filter_from
+  - filter_to
+  - filter_subject
+  - filter_body
+  - filter_attachment_filename_include
+  - filter_attachment_filename_exclude
+  - maximum_age
+  - attachment_type
+  - consumption_scope
+  - pdf_layout
+  - action
+  - action_parameter
+  - assign_title_from
+  - assign_correspondent_from
+  - assign_correspondent_id
+  - assign_document_type_id
+  - assign_owner_from_rule
+  - stop_processing
+  - owner_id
+  ProcessedMail:
+  - rule_id
+  - folder
+  - uid
+  - uid_validity
+  - subject
+  - received
+  - processed
+  - status
+  - error
+states:
+  ProcessedMail: 'fetched -> queued -> action_applied | failed'
+permissions:
+  member:
+  - manage_own_mail_accounts
+  - manage_own_mail_rules
+  admin:
+  - manage_all_mail_accounts
+  system:
+  - fetch_mail
+  - apply_mail_action
+rules:
+  MAIL-R01: A mail account connects through IMAP with no encryption, SSL or STARTTLS, or through Gmail or Outlook
+    OAuth; an expired OAuth token is refreshed before the run and the account is skipped when refresh fails.
+  MAIL-R02: Rules of one account run in ascending order; disabled rules are skipped, and a rule with stop_processing
+    ends the account run as soon as it queued at least one document.
+  MAIL-R03: Rule filters combine folder, from, to, subject and body with a maximum age in days, and a maximum age of 0
+    disables the date restriction.
+  MAIL-R04: The post-processing action is one of delete, move to folder, mark read, flag or tag, and each action only
+    fetches mails that do not already carry its resulting state.
+  MAIL-R05: The mail action runs only after every queued consumption of that mail finishes; a consumption failure still
+    records a ProcessedMail with status FAILED and the traceback.
+  MAIL-R06: A processed mail is deduplicated on rule, folder and message UID constrained by the folder UIDVALIDITY;
+    records with a null UIDVALIDITY count for any validity value and a UIDVALIDITY change reprocesses the folder.
+  MAIL-R07: A message already queued by an earlier rule in the same run is never consumed a second time.
+  MAIL-R08: The consumption scope selects attachments only, the whole mail as an .eml file, or both, and the attachment
+    type decides whether inline attachments are included.
+  MAIL-R09: Attachment filename include and exclude filters are case-insensitive glob patterns evaluated per file.
+  MAIL-R10: The document title is taken from the mail subject, the attachment filename or left unset, per the rule's
+    title source.
+  MAIL-R11: A mail-derived correspondent comes from the sender address, sender name or a fixed correspondent; a missing
+    one is created with a literal self-match so its name also matches future document content.
+  MAIL-R12: Rule-assigned tags, document type, correspondent and owner are passed to consumption as metadata overrides,
+    and the rule owner becomes document owner unless assign_owner_from_rule is off.
+  MAIL-R13: The mail fetch schedule defaults to every ten minutes with the minute offsets spread per installation by
+    hashing the secret key, so fleets do not poll in lockstep.
+use_cases:
+  MAIL-UC01:
+    priority: P1
+    story: System fetches and consumes attachments for a rule
+    rules:
+    - MAIL-R03
+    - MAIL-R08
+    - MAIL-R09
+    - MAIL-R12
+    acceptance:
+    - Given a rule filtering sender and pdf attachments, when the fetch runs, then only matching attachments are queued
+      for consumption
+    - Given a rule with maximum age 30, when the fetch runs, then mails older than 30 days are never fetched
+    - Given a rule assigning tags and a document type, when an attachment is consumed, then the assignments are applied
+      as overrides
+  MAIL-UC02:
+    priority: P1
+    story: System applies the mail action after consumption and never reprocesses
+    rules:
+    - MAIL-R04
+    - MAIL-R05
+    - MAIL-R06
+    - MAIL-R07
+    acceptance:
+    - Given a mark-read rule, when all attachments were consumed, then the mail is marked read and recorded as
+      ProcessedMail SUCCESS
+    - Given a mail recorded for a rule already, when the next fetch runs, then the mail is skipped even if it still
+      matches the filters
+    - Given a consumption failure on one attachment, when the chord settles, then a FAILED ProcessedMail entry is
+      recorded and the mail action is not applied
+  MAIL-UC03:
+    priority: P2
+    story: Multiple rules on one account interact deterministically
+    rules:
+    - MAIL-R02
+    - MAIL-R07
+    acceptance:
+    - Given two rules in order where the first queues documents and has stop_processing, when the account runs, then
+      the second rule is not evaluated
+    - Given two rules matching the same mail, when the first rule already queued it, then the second rule does not
+      consume it again
+  MAIL-UC04:
+    priority: P3
+    story: System keeps OAuth accounts working
+    rules:
+    - MAIL-R01
+    acceptance:
+    - Given a Gmail account with an expired refresh-token session, when the fetch starts, then the token is renewed
+      before the mailbox is opened
+    - Given a token refresh that fails, when the fetch starts, then the account is skipped without processing rules
+edge_cases:
+- UIDVALIDITY bump after server re-creation replays every matching mail as new -> MAIL-R06
+- A mail matched by two rules is consumed once because the first queued key is remembered for the run -> MAIL-R07
+- Consumption failure still writes a FAILED ProcessedMail so the message is not retried forever -> MAIL-R05
+- Correspondent created from a sender name becomes a literal matcher that can hit unrelated content -> MAIL-R11

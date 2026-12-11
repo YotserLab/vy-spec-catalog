@@ -1,0 +1,87 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: remote-api
+prefix: API
+summary: "Remote access surface: podman system service REST API (compat + libpod), podman-remote CLI, bindings client, contexts/connections, events streaming, SSH stdio and podman machine VMs."
+patterns: [ports-and-adapters, adapter]
+pattern_details:
+  ports-and-adapters:
+    roles:
+      port: entities.ContainerEngine / entities.Engine interfaces
+      adapters: [infra/abi local libpod, infra/tunnel HTTP bindings]
+    evidence: ["pkg/domain/entities/engine.go", "pkg/domain/infra/abi/", "pkg/domain/infra/tunnel/", "pkg/bindings/"]
+    note: "same domain engine API runs in-process via abi or remotely via bindings over the REST service"
+  adapter:
+    roles:
+      adapter: pkg/api handlers + compat endpoints
+      adaptee: Docker-compatible REST API surface
+      target: libpod operations
+    evidence: ["pkg/api/server/register_containers.go", "pkg/api/handlers/libpod/", "pkg/api/handlers/compat/"]
+    note: "REST handlers translate HTTP requests into engine/libpod calls; /libpod endpoints are podman-specific"
+entities:
+  ServiceEndpoint:
+    - protocol
+    - address
+    - tls
+    - timeout
+    - api_version
+  Connection:
+    - name
+    - uri
+    - identity
+    - default
+  Machine:
+    - name
+    - provider
+    - state
+    - cpus
+    - memory
+    - disk
+states:
+  ServiceEndpoint: "absent -> listening -> stopped"
+  Machine: "absent -> created -> running -> stopped -> deleted"
+permissions:
+  rootless_user: [serve, remote_cli, connect, add_connection, login, logout, context, events, machine_init, machine_start, machine_stop, machine_rm, machine_ssh, machine_list]
+  root_user: [serve, remote_cli, connect, add_connection, login, logout, context, events, machine_init, machine_start, machine_stop, machine_rm, machine_ssh, machine_list]
+  api_client: [remote_cli, connect, events]
+  system_admin: [serve, remote_cli, connect, add_connection, login, logout, context, events, machine_init, machine_start, machine_stop, machine_rm, machine_ssh, machine_list, configure_tls]
+rules:
+  API-R01: podman system service exposes a versioned REST API over unix sockets, TCP or SSH-forwarded stdio; the version is negotiated through the URL path prefix.
+  API-R02: The API is served by podman itself in-process (no separate daemon); requests execute libpod operations with the privileges of the service account.
+  API-R03: TCP endpoints support TLS via --tls-cert, --tls-key and --tls-client-ca; unix socket endpoints are local-only and need no TLS.
+  API-R04: podman-remote and the Go bindings client speak the same REST API as local podman; they select endpoints through named connections and contexts.
+  API-R05: podman system connection add/login/logout manage registry credentials for remote endpoints; podman system context selects the active connection.
+  API-R06: The /events endpoint streams libpod events for container, pod, image, network and volume lifecycle changes to API clients.
+  API-R07: Compat API endpoints mirror the Docker Engine API surface while libpod-specific endpoints live under /libpod for podman-only features.
+  API-R08: podman system service --time=0 keeps the service alive indefinitely; dial-stdio pipes the API over SSH without opening a network port.
+  API-R09: podman machine manages lightweight VMs (QEMU, Apple Hypervisor, WSL2, Hyper-V) that provide a Linux podman engine on macOS and Windows.
+  API-R10: podman machine init creates the VM disk image; start, stop, restart, ssh, inspect, list and rm manage its lifecycle; podman auto-connects to the machine socket.
+  API-R11: Remote API requests carry no per-user authorization beyond socket permissions or TLS client certs; the service account's UID determines access.
+  API-R12: Unsupported API versions are rejected with an error; clients pin a major API version and the server negotiates compatible endpoints.
+use_cases:
+  API-UC01:
+    priority: P1
+    story: User exposes the podman API and drives it with podman-remote or the bindings client
+    rules: [API-R01, API-R03, API-R04, API-R07]
+    acceptance:
+      - "Given podman system service --time=0 unix:///run/podman/podman.sock, when podman-remote --url points at it, then all container operations work identically to local podman"
+      - "Given a TCP endpoint with TLS flags, when a client connects without a valid cert, then the connection is refused"
+  API-UC02:
+    priority: P1
+    story: User connects to a remote podman host over SSH without opening ports
+    rules: [API-R08, API-R05]
+    acceptance:
+      - "Given ssh access to a host running podman system service --time=0, when podman system connection add uses ssh://, then podman-remote executes commands on the remote engine"
+  API-UC03:
+    priority: P2
+    story: User on macOS or Windows runs podman inside a managed VM
+    rules: [API-R09, API-R10]
+    acceptance:
+      - "Given podman machine init on macOS, when podman machine start runs, then a VM boots and podman commands transparently target it via its socket"
+      - "Given a running machine, when podman machine ssh is invoked, then an interactive shell inside the VM opens"
+edge_cases:
+  - "TCP service without TLS exposes unauthenticated engine control -> API-R03, API-R11"
+  - "API version mismatch between client and server -> API-R12"
+  - "Machine provider unavailable on the platform -> API-R09"
+  - "Events stream disconnects -> API-R06"
+  - "SSH connection drops mid-request -> API-R08"

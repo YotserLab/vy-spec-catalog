@@ -1,0 +1,159 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Java + Quarkus 3 server (keycloak-server) as a Maven multi-module build"
+  persistence: "JPA/Hibernate relational store (model/jpa) supporting PostgreSQL, MySQL/MariaDB, Oracle, DB2 and SQL Server"
+  cache: "Infinispan embedded for single-node or clustered for HA"
+  protocols: "OIDC and SAML protocol engines with PKCE, PAR, token exchange and backchannel logout"
+  frontend: "theme engine (JS/FreeMarker) serving admin console, account console and login pages"
+  distribution: "container images and traditional archives"
+decisions:
+  D01:
+    decision: "Scope every client, role, user session and authentication decision to exactly one realm"
+    because: "the realm is the isolation and policy boundary for the whole server (NF01)"
+    rejected: "a flat global namespace for clients and roles"
+    accepted_loss: "cross-realm sharing requires explicit federation or brokering"
+    revisit_when: "multi-tenancy demands shared global roles or clients"
+  D02:
+    decision: "Build the server on Quarkus with fast-jar and native-image friendly modules"
+    because: "self-hosters get small container images and fast startup (constraints.infra_allowed)"
+    rejected: "a servlet-container-only distribution"
+    accepted_loss: "JVM ecosystem constraints on some extensions under native image"
+    revisit_when: "native-image coverage blocks a required extension"
+  D03:
+    decision: "Keep persistence on JPA with pluggable RDBMS and Infinispan as the cache layer"
+    because: "operators choose their database and run single-node or clustered without code changes (constraints.infra_allowed)"
+    rejected: "a single hard-coded datastore and cache"
+    accepted_loss: "cache-coherence complexity in clustered mode"
+    revisit_when: "a deployment mode exposes cache inconsistency bugs"
+  D04:
+    decision: "Implement OIDC and SAML as separate first-class protocol engines over shared session and role infrastructure"
+    because: "each protocol validates requests differently while reusing realms, clients, roles and sessions (PRT-R01 through PRT-R16)"
+    rejected: "one generic token protocol for all bindings"
+    accepted_loss: "duplicated validation logic across protocol engines"
+    revisit_when: "a third protocol converges the engines"
+data_model:
+  Client:
+    fields: ["id: uuid", "clientId: string", "name: string", "description: string", "enabled: boolean", "protocol: string", "publicClient: boolean", "bearerOnly: boolean", "secret: string", "redirectUris: list", "webOrigins: list", "rootUrl: string", "baseUrl: string", "adminUrl: string", "managementUrl: string", "standardFlowEnabled: boolean", "implicitFlowEnabled: boolean", "directAccessGrantsEnabled: boolean", "serviceAccountsEnabled: boolean", "consentRequired: boolean", "frontchannelLogout: boolean", "fullScopeAllowed: boolean"]
+    relations:
+      - {to: ClientAuthenticationConfig, kind: one-to-one}
+      - {to: ClientSessionPolicy, kind: one-to-one}
+      - {to: Realm, kind: many-to-one, via: realm}
+      - {to: AuthorizationRequest, kind: one-to-many, via: clientId}
+      - {to: Role, kind: one-to-many, via: clientId}
+      - {to: AuthenticatedClientSession, kind: one-to-many, via: clientId}
+  ClientAuthenticationConfig:
+    fields: ["clientAuthenticatorType: string", "registrationToken: string", "authenticationFlowBindingOverrides: json", "attributes: json"]
+    relations:
+      - {to: Client, kind: one-to-one}
+  ClientSessionPolicy:
+    fields: ["clientSessionIdleTimeout: int", "clientSessionMaxLifespan: int", "clientOfflineSessionIdleTimeout: int", "clientOfflineSessionMaxLifespan: int"]
+    relations:
+      - {to: Client, kind: one-to-one}
+  AuthorizationRequest:
+    fields: ["clientId: string", "redirectUri: string", "responseType: string", "responseMode: string", "scope: string", "state: string", "nonce: string", "codeChallenge: string", "codeChallengeMethod: string", "requestUri: string", "prompt: string"]
+    relations:
+      - {to: Client, kind: many-to-one, via: clientId}
+  AuthorizationCode:
+    fields: ["code: string", "clientSessionId: string", "redirectUri: string", "scope: string", "nonce: string", "codeChallenge: string", "codeChallengeMethod: string", "expiration: int", "used: boolean"]
+    relations:
+      - {to: AuthenticatedClientSession, kind: many-to-one, via: clientSessionId}
+  TokenResponse:
+    fields: ["accessToken: string", "refreshToken: string", "idToken: string", "tokenType: string", "expiresIn: int", "scope: string", "sessionState: string"]
+    relations:
+      - {to: AuthenticatedClientSession, kind: many-to-one}
+  SAMLRequest:
+    fields: ["samlRequest: string", "samlResponse: string", "artifact: string", "relayState: string", "issuer: string", "destination: string", "assertionConsumerServiceURL: string", "protocolBinding: string", "nameIdPolicy: string", "forceAuthn: boolean", "isPassive: boolean"]
+  Realm:
+    fields: ["id: string", "name: string", "displayName: string", "enabled: boolean", "sslRequired: string", "registrationAllowed: boolean", "loginWithEmailAllowed: boolean", "rememberMe: boolean", "bruteForceProtected: boolean", "bruteForceStrategy: string", "browserFlow: string", "registrationFlow: string", "defaultRole: string", "masterAdminClient: string", "browserSecurityHeaders: json", "smtpConfig: json"]
+    relations:
+      - {to: Client, kind: one-to-one, via: masterAdminClient}
+      - {to: BruteForcePolicy, kind: one-to-one}
+      - {to: AuthenticationFlowBinding, kind: one-to-one}
+      - {to: Role, kind: one-to-many, via: realmId}
+      - {to: UserSession, kind: one-to-many, via: realmId}
+  BruteForcePolicy:
+    fields: ["permanentLockout: boolean", "maxTemporaryLockouts: int", "maxFailureWaitSeconds: int", "waitIncrementSeconds: int", "minimumQuickLoginWaitSeconds: int", "quickLoginCheckMilliSeconds: int", "maxDeltaTimeSeconds: int", "failureFactor: int", "maxSecondaryAuthFailures: int"]
+    relations:
+      - {to: Realm, kind: one-to-one}
+  AuthenticationFlowBinding:
+    fields: ["browserFlowId: string", "registrationFlowId: string", "directGrantFlowId: string", "resetCredentialsFlowId: string", "clientAuthenticationFlowId: string", "firstBrokerLoginFlowId: string"]
+    relations:
+      - {to: Realm, kind: one-to-one}
+  Role:
+    fields: ["id: uuid", "name: string", "description: string", "clientRole: boolean", "containerId: uuid", "realmId: string", "clientId: string", "attributes: json"]
+    relations:
+      - {to: Realm, kind: many-to-one, via: realmId}
+      - {to: Client, kind: many-to-one, via: clientId}
+      - {to: CompositeRole, kind: one-to-many, via: parentRoleId}
+      - {to: CompositeRole, kind: one-to-many, via: childRoleId}
+      - {to: RoleMapping, kind: one-to-many, via: roleId}
+  CompositeRole:
+    fields: ["parentRoleId: uuid", "childRoleId: uuid"]
+    relations:
+      - {to: Role, kind: many-to-one, via: parentRoleId}
+      - {to: Role, kind: many-to-one, via: childRoleId}
+  RoleAttribute:
+    fields: ["name: string", "value: string"]
+  RoleMapping:
+    fields: ["userId: string", "roleId: uuid", "clientId: string", "inheritedFromComposites: boolean"]
+    relations:
+      - {to: Role, kind: many-to-one, via: roleId}
+      - {to: Client, kind: many-to-one, via: clientId}
+  UserSession:
+    fields: ["id: uuid", "realmId: string", "userId: string", "loginUsername: string", "ipAddress: string", "authMethod: string", "rememberMe: boolean", "started: timestamp", "lastSessionRefresh: timestamp", "offline: boolean", "state: string", "notes: string", "brokerSessionId: string", "brokerUserId: string"]
+    relations:
+      - {to: Realm, kind: many-to-one, via: realmId}
+      - {to: AuthenticatedClientSession, kind: one-to-many}
+  AuthenticatedClientSession:
+    fields: ["id: uuid", "userSessionId: uuid", "clientId: uuid", "protocol: string", "action: string", "started: timestamp", "lastSessionRefresh: timestamp", "notes: string", "refreshTokenIds: list", "refreshTokenUseCounts: map"]
+    relations:
+      - {to: UserSession, kind: many-to-one, via: userSessionId}
+      - {to: Client, kind: many-to-one, via: clientId}
+      - {to: RefreshTiming, kind: one-to-one}
+      - {to: AuthorizationCode, kind: one-to-many, via: clientSessionId}
+  RefreshTiming:
+    fields: ["created: timestamp", "lastRefreshed: timestamp", "idleExpiresAt: timestamp", "maxLifespanExpiresAt: timestamp", "offline: boolean"]
+contracts:
+  oidc-authorization-endpoint:
+    kind: http
+    producer: protocols
+    consumers: ["OIDC client application"]
+    idempotency: "authorization codes are exchanged only once; illegal or used codes detach the client session (PRT-R08, PRT-R09)"
+    rules: [PRT-R01, PRT-R02, PRT-R03, PRT-R04, PRT-R05, PRT-R06, PRT-R07]
+  oidc-token-endpoints:
+    kind: http
+    producer: protocols
+    consumers: ["OIDC client application", "Service client"]
+    idempotency: "refresh tokens rotate with reuse counting; scopes can only shrink on refresh (PRT-R10, PRT-R11, PRT-R12)"
+    rules: [PRT-R08, PRT-R09, PRT-R10, PRT-R11, PRT-R12]
+  saml-endpoints:
+    kind: http
+    producer: protocols
+    consumers: ["SAML client application"]
+    idempotency: "SAML requests must carry a request, response or artifact and pass signature validation when required (PRT-R13, PRT-R15, PRT-R16)"
+    rules: [PRT-R13, PRT-R15, PRT-R16]
+  logout-endpoints:
+    kind: http
+    producer: sessions
+    consumers: ["OIDC client application", "End user browser"]
+    idempotency: "browser logout walks LOGGING_OUT to LOGGED_OUT_UNCONFIRMED before physical removal (SES-R08, SES-R09)"
+    rules: [SES-R08, SES-R09, SES-R10, CLN-R06]
+  realm-admin-api:
+    kind: http
+    producer: realms
+    consumers: ["Realm administrator"]
+    idempotency: "realm names are unique; removing a realm removes its master admin client and session state (RLM-R01, RLM-R08)"
+    rules: [RLM-R01, RLM-R02, RLM-R08, RLM-R09, CLN-R01]
+  jwks-and-discovery:
+    kind: http
+    producer: protocols
+    consumers: ["OIDC client application", "Service client"]
+    idempotency: "an OIDC client cannot enable both remote JWKS URL and inline JWKS (CLN-R08)"
+    rules: [CLN-R08, PRT-R10]
+external:
+  - "OIDC client application"
+  - "SAML client application"
+  - "Service client"
+  - "Realm administrator"
+  - "End user browser"
+structure: "Maven multi-module: server/, model/, services/, protocols (oidc/saml), themes/, testsuite/"

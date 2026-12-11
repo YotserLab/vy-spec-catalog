@@ -1,0 +1,185 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language_runtime: "Java monorepo (camunda/camunda) covering Zeebe engine, gateway and clients"
+  engine_core: "stream processor: command processors validate and append records; event appliers fold them into state (PRC-R12)"
+  state_store: "RocksDB per partition holding the materialized engine state"
+  cluster_log: "partitioned replicated append-only log; per-partition-key ordering gives deterministic instance order (NF02)"
+  gateway: "gRPC gateway exposing commands and queries to job workers, task workers and operations clients"
+  expression_language: "FEEL for process variables, DMN decision tables and result mappings (NF03)"
+  tenancy: "tenant_id carried on every tenant-owned record, enforced as command preconditions (TEN-R01, TEN-R07)"
+decisions:
+  D01:
+    decision: "The engine is an event-sourced state machine: every transition is an append-only log record replayed into RocksDB state"
+    because: "instances survive broker restarts via log replay and snapshots, and ordering per partition key is deterministic (NF01, NF02, PRC-R12)"
+    rejected: "direct mutable state updates without a replicated log"
+    accepted_loss: "every command pays log append plus stream processing latency"
+    revisit_when: "workloads need synchronous read-your-writes semantics the log cannot provide"
+  D02:
+    decision: "External work is modeled as jobs with worker leases, retries, backoff, timeouts and incidents"
+    because: "leases fence stale workers and zero-retry failures raise JOB_NO_RETRIES incidents instead of silent loss (JOB-R02, JOB-R04, JOB-R05, JOB-R07, NF04)"
+    rejected: "synchronous in-engine execution of service tasks"
+    accepted_loss: "job latency depends on worker poll cycles and backoff schedules"
+    revisit_when: "sub-millisecond task execution becomes a requirement"
+  D03:
+    decision: "Multi-tenancy is enforced as command preconditions with tenant_id on every tenant-owned record"
+    because: "cross-tenant commands are rejected before mutation, keeping identical process ids independent per tenant (TEN-R01, TEN-R02, TEN-R06, TEN-R07)"
+    rejected: "row-level security filters applied after command processing"
+    accepted_loss: "every command and record carries tenant resolution overhead"
+    revisit_when: "a deployment mode without tenant isolation is needed"
+  D04:
+    decision: "FEEL is the single expression language for variables, DMN tables and result mappings"
+    because: "one evaluator covers process expressions, decision evaluation and output mapping, and failures raise incidents rather than corrupting state (NF03, PRC-R09, DEC-R03, DEC-R06)"
+    rejected: "per-feature expression languages (JUEL, SpEL, custom)"
+    accepted_loss: "FEEL coverage limits which expressions are expressible"
+    revisit_when: "a required expression feature is missing from FEEL"
+  D05:
+    decision: "Message correlation matches on name plus correlation key with a TTL buffer, coordinated across partitions by correlation-key locks"
+    because: "publishers and subscribers on different partitions stay consistent and uncorrelated messages expire cleanly (EVT-R01, EVT-R03, EVT-R05)"
+    rejected: "per-partition independent correlation without cross-partition locking"
+    accepted_loss: "correlated messages may wait for their subscription partition"
+    revisit_when: "message volumes make correlation-key locking a bottleneck"
+data_model:
+  ProcessDefinition:
+    fields: [bpmn_process_id, version, resource_name, checksum, tenant_id]
+    relations:
+      - {to: Deployment, kind: many-to-one, via: "Deployment.resources (PRC-R01)"}
+      - {to: ProcessInstance, kind: one-to-many, via: "ProcessInstance.bpmn_process_id+version"}
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+  Deployment:
+    fields: [deployment_key, resources, distributions, tenant_id]
+    relations:
+      - {to: ProcessDefinition, kind: one-to-many, via: resources}
+      - {to: DecisionRequirements, kind: one-to-many, via: "resources (DEC-R01)"}
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+  ProcessInstance:
+    fields: [process_instance_key, bpmn_process_id, version, business_key, status, tenant_id, variables]
+    relations:
+      - {to: ProcessDefinition, kind: many-to-one, via: "bpmn_process_id + version (PRC-R03)"}
+      - {to: ElementInstance, kind: one-to-many, via: "element instances (PRC-R05)"}
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+  ElementInstance:
+    fields: [element_instance_key, element_id, element_type, flow_scope_key, state]
+    relations:
+      - {to: ProcessInstance, kind: many-to-one, via: "process instance scope (PRC-R05)"}
+      - {to: Job, kind: one-to-many, via: Job.element_instance_key}
+      - {to: MessageSubscription, kind: one-to-many, via: MessageSubscription.element_instance_key}
+      - {to: Timer, kind: one-to-many, via: Timer.target_element_instance_key}
+      - {to: UserTask, kind: one-to-many, via: UserTask.element_instance_key}
+  Job:
+    fields: [job_key, type, task_type, element_instance_key, retries, timeout, backoff, recurring_time, worker_lease, tenant_id, variables, headers]
+    relations:
+      - {to: ElementInstance, kind: many-to-one, via: element_instance_key}
+      - {to: UserTaskListener, kind: one-to-many, via: UserTaskListener.job_key}
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+  UserTask:
+    fields: [user_task_key, element_instance_key, assignee, candidate_groups, candidate_users, due_date, follow_up_date, priority, action, form_key, tenant_id, variables]
+    relations:
+      - {to: ElementInstance, kind: many-to-one, via: element_instance_key}
+      - {to: UserTaskListener, kind: one-to-many, via: "lifecycle listeners (UTK-R06)"}
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+  UserTaskListener:
+    fields: [job_key, listener_id, task_listener_type]
+    relations:
+      - {to: Job, kind: many-to-one, via: job_key}
+  Message:
+    fields: [name, correlation_key, time_to_live, message_id, variables, tenant_id]
+    relations:
+      - {to: MessageSubscription, kind: one-to-many, via: "name + correlation_key (EVT-R01)"}
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+  MessageSubscription:
+    fields: [element_instance_key, message_name, correlation_key, open]
+    relations:
+      - {to: ElementInstance, kind: many-to-one, via: element_instance_key}
+      - {to: Message, kind: many-to-one, via: "message_name + correlation_key"}
+  Signal:
+    fields: [signal_name, variables, tenant_id]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+  Timer:
+    fields: [due_date, target_element_instance_key, repetitions, element_id]
+    relations:
+      - {to: ElementInstance, kind: many-to-one, via: target_element_instance_key}
+  DecisionRequirements:
+    fields: [decision_requirements_id, decision_requirements_key, dmn_xml, tenant_id]
+    relations:
+      - {to: Deployment, kind: many-to-one, via: "Deployment.resources (DEC-R01)"}
+      - {to: DecisionDefinition, kind: one-to-many, via: decision_requirements_id}
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+  DecisionDefinition:
+    fields: [decision_id, decision_name, decision_version, decision_requirements_id, tenant_id]
+    relations:
+      - {to: DecisionRequirements, kind: many-to-one, via: decision_requirements_id}
+      - {to: DecisionEvaluation, kind: one-to-many, via: DecisionEvaluation.decision_id}
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+  DecisionEvaluation:
+    fields: [decision_instance_key, decision_id, decision_requirements_key, result, evaluated_decisions]
+    relations:
+      - {to: DecisionDefinition, kind: many-to-one, via: decision_id}
+      - {to: DecisionRequirements, kind: many-to-one, via: decision_requirements_key}
+      - {to: ProcessInstance, kind: many-to-one, via: "calling element instance"}
+  Tenant:
+    fields: [tenant_id, name, entities]
+    relations:
+      - {to: TenantEntity, kind: one-to-many, via: tenant_id}
+  TenantEntity:
+    fields: [tenant_id, entity_type, entity_key]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+contracts:
+  deployment_api:
+    kind: http
+    producer: processes
+    consumers: [decisions, tenants, process_developers]
+    idempotency: "redeploying identical resources yields the same checksums; versions increment per process id (PRC-R01, PRC-R02, DEC-R01)"
+    rules: [PRC-R01, PRC-R02, PRC-R03, DEC-R01, DEC-R09, TEN-R03]
+  job_activation:
+    kind: queue
+    producer: jobs
+    consumers: [job_worker_applications]
+    idempotency: "activation assigns a worker lease that fences duplicates; batch activation fetches many jobs per request (JOB-R02, JOB-R12)"
+    on_failure: "failed jobs retry with backoff or raise JOB_NO_RETRIES incidents; timed-out jobs become activatable again (JOB-R04, JOB-R05, JOB-R07)"
+    rules: [JOB-R01, JOB-R02, JOB-R03, JOB-R04, JOB-R05, JOB-R06, JOB-R07, JOB-R10, JOB-R12]
+  user_task_api:
+    kind: http
+    producer: usertasks
+    consumers: [task_worker_applications]
+    idempotency: "claim and complete are state-guarded; completing a non-created task is rejected (UTK-R03, UTK-R04)"
+    on_failure: "listener denial reverts the task to created via a completion-denied record (UTK-R07)"
+    rules: [UTK-R01, UTK-R02, UTK-R03, UTK-R04, UTK-R05, UTK-R06, UTK-R07, UTK-R08, UTK-R09]
+  message_publication:
+    kind: event
+    producer: events
+    consumers: [processes]
+    idempotency: "subscriptions match on name plus correlation key; duplicate correlation resolves to the open subscription (EVT-R01, EVT-R02)"
+    on_failure: "uncorrelated messages are buffered until TTL expiry then discarded (EVT-R03)"
+    rules: [EVT-R01, EVT-R02, EVT-R03, EVT-R04, EVT-R05, EVT-R06, EVT-R07]
+  decision_evaluation:
+    kind: http
+    producer: decisions
+    consumers: [processes]
+    idempotency: "evaluating the same inputs against the same decision version yields the same result (DEC-R02, DEC-R03)"
+    on_failure: "evaluation failures raise CALLED_DECISION_ERROR or DECISION_EVALUATION_ERROR incidents (DEC-R07, PRC-R14)"
+    rules: [DEC-R02, DEC-R03, DEC-R04, DEC-R05, DEC-R06, DEC-R07, DEC-R08]
+  tenant_authorization:
+    kind: http
+    producer: tenants
+    consumers: [processes, jobs, usertasks, events, decisions]
+    idempotency: "tenant checks are command preconditions; repeated checks are pure lookups (TEN-R02, TEN-R07)"
+    on_failure: "unauthorized cross-tenant commands are rejected with an authorization error before mutation (TEN-R02, TEN-R07)"
+    rules: [TEN-R01, TEN-R02, TEN-R03, TEN-R05, TEN-R06, TEN-R07, TEN-R08]
+  partitioned_log:
+    kind: queue
+    producer: [processes, jobs, usertasks, events, decisions]
+    consumers: [cluster_operators]
+    idempotency: "log records are append-only and replayed deterministically; snapshots bound replay length (PRC-R12, NF01)"
+    on_failure: "broker restart replays the log and re-applies snapshots; in-flight commands are retried by clients"
+    rules: [PRC-R12, PRC-R05, PRC-R06, PRC-R07, JOB-R10]
+external:
+  - grpc_client_applications
+  - job_worker_applications
+  - task_worker_applications
+  - cluster_operators
+  - process_developers
+  - identity_service
+  - s3_compatible_snapshot_storage
+structure: "zeebe/ engine (broker, gateway, stream processor), zeebe/bpmn-model, zeebe/dmn, clients/ (java, go), operate/tasklist out of scope"

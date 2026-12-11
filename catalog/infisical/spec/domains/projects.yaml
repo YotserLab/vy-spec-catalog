@@ -1,0 +1,128 @@
+domain: projects
+prefix: PRJ
+summary: Organization-owned projects with default environments, ordered environments,
+  slug uniqueness, templates and soft-delete grace lifecycle.
+patterns: [soft-delete, state-machine, prototype, embedded-queue, cache]
+pattern_details:
+  soft-delete:
+    roles:
+      flagged: [Project, Environment]
+      fields: [softDeletedAt, deleteAfter]
+      restore: [restoreProject, projectsService]
+    evidence: ["backend/src/services/project/project-service.ts", "backend/src/services/project-env/project-env-service.ts", "backend/src/domains/platform/projects/ce/services/project-permission/service.ts"]
+    note: "one update hides the row and sets deleteAfter; restore refused once grace elapsed"
+  state-machine:
+    roles:
+      entities: [Project, Environment]
+      transitions: [softDeleteProject, expireDeletedProject, restoreProject]
+      lock: PgSqlLock
+    evidence: ["backend/src/services/project/project-cleanup-queue.ts", "backend/src/services/project-env/project-env-queue.ts", "backend/src/services/project/project-service.ts"]
+    note: "active -> soft-deleted -> hard-deleted guarded by a per-project lock"
+  prototype:
+    roles:
+      template: [InfisicalProjectTemplate, projectTemplateService]
+      clone: projectService
+    evidence: ["backend/src/services/project/project-service.ts"]
+    note: "a project created from a template copies its roles, groups, members and environments"
+  embedded-queue:
+    roles:
+      queue: TQueueServiceFactory
+      jobs: [projectCleanupQueue, projectEnvQueue, resourceCleanupQueue]
+    evidence: ["backend/src/queue/queue-service.ts", "backend/src/services/project/project-cleanup-queue.ts", "backend/src/services/project-env/project-env-queue.ts", "backend/src/services/resource-cleanup/resource-cleanup-queue.ts"]
+    note: "BullMQ workers run the hard-delete cascade after the grace period"
+  cache:
+    roles:
+      cache: ProjectCache
+      source: ProjectStore
+      key: "project updatedAt + deletion state"
+    evidence: ["backend/src/domains/platform/projects/ce/data-access/project-cache.ts"]
+    note: "project settings updates invalidate cached secret reads for share targets"
+entities:
+  Project:
+  - id
+  - orgId
+  - name
+  - slug
+  - type
+  - deleteAfter
+  - softDeletedAt
+  - kmsKeyId
+  - encryptVersion
+  - hasDeleteProtection
+  Environment:
+  - id
+  - projectId
+  - name
+  - slug
+  - position
+  - deleteAfter
+  - softDeletedAt
+states:
+  Project: active -> soft-deleted -> hard-deleted | restored
+  Environment: active -> soft-deleted -> hard-deleted | restored
+permissions:
+  org_admin: [create, read, update, delete, restore, manage_environments]
+  org_member: [read]
+  project_admin: [read, manage_environments]
+  project_member: [read]
+  machine_identity: [read]
+  system: [hard_delete, restore_expired_leases]
+rules:
+  PRJ-R01: Creating a project creates the default environments Development, Staging and
+    Production plus a root folder in each environment inside one transaction.
+  PRJ-R02: Project slug is unique per organization; a slug held by a pending-deletion project
+    refuses reuse until the holder is permanently deleted.
+  PRJ-R03: Project deletion is soft-delete first, one update hides it from every read and
+    sets deleteAfter; the hard-delete worker runs the cascade after the grace period.
+  PRJ-R04: A project cannot be deleted while it shares secrets with other projects and
+    cross-project sharing is enabled; the sharing must be revoked first.
+  PRJ-R05: The last Certificate Manager project of an organization and the active default
+    Certificate Manager project cannot be deleted.
+  PRJ-R06: Project deletion is serialized by a per-project lock; a second concurrent delete
+    or restore attempt fails while the lock is held.
+  PRJ-R07: Restoring a project is refused while the hard-delete worker holds the delete
+    lock, and revocations of leases that expired during deletion are requeued on restore.
+  PRJ-R08: Environments have an explicit ordering position; inserting at a position shifts
+    later environments and deleting one closes the position gap.
+  PRJ-R09: Environment deletion is soft-delete with a grace period; restore is refused once
+    deleteAfter has elapsed and the slug stays reserved while pending.
+  PRJ-R10: Environment slug and name are unique within the project and validated on create
+    and update.
+  PRJ-R11: A project created from a template copies the template's roles, groups, members
+    and environments; project-managed identities are bound to that project.
+  PRJ-R12: New projects are metered on the Secret Manager identities dimension and updating
+    project settings invalidates cached secret reads for the project and its share targets.
+use_cases:
+  PRJ-UC01:
+    priority: P1
+    story: Admin creates a secrets project and gets working environments
+    rules: [PRJ-R01, PRJ-R02, PRJ-R11]
+    acceptance:
+    - Given a valid project name and slug, when creation succeeds, then dev, staging and
+      prod environments and their root folders exist
+    - Given a slug held by a pending-deletion project, when creation is attempted, then it
+      fails naming the holder state
+  PRJ-UC02:
+    priority: P1
+    story: Admin deletes a project and later restores it inside the grace period
+    rules: [PRJ-R03, PRJ-R06, PRJ-R07]
+    acceptance:
+    - Given a project with no outgoing secret shares, when deletion is requested, then it
+      disappears from reads with a deleteAfter timestamp
+    - Given the project is soft-deleted and grace has not elapsed, when restore is requested,
+      then it becomes active again
+    - Given the hard-delete worker holds the lock, when restore is attempted, then it fails
+  PRJ-UC03:
+    priority: P2
+    story: Admin reorders and removes environments
+    rules: [PRJ-R08, PRJ-R09, PRJ-R10]
+    acceptance:
+    - Given an environment at position 2, when a new environment is inserted at position 2,
+      then existing positions shift down
+    - Given a deleted environment inside its grace period, when its slug is reused, then it
+      is refused until permanent deletion
+edge_cases:
+- Second delete while first delete lock held -> PRJ-R06
+- Restore after grace elapsed or mid-purge -> PRJ-R07
+- Delete project that still shares secrets -> PRJ-R04
+- Slug reuse while pending-deletion holder exists -> PRJ-R02

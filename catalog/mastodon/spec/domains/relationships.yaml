@@ -1,0 +1,183 @@
+domain: relationships
+prefix: REL
+summary: Follows, follow requests, blocks, mutes, per-user domain blocks, lists and profile pins between accounts.
+patterns: [observer, cache]
+pattern_details:
+  observer:
+    roles:
+      subject: [Follow, FollowRequest, Block]
+      listeners: [LocalNotificationWorker, ActivityPub::DeliveryWorker, MergeWorker]
+    evidence: ["app/services/follow_service.rb", "app/models/follow.rb", "app/models/block.rb"]
+    note: "follow creation enqueues notifications, federation delivery and timeline merges"
+  cache:
+    roles:
+      store: Rails.cache
+      keys: [followers_hash, follow_recommendations, exclude_account_ids_for]
+      invalidators: [Follow, Block, Favourite]
+    evidence: ["app/models/follow.rb", "app/models/block.rb", "app/models/favourite.rb"]
+    note: "relationship caches invalidated by model callbacks on commit"
+entities:
+  Follow:
+  - id
+  - account_id
+  - target_account_id
+  - show_reblogs
+  - notify
+  - languages
+  - uri
+  FollowRequest:
+  - id
+  - account_id
+  - target_account_id
+  - show_reblogs
+  - notify
+  - languages
+  - uri
+  Block:
+  - id
+  - account_id
+  - target_account_id
+  - uri
+  Mute:
+  - id
+  - account_id
+  - target_account_id
+  - hide_notifications
+  - expires_at
+  AccountDomainBlock:
+  - id
+  - account_id
+  - domain
+  List:
+  - id
+  - account_id
+  - title
+  - replies_policy
+  ListAccount:
+  - id
+  - list_id
+  - account_id
+  - follow_id
+  - follow_request_id
+  AccountPin:
+  - id
+  - account_id
+  - target_account_id
+states:
+  FollowRequest: pending -> accepted | rejected
+  Mute: active -> expired | removed
+  ListAccount: member -> removed
+permissions:
+  user:
+  - follow
+  - unfollow
+  - authorize_request
+  - reject_request
+  - block
+  - unblock
+  - mute
+  - unmute
+  - block_domain
+  - manage_lists
+  - pin_account
+  remote_actor:
+  - send_follow_activity
+  - accept_request
+  - reject_request
+rules:
+  REL-R01: An account cannot follow itself, an unavailable (suspended or deleted) account, an account that already moved,
+    or a domain blocked by the user or the instance, and following is refused when either side blocks the other.
+  REL-R02: Following a locked account or a remote ActivityPub actor creates a follow request instead of a follow; the
+    follow materializes only when the target authorizes the request or a federated Accept arrives.
+  REL-R03: A silenced account's follow attempt becomes a follow request even when the target account is unlocked.
+  REL-R04: A local account may follow at most 7500 accounts, and once past that threshold the cap becomes the greater of
+    7500 and the account's followers count multiplied by 1.1.
+  REL-R05: A source-target pair holds at most one follow and at most one follow request, and re-following an already
+    followed or requested account only updates its reblogs, notify and languages options.
+  REL-R06: Authorizing a follow request converts it into a follow preserving the requested reblogs, notify and languages
+    options and merges the author's statuses into the follower's home and list feeds; rejecting destroys the request.
+  REL-R07: Unfollowing an account removes the unfollower's endorsement pins of it and decrements the cached following
+    and followers counters on both accounts.
+  REL-R08: Blocking an account removes follows in both directions, rejects the blocker's pending follow request coming
+    from the target, disables the relay subscription when the target is a relay actor and sends a Block activity to a
+    remote target.
+  REL-R09: An account cannot block or mute itself, and each source-target pair holds at most one block and one mute.
+  REL-R10: A mute may carry an expiry in seconds that schedules automatic unmuting, and a mute with hidden notifications
+    removes the muted account's notifications instead of only filtering new ones.
+  REL-R11: Blocking a domain for oneself unfollows and rejects followers and pending requests from that domain, deletes
+    its notifications and records the severed relationships, all scoped to the blocking account only.
+  REL-R12: An account owns at most 50 lists with required titles of at most 256 characters, and an account can be a list
+    member only while the owner follows it or awaits an accepted follow request.
+  REL-R13: An account pins at most 5 of its own statuses, and reblogs and direct-visibility statuses cannot be pinned.
+  REL-R14: Follows, follow requests, blocks and mutes are unique per source-target pair; a duplicate insert is rejected
+    by validation rather than merged silently.
+  REL-R15: A follow may carry a languages whitelist restricted to valid language codes so the followed account's posts
+    in other languages are filtered out of the home feed.
+use_cases:
+  REL-UC01:
+    priority: P1
+    story: User follows another account
+    rules:
+    - REL-R01
+    - REL-R02
+    - REL-R04
+    - REL-R05
+    acceptance:
+    - Given an unlocked local target, when the user follows, then a follow is created and both counters update
+    - Given a locked target, when the user follows, then a follow request is created instead of a follow
+    - Given the user already follows the target, when they follow again with notify off, then options update without a
+      duplicate row
+    - Given the target blocked the user, when the user tries to follow, then it is refused as not permitted
+  REL-UC02:
+    priority: P1
+    story: Locked account reviews a follow request
+    rules:
+    - REL-R02
+    - REL-R06
+    acceptance:
+    - Given a pending request, when the target authorizes it, then it becomes a follow preserving notify and language
+      options
+    - Given a pending request, when the target rejects it, then the request is destroyed and no follow exists
+  REL-UC03:
+    priority: P1
+    story: User blocks a harassing account
+    rules:
+    - REL-R08
+    - REL-R09
+    acceptance:
+    - Given both accounts follow each other, when the user blocks the target, then follows in both directions are removed
+      and a block row exists
+    - Given a remote target, when the user blocks it, then a Block activity is delivered to the target's inbox
+  REL-UC04:
+    priority: P2
+    story: User mutes an account temporarily
+    rules:
+    - REL-R09
+    - REL-R10
+    acceptance:
+    - Given a mute with a 1 day expiry, when the duration passes, then the mute is removed automatically
+    - Given a mute hiding notifications, when it is created, then existing notifications from the muted account are
+      removed
+  REL-UC05:
+    priority: P2
+    story: User blocks an entire domain for themselves
+    rules:
+    - REL-R11
+    acceptance:
+    - Given follows to accounts on a domain, when the user blocks the domain, then the follows are severed and the
+      severance is recorded
+    - Given pending follow requests from the domain, when the domain block applies, then the requests are rejected
+  REL-UC06:
+    priority: P3
+    story: User organizes followed accounts into lists
+    rules:
+    - REL-R12
+    acceptance:
+    - Given a followed account, when the user adds it to a list, then the list gains a member entry
+    - Given 50 existing lists, when the user creates another, then the limit validation rejects it
+edge_cases:
+- Following after hitting the 7500 cap only succeeds when followers raise the personal ceiling -> REL-R04
+- A remote follow stays a request until the federated Accept arrives, even when the remote profile looks public -> REL-R02
+- Blocking a relay actor silently disables the instance's subscription preference to that relay -> REL-R08
+- Unfollowing removes profile endorsements of that account, so pins survive only while the follow does -> REL-R07
+- A domain block severs relationships only for the blocking user; other users keep their follows intact -> REL-R11

@@ -1,0 +1,122 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "PHP 8.4 on Laravel 13"
+  frontend: "server-rendered Blade views enhanced with Alpine.js, bundled by Vite"
+  database: "SQLite by default; MySQL, MariaDB or PostgreSQL supported"
+  storage: "local filesystem via Laravel Storage for avatars and attachments"
+  async: "Laravel scheduler and queue workers for reminders and maintenance"
+  api: "web routes with JSON endpoints; CardDAV/CalDAV endpoints for contact and group export"
+decisions:
+  D01:
+    decision: "Scope every vault-owned record by account_id and vault_id"
+    because: "one account can hold several vaults and members must only see their vault's data (VAU-R06, NF01)"
+    rejected: "single flat contact list per account"
+    accepted_loss: "every query must carry the vault scope"
+    revisit_when: "vault count per account makes scoping indexes insufficient"
+  D02:
+    decision: "Denormalize sort_name, sort_key, search_key and match_key at save time"
+    because: "listing order, search and duplicate detection must stay fast without recomputing per query (NF02, CON-R03)"
+    rejected: "compute keys on read or in a separate indexing pass"
+    accepted_loss: "write amplification and stale-key risk on bulk edits"
+    revisit_when: "key derivation rules change often enough to make drift likely"
+  D03:
+    decision: "Store life event and group dates as fuzzy dates with a precision level"
+    because: "users rarely know exact dates; precision day/month/year/decade/unknown keeps data honest (NF03, ACT-R12)"
+    rejected: "force a single exact date or free text"
+    accepted_loss: "date math must handle partial precision everywhere"
+    revisit_when: "reporting needs exact-date semantics"
+  D04:
+    decision: "Soft-delete vaults and cascade via deleted_with_vault flags"
+    because: "trashing a vault must hide all contents without physical removal and allow restore (VAU-R07, VAU-R10)"
+    rejected: "hard delete of vault contents"
+    accepted_loss: "queries must filter deleted flags and purges run separately"
+    revisit_when: "storage growth from soft-deleted records becomes a problem"
+data_model:
+  Vault: [id, uuid, slug, account_id, name, description, colour, position, is_default, contact_count, shows_people, shows_things, shows_knowledge, last_visited_at, deleted_at]
+  Contact:
+    fields: [id, uuid, slug, account_id, vault_id, structure_version_id, prefix, first_name, middle_name, last_name, suffix, maiden_name, nickname, formatted_name, display_name_representation_id, name_order, is_me, is_partial, is_archived, is_favourite, avatar_file_id, avatar_colour, sort_name, sort_key, search_key, match_key, last_life_event_at, last_interaction_at, life_event_count, last_consulted_at, deleted_at]
+    relations:
+      - {to: Vault, kind: many-to-one, via: vault_id}
+      - {to: ContactNameRepresentation, kind: one-to-many, via: contact_id}
+      - {to: ContactRhythm, kind: one-to-one, via: contact_id}
+      - {to: ContactDuplicateCandidate, kind: one-to-many, via: contact_id}
+      - {to: GroupMember, kind: one-to-many, via: contact_id}
+      - {to: Relationship, kind: many-to-many, via: "contact_a_id+contact_b_id"}
+  ContactNameRepresentation:
+    fields: [id, contact_id, locale, script, kind, name, position]
+    relations:
+      - {to: Contact, kind: many-to-one, via: contact_id}
+  ContactRhythm:
+    fields: [id, contact_id, interval_count, interval_unit, frequency, started_on, snoozed_until]
+    relations:
+      - {to: Contact, kind: many-to-one, via: contact_id}
+  ContactDuplicateCandidate:
+    fields: [id, contact_id, candidate_contact_id]
+    relations:
+      - {to: Contact, kind: many-to-one, via: contact_id}
+      - {to: Contact, kind: many-to-one, via: candidate_contact_id}
+  ContactMerge:
+    fields: [id, loser_id, winner_id]
+    relations:
+      - {to: Contact, kind: many-to-one, via: loser_id}
+      - {to: Contact, kind: many-to-one, via: winner_id}
+  Reminder:
+    fields: [id, uuid, account_id, vault_id, remindable_type, remindable_id, field_id, field_value_id, name, source, starts_on, cadence, frequency_interval, inactive_reason, deleted_at]
+    relations:
+      - {to: Vault, kind: many-to-one, via: vault_id}
+      - {to: ReminderOccurrence, kind: one-to-many, via: reminder_id}
+  ReminderOccurrence:
+    fields: [id, uuid, reminder_id, local_date, generation_key, scheduled_for, notifications_created_at, notified_at, answer, answered_at, cancelled_at, cancelled_reason]
+    relations:
+      - {to: Reminder, kind: many-to-one, via: reminder_id}
+  LifeEvent:
+    fields: [id, uuid, account_id, vault_id, name, description, category, type, happened_on, ended_on, date_precision, source, deleted_at]
+    relations:
+      - {to: Vault, kind: many-to-one, via: vault_id}
+      - {to: LifeEventParticipant, kind: one-to-many, via: life_event_id}
+  LifeEventParticipant:
+    fields: [id, life_event_id, participant_type, participant_id]
+    relations:
+      - {to: LifeEvent, kind: many-to-one, via: life_event_id}
+      - {to: Contact, kind: many-to-one, via: "participant_type+participant_id"}
+  Group:
+    fields: [id, uuid, slug, account_id, vault_id, name, description, started_on, started_precision, ended_on, ended_precision, dav_uri, deleted_with_vault, deleted_at]
+    relations:
+      - {to: Vault, kind: many-to-one, via: vault_id}
+      - {to: GroupMember, kind: one-to-many, via: group_id}
+  GroupMember:
+    fields: [id, group_id, contact_id, started_on, ended_on]
+    relations:
+      - {to: Group, kind: many-to-one, via: group_id}
+      - {to: Contact, kind: many-to-one, via: contact_id}
+  Relationship:
+    fields: [id, uuid, account_id, vault_id, relationship_type_id, contact_a_id, contact_b_id, status, started_on, ended_on, notes, deleted_at]
+    relations:
+      - {to: Vault, kind: many-to-one, via: vault_id}
+      - {to: RelationshipType, kind: many-to-one, via: relationship_type_id}
+      - {to: Contact, kind: many-to-one, via: contact_a_id}
+      - {to: Contact, kind: many-to-one, via: contact_b_id}
+  RelationshipType: [id, name]
+  RelationshipCategory: [id, name]
+contracts:
+  vault_scoped_api:
+    kind: http
+    producer: vaults
+    consumers: ["Monica client"]
+    idempotency: "writes are idempotent per UUID route key; vault scope is enforced on every request (NF01)"
+    rules: [VAU-R01, VAU-R06, CON-R01]
+  carddav_export:
+    kind: http
+    producer: [contacts, relationships]
+    consumers: ["CalDAV/CardDAV client"]
+    idempotency: "DAV resources are regenerated per request; etag-style updates let clients sync incrementally"
+    rules: [CON-R01, REL-R01]
+  reminder_scheduler:
+    kind: job
+    producer: activities
+    consumers: ["in-app notification", "SMTP server"]
+    idempotency: "occurrences are keyed by generation_key so a reminder fires once per generation (ACT-R06)"
+    on_failure: "failed notification runs retry on the next scheduler tick; occurrences stay scheduled until notified"
+    rules: [ACT-R06, ACT-R07, ACT-R09]
+external: ["Monica client", "CalDAV/CardDAV client", "SMTP server", "in-app notification"]
+structure: "Laravel app: app/Http/Controllers, app/Models, resources/js (Alpine/Vite), database/migrations"

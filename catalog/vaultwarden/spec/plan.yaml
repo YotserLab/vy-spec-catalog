@@ -1,0 +1,132 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Rust"
+  framework: "Rocket 0.5 web framework with WebSocket support for live sync"
+  database: "Diesel ORM; SQLite bundled by default, MySQL/PostgreSQL optional cargo features"
+  crypto: "server stores opaque client-encrypted blobs; only send passwords and emergency-access keys are server-hashed"
+  jobs: "in-process scheduled jobs (purge sends, purge trash, auto-approve emergency access)"
+  deployment: "single binary or official Docker/Podman image"
+decisions:
+  D01:
+    decision: "Rust + Rocket + Diesel single binary instead of the upstream PHP/Laravel stack"
+    because: "Vaultwarden is a reimplementation of the Bitwarden API in Rust for lightweight self-hosting; constraints allow a single container with optional DB"
+    rejected: "Porting the PHP Bitwarden server codebase"
+    accepted_loss: "Smaller contributor ecosystem and fewer batteries-included features"
+    revisit_when: "API surface growth outpaces what Rocket and Diesel express cleanly"
+  D02:
+    decision: "Zero-knowledge storage: all vault payloads are opaque client-encrypted blobs"
+    because: "NF01 means the server validates structure only; VLT rules never inspect cipher contents"
+    rejected: "Server-side encryption with recoverable keys or searchable fields"
+    accepted_loss: "No server-side search, indexing or breach analytics over vault data"
+    revisit_when: "Client-side key management adds server-assisted features"
+  D03:
+    decision: "SQLite bundled as the default database with MySQL/PostgreSQL behind feature flags"
+    because: "Zero-config installs are the project's main adoption path; constraints forbid a mandatory external DB"
+    rejected: "Requiring Postgres/MySQL for every deployment"
+    accepted_loss: "SQLite write concurrency limits under heavy multi-user load"
+    revisit_when: "Production deployments report lock contention on the default backend"
+  D04:
+    decision: "Compact status encodings (128-offset membership revoke, identical 404 for missing/inaccessible sends)"
+    because: "SHR-R02 preserves prior membership state without extra columns; NF02/SND-R05 make send enumeration impossible"
+    rejected: "Explicit state columns and distinct error responses"
+    accepted_loss: "Status math is opaque and must be documented for API consumers"
+    revisit_when: "Upstream Bitwarden API changes its status encoding"
+data_model:
+  Cipher:
+    fields: ["uuid: string pk", "user_uuid: fk user (no User entity in scope)", "organization_uuid: fk Organization", "key: string", "atype: enum", "name: string", "notes: text", "fields: json", "data: opaque blob", "password_history: json encrypted", "reprompt: enum", "deleted_at: timestamp nullable", "created_at: timestamp", "updated_at: timestamp"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_uuid}
+      - {to: Attachment, kind: one-to-many, via: cipher_uuid}
+      - {to: CollectionCipher, kind: one-to-many, via: cipher_uuid}
+  Folder:
+    fields: ["uuid: string pk", "user_uuid: fk user", "name: string"]
+    relations: []
+  Attachment:
+    fields: ["id: integer pk", "cipher_uuid: fk Cipher", "file_name: string", "size: integer", "akey: string"]
+    relations:
+      - {to: Cipher, kind: many-to-one, via: cipher_uuid}
+  Organization:
+    fields: ["uuid: string pk", "name: string", "billing_email: string"]
+    relations:
+      - {to: Membership, kind: one-to-many, via: org_uuid}
+      - {to: Collection, kind: one-to-many, via: org_uuid}
+      - {to: Group, kind: one-to-many, via: org_uuid}
+      - {to: Cipher, kind: one-to-many, via: organization_uuid}
+  Membership:
+    fields: ["uuid: string pk", "user_uuid: fk user", "org_uuid: fk Organization", "status: integer encoded", "atype: enum owner|admin|user|manager|custom", "access_all: boolean", "external_id: string", "activated_date: timestamp"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: org_uuid}
+  Collection:
+    fields: ["uuid: string pk", "org_uuid: fk Organization", "name: string", "external_id: string"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: org_uuid}
+      - {to: CollectionCipher, kind: one-to-many, via: collection_uuid}
+  CollectionCipher:
+    fields: ["cipher_uuid: fk Cipher", "collection_uuid: fk Collection"]
+    relations:
+      - {to: Cipher, kind: many-to-one, via: cipher_uuid}
+      - {to: Collection, kind: many-to-one, via: collection_uuid}
+  Group:
+    fields: ["uuid: string pk", "org_uuid: fk Organization", "name: string", "access_all: boolean", "external_id: string"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: org_uuid}
+  Send:
+    fields: ["uuid: string pk", "user_uuid: fk user", "name: string", "notes: text", "atype: enum text|file", "auth_type: enum none|password|email", "data: opaque blob", "akey: string", "password_hash: string", "max_access_count: integer", "access_count: integer", "emails: list", "expiration_date: timestamp", "deletion_date: timestamp max 31d", "disabled: boolean", "hide_email: boolean", "creation_date: timestamp", "revision_date: timestamp"]
+    relations: []
+  EmergencyAccess:
+    fields: ["uuid: string pk", "grantor_uuid: fk user", "grantee_uuid: fk user", "email: string", "key_encrypted: blob", "atype: enum view|takeover", "status: enum invited|accepted|confirmed|recovery_initiated|recovery_approved", "wait_time_days: integer 1-90", "recovery_initiated_at: timestamp", "last_notification_at: timestamp", "created_at: timestamp"]
+    relations: []
+contracts:
+  vault_sync_api:
+    kind: http
+    producer: bitwarden_clients
+    consumers: vault
+    idempotency: "every mutation bumps user revision (NF03) so sync clients converge; deletes are two-phase trash then purge (VLT-R02)"
+    rules: [VLT-R01, VLT-R02, VLT-R03, VLT-R05, VLT-R06]
+  organization_api:
+    kind: http
+    producer: bitwarden_clients
+    consumers: sharing
+    idempotency: "membership revoke uses the 128-offset encoding so reactivation restores prior state (SHR-R02)"
+    rules: [SHR-R01, SHR-R02, SHR-R04, SHR-R05, SHR-R06, SHR-R10]
+  send_api:
+    kind: http
+    producer: bitwarden_clients
+    consumers: sends
+    idempotency: "each access increments access_count; at max the send is permanently inaccessible (SND-R04)"
+    rules: [SND-R01, SND-R03, SND-R04, SND-R05, SND-R08]
+  send_otp_email:
+    kind: job
+    producer: sends
+    consumers: [smtp_server]
+    idempotency: "OTP codes are single-use per send access attempt; resends generate new codes"
+    on_failure: "SMTP failure leaves the send locked; the recipient can request a new code"
+    rules: [SND-R07]
+  emergency_access_api:
+    kind: http
+    producer: bitwarden_clients
+    consumers: emergency-access
+    idempotency: "state transitions are guarded by the lifecycle enum; duplicate approve/reject calls are no-ops once terminal (EMA-R03)"
+    rules: [EMA-R01, EMA-R02, EMA-R03, EMA-R06, EMA-R07]
+  scheduled_jobs:
+    kind: job
+    producer: [vault, sends, emergency-access]
+    consumers: [vault, sends, emergency-access]
+    idempotency: "purges and auto-approvals are date/status driven; rerunning a tick is safe (VLT-R04, SND-R11, EMA-R05)"
+    on_failure: "a failed tick retries on the next schedule; overdue items remain eligible"
+    rules: [VLT-R04, SND-R11, EMA-R05]
+  emergency_access_email:
+    kind: job
+    producer: emergency-access
+    consumers: [smtp_server]
+    idempotency: "notifications fire on recovery_initiated and auto-approval transitions only (EMA-R04, EMA-R09)"
+    on_failure: "email failure does not block the wait-time countdown; last_notification_at tracks attempts"
+    rules: [EMA-R04, EMA-R09]
+external:
+  - bitwarden_clients
+  - smtp_server
+structure:
+  - "src/api/: Rocket handlers for vault, org, send and emergency-access endpoints"
+  - "src/db/: Diesel models and migrations (SQLite/MySQL/PostgreSQL)"
+  - "src/auth/, src/sso/: authentication backends"
+  - "docker/: Dockerfile and bake configs"

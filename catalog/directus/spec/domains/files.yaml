@@ -1,0 +1,149 @@
+domain: files
+prefix: FIL
+summary: File storage through pluggable drivers with metadata extraction and thumbnails, folder organization,
+  and share links guarded by dates, use limits and passwords.
+patterns: [adapter]
+pattern_details:
+  adapter:
+    roles:
+      port: StorageManager
+      adapters: [storage-driver-local, storage-driver-s3, storage-driver-gcs, storage-driver-azure, storage-driver-cloudinary]
+      resolver: [registerDrivers, getStorageDriver]
+    evidence: ["api/src/storage/register-drivers.ts", "api/src/storage/get-storage-driver.ts", "packages/storage/"]
+    note: "STORAGE_*_DRIVER env keys pick vendor drivers registered behind one storage interface"
+entities:
+  File:
+  - id
+  - storage
+  - filename_disk
+  - filename_download
+  - title
+  - type
+  - folder
+  - uploaded_by
+  - uploaded_on
+  - modified_on
+  - filesize
+  - width
+  - height
+  - duration
+  - embed
+  - description
+  - location
+  - tags
+  - metadata
+  - focal_point_x
+  - focal_point_y
+  - tus_id
+  - tus_data
+  Folder:
+  - id
+  - name
+  - parent
+  Share:
+  - id
+  - name
+  - collection
+  - item
+  - role
+  - password
+  - user_created
+  - date_start
+  - date_end
+  - times_used
+  - max_uses
+states:
+  File: uploading -> stored -> replaced | deleted
+  Share: active -> expired_or_used_up | deleted
+permissions:
+  admin:
+  - upload_file
+  - update_file
+  - delete_file
+  - manage_folders
+  - create_share
+  - manage_shares
+  app_user:
+  - upload_file
+  - update_file
+  - delete_file
+  - create_share
+  public:
+  - access_share
+  api_client:
+  - upload_file
+rules:
+  FIL-R01: filename_disk is the file primary key plus the extension derived from filename_download or the
+    mimetype, and the stored name is sanitized against path traversal.
+  FIL-R02: 'Uploading to an existing file id is a replacement: bytes go to a temp file first, old file and
+    thumbnails are deleted, and the temp file moves to the final name so the file id and URL stay stable.'
+  FIL-R03: A truncated upload stream is rejected as too large; a failed new upload deletes both the database
+    record and the stored bytes while a failed replacement only deletes the temp file.
+  FIL-R04: The storage location must be one of the configured STORAGE_LOCATIONS and defaults to the first
+    configured location; a missing folder defaults to the settings storage_default_folder.
+  FIL-R05: A file without a declared type is stored as application/octet-stream, and MIME types are checked
+    against the FILES_MIME_TYPE_ALLOW_LIST plus any per-field restriction.
+  FIL-R06: Image width, height and other metadata are extracted after the write and stored on the file record;
+    filesize is measured on the stored object, not the request.
+  FIL-R07: Deleting a file removes the record and its stored object plus generated thumbnails for its key prefix.
+  FIL-R08: Creating a share requires the share action permission on the target collection and item, and changing
+    the target re-validates share access on the new item.
+  FIL-R09: user_created on a share cannot be set manually.
+  FIL-R10: A share login succeeds only inside the date_start to date_end window and while times_used is below
+    max_uses (null means unlimited); each successful login increments times_used.
+  FIL-R11: A share with a password verifies it argon2-style before issuing a token, and any failed or ineligible
+    share login returns invalid credentials.
+  FIL-R12: A successful share login issues a JWT carrying the share id with no user or role, and records a
+    session so the link can be revoked by deleting the share.
+  FIL-R13: Assets are served through the asset endpoint with optional transformations; private storage locations
+    gate delivery behind access checks.
+use_cases:
+  FIL-UC01:
+    priority: P1
+    story: App user uploads a file
+    rules:
+    - FIL-R01
+    - FIL-R03
+    - FIL-R04
+    - FIL-R05
+    acceptance:
+    - Given a valid image, when the user uploads it, then the file is stored under an id-derived filename with
+      extracted metadata
+    - Given a truncated stream, when the upload ends early, then it is rejected and nothing is left stored
+    - Given a MIME type outside the allow list, when the user imports it, then the upload is rejected
+  FIL-UC02:
+    priority: P1
+    story: Editor replaces a file in place
+    rules:
+    - FIL-R02
+    acceptance:
+    - Given an existing file, when the editor uploads new bytes to its id, then the record keeps the id and the
+      old object and thumbnails are removed
+    - Given a failing replacement, when the temp write fails, then the original file stays intact
+  FIL-UC03:
+    priority: P1
+    story: Editor shares an item with an external link
+    rules:
+    - FIL-R08
+    - FIL-R09
+    - FIL-R10
+    - FIL-R11
+    - FIL-R12
+    acceptance:
+    - Given share permission on the item, when the editor creates a share, then the link exists
+    - Given a share past its date_end, when the link is used, then login is rejected
+    - Given a share whose times_used reached max_uses, when the link is used, then login is rejected
+    - Given a password-protected share and a wrong password, when the link is used, then login is rejected
+    - Given a successful share login, when it completes, then times_used increments and a share-scoped token is
+      issued
+  FIL-UC04:
+    priority: P2
+    story: Admin manages folders and default upload destination
+    rules:
+    - FIL-R04
+    acceptance:
+    - Given a configured default folder, when a file is uploaded without a folder, then it lands in the default
+edge_cases:
+- A share updated to point at an item the editor cannot share is rejected -> FIL-R08
+- Replacing a file whose new mimetype changes the extension rewrites filename_disk to match -> FIL-R02
+- Expired share sessions are purged lazily on new share logins -> FIL-R12

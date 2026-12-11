@@ -1,0 +1,276 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Python on Django 5.2"
+  persistence: "PostgreSQL via psycopg3"
+  async: "Celery + Redis for federation delivery, connector fetches and scheduled jobs"
+  federation: "ActivityPub with HTTP signatures, per-user and shared inboxes"
+  frontend: "server-rendered Django templates with minimal progressive JS"
+decisions:
+  D01:
+    decision: "Federation uses ActivityPub activities addressed by remote_id URIs, verified by HTTP signatures"
+    because: "the platform is a federated social network; remote actors, objects and inboxes are first-class (FED-R01, FED-R02)"
+    rejected: "a centralized-only social graph"
+    accepted_loss: "signature verification, remote object caching and tombstone handling add complexity"
+    revisit_when: "federation is disabled or replaced by a different protocol"
+  D02:
+    decision: "Statuses are a single table with single-table subtypes (Comment, Quotation, Review, Boost, GeneratedNote)"
+    because: "feeds, threads, privacy filtering and federation share one query path (STA-R01, STA-R07)"
+    rejected: "separate tables per status subtype"
+    accepted_loss: "subtype fields share one wide row"
+    revisit_when: "subtype divergence makes the single table unwieldy"
+  D03:
+    decision: "All federated and connector fetches run as asynchronous Celery tasks"
+    because: "external failures must never block local writes (NF02, BOK-R04)"
+    rejected: "synchronous outbound federation in the request path"
+    accepted_loss: "eventual consistency between local state and remote delivery"
+    revisit_when: "delivery latency requirements tighten"
+  D04:
+    decision: "Four non-editable default shelves per user double as reading-status triggers that publish generated notes"
+    because: "shelving into reading/reading-status shelves drives readthroughs and statuses transactionally (SHF-R01, SHF-R06, RDT-R06)"
+    rejected: "a separate explicit 'update reading status' action"
+    accepted_loss: "shelf semantics are overloaded with progress tracking"
+    revisit_when: "users need statuses independent of shelves"
+data_model:
+  User:
+    fields: ["id: uuid", "username: string", "localname: string", "email: string", "password_hash: string", "local: bool", "is_active: bool", "key_pair: blob", "inbox: url", "shared_inbox: url", "remote_id: url", "last_active_date: date", "manually_approves_followers: bool", "moved_to: ref", "preferred_timezone: string", "preferred_language: string", "show_goal: bool"]
+    relations:
+      - {to: Session, kind: one-to-many, via: user_id}
+      - {to: Shelf, kind: one-to-many, via: user_id}
+      - {to: ReadThrough, kind: one-to-many, via: user_id}
+      - {to: AnnualGoal, kind: one-to-many, via: user_id}
+      - {to: Status, kind: one-to-many, via: user_id}
+      - {to: UserFollows, kind: one-to-many, via: user_subject_id}
+      - {to: UserFollows, kind: one-to-many, via: user_object_id}
+      - {to: UserFollowRequest, kind: one-to-many, via: user_subject_id}
+      - {to: UserBlocks, kind: one-to-many, via: user_subject_id}
+      - {to: Group, kind: one-to-many, via: user_id}
+      - {to: List, kind: one-to-many, via: user_id}
+      - {to: Notification, kind: one-to-many, via: user_id}
+      - {to: Move, kind: one-to-many, via: user_id}
+  Session:
+    fields: ["session_key: string", "user_id: ref", "created_date: timestamp"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Work:
+    fields: ["id: uuid", "remote_id: url", "title: string", "sort_title: string", "subtitle: string", "description: text", "languages: list", "subjects: list", "authors: list", "cover: ref", "first_published_date: date", "popularity_count: int", "lccn: string", "connector_id: ref", "last_edited_by: ref"]
+    relations:
+      - {to: Author, kind: many-to-many, via: authors}
+      - {to: Connector, kind: many-to-one, via: connector_id}
+      - {to: Edition, kind: one-to-many, via: parent_work_id}
+      - {to: Comment, kind: one-to-many, via: book_id}
+      - {to: Quotation, kind: one-to-many, via: book_id}
+      - {to: Review, kind: one-to-many, via: book_id}
+      - {to: GeneratedNote, kind: one-to-many, via: book_id}
+  Edition:
+    fields: ["id: uuid", "remote_id: url", "title: string", "isbn_10: string", "isbn_13: string", "oclc_number: string", "pages: int", "physical_format: string", "publishers: list", "parent_work_id: ref", "edition_rank: int"]
+    relations:
+      - {to: Work, kind: many-to-one, via: parent_work_id}
+      - {to: ShelfBook, kind: one-to-many, via: book_id}
+      - {to: ReadThrough, kind: one-to-many, via: book_id}
+      - {to: Comment, kind: one-to-many, via: book_id}
+      - {to: Quotation, kind: one-to-many, via: book_id}
+      - {to: Review, kind: one-to-many, via: book_id}
+      - {to: GeneratedNote, kind: one-to-many, via: book_id}
+      - {to: ListItem, kind: one-to-many, via: edition_id}
+  Author:
+    fields: ["id: uuid", "remote_id: url", "name: string", "aliases: list"]
+    relations:
+      - {to: Work, kind: many-to-many, via: authors}
+  Connector:
+    fields: ["id: uuid", "identifier: string", "priority: int", "connector_file: string", "api_key: string", "active: bool", "deactivation_reason: string", "most_recent_success: timestamp", "most_recent_error: string"]
+    relations:
+      - {to: Work, kind: one-to-many, via: connector_id}
+      - {to: Edition, kind: one-to-many, via: connector_id}
+  Shelf:
+    fields: ["id: uuid", "remote_id: url", "name: string", "identifier: string", "description: text", "user_id: ref", "editable: bool", "privacy: enum", "books: list"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: ShelfBook, kind: one-to-many, via: shelf_id}
+  ShelfBook:
+    fields: ["id: uuid", "shelf_id: ref", "book_id: ref", "user_id: ref", "shelved_date: date"]
+    relations:
+      - {to: Shelf, kind: many-to-one, via: shelf_id}
+      - {to: Edition, kind: many-to-one, via: book_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  ReadThrough:
+    fields: ["id: uuid", "user_id: ref", "book_id: ref", "progress: decimal", "progress_mode: enum", "start_date: date", "finish_date: date", "stopped_date: date", "is_active: bool"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Edition, kind: many-to-one, via: book_id}
+      - {to: ProgressUpdate, kind: one-to-many, via: readthrough_id}
+  ProgressUpdate:
+    fields: ["id: uuid", "user_id: ref", "readthrough_id: ref", "progress: decimal", "mode: enum"]
+    relations:
+      - {to: ReadThrough, kind: many-to-one, via: readthrough_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  AnnualGoal:
+    fields: ["id: uuid", "user_id: ref", "goal: int", "year: int", "privacy: enum"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Status:
+    fields: ["id: uuid", "remote_id: url", "user_id: ref", "content: text", "raw_content: text", "content_warning: string", "sensitive: bool", "privacy: enum", "published_date: timestamp", "edited_date: timestamp", "deleted: bool", "deleted_date: timestamp", "reply_parent_id: ref", "thread_id: ref", "local: bool", "ready: bool"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Status, kind: many-to-one, via: reply_parent_id}
+      - {to: Status, kind: many-to-one, via: thread_id}
+      - {to: Comment, kind: one-to-one, via: status_id}
+      - {to: Quotation, kind: one-to-one, via: status_id}
+      - {to: Review, kind: one-to-one, via: status_id}
+      - {to: Boost, kind: one-to-one, via: status_id}
+      - {to: GeneratedNote, kind: one-to-one, via: status_id}
+      - {to: Favorite, kind: one-to-many, via: status_id}
+      - {to: Notification, kind: one-to-many, via: related_status_id}
+  Comment:
+    fields: ["status_id: ref", "book_id: ref", "reading_status: string", "progress: decimal", "progress_mode: enum"]
+    relations:
+      - {to: Status, kind: one-to-one, via: status_id}
+      - {to: Edition, kind: many-to-one, via: book_id}
+  Quotation:
+    fields: ["status_id: ref", "book_id: ref", "quote: text", "position: int", "endposition: int"]
+    relations:
+      - {to: Status, kind: one-to-one, via: status_id}
+      - {to: Edition, kind: many-to-one, via: book_id}
+  Review:
+    fields: ["status_id: ref", "book_id: ref", "name: string", "rating: decimal"]
+    relations:
+      - {to: Status, kind: one-to-one, via: status_id}
+      - {to: Edition, kind: many-to-one, via: book_id}
+  Boost:
+    fields: ["status_id: ref", "boosted_status_id: ref", "user_id: ref"]
+    relations:
+      - {to: Status, kind: one-to-one, via: status_id}
+      - {to: Status, kind: many-to-one, via: boosted_status_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  Favorite:
+    fields: ["user_id: ref", "status_id: ref"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Status, kind: many-to-one, via: status_id}
+  GeneratedNote:
+    fields: ["status_id: ref", "book_id: ref"]
+    relations:
+      - {to: Status, kind: one-to-one, via: status_id}
+      - {to: Edition, kind: many-to-one, via: book_id}
+  UserFollows:
+    fields: ["id: uuid", "user_subject_id: ref", "user_object_id: ref", "remote_id: url", "status: enum"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_subject_id}
+      - {to: User, kind: many-to-one, via: user_object_id}
+  UserFollowRequest:
+    fields: ["id: uuid", "user_subject_id: ref", "user_object_id: ref", "remote_id: url", "status: enum"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_subject_id}
+      - {to: User, kind: many-to-one, via: user_object_id}
+  UserBlocks:
+    fields: ["id: uuid", "user_subject_id: ref", "user_object_id: ref", "remote_id: url", "status: enum"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_subject_id}
+      - {to: User, kind: many-to-one, via: user_object_id}
+  Group:
+    fields: ["id: uuid", "remote_id: url", "name: string", "description: text", "privacy: enum", "user_id: ref"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: GroupMember, kind: one-to-many, via: group_id}
+      - {to: List, kind: one-to-many, via: group_id}
+  GroupMember:
+    fields: ["id: uuid", "group_id: ref", "user_id: ref"]
+    relations:
+      - {to: Group, kind: many-to-one, via: group_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  List:
+    fields: ["id: uuid", "remote_id: url", "embed_key: uuid", "name: string", "description: text", "privacy: enum", "curation: enum", "group_id: ref", "user_id: ref"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Group, kind: many-to-one, via: group_id}
+      - {to: ListItem, kind: one-to-many, via: book_list_id}
+  ListItem:
+    fields: ["id: uuid", "book_list_id: ref", "edition_id: ref", "order: int", "approved: bool"]
+    relations:
+      - {to: List, kind: many-to-one, via: book_list_id}
+      - {to: Edition, kind: many-to-one, via: edition_id}
+  Activity:
+    fields: ["id: uuid", "type: string", "actor: ref", "object: ref", "received_at: timestamp"]
+    relations: []
+  RemoteObject:
+    fields: ["remote_id: url", "local_cache_id: ref"]
+    relations: []
+  Move:
+    fields: ["id: uuid", "user_id: ref", "object: ref", "origin: url", "target_id: ref"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: MoveUser, kind: one-to-many, via: move_id}
+  MoveUser:
+    fields: ["move_id: ref", "user_id: ref", "target_id: ref"]
+    relations:
+      - {to: Move, kind: many-to-one, via: move_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  Report:
+    fields: ["id: uuid", "remote_id: url", "user_id: ref", "reported_user_id: ref", "note: text", "statuses: list", "links: list", "resolved: bool", "allow_broadcast: bool"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: User, kind: many-to-one, via: reported_user_id}
+      - {to: ReportAction, kind: one-to-many, via: report_id}
+      - {to: Notification, kind: one-to-many, via: related_report_id}
+  ReportAction:
+    fields: ["id: uuid", "report_id: ref", "action: string"]
+    relations:
+      - {to: Report, kind: many-to-one, via: report_id}
+  AutoMod:
+    fields: ["id: uuid", "string_match: string", "flag_users: bool", "flag_statuses: bool", "created_by: ref"]
+    relations:
+      - {to: User, kind: many-to-one, via: created_by}
+  EmailBlocklist:
+    fields: ["id: uuid", "domain: string", "is_active: bool"]
+    relations: []
+  IPBlocklist:
+    fields: ["id: uuid", "address: string", "is_active: bool"]
+    relations: []
+  Notification:
+    fields: ["id: uuid", "user_id: ref", "notification_type: enum", "related_user_id: ref", "related_status_id: ref", "related_report_id: ref", "read: bool", "created_date: timestamp"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: User, kind: many-to-one, via: related_user_id}
+      - {to: Status, kind: many-to-one, via: related_status_id}
+      - {to: Report, kind: many-to-one, via: related_report_id}
+contracts:
+  activitypub_inbox:
+    kind: http
+    producer: "fediverse instances"
+    consumers: [federation]
+    idempotency: "Each inbound activity type maps to a dedicated handler that validates the payload before mutating local state; unknown objects may be ignored (FED-R09, FED-R10, FED-R11)"
+    rules: [FED-R02, FED-R03, FED-R09, FED-R11]
+  activitypub_outbox:
+    kind: event
+    producer: federation
+    consumers: ["fediverse instances"]
+    idempotency: "Outbound activities are broadcast after local commit; tombstone deletes propagate as Delete activities (FED-R04, FED-R06)"
+    on_failure: "Delivery runs as Celery tasks; fetch and delivery failures are tolerated and do not block local state (FED-R04, FED-R05)"
+    rules: [FED-R04, FED-R05, FED-R06, FED-R07, FED-R12]
+  connector_fetch:
+    kind: job
+    producer: books
+    consumers: ["metadata connectors"]
+    idempotency: "Connectors are tried in priority order; dedup keys merge duplicates while preserving shelf and status references (BOK-R06, BOK-R07)"
+    on_failure: "Connector failures are tolerated and logged on the connector record with deactivation reason (BOK-R04, BOK-R05)"
+    rules: [BOK-R04, BOK-R05, BOK-R06, BOK-R07]
+  notification_fanout:
+    kind: event
+    producer: relationships
+    consumers: [notifications]
+    idempotency: "Notifications are stored per recipient with a read flag; repeated interactions create distinct records (NTF-R02, NTF-R03)"
+    on_failure: "na: in-process generation on the writing transaction; failures surface as request errors"
+    rules: [NTF-R01, NTF-R03, NTF-R04, NTF-R05]
+  reader_ui:
+    kind: screen
+    producer: shelves
+    consumers: ["browser clients"]
+    idempotency: "na: server-rendered pages; privacy levels control visibility per request (SHF-R09, STA-R02)"
+    rules: [SHF-R09, STA-R02, STA-R13]
+external:
+  - "fediverse instances"
+  - "metadata connectors"
+  - "browser clients"
+  - "postgresql"
+  - "redis"
+  - "celery workers"
+structure: "na: standard Django project layout (bookwyrm/ app package, docker-compose for postgres/redis)"

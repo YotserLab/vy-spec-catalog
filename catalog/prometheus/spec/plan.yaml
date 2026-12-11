@@ -1,0 +1,142 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go single binary (prometheus server mode)"
+  ingestion: "pull-based scraping with service discovery providers and relabeling"
+  storage: "local TSDB: head block, WAL segments, 2-hour persisted blocks, compaction and tombstones"
+  evaluation: "in-process PromQL rule engine for recording and alerting rules"
+  api: "HTTP API for queries, remote write/read, admin, federation and self-metrics"
+decisions:
+  D01:
+    decision: "Pull metrics from instrumented targets on a configured schedule instead of accepting pushes"
+    because: "operators control which targets are scraped via ScrapeConfig and service discovery; target health and staleness are observable"
+    rejected: "push-only ingestion where targets send metrics to the server"
+    accepted_loss: "the server must reach every target and cannot ingest behind firewalls without federation or remote write"
+    revisit_when: "ephemeral or NATted targets make pull scraping impractical"
+  D02:
+    decision: "Store all samples in a local TSDB (head block, WAL, persisted blocks) with no mandatory external database"
+    because: "NF02 fixes the block layout and constraints.infra_forbidden rules out a mandatory external metadata database"
+    rejected: "backing the server with an external SQL or NoSQL store for samples"
+    accepted_loss: "scaling beyond one node requires federation or remote write to a separate TSDB"
+    revisit_when: "a clustering extension becomes part of the server itself"
+  D03:
+    decision: "Evaluate PromQL recording and alerting rules in-process, emitting ALERTS and ALERTS_FOR_STATE series"
+    because: "NF01 lookback-delta semantics make rule evaluation identical to ad-hoc queries; alert state is queryable like any series"
+    rejected: "delegating rule evaluation to an external rule engine"
+    accepted_loss: "rule evaluation shares the server's CPU and memory budget with scraping and queries"
+    revisit_when: "rule load grows enough to need isolated evaluators"
+  D04:
+    decision: "Buffer remote-write samples in a bounded in-memory queue with exponential backoff capped at 5 seconds"
+    because: "NF03 bounds request size and retry delay so a failing remote endpoint cannot stall ingestion"
+    rejected: "synchronous remote writes on the scrape path or unbounded retry queues"
+    accepted_loss: "a long remote outage drops samples once queue capacity is exhausted"
+    revisit_when: "durability guarantees for remote forwarding are required"
+  D05:
+    decision: "Mark disappeared series stale explicitly between scrapes instead of silently keeping last values"
+    because: "NF01 lookback delta bounds how long stale samples remain queryable; explicit staleness keeps query semantics honest"
+    rejected: "relying only on lookback expiry without stale markers"
+    accepted_loss: "every series disappearance writes a tombstone-like stale sample"
+    revisit_when: "query engines adopt a different staleness model"
+data_model:
+  ScrapeConfig:
+    fields: [job_name, scrape_interval, scrape_timeout, honor_labels, honor_timestamps, track_timestamps_staleness, sample_limit, target_limit, label_limit, body_size_limit, relabel_configs, metric_relabel_configs, service_discovery_configs, static_configs]
+    relations:
+      - {to: Target, kind: one-to-many, via: job_name}
+      - {to: ServiceDiscoveryProvider, kind: one-to-many, via: service_discovery_configs}
+  Target:
+    fields: [job, instance, discovered_labels, labels, health, last_error, last_scrape, scrape_duration_seconds, scrape_samples_scraped]
+    relations:
+      - {to: ScrapeConfig, kind: many-to-one, via: job}
+  ServiceDiscoveryProvider:
+    fields: [provider_type, refresh_interval, target_groups]
+  HeadBlock:
+    fields: [min_time, max_time, series_count, chunk_count, wal_position]
+  PersistedBlock:
+    fields: [ulid, min_time, max_time, size_bytes, compaction_level, tombstones]
+  Series:
+    fields: [labels_hash, ref, chunk_refs]
+    relations:
+      - {to: HeadBlock, kind: many-to-one, via: chunk_refs}
+  Sample:
+    fields: [series_ref, timestamp, value, histogram]
+    relations:
+      - {to: Series, kind: many-to-one, via: series_ref}
+  Tombstone:
+    fields: [series_ref, mint, maxt]
+    relations:
+      - {to: Series, kind: many-to-one, via: series_ref}
+  Exemplar:
+    fields: [series_ref, labels, value, timestamp]
+    relations:
+      - {to: Series, kind: many-to-one, via: series_ref}
+  WALSegment:
+    fields: [index, size_bytes, checksum]
+  RuleGroup:
+    fields: [name, interval, rules, evaluation_time, last_evaluation]
+    relations:
+      - {to: RecordingRule, kind: one-to-many, via: rules}
+      - {to: AlertingRule, kind: one-to-many, via: rules}
+  RecordingRule:
+    fields: [name, record, expr, labels, health, last_error]
+  AlertingRule:
+    fields: [name, expr, for_duration, keep_firing_for, labels, annotations, health, last_error]
+    relations:
+      - {to: Alert, kind: one-to-many, via: expr}
+  Alert:
+    fields: [labels, annotations, state, active_at, value, keep_firing_since]
+  RemoteWriteConfig:
+    fields: [url, remote_timeout, write_relabel_configs, queue_config, protobuf_message, mode, send_exemplars, send_native_histograms, headers, name]
+    relations:
+      - {to: WriteQueue, kind: one-to-one, via: queue_config}
+  RemoteReadConfig:
+    fields: [url, required_matchers, read_recent, remote_timeout]
+  WriteQueue:
+    fields: [shards, capacity, pending_samples, highest_timestamp, retry_state]
+  RemoteWriteRequest:
+    fields: [timeseries, exemplars, metadata]
+    relations:
+      - {to: WriteQueue, kind: many-to-one, via: retry_state}
+contracts:
+  scrape_targets:
+    kind: job
+    producer: scraping
+    consumers: [storage]
+    idempotency: "each scrape interval re-reads targets; duplicate samples within a scrape are deduplicated by timestamp"
+    on_failure: "failed scrapes mark the target unhealthy, record last_error and leave previous samples queryable until staleness"
+    rules: [SCR-R01, SCR-R05, SCR-R09, SCR-R12]
+  rule_evaluation:
+    kind: job
+    producer: rules
+    consumers: [Alertmanager]
+    idempotency: "rule groups evaluate on their interval; ALERTS series are overwritten each evaluation"
+    on_failure: "a failing rule marks health=error with last_error and keeps the previous alert state until the next evaluation"
+    rules: [RUL-R01, RUL-R04, RUL-R07, RUL-R10]
+  remote_write_forwarding:
+    kind: queue
+    producer: storage
+    consumers: ["remote storage endpoints (Thanos Receive, Mimir, Cortex, etc.)"]
+    idempotency: "samples are deduplicated downstream by series labels and timestamp"
+    on_failure: "failed sends retry with exponential backoff capped at 5s; queue overflow drops the oldest pending samples"
+    rules: [REM-R03, REM-R05, REM-R07, REM-R10]
+  remote_read_query:
+    kind: http
+    producer: remote
+    consumers: ["remote storage endpoints (Thanos Receive, Mimir, Cortex, etc.)"]
+    rules: [REM-R11, REM-R12]
+  federation_endpoint:
+    kind: http
+    producer: remote
+    consumers: ["federating Prometheus servers"]
+    rules: [REM-R09]
+external:
+  - "instrumented targets and exporters (node_exporter, app metrics endpoints)"
+  - "Alertmanager"
+  - "remote storage endpoints (Thanos Receive, Mimir, Cortex, etc.)"
+  - "service discovery providers (DNS, file, HTTP, cloud APIs)"
+  - "federating Prometheus servers"
+  - "operator writing prometheus.yml and rule files"
+structure:
+  - "cmd/prometheus: server entrypoint and configuration loading"
+  - "scrape/: target discovery, scraping and relabeling"
+  - "tsdb/: head, WAL, blocks, compaction and queries"
+  - "rules/: PromQL rule manager and evaluation"
+  - "storage/remote/: remote write queue and remote read client"

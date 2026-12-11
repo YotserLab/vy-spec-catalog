@@ -1,0 +1,141 @@
+domain: payments
+prefix: PAY
+summary: Payment intent and attempt lifecycle covering creation, confirmation, authorization, capture, cancellation, retries and status
+  derivation.
+patterns: [ports-and-adapters, state-machine, repository, embedded-queue]
+pattern_details:
+  ports-and-adapters:
+    roles:
+      core: RouterData
+      ports: [Connector, ConnectorIntegration, ConnectorCommon, ConnectorAccessToken]
+      adapters: [Adyen, Stripe, Braintree, "hyperswitch_connectors::connectors::*"]
+    evidence: ["crates/hyperswitch_interfaces/src/api.rs", "crates/hyperswitch_interfaces/src/connector_integration_interface.rs", "crates/hyperswitch_connectors/src/connectors/"]
+    note: "payment flows are defined by traits; every processor is an adapter crate implementing them"
+  state-machine:
+    roles:
+      entity: [PaymentIntent, PaymentAttempt]
+      states: [IntentStatus, AttemptStatus]
+      guard: "is_in_terminal_state / is_terminal_status on status enums"
+    evidence: ["crates/common_enums/src/enums.rs", "crates/router/src/core/payments.rs"]
+    note: "intent status is derived from attempt outcomes; terminal states gate further transitions"
+  repository:
+    roles:
+      interfaces: [TrackedPaymentIntentInterface, TrackedPaymentAttemptInterface, StorageInterface]
+      impls: [RouterStore, KVRouterStore, KafkaStore, MockDb]
+    evidence: ["crates/router/src/db.rs", "crates/storage_impl/src/kv_router_store.rs", "crates/router/src/db/kafka_store.rs"]
+    note: "persistence sits behind dyn-cloneable storage traits with Postgres, Redis-drainer and Kafka adapters"
+  embedded-queue:
+    roles:
+      jobs: [PaymentSyncWorkflow, PostCaptureVoidSyncWorkflow, PaymentMethodStatusUpdateWorkflow]
+      queue: ProcessTracker
+      consumer: scheduler
+    evidence: ["crates/router/src/workflows/payment_sync.rs", "crates/router/src/workflows.rs", "crates/scheduler/src/consumer.rs"]
+    note: "process_tracker rows schedule retryable workflows consumed by the in-repo scheduler"
+entities:
+  PaymentIntent:
+  - id
+  - merchant_id
+  - amount
+  - currency
+  - amount_captured
+  - amount_authorized
+  - status
+  - capture_method
+  - confirm
+  - client_secret
+  - merchant_order_id
+  - description
+  - metadata
+  PaymentAttempt:
+  - id
+  - payment_id
+  - merchant_connector_id
+  - status
+  - amount
+  - currency
+  - connector
+  - error_code
+  - retry_type
+  - created_at
+  - updated_at
+states:
+  PaymentIntent: requires_payment_method -> requires_confirmation -> requires_capture | processing | succeeded | failed | cancelled |
+    expired | requires_customer_action | requires_merchant_action | review | conflicted | partially_captured
+  PaymentAttempt: started -> authorized -> charged | pending -> succeeded | failed | cancelled
+permissions:
+  merchant:
+  - create_payment
+  - confirm_payment
+  - capture_payment
+  - cancel_payment
+  - void_payment
+  - view_payment
+  - retry_payment
+  - update_payment_metadata
+  customer:
+  - view_client_session
+  - confirm_payment
+rules:
+  PAY-R01: A payment intent requires an amount in minor units and a currency; amounts are stored as integers and interpreted per currency
+    precision.
+  PAY-R02: Payment status derivation prefers payment-method-required states, then confirmation, processing, capture-required, customer or
+    merchant action, succeeded, failed and cancelled based on attempt outcomes.
+  PAY-R03: Confirming an intent with stored payment method data or new payment method data routes a payment attempt to a connector selected
+    by routing.
+  PAY-R04: Authorization-only payments wait in requires-capture until capture; capture requests may specify amount-to-capture for partial
+    captures and cannot exceed the remaining authorized amount.
+  PAY-R05: Cancellation is allowed from non-terminal statuses except processing; cancel post-capture reverses a captured payment through a
+    dedicated operation.
+  PAY-R06: Failed intents are eligible for manual retry which creates a new payment attempt; succeeded, cancelled and expired intents cannot
+    be retried.
+  PAY-R07: Automatic retries are driven by a retry feature that creates new attempts across eligible connectors until attempts are exhausted
+    or the merchant maximum auto-retry count is reached.
+  PAY-R08: Each payment attempt records connector, status, error code, amounts and timestamps; attempt status terminals include charged,
+    failure, expired, voided and auto-refunded.
+  PAY-R09: Payment status changes emit outgoing webhook events such as payment-succeeded, payment-failed, payment-processing,
+    payment-cancelled and payment-authorized to subscribed merchants.
+  PAY-R10: Discrepancies between requested and connector-confirmed amount or currency mark the intent conflicted rather than silently
+    succeeding.
+use_cases:
+  PAY-UC01:
+    priority: P1
+    story: Merchant creates and confirms a payment that succeeds
+    rules:
+    - PAY-R01
+    - PAY-R02
+    - PAY-R03
+    - PAY-R08
+    acceptance:
+    - "Given a valid amount and currency, when a payment is created and confirmed, then an attempt is routed and the intent reaches
+      succeeded on charge"
+    - "Given insufficient payment method data, when confirming, then the intent stays requires-payment-method"
+  PAY-UC02:
+    priority: P1
+    story: Merchant authorizes then captures a payment
+    rules:
+    - PAY-R04
+    - PAY-R05
+    acceptance:
+    - "Given an authorized intent, when capture is requested within the authorized amount, then amount-captured increases and status updates"
+    - "Given a captured intent, when cancel post-capture is requested, then a reversal flow is triggered"
+  PAY-UC03:
+    priority: P2
+    story: Failed payment is retried automatically and manually
+    rules:
+    - PAY-R06
+    - PAY-R07
+    acceptance:
+    - "Given a failed intent, when manual retry is requested, then a new attempt is created"
+    - "Given auto-retry enabled, when an attempt fails, then a new attempt is routed to the next eligible connector"
+  PAY-UC04:
+    priority: P3
+    story: Amount mismatch is flagged
+    rules:
+    - PAY-R10
+    acceptance:
+    - "Given connector confirms a different amount than requested, when the response is processed, then the intent becomes conflicted"
+edge_cases:
+  - "Partial capture then remaining capture -> PAY-R04"
+  - "Cancel while processing -> PAY-R05"
+  - "Retry exhausted -> PAY-R07"
+  - "Requires-customer-action timeout -> PAY-R02"

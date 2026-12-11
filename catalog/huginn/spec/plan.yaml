@@ -1,0 +1,141 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Ruby on Rails monolith (app/models, app/jobs) with ~80 typed agent subclasses"
+  database: "MySQL (default mysql2 adapter) or PostgreSQL via DATABASE_ADAPTER"
+  jobs: "DelayedJob database-backed queue; scheduler enqueues AgentCheckJob/AgentReceiveJob"
+  frontend: "Rails server-rendered UI (ERB + JS modules) for agents, scenarios and credentials"
+  deployment: "Docker single-process and multi-process images behind nginx; Heroku-ish deployment/ dir"
+decisions:
+  D01:
+    decision: "Propagate events with per-link watermarks (event_id_at_creation, last_checked_event_id) inside one global-lock transaction."
+    because: "Watermarks guarantee receivers never see history predating the link and propagation stays consistent under concurrency (EVT-R03..R06, NF02)."
+    rejected: "Broadcast-to-all or per-receiver polling without persisted watermarks."
+    accepted_loss: "A single global lock serializes propagation; very large graphs propagate in one pass."
+    revisit_when: "Propagation latency on huge graphs demands partitioned locks."
+  D02:
+    decision: "Run every agent check/receive under a per-agent advisory execution lock with a configurable timeout."
+    because: "The same agent must never run concurrently with itself; failures must surface as job errors (AGT-R09, AGT-R10, NF01)."
+    rejected: "Database row locks or optimistic scheduling without mutual exclusion."
+    accepted_loss: "A stuck agent blocks its own queue slot until the lock times out."
+    revisit_when: "Per-agent throughput requirements exceed single-flight execution."
+  D03:
+    decision: "Store user credential values in plaintext in the database."
+    because: "Upstream stores credential_value unencrypted so agents can interpolate it into any request (CRD-R05)."
+    rejected: "Envelope encryption at rest."
+    accepted_loss: "DB dumps expose credential secrets; operators must protect backups."
+    revisit_when: "A deployment requires encryption at rest for compliance."
+  D04:
+    decision: "Model control actions (run/enable/disable/configure) as first-class ControlLink records evaluated per target."
+    because: "Controllers need auditable, per-target fan-out with Liquid-templated options (LNK-R04..R12)."
+    rejected: "Free-form agent-to-agent calls without persisted links."
+    accepted_loss: "Control links add graph complexity users must understand."
+    revisit_when: "Users need conditional or scheduled control flows."
+data_model:
+  Agent:
+    fields: ["id: bigint", "type: string", "name: string", "options: json", "memory: json", "schedule: string", "disabled: bool", "deactivated: bool", "keep_events_for: int", "propagate_immediately: bool", "last_checked_event_id: bigint", "events_count: int", "last_check_at: datetime", "last_receive_at: datetime", "last_event_at: datetime", "last_error_log_at: datetime"]
+    relations:
+      - {to: AgentLog, kind: one-to-many, via: agent_id}
+      - {to: Event, kind: one-to-many, via: agent_id}
+      - {to: Link, kind: one-to-many, via: source_id}
+      - {to: Link, kind: one-to-many, via: receiver_id}
+      - {to: ControlLink, kind: one-to-many, via: controller_id}
+      - {to: ControlLink, kind: one-to-many, via: control_target_id}
+      - {to: ScenarioMembership, kind: one-to-many, via: agent_id}
+  AgentLog:
+    fields: ["id: bigint", "agent_id: ref Agent", "message: text", "level: int", "inbound_event_id: ref Event", "outbound_event_id: ref Event"]
+    relations:
+      - {to: Agent, kind: many-to-one, via: agent_id}
+      - {to: Event, kind: many-to-one, via: inbound_event_id}
+      - {to: Event, kind: many-to-one, via: outbound_event_id}
+  UserCredential:
+    fields: ["id: bigint", "user_id: ref User", "credential_name: string", "credential_value: text", "mode: enum"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Event:
+    fields: ["id: bigint", "agent_id: ref Agent", "user_id: ref User", "payload: json", "lat: float", "lng: float", "expires_at: datetime", "created_at: datetime"]
+    relations:
+      - {to: Agent, kind: many-to-one, via: agent_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  LinkWatermark:
+    fields: ["link_id: ref Link", "event_id_at_creation: bigint"]
+    relations:
+      - {to: Link, kind: one-to-one, via: link_id}
+  Link:
+    fields: ["id: bigint", "source_id: ref Agent", "receiver_id: ref Agent", "event_id_at_creation: bigint"]
+    relations:
+      - {to: Agent, kind: many-to-one, via: source_id}
+      - {to: Agent, kind: many-to-one, via: receiver_id}
+      - {to: LinkWatermark, kind: one-to-one, via: link_id}
+  ControlLink:
+    fields: ["id: bigint", "controller_id: ref Agent", "control_target_id: ref Agent"]
+    relations:
+      - {to: Agent, kind: many-to-one, via: controller_id}
+      - {to: Agent, kind: many-to-one, via: control_target_id}
+  Scenario:
+    fields: ["id: bigint", "name: string", "user_id: ref User", "tag_fg_color: string", "tag_bg_color: string", "icon: string", "scenario_count: int"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: ScenarioMembership, kind: one-to-many, via: scenario_id}
+  ScenarioMembership:
+    fields: ["scenario_id: ref Scenario", "agent_id: ref Agent"]
+    relations:
+      - {to: Scenario, kind: many-to-one, via: scenario_id}
+      - {to: Agent, kind: many-to-one, via: agent_id}
+  User:
+    fields: ["id: bigint", "username: string", "email: string", "admin: bool", "deactivated_at: datetime", "invitation_code: string", "scenario_count: int", "agent_count: int"]
+    relations:
+      - {to: UserCredential, kind: one-to-many, via: user_id}
+      - {to: Event, kind: one-to-many, via: user_id}
+      - {to: Scenario, kind: one-to-many, via: user_id}
+contracts:
+  agent-scheduled-run:
+    kind: job
+    producer: agents
+    consumers: [events]
+    idempotency: "per-agent advisory execution lock; deterministic schedule values; keep_events_for governs expiry (AGT-R03, AGT-R09)"
+    on_failure: "exceptions are logged to agent logs at error level and re-raised so the job fails (AGT-R10)"
+    rules: "AGT-R03, AGT-R09, AGT-R10, AGT-R14, AGT-R15"
+  event-propagation:
+    kind: queue
+    producer: events
+    consumers: [agents]
+    idempotency: "watermark scan delivers only events newer than link and receiver marks, in one transaction (EVT-R04, EVT-R06)"
+    on_failure: "propagate_immediately receivers enqueue receive! at creation; periodic scan runs under global lock (EVT-R08, EVT-R09)"
+    rules: "EVT-R03, EVT-R04, EVT-R05, EVT-R06, EVT-R07, EVT-R08, EVT-R09"
+  event-expiry-cleanup:
+    kind: job
+    producer: events
+    consumers: [agents]
+    idempotency: "expired events deleted and events_count caches recomputed; MySQL keeps newest id (EVT-R10, EVT-R11)"
+    on_failure: "keep_events_for changes rewrite expires_at in bulk (AGT-R12)"
+    rules: "EVT-R02, EVT-R10, EVT-R11, EVT-R12, AGT-R04"
+  control-link-actions:
+    kind: job
+    producer: links
+    consumers: [agents]
+    idempotency: "run/enable/disable/configure fan out per target; per-target failures logged without aborting (LNK-R12)"
+    on_failure: "disabled targets skipped; unschedulable run rejected at validation (LNK-R06, LNK-R11)"
+    rules: "LNK-R04, LNK-R05, LNK-R06, LNK-R07, LNK-R08, LNK-R09, LNK-R10, LNK-R11, LNK-R12"
+  credential-resolution:
+    kind: http
+    producer: credentials
+    consumers: [agents]
+    idempotency: "credential(name) resolves owner credential by name and caches per agent instance (CRD-R06, CRD-R07)"
+    rules: "CRD-R01, CRD-R02, CRD-R03, CRD-R05, CRD-R06, CRD-R07, CRD-R08"
+  scenario-membership:
+    kind: screen
+    producer: scenarios
+    consumers: [agents]
+    idempotency: "agents join via memberships; destroy modes decide which member agents are deleted (SCN-R04, SCN-R05)"
+    rules: "SCN-R01, SCN-R02, SCN-R03, SCN-R04, SCN-R05, SCN-R07"
+  user-lifecycle:
+    kind: http
+    producer: users
+    consumers: [agents, scenarios, credentials]
+    idempotency: "deactivate!/activate! flip every agent of the user in one transaction (USR-R04, USR-R05)"
+    rules: "USR-R03, USR-R04, USR-R05, USR-R06, SCN-R06"
+external:
+  - external websites and APIs
+  - SMTP and IMAP email servers
+  - external agent-type services (RSS feeds, webhooks, chat platforms)
+structure: "Rails app: app/models (Agent/Event/Link/Scenario/User), app/jobs (check/receive/propagate/cleanup), docker/{single-process,multi-process}, deployment/"

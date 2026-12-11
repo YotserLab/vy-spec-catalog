@@ -1,0 +1,86 @@
+domain: clients
+prefix: CLI
+summary: Registered devices that receive notifications, their tokens, inactivity expiry, elevation state and lifecycle.
+patterns: [embedded-queue]
+pattern_details:
+  embedded-queue:
+    roles:
+      scheduler: "router goroutine, 5m ticker"
+      jobs: [UpdateClientTokensLastUsedAndExpiresAt, CleanupExpiredClients]
+      cleanup_listener: stream.API.NotifyDeletedClient
+    evidence: ["router/router.go", "database/client.go"]
+    note: "in-process ticker refreshes last_used for connected clients and deletes expired ones, closing their streams"
+entities:
+  Client:
+  - id
+  - name
+  - token
+  - user_id
+  - elevated_until
+  - expires_after_inactivity_seconds
+  - expires_at
+  - last_used
+  - created_at
+states:
+  Client: created -> active -> elevated -> expired | deleted
+permissions:
+  user:
+  - create_client
+  - list_clients
+  - update_client
+  - elevate_client
+  - delete_client
+rules:
+  CLI-R01: Creating a client requires a name and optional inactivity expiry; the record is owned by the authenticated user and gets a random token pair returned once.
+  CLI-R02: Clients are listed per user; updating a client allows changing its name and inactivity expiry, and deleting requires elevated authentication.
+  CLI-R03: An inactivity expiry of zero means the client never expires; otherwise expires_at is computed from the later of creation and last use plus the configured seconds.
+  CLI-R04: A periodic cleanup deletes clients whose expires_at has passed.
+  CLI-R05: Deleting a client closes its active websocket connections so the token stops receiving pushes immediately.
+  CLI-R06: Elevating a client sets elevated_until to now plus the requested duration clamped between -1 second and about 100 years, and requires an already elevated session on an owned client.
+  CLI-R07: Operating on a client of another user returns 404 to avoid leaking existence.
+  CLI-R08: Clients created by local login start elevated for the default duration and carry the cookie lifetime as their inactivity expiry.
+  CLI-R09: last_used is refreshed on authenticated use at most once per 5 minutes and drives the expires_at computation.
+use_cases:
+  CLI-UC01:
+    priority: P1
+    story: User registers a device client
+    rules:
+    - CLI-R01
+    - CLI-R02
+    acceptance:
+    - Given an authenticated client, when it creates a client named Android Phone, then the response contains the private token once
+    - Given the created client, when it authenticates with the private token, then requests resolve to the owning user
+  CLI-UC02:
+    priority: P1
+    story: Client expires after inactivity
+    rules:
+    - CLI-R03
+    - CLI-R04
+    - CLI-R09
+    acceptance:
+    - Given a client with inactivity expiry of 30 days and no activity for 31 days, when cleanup runs, then the client is deleted
+    - Given a client with inactivity expiry of zero, when cleanup runs, then it is kept regardless of age
+    - Given repeated requests within 5 minutes, when last_used is checked, then it is not rewritten each time
+  CLI-UC03:
+    priority: P2
+    story: User elevates a client session temporarily
+    rules:
+    - CLI-R06
+    - CLI-R07
+    acceptance:
+    - Given an elevated session, when it elevates its own client for 2 hours, then elevated_until is extended accordingly
+    - Given a client of another user, when elevation is attempted, then it returns 404
+    - Given a non-elevated session, when it tries to delete a client, then it receives 403
+  CLI-UC04:
+    priority: P2
+    story: User logs out and the device token dies
+    rules:
+    - CLI-R05
+    - CLI-R08
+    acceptance:
+    - Given a session client with an open websocket, when logout is called, then the connection is closed and the client record deleted
+    - Given a login-created client, when inspected, then it is elevated for the default duration and expires after the cookie lifetime of inactivity
+edge_cases:
+- "A client whose user was deleted is removed by the user cascade -> CLI-R07"
+- "Elevated_until in the past is ignored on every elevated check -> CLI-R06"
+- "Updating inactivity expiry recalculates expires_at from the last activity timestamp -> CLI-R03"

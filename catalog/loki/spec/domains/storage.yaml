@@ -1,0 +1,101 @@
+domain: storage
+prefix: STB
+summary: Ingester chunk lifecycle, WAL checkpointing, chunk compression, index layouts, compaction, retention and deletion.
+patterns: [embedded-queue, command]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: jobqueue.Queue
+      producers: [Builder implementations]
+      consumers: [jobqueue.WorkerManager]
+    evidence: ["pkg/compactor/jobqueue/queue.go", "pkg/compactor/jobqueue/worker.go", "pkg/compactor/compactor.go"]
+    note: "compactor job queue processed by in-app workers for distributed compaction jobs"
+  command:
+    roles:
+      command: deletionproto.DeleteRequest
+      receiver: compactor delete manager
+      invoker: pkg/compactor/deletion
+    evidence: ["pkg/compactor/deletion/delete_request_batch.go", "pkg/querier/deletion/", "pkg/compactor/compactor.go"]
+    note: "delete requests are persisted then applied asynchronously by the compactor"
+entities:
+  LogChunk:
+  - stream_fingerprint
+  - from
+  - through
+  - blocks
+  - compressed_bytes
+  ChunkBlock:
+  - encoding
+  - min_time
+  - max_time
+  - entries
+  IndexTable:
+  - period
+  - tenant_id
+  - stream_fingerprints
+  - chunk_references
+  - deleted
+  DeleteRequest:
+  - tenant_id
+  - selector
+  - start_time
+  - end_time
+  Compactor:
+  - ring_members
+  - retention_enabled
+  - delete_request_store
+states:
+  LogChunk: open -> full -> flushed -> compacted | deleted
+  DeleteRequest: received -> pending -> applied | expired
+permissions:
+  operator:
+  - configure_retention
+  - configure_compaction
+  - submit_delete_requests
+  - view_storage_metrics
+rules:
+  STB-R01: Ingester chunks flush when they reach the target compressed size (default about 1.5 MB), the chunk idle period or the maximum chunk age.
+  STB-R02: Chunk blocks are compressed with a selectable encoding such as snappy, gzip, lz4 or zstd and decompressed transparently at query time.
+  STB-R03: Unflushed chunks are checkpointed to a WAL so ingester restarts replay accepted writes instead of losing them.
+  STB-R04: Index entries map stream fingerprints and labels to chunk references inside bounded time periods; supported layouts include boltdb-shipper and TSDB.
+  STB-R05: Flushed chunks are uploaded to object storage under period-partitioned paths together with their index entries.
+  STB-R06: The compactor merges per-period index tables into compacted tables and applies pending delete requests during the same cycle.
+  STB-R07: A delete request stores a stream selector and time range; matching entries are removed when the compactor applies it, not at request time.
+  STB-R08: Retention deletes whole index periods older than the tenant's retention period together with their chunks.
+  STB-R09: Queries resolve streams through the index and fetch only referenced chunks; object storage is never scanned for entries.
+  STB-R10: Chunk and index caches are tenant-scoped and keyed by stream and time range; misses fall through to storage.
+  STB-R11: Ordered index layouts require sorted writes while unordered layouts tolerate out-of-order arrivals at the cost of heavier compaction.
+use_cases:
+  STB-UC01:
+    priority: P1
+    story: Ingested entries accumulate in memory, survive restarts and flush to durable chunk storage
+    rules:
+    - STB-R01
+    - STB-R02
+    - STB-R03
+    - STB-R05
+    acceptance:
+    - Given entries appended to a stream, when the chunk reaches target size or idle time, then it is compressed, checkpointed and uploaded with its index entries
+    - Given an ingester restart with unflushed chunks, when it recovers, then the WAL replays the buffered entries before serving queries
+  STB-UC02:
+    priority: P1
+    story: Operator deletes sensitive logs and compactor applies the deletion
+    rules:
+    - STB-R06
+    - STB-R07
+    - STB-R09
+    acceptance:
+    - Given a delete request for a selector and time range, when the next compaction runs, then matching entries stop appearing in query results
+    - Given a query after deletion, when the index is consulted, then deleted chunk references are skipped
+  STB-UC03:
+    priority: P2
+    story: Old data expires automatically under per-tenant retention
+    rules:
+    - STB-R08
+    - STB-R11
+    acceptance:
+    - Given a tenant retention of 30 days, when a period boundary passes, then the compactor deletes index periods and chunks older than the cutoff
+edge_cases:
+  - "Delete request for a range with no matching streams: it is stored and applied harmlessly at the next compaction (STB-R07)."
+  - "Compactor ring loses members: remaining compactor replicas continue claiming index periods from the shared ring (STB-R06)."
+  - "Chunk flushed twice after restart: deduplication by stream fingerprint and time range prevents double-counted entries on replay (STB-R03)."

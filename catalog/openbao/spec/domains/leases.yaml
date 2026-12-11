@@ -1,0 +1,93 @@
+domain: leases
+prefix: LSE
+summary: Lease lifecycle for credentials issued by secret engines, with TTL, renewable
+  flag, explicit max, async revocation jobs and batch token restrictions.
+patterns: [command, strategy, embedded-queue]
+pattern_details:
+  command:
+    roles:
+      invoker: fairshare.JobManager
+      command: revocationJob
+      receiver: ExpirationManager
+    evidence: ["internal/vault/expiration.go", "internal/helper/fairshare/jobmanager.go"]
+    note: "lease revocation runs as Job objects with Execute/OnFailure and exponential backoff"
+  strategy:
+    roles:
+      context: ExpirationManager
+      strategy: ExpireLeaseStrategy
+      impls: [expireLeaseStrategyFairsharing, expireNoop]
+    evidence: ["internal/vault/expiration.go"]
+    note: "expiry processing strategy is swapped at runtime (standby vs active node)"
+  embedded-queue:
+    roles:
+      queue: fairshare.JobManager
+      workers: [revocationJob]
+    evidence: ["internal/helper/fairshare/jobmanager.go", "internal/vault/expiration.go"]
+    note: "lease revocation and renewal jobs processed by an in-process fairshare job manager"
+entities:
+  Lease:
+  - leaseId
+  - path
+  - ttl
+  - expireTime
+  - renewable
+  - explicitMaxTtl
+  - clientToken
+  - auth
+  - revokePending
+states:
+  Lease: active -> expired -> revoked | irrevocable
+permissions:
+  admin: [create, read, renew, revoke, lookup]
+  reader: [read, lookup]
+  machine_client: [renew, revoke]
+  system: [expire, revoke_jobs]
+  operator: [maintain]
+rules:
+  LSE-R01: A secret-issuing response carries lease_id, lease_duration and renewable; core
+    registers the lease in the expiration manager keyed by lease id.
+  LSE-R02: Renew extends the lease by the requested increment up to explicit_max_ttl;
+    leases marked non-renewable refuse renewal.
+  LSE-R03: Revocation is asynchronous, a revocation job calls the backend's revoke path
+    then removes the lease; failures retry and can mark the lease irrevocable.
+  LSE-R04: Clients authenticated by batch tokens cannot have leases registered, renewed
+    or revoked through the lease endpoints.
+  LSE-R05: The expiration manager sweeps expired leases and triggers revocation; expired
+    leases are not renewable.
+  LSE-R06: Revoking a token revokes every lease and child token in its tree, except orphan
+    tokens which have no parent linkage.
+  LSE-R07: Lease lookup by client token is maintained as a secondary index, except for
+    orphan batch tokens which are excluded.
+  LSE-R08: Leases whose stored token is empty or invalid are revoked during cleanup sweeps.
+use_cases:
+  LSE-UC01:
+    priority: P1
+    story: Client renews a database credential lease before expiry
+    rules: [LSE-R01, LSE-R02, LSE-R05]
+    acceptance:
+    - Given an active renewable lease, when renew is called within explicit max, then its
+      expiry extends
+    - Given a non-renewable lease, when renew is attempted, then it fails
+    - Given the lease expired, when renew is attempted, then it fails as expired
+  LSE-UC02:
+    priority: P1
+    story: Admin revokes a token and its leased credentials
+    rules: [LSE-R03, LSE-R06, LSE-R04]
+    acceptance:
+    - Given a token with leases and children, when it is revoked, then all leases and child
+      tokens are revoked
+    - Given a batch-token client, when lease registration is attempted, then it is refused
+    - Given a revocation backend failure, when the job retries, then the lease is retried
+      before being marked irrevocable
+  LSE-UC03:
+    priority: P2
+    story: Orphan lease survives parent-less revocation semantics
+    rules: [LSE-R06, LSE-R07]
+    acceptance:
+    - Given an orphan token lease, when the lookup index is consulted, then orphan batch
+      tokens are excluded
+edge_cases:
+- Renew past explicit_max_ttl -> LSE-R02
+- Batch token lease operation -> LSE-R04
+- Revocation backend keeps failing -> LSE-R03
+- Lease with invalid stored token -> LSE-R08

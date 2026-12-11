@@ -1,0 +1,132 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Java 25 + Micronaut 5 modular services (webserver, scheduler, worker, executor, processor)"
+  database: "JDBC repository modules: H2 embedded, MySQL and PostgreSQL (jdbc-*)"
+  queue: "JDBC-backed queue (queue-jdbc) behind a pluggable queue API"
+  storage: "local filesystem storage (storage-local) behind a pluggable storage API"
+  ui: "Vue 3 single-page app (ui/)"
+  orchestration: "declarative YAML flows validated and compiled to task DAGs; plugins loaded dynamically (FLW-R04)"
+  state: "immutable execution history entries and revisioned flow definitions (NF01)"
+decisions:
+  D01:
+    decision: "Default the OSS edition to JDBC for repository, queue and concurrency state"
+    because: "one database backs state, queue and limits so self-hosters run without extra infrastructure (constraints.infra_allowed)"
+    rejected: "a dedicated streaming broker as the mandatory default queue"
+    accepted_loss: "queue throughput is capped by JDBC polling"
+    revisit_when: "execution volume outgrows the JDBC queue implementation"
+  D02:
+    decision: "Version every flow update and recompute topology and triggers asynchronously"
+    because: "running executions must pin a revision while newer revisions stay editable (FLW-R09, FLW-R12, FLW-R13; NF01)"
+    rejected: "in-place mutable flow definitions"
+    accepted_loss: "storage growth per revision and stale-computation guards"
+    revisit_when: "revision retention needs an explicit pruning policy"
+  D03:
+    decision: "Record every execution state transition as an immutable history entry"
+    because: "restarts, kills and audits need a complete timestamped trail (EXE-R07; NF01)"
+    rejected: "overwrite-only status field on the execution"
+    accepted_loss: "larger execution payloads"
+    revisit_when: "history retention becomes a storage cost issue"
+  D04:
+    decision: "Key trigger state per tenant, namespace, flow and trigger with a definition hash"
+    because: "scheduler correctness under replays and out-of-order events depends on recorded mutation ids (TRG-R01, TRG-R05)"
+    rejected: "deriving trigger state from flow source on every tick"
+    accepted_loss: "an extra state table that must stay consistent with flow revisions"
+    revisit_when: "trigger types multiply beyond the current set"
+data_model:
+  Flow:
+    fields: ["id: string", "namespace: string", "tenant_id: string", "revision: int", "source: string", "tasks: list", "triggers: list", "inputs: json", "deleted: boolean", "concurrency: json"]
+    relations:
+      - {to: FlowTopology, kind: one-to-many, via: flow_uid}
+      - {to: Execution, kind: one-to-many, via: flow_id}
+      - {to: ConcurrencyLimit, kind: one-to-one, via: flow_id}
+      - {to: TriggerState, kind: one-to-many, via: flow_id}
+  FlowTopology:
+    fields: ["flow_uid: string", "edges: json", "computed_at_revision: int"]
+    relations:
+      - {to: Flow, kind: many-to-one, via: flow_uid}
+  Execution:
+    fields: ["id: string", "flow_id: string", "namespace: string", "tenant_id: string", "state: string", "task_runs: list", "labels: json", "inputs: json", "trigger: json", "kind: string"]
+    relations:
+      - {to: Flow, kind: many-to-one, via: flow_id}
+      - {to: TaskRun, kind: one-to-many, via: execution_id}
+      - {to: SchedulerEvaluation, kind: one-to-many, via: dispatched_execution}
+  TaskRun:
+    fields: ["id: string", "execution_id: string", "task_id: string", "state: string", "attempts: int", "outputs: json"]
+    relations:
+      - {to: Execution, kind: many-to-one, via: execution_id}
+      - {to: TaskRunAttempt, kind: one-to-many}
+      - {to: RetryPolicy, kind: many-to-one}
+  TaskRunAttempt:
+    fields: ["task_run_id: string", "attempt_number: int", "state: string", "started_at: timestamp", "ended_at: timestamp"]
+    relations:
+      - {to: TaskRun, kind: many-to-one, via: task_run_id}
+  ConcurrencyLimit:
+    fields: ["flow_id: string", "limit: int", "behavior: string", "queue_limit: int", "running_count: int"]
+    relations:
+      - {to: Flow, kind: many-to-one, via: flow_id}
+  RetryPolicy:
+    fields: ["type: string", "max_attempts: int", "max_duration: int", "warning_on_retry: boolean", "behavior: string", "interval: int", "max_interval: int", "delay_factor: float"]
+    relations:
+      - {to: TaskRun, kind: one-to-many}
+  SchedulerEvaluation:
+    fields: ["trigger_state: json", "evaluation_date: timestamp", "next_evaluation_date: timestamp", "dispatched_execution: string"]
+    relations:
+      - {to: TriggerState, kind: many-to-one, via: trigger_state}
+      - {to: Execution, kind: many-to-one, via: dispatched_execution}
+  RecoverMissedSchedules:
+    fields: ["mode: string"]
+  TriggerState:
+    fields: ["tenant_id: string", "namespace: string", "flow_id: string", "trigger_id: string", "next_evaluation_date: timestamp", "evaluated_at: timestamp", "backfill: json", "disabled: boolean", "locked: boolean", "worker_id: string", "flow_revision: int", "definition_hash: string", "execution_id: string"]
+    relations:
+      - {to: Flow, kind: many-to-one, via: flow_id}
+      - {to: Backfill, kind: one-to-one, via: backfill}
+      - {to: Execution, kind: many-to-one, via: execution_id}
+  Backfill:
+    fields: ["start: timestamp", "end: timestamp", "current_date: timestamp", "paused: boolean", "inputs: json", "labels: json", "previous_next_execution_date: timestamp"]
+contracts:
+  flow-management-api:
+    kind: http
+    producer: flows
+    consumers: ["REST API client", "Flow author"]
+    idempotency: "every update increments the revision; validation rejects duplicates, cycles and self-recursion (FLW-R06, FLW-R07, FLW-R08, FLW-R09)"
+    rules: [FLW-R01, FLW-R02, FLW-R03, FLW-R05, FLW-R09, FLW-R10, FLW-R12]
+  execution-control-api:
+    kind: http
+    producer: executions
+    consumers: ["REST API client"]
+    idempotency: "same-state transitions are logged no-ops; kill cascades only to non-killed children (EXE-R04, EXE-R07)"
+    rules: [EXE-R01, EXE-R02, EXE-R03, EXE-R04, EXE-R06, EXE-R07]
+  scheduler-dispatch:
+    kind: queue
+    producer: scheduler
+    consumers: [executions]
+    idempotency: "trigger state records the last mutating event id so replays do not overwrite newer state (TRG-R05)"
+    on_failure: "missed evaluations are recovered per trigger via LAST, NONE or ALL modes instead of silent loss (SCH-R01, SCH-R02, SCH-R03)"
+    rules: [SCH-R01, SCH-R02, SCH-R03, SCH-R04, TRG-R01, TRG-R03, TRG-R07]
+  trigger-mutations:
+    kind: event
+    producer: triggers
+    consumers: [scheduler]
+    idempotency: "definition-hash changes force recomputation of the next evaluation date (TRG-R08)"
+    on_failure: "re-enabling recomputes next evaluation so missed slots are skipped unless recovery is explicit (TRG-R03, TRG-R04)"
+    rules: [TRG-R02, TRG-R03, TRG-R04, TRG-R05, TRG-R08, TRG-R09]
+  execution-queue-admission:
+    kind: queue
+    producer: flows
+    consumers: [executions]
+    idempotency: "queued executions admit only CANCELLED or FAILED transitions when purging concurrency slots (EXE-R13)"
+    on_failure: "concurrency behavior QUEUE, CANCEL or FAIL bounds excess executions deterministically (EXE-R09, EXE-R10, EXE-R11)"
+    rules: [EXE-R09, EXE-R10, EXE-R11, EXE-R12, EXE-R13, FLW-R12]
+  task-run-processing:
+    kind: job
+    producer: executions
+    consumers: ["Worker process"]
+    idempotency: "task run state changes cascade to parents and update attempts (EXE-R05)"
+    on_failure: "retry policies bound attempts by count or duration with constant, exponential or random backoff; warning_on_retry surfaces WARNING (RET-R01, RET-R02, RET-R04, RET-R05, RET-R06)"
+    rules: [EXE-R05, RET-R01, RET-R02, RET-R03, RET-R04, RET-R05, RET-R06, RET-R07]
+external:
+  - "REST API client"
+  - "Flow author"
+  - "Worker process"
+  - "Plugin repository"
+structure: "Gradle multi-module: core/, webserver/, scheduler/, worker/, executor/, jdbc-*/, queue-jdbc/, storage-local/, ui/ (Vue 3)"

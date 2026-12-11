@@ -1,0 +1,130 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "PHP 8.1+ monolith on CakePHP 2.x (app/Model, app/Controller, app/View)"
+  api: "REST API on the same controllers plus server-rendered UI; PyMISP-compatible JSON"
+  database: "MySQL/MariaDB (utf8mb4) via CakePHP ORM"
+  cache_jobs: "Redis for cache and background job queue; APCu optional"
+  workers: "PHP background workers (StartWorker shell) plus Python tooling for warninglists"
+  storage: "samples, attachments and taxonomies stored under app/files outside the web root"
+  federation: "MISP sync protocol push/pull over HTTPS to remote servers; optional TAXII 2 channel"
+decisions:
+  D01:
+    decision: "Keep the CakePHP 2.x monolith instead of rewriting the platform"
+    because: "the plugin, auth and module ecosystem is bound to it and the spec documents current behavior (constraints)"
+    rejected: "framework rewrite to a modern stack"
+    accepted_loss: "legacy framework patterns and an aging PHP floor"
+    revisit_when: "CakePHP 2.x becomes unmaintainable or blocks required PHP security fixes"
+  D02:
+    decision: "Run publish, sync, feeds, correlation and modules as queued background jobs"
+    because: "long-running work must not block API requests and job status is tracked (FED-R07)"
+    rejected: "inline synchronous processing in web requests"
+    accepted_loss: "job latency and worker operational burden"
+    revisit_when: "job volume outgrows single-worker throughput"
+  D03:
+    decision: "Federate by direct push/pull sync between MISP instances"
+    because: "each community controls its own server list, certificates and warninglists; no central hub (FED-R01, FED-R02)"
+    rejected: "central message broker or federation hub"
+    accepted_loss: "pairwise connectivity and certificate management per server"
+    revisit_when: "instance counts make pairwise sync unmanageable"
+  D04:
+    decision: "Store samples and attachments under app/files outside the web root"
+    because: "binary payloads must never be publicly reachable and are served via authorized endpoints (NF05)"
+    rejected: "public static file serving"
+    accepted_loss: "extra controller logic for downloads"
+    revisit_when: "object storage offload is needed at scale"
+data_model:
+  Attribute:
+    fields: [id, event_id, type, category, value, to_ids, distribution, disable_correlation, enforce_flags, first_seen, last_seen, uuid]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+  MispObject:
+    fields: [id, event_id, name, template_uuid, distribution, uuid]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+  ShadowAttribute:
+    fields: [id, event_id, attribute_uuid, proposal_to_delete, type, value, org_id]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: Attribute, kind: many-to-one, via: attribute_uuid}
+  Event: [id, uuid, info, date, published, analysis, threat_level_id, distribution, sharing_group_id, orgc_id, org_id, publish_timestamp, timestamp]
+  Server: [id, name, url, cert, push, pull, unpublish_event]
+  Feed:
+    fields: [id, name, provider, url, input_source, rules, enabled]
+    relations:
+      - {to: Server, kind: many-to-one, via: url}
+  Warninglist: [id, name, type, enabled]
+  WarninglistEntry:
+    fields: [id, warninglist_id, value]
+    relations:
+      - {to: Warninglist, kind: many-to-one, via: warninglist_id}
+  TaxiiServer: [id, name, url, version, enabled]
+  Job: [id, type, data, status, execute]
+  Organisation: [id, uuid, name, local, created_by_org_id]
+  User:
+    fields: [id, email, org_id, role_id, disabled, authkey]
+    relations:
+      - {to: Organisation, kind: many-to-one, via: org_id}
+      - {to: Role, kind: many-to-one, via: role_id}
+      - {to: AuthKey, kind: one-to-many, via: user_id}
+  Role: [id, name, perm_add, perm_modify, perm_publish, perm_modify_org, perm_sync, perm_admin, perm_site_admin]
+  SharingGroup: [id, uuid, name, description]
+  SharingGroupOrg:
+    fields: [sharing_group_id, org_id]
+    relations:
+      - {to: SharingGroup, kind: many-to-one, via: sharing_group_id}
+      - {to: Organisation, kind: many-to-one, via: org_id}
+  AuthKey:
+    fields: [id, user_id, authkey, comment, last_used]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Sighting:
+    fields: [id, event_id, attribute_id, org_id, type, date_sighting, source, value, uuid, sighting_uuid]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: Attribute, kind: many-to-one, via: attribute_id}
+      - {to: Organisation, kind: many-to-one, via: org_id}
+  Sightingdb: [id, org_id, name, url, default, publish]
+  Tag:
+    fields: [id, name, org_id, local]
+    relations:
+      - {to: Organisation, kind: many-to-one, via: org_id}
+  Taxonomy: [id, name, version, namespace, enabled]
+  TaxonomyEntry:
+    fields: [id, taxonomy_id, predicate, entry, expanded]
+    relations:
+      - {to: Taxonomy, kind: many-to-one, via: taxonomy_id}
+  Galaxy: [id, name, type, enabled]
+  GalaxyCluster:
+    fields: [id, galaxy_id, value, tag_name, enabled]
+    relations:
+      - {to: Galaxy, kind: many-to-one, via: galaxy_id}
+  TagCollection: [id, name, description]
+contracts:
+  rest_api:
+    kind: http
+    producer: [events, attributes, sightings, taxonomies]
+    consumers: ["REST API client", "PyMISP client"]
+    idempotency: "GET reads are idempotent; writes carry uuid client keys where supported"
+    rules: [EVT-R01, ATR-R01, SHT-R01, TXO-R01]
+  sync_publish:
+    kind: job
+    producer: federation
+    consumers: ["remote MISP instance"]
+    idempotency: "publish pushes are repeatable; events already seen on the remote side are deduplicated by uuid"
+    on_failure: "failed sync jobs stay queued with error status and retry on the next worker cycle (FED-R07)"
+    rules: [FED-R02, FED-R05, FED-R07, FED-R10]
+  feed_ingest:
+    kind: job
+    producer: "threat intel feed"
+    consumers: [events]
+    idempotency: "feed results are cached to avoid repeated remote fetches (FED-R11)"
+    on_failure: "failed feed pulls are logged and retried at the next scheduled interval without blocking other feeds"
+    rules: [FED-R03, FED-R04, FED-R11]
+  taxii_channel:
+    kind: http
+    producer: federation
+    consumers: ["TAXII server"]
+    idempotency: "STIX bundles are regenerated per publish cycle; receivers deduplicate by object id"
+    rules: [FED-R08]
+external: ["REST API client", "PyMISP client", "remote MISP instance", "TAXII server", "threat intel feed", "SMTP server"]
+structure: "CakePHP 2.x layout: app/Model, app/Controller, app/View, app/Lib, app/files, PyMISP/"

@@ -1,0 +1,76 @@
+domain: orders
+prefix: ORD
+summary: Order entity with denormalized snapshots, configurable statuses with stock actions, totals, comments and notifications.
+patterns: [state-machine]
+pattern_details:
+  state-machine:
+    roles:
+      entity: ent_order
+      states: "configurable rows in order_statuses (order_status_id)"
+      transition: "previous.order_status_id -> data.order_status_id"
+      guards: "reference::order_status(...)->stock_action"
+    evidence: ["public_html/includes/entities/ent_order.inc.php", "public_html/includes/references/ref_order_status.inc.php"]
+    note: "status changes diff previous vs new status to reserve/commit stock and fire notification emails"
+entities:
+  Order: [id, uid, public_key, order_status_id, customer, shipping_address, payment_option, shipping_option, items, order_total, comments, subtotal, payment_due, tax_total, weight_total, currency_code, currency_value, language_code, date_paid, date_dispatched, date_created, date_updated, unread, starred, client_ip, user_agent]
+  OrderItem: [id, product_id, name, sku, gtin, taric, options, option_stock_combination, quantity, price, tax, weight, dim_x, dim_y, dim_z]
+  OrderTotalRow: [id, module_id, title, value, tax, calculate, priority]
+  OrderComment: [id, author, author_id, text, hidden, notify, date_created]
+  OrderStatus: [id, state, icon, color, is_sale, is_archived, is_trackable, stock_action, notify, priority]
+states: 'na: the order status set is admin-configurable; orders have no enforced lifecycle in code'
+permissions:
+  shopper: [place_order, view_own_order_with_public_key, add_order_comment]
+  customer: [place_order, view_own_orders, view_order_with_public_key, add_order_comment]
+  admin: [view_all_orders, edit_orders, change_status, add_comments, star, mark_read, delete_orders]
+  system: [send_notifications, adjust_stock]
+rules:
+  ORD-R01: An order stores a denormalized snapshot of customer, billing and shipping addresses, selected payment and shipping options, currency, language, IP, user agent and domain at save time.
+  ORD-R02: Every order receives a random 128-bit hex public_key on first save; guest order viewing requires order id plus this key.
+  ORD-R03: Order items keep a snapshot of product name, SKU, GTIN, TARIC, price including extras, tax, weight and dimensions so later catalog edits do not rewrite history.
+  ORD-R04: Saving an order recalculates subtotal, tax_total, payment_due and weight_total from items plus order-total rows flagged 'calculate'.
+  ORD-R05: Order-total rows come from modules; the subtotal row mirrors item sums and fee rows add their value and tax when 'calculate' is set.
+  ORD-R06: Changing order_status_id writes a hidden system comment and, when the new status has notify enabled, sends the status's templated email to the customer.
+  ORD-R07: "Each order status defines stock_action 'none', 'reserve' or 'commit'; commit adjusts product and option-stock quantities on save, reserve only marks quantities as reserved, and none does neither."
+  ORD-R08: When an order leaves a 'commit' status, its previous items are restocked before the new status applies.
+  ORD-R09: The stock_action of a status cannot be changed while orders use it, and a status cannot be deleted while orders reference it.
+  ORD-R10: A payment verification result may set date_paid, order_status_id, payment_transaction_id, payment_receipt_url and payment_terms on the order.
+  ORD-R11: Placing an order marks it unread; admins can star and mark orders read.
+  ORD-R12: Staff comments with notify enabled and not hidden trigger an email to the customer listing the new comments.
+  ORD-R13: Deleting an order first empties items, totals and comments and saves (restoring stock), then removes the order row.
+  ORD-R14: Order confirmation email is sent after placement when the store setting is enabled, optionally BCC-ing configured copy addresses.
+  ORD-R15: Customer deletion unlinks orders by setting customer_id to 0 instead of deleting order history.
+use_cases:
+  ORD-UC01:
+    priority: P1
+    story: Shopper places an order and receives confirmation
+    rules: [ORD-R01, ORD-R02, ORD-R04, ORD-R14]
+    acceptance:
+      - "Given a validated checkout, when the order is saved, then it stores snapshots and a public_key and the cart is cleared"
+      - "Given send_order_confirmation enabled, when the order is placed, then the customer receives a confirmation email"
+  ORD-UC02:
+    priority: P1
+    story: Admin processes an order through statuses
+    rules: [ORD-R06, ORD-R07, ORD-R08, ORD-R09, ORD-R12]
+    acceptance:
+      - "Given an order in a reserve status, when moved to a commit status, then product stock decreases by item quantities"
+      - "Given an order in a commit status, when moved back, then previous items are restocked"
+      - "Given a status with notify enabled, when an order enters it, then the customer gets the status email"
+  ORD-UC03:
+    priority: P2
+    story: Customer views order history and order details
+    rules: [ORD-R02, ORD-R15]
+    acceptance:
+      - "Given a guest order, when viewed with the correct public_key, then order details are shown"
+      - "Given a deleted customer, when their orders are listed, then they remain with customer_id 0"
+  ORD-UC04:
+    priority: P2
+    story: Admin edits order items and totals
+    rules: [ORD-R03, ORD-R04, ORD-R05, ORD-R13]
+    acceptance:
+      - "Given an order with manual items, when saved, then totals recalculate from items and calculate-flagged rows"
+      - "Given an order deletion, when confirmed, then stock is restored before the row is removed"
+edge_cases:
+  - "Order status stock_action changed while in use -> ORD-R09 blocks it"
+  - "Payment callback tampering -> ORD-R10 only applies verified results after the order is reloaded from the database"
+  - "Order item product deleted -> ORD-R08 restock skips missing products and continues removing the item"
+  - "Hidden staff comment -> ORD-R12 does not email the customer"

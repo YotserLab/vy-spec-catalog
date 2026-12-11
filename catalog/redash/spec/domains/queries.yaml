@@ -1,0 +1,85 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: queries
+prefix: QUE
+summary: Saved queries with mustache parameters, hash-deduplicated async execution, result caching, schedules, drafts, archiving, snippets and export.
+patterns: [embedded-queue]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: RQ
+      workers: [redash.tasks]
+    evidence: [redash/tasks/general.py, redash/tasks/alerts.py]
+    note: query executions and alert checks are enqueued as RQ jobs processed by workers in the same codebase
+entities:
+  Query: [id, org_id, data_source_id, name, query_text, query_hash, is_draft, is_archived, schedule, options, tags, api_key, version, user_id]
+  QueryResult: [id, org_id, data_source_id, query_hash, query_text, data, runtime, retrieved_at]
+  QuerySnippet: [id, org_id, trigger, snippet, description, user_id]
+  Favorite: [id, org_id, object_type, object_id, user_id]
+states:
+  Query: created -> draft -> published -> archived
+  QueryResult: stored -> cached -> expired | unused -> deleted
+permissions:
+  analyst: [create_query, view_query, edit_query, execute_query, schedule_query]
+  admin: [create_query, view_query, edit_query, execute_query, schedule_query]
+  api_client: [view_query]
+rules:
+  QUE-R01: Creating a query requires create_query permission and non-view-only access to the chosen data source, and the query is saved as a draft with a default TABLE visualization.
+  QUE-R02: A query is visible to a user only when one of the user's groups has a grant on the query's data source; admins bypass this check.
+  QUE-R03: Draft queries are listed and searchable only for their creator; other users never see them until published.
+  QUE-R04: Archiving a query clears its schedule, deletes every widget referencing its visualizations and deletes all its alerts.
+  QUE-R05: Editing a query requires edit_query permission plus modify rights (owner, admin or explicit modify grant) and returns conflict when the submitted version is stale.
+  QUE-R06: Parameter values are rendered into the query text via mustache templating and validated against the declared parameter schema before execution; invalid values abort the request.
+  QUE-R07: A parameterized query is unsafe for view-only or shared contexts when it declares free-text parameters or template placeholders missing from the schema.
+  QUE-R08: Query results are stored per query hash and data source; fetching results with max_age reuses a cached result younger than that age instead of re-executing.
+  QUE-R09: Executions sharing the same query hash and data source are serialized through a Redis lock; a duplicate execution attaches to the in-flight job.
+  QUE-R10: Scheduled queries run on the data source's scheduled queue with default parameter values and auto-limit applied; each consecutive failure adds 2^failures minutes of backoff.
+  QUE-R11: A schedule with an until date stops executing after that date, and the maintenance job clears expired schedules.
+  QUE-R12: The stored query hash incorporates the parameterized query text and whether auto-limit is applied, so different parameter values produce different result caches.
+  QUE-R13: Forking a query creates an owned copy named after the original including its visualizations, requiring non-view-only access to the data source.
+  QUE-R14: Query results are downloadable as JSON, CSV, TSV or XLSX with a filename derived from the query name sanitized of control characters.
+  QUE-R15: Query snippets are organization-scoped reusable SQL fragments with a unique trigger, editable only by their creator or an admin.
+use_cases:
+  QUE-UC01:
+    priority: P1
+    story: Analyst writes and runs a parameterized query against a data source
+    rules: [QUE-R01, QUE-R06, QUE-R08, QUE-R09]
+    acceptance:
+      - "Given a user with create_query and data source access, when they save a query with a date parameter, then it is stored as a draft with default parameters"
+      - "Given valid parameter values, when the query executes, then a job is enqueued and the result stored under the query hash"
+      - "Given an invalid parameter value, when execution is attempted, then the request is rejected with an error naming the parameter"
+  QUE-UC02:
+    priority: P1
+    story: Analyst schedules a query to refresh periodically
+    rules: [QUE-R10, QUE-R11]
+    acceptance:
+      - "Given a published query with an interval schedule, when the refresh job runs past the interval, then the query is re-executed on the scheduled queue"
+      - "Given a failing scheduled query, when it fails repeatedly, then subsequent runs are delayed by exponential backoff"
+      - "Given a schedule whose until date passed, when maintenance runs, then the schedule is cleared and the query no longer refreshes"
+  QUE-UC03:
+    priority: P1
+    story: Viewer runs a shared dashboard query with safe parameters
+    rules: [QUE-R02, QUE-R05, QUE-R07]
+    acceptance:
+      - "Given a query using only validated parameter types, when a view-only user executes it, then execution is allowed"
+      - "Given a query with a free-text parameter, when a view-only user tries to execute it, then execution is rejected as unsafe"
+      - "Given a user whose groups lack access to the data source, when they request the query, then access is denied"
+  QUE-UC04:
+    priority: P2
+    story: Analyst exports and forks queries
+    rules: [QUE-R13, QUE-R14]
+    acceptance:
+      - "Given a query result, when the user requests CSV format, then a CSV file is returned with a sanitized filename"
+      - "Given view access to a query, when a user forks it, then a new draft owned by them is created with copied visualizations"
+  QUE-UC05:
+    priority: P3
+    story: Team reuses SQL snippets
+    rules: [QUE-R15]
+    acceptance:
+      - "Given a snippet with trigger snippet-name, when a user with access lists snippets, then the org's snippets are returned"
+      - "Given another user's snippet, when a non-admin tries to edit it, then the edit is rejected"
+edge_cases:
+  - "Parameter values for dropdown query types must come from that query's latest result; a detached dropdown query aborts execution -> QUE-R06"
+  - "Boolean parameter values render lowercased in comparisons to stay dialect-neutral -> QUE-R06"
+  - "max_age of -1 reuses any cached result regardless of age when result expiry TTL is enabled -> QUE-R08"
+  - "A query whose schedule evaluation raises an error gets its schedule disabled automatically -> QUE-R11"

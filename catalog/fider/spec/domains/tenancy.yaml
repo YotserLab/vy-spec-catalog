@@ -1,0 +1,83 @@
+domain: tenancy
+prefix: TEN
+summary: Tenant sites resolved by subdomain or custom domain, with lifecycle statuses, privacy flags, pro plan gating and scheduled deletion.
+patterns: [chain-of-responsibility, embedded-queue]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      pipeline: [middlewares.MultiTenant, middlewares.RequireTenant, middlewares.IsAuthorized]
+      handler: web.HandlerFunc
+    evidence: ["app/pkg/web/engine.go", "app/middlewares/tenant.go", "app/middlewares/auth.go", "app/cmd/routes.go"]
+    note: "each request passes through tenant resolution, requirement and authorization middleware"
+  embedded-queue:
+    roles:
+      worker: BackgroundWorker
+      jobs: [jobs.DeleteScheduledTenantsJob, jobs.PurgeNotificationsJob]
+    evidence: ["app/pkg/worker/worker.go", "app/jobs/delete_scheduled_tenants_job.go", "app/jobs/job.go"]
+    note: "scheduled tenant deletion and purges run as in-process background jobs"
+entities:
+  Tenant: [id, name, subdomain, cname, status, is_private, is_feed_enabled, is_moderation_enabled, is_signup_disabled, prevent_indexing, is_email_auth_allowed, is_pro, locale, scheduled_deletion_at, deletion_cancel_key, tenant_id]
+  TenantBilling: [tenant_id, stripe_subscription_id, paddle_subscription_id]
+states:
+  Tenant: "pending -> active ; active -> locked | disabled ; active -> scheduled_deletion (1h grace) -> deleted"
+permissions:
+  anonymous: [browse_public, request_signup]
+  visitor: [browse, participate_when_allowed]
+  collaborator: [browse, participate, manage_content]
+  administrator: [browse, participate, manage_content, manage_tenant, request_deletion]
+rules:
+  TEN-R01: A tenant is resolved from the request domain by matching subdomain or CNAME, preferring CNAME matches.
+  TEN-R02: Subdomain must be unique across tenants; availability is checked before signup completes.
+  TEN-R03: "Tenant status gates access: pending tenants are blocked from all routes until activated, locked tenants block member write APIs, disabled tenants block everything."
+  TEN-R04: Private tenants require authentication for all content; feed can be disabled and search-engine indexing prevented independently.
+  TEN-R05: Moderation, feed, sign-up disable and email-auth flags are tenant-level booleans controlling content visibility and account creation.
+  TEN-R06: Account creation by email additionally requires email auth allowed and sign-ups permitted unless the verification kind is an invitation.
+  TEN-R07: Account creation by OAuth is always allowed for trusted provider configs and otherwise follows the same sign-up rules as email.
+  TEN-R08: Pro features such as the moderation queue require the tenant pro flag or an active billing subscription; billing integrates Stripe checkout and customer portal.
+  TEN-R09: Tenant settings cover name, invitation text, welcome message and header, description template, CNAME, logo, locale, custom CSS and allowed link schemes.
+  TEN-R10: Only the account owner can request deletion of the whole site; deletion is scheduled 1 hour ahead and cancellable by owner or via the emailed cancel key.
+  TEN-R11: After the grace period a background job permanently deletes the tenant and all its data; administrative deletions have no cancel key.
+  TEN-R12: Tenant data can be exported as posts CSV, a backup ZIP and tags JSON, and tags can be re-imported from JSON by an administrator.
+  TEN-R13: In single-host mode tenant creation, tenant deletion routes and billing endpoints are not registered.
+use_cases:
+  TEN-UC01:
+    priority: P1
+    story: Visitor opens a feedback site by subdomain
+    rules: [TEN-R01, TEN-R02, TEN-R03]
+    acceptance:
+      - "Given a request to acme.fider.io, when the tenant acme exists, then its content is served"
+      - "Given a tenant with status pending, when any route is requested, then access is blocked until activation"
+  TEN-UC02:
+    priority: P1
+    story: Administrator makes the site private
+    rules: [TEN-R04, TEN-R05]
+    acceptance:
+      - "Given an administrator, when enabling private mode, then anonymous visitors must sign in to see any content"
+      - "Given feed disabled, when requesting the atom feed, then it is not served"
+  TEN-UC03:
+    priority: P1
+    story: Owner requests site deletion then cancels
+    rules: [TEN-R10, TEN-R11]
+    acceptance:
+      - "Given the owner, when requesting deletion, then scheduled_deletion_at is set 1 hour ahead and a cancel key is generated"
+      - "Given the cancel link or owner cancel before the deadline, when invoked, then the tenant stays active"
+      - "Given the deadline passes, when the job runs, then the tenant and its data are permanently removed"
+  TEN-UC04:
+    priority: P2
+    story: Administrator exports site data
+    rules: [TEN-R12]
+    acceptance:
+      - "Given an administrator, when exporting posts CSV, then all non-deleted posts are downloadable"
+      - "Given an administrator, when importing tags JSON, then tags are recreated"
+  TEN-UC05:
+    priority: P3
+    story: Tenant upgrades to pro for moderation
+    rules: [TEN-R08]
+    acceptance:
+      - "Given a free tenant, when calling moderation endpoints, then access is denied"
+      - "Given an active Stripe subscription, when calling moderation endpoints, then they are available"
+edge_cases:
+  - "A domain matching both a subdomain and another tenant's CNAME resolves to the CNAME owner -> TEN-R01"
+  - "A locked tenant still serves read pages but rejects member content writes -> TEN-R03"
+  - "Cancel deletion via emailed key works without authentication because the key itself authorizes -> TEN-R10"
+  - "Deleting the tenant removes every tenant-scoped row including posts, users, votes and webhooks -> TEN-R11"

@@ -1,0 +1,457 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: Python 3.12 Pyramid web framework
+  persistence: 'CouchDB via schematics: revisioned JSON documents, JSON-patch updates, change feeds'
+  files: docservice (Flask) returning signed URLs, or CouchDB _attachments fallback
+  plugins: content-type plugins (tenders, plans, bids, contracts) loaded via setuptools entry points
+  api: REST + JSON:API-style endpoints with Bearer token accreditation and AES-encrypted feed offsets
+  ops: Alembic-style schema migrations, sandbox mode and request logging context
+decisions:
+  D01:
+    decision: Persist procurement records as revisioned CouchDB documents instead of normalized SQL tables
+    because: LFC/PRC rules need per-document revision history, JSON-patch updates and conflict handling that schematics already provides
+    rejected: relational schema with explicit revision tables
+    accepted_loss: queries are view/feed based and cross-document joins happen in plugins
+    revisit_when: reporting queries outgrow CouchDB views and need a dedicated analytics store
+  D02:
+    decision: Load lifecycle behavior from content-type plugins rather than core conditionals
+    because: PLC rules differ per procurement type (tenders, plans, bids, contracts) and ship as separate distributions
+    rejected: hard-coded status machines for every record type in core
+    accepted_loss: core must expose stable plugin hooks and schema extension points
+    revisit_when: plugin ABI churn or a new record type cannot be expressed via entry points
+  D03:
+    decision: Serve file downloads through short-lived signed URLs from docservice
+    because: FIL rules require expiring URLs (300s) with libsodium signatures so clients never hold storage credentials
+    rejected: streaming files through the API process
+    accepted_loss: docservice becomes a required deployment component for file flows
+    revisit_when: signed-URL latency or storage backends change
+  D04:
+    decision: Encrypt change-feed offsets so clients cannot forge pagination state
+    because: LST rules require tamper-proof cursors over CouchDB change feeds
+    rejected: opaque but forgeable offset tokens
+    accepted_loss: offsets are bound to the CouchDB server uuid and database name
+    revisit_when: feed pagination moves to a different store
+data_model:
+  ApiUser:
+    fields:
+    - name
+    - group
+    - level
+    - token
+  Principal:
+    fields:
+    - user
+    - group
+    - level
+    - access_token
+    - token_hash
+    relations:
+    - to: ApiUser
+      kind: many-to-one
+      via: user
+  StoredDocument:
+    fields:
+    - id
+    - hash
+    - documentType
+    - title
+    - format
+    - url
+    - datePublished
+    - relatedItem
+  FileUpload:
+    fields:
+    - filename
+    - content_type
+    - data
+  ListingResult:
+    fields:
+    - data
+    - next_page
+    - prev_page
+  PageLink:
+    fields:
+    - offset
+    - path
+    - uri
+  FeedOffset:
+    fields:
+    - encrypted_offset
+  Tender:
+    fields:
+    - id
+    - status
+    - tenderingPeriod
+    - lots
+    - documents
+    - bids
+    - awards
+    - contracts
+    relations:
+    - to: Lot
+      kind: one-to-many
+      via: lots
+    - to: DocumentMeta
+      kind: many-to-many
+      via: documents
+    - to: Bid
+      kind: one-to-many
+      via: bids
+    - to: Award
+      kind: one-to-many
+      via: awards
+    - to: ContractRecord
+      kind: one-to-many
+      via: contracts
+  Plan:
+    fields:
+    - id
+    - status
+    - tender
+    - documents
+    relations:
+    - to: Tender
+      kind: many-to-one
+      via: tender
+    - to: DocumentMeta
+      kind: many-to-many
+      via: documents
+  Lot:
+    fields:
+    - id
+    - status
+    - value
+    - documents
+    relations:
+    - to: Value
+      kind: one-to-one
+      via: value
+    - to: DocumentMeta
+      kind: many-to-many
+      via: documents
+    - to: Item
+      kind: one-to-many
+      via: relatedLot
+  Bid:
+    fields:
+    - id
+    - status
+    - value
+    - documents
+    - tenderers
+    relations:
+    - to: Value
+      kind: one-to-one
+      via: value
+    - to: Organization
+      kind: many-to-many
+      via: tenderers
+    - to: DocumentMeta
+      kind: many-to-many
+      via: documents
+  Award:
+    fields:
+    - id
+    - status
+    - value
+    - suppliers
+    - documents
+    relations:
+    - to: Value
+      kind: one-to-one
+      via: value
+    - to: Organization
+      kind: many-to-many
+      via: suppliers
+    - to: DocumentMeta
+      kind: many-to-many
+      via: documents
+  ContractRecord:
+    fields:
+    - id
+    - status
+    - awardID
+    - contractID
+    - value
+    - documents
+    relations:
+    - to: Award
+      kind: many-to-one
+      via: awardID
+  Complaint:
+    fields:
+    - id
+    - status
+    - author
+    - documents
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: author
+    - to: DocumentMeta
+      kind: many-to-many
+      via: documents
+  Question:
+    fields:
+    - id
+    - status
+    - author
+    - answer
+    - date
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: author
+  Value:
+    fields:
+    - amount
+    - currency
+    - valueAddedTaxIncluded
+  Period:
+    fields:
+    - startDate
+    - endDate
+  Classification:
+    fields:
+    - scheme
+    - id
+    - description
+    - uri
+  Item:
+    fields:
+    - id
+    - description
+    - classification
+    - additionalClassifications
+    - unit
+    - quantity
+    - deliveryDate
+    - deliveryAddress
+    - deliveryLocation
+    - relatedLot
+    relations:
+    - to: Classification
+      kind: many-to-one
+      via: classification
+    - to: Lot
+      kind: many-to-one
+      via: relatedLot
+  Organization:
+    fields:
+    - name
+    - identifier
+    - additionalIdentifiers
+    - address
+    - contactPoint
+  DocumentMeta:
+    fields:
+    - id
+    - hash
+    - documentType
+    - title
+    - format
+    - url
+    - datePublished
+    - dateModified
+    - language
+    - relatedItem
+  Contract:
+    fields:
+    - id
+    - awardID
+    - contractID
+    - contractNumber
+    - title
+    - description
+    - status
+    - period
+    - value
+    - dateSigned
+    - documents
+    - items
+    - suppliers
+    relations:
+    - to: Award
+      kind: many-to-one
+      via: awardID
+    - to: Period
+      kind: one-to-one
+      via: period
+    - to: Value
+      kind: one-to-one
+      via: value
+    - to: DocumentMeta
+      kind: many-to-many
+      via: documents
+    - to: Item
+      kind: one-to-many
+      via: items
+    - to: Organization
+      kind: many-to-many
+      via: suppliers
+  OPDocument:
+    fields:
+    - id
+    - status
+    - revisions
+    - dateModified
+    - owner
+    - owner_token
+    - documents
+    - items
+    - _attachments
+    relations:
+    - to: Revision
+      kind: one-to-many
+      via: revisions
+    - to: StoredDocument
+      kind: many-to-many
+      via: documents
+    - to: Item
+      kind: many-to-many
+      via: items
+  Revision:
+    fields:
+    - author
+    - date
+    - changes
+    - rev
+  SchemaDoc:
+    fields:
+    - version
+contracts:
+  document_api:
+    kind: http
+    producer: record-lifecycle
+    consumers:
+    - procurement-models
+    - file-documents
+    - platform-lifecycle
+    - listings-feeds
+    rules:
+    - LFC-R01
+    - LFC-R02
+    - LFC-R03
+    - LFC-R04
+    - LFC-R05
+    - LFC-R06
+    - LFC-R07
+    - LFC-R08
+    - LFC-R09
+    - LFC-R10
+    - PRC-R01
+    - PRC-R02
+    - PRC-R03
+    - PRC-R04
+    - PRC-R05
+    - PRC-R06
+    - PRC-R07
+    - PRC-R08
+    - PRC-R09
+    - PRC-R10
+    - PRC-R11
+    - PRC-R12
+    - PLC-R01
+    - PLC-R02
+    - PLC-R03
+    - PLC-R04
+    - PLC-R05
+    - PLC-R06
+    - PLC-R07
+    - PLC-R08
+    - PLC-R09
+    - PLC-R10
+    - PLC-R11
+    - PLC-R12
+  token_accreditation:
+    kind: http
+    producer: access-control
+    consumers:
+    - record-lifecycle
+    - file-documents
+    - platform-lifecycle
+    - listings-feeds
+    rules:
+    - AUT-R01
+    - AUT-R02
+    - AUT-R03
+    - AUT-R04
+    - AUT-R05
+    - AUT-R06
+    - AUT-R07
+    - AUT-R08
+  file_upload_download:
+    kind: http
+    producer: file-documents
+    consumers:
+    - record-lifecycle
+    - platform-lifecycle
+    rules:
+    - FIL-R01
+    - FIL-R02
+    - FIL-R03
+    - FIL-R04
+    - FIL-R05
+    - FIL-R06
+    - FIL-R07
+    - FIL-R08
+    - LFC-R01
+    - LFC-R02
+    - PLC-R01
+  change_feed_pagination:
+    kind: http
+    producer: listings-feeds
+    consumers:
+    - record-lifecycle
+    - platform-lifecycle
+    rules:
+    - LST-R01
+    - LST-R02
+    - LST-R03
+    - LST-R04
+    - LST-R05
+    - LST-R06
+    - LST-R07
+    - LST-R08
+    - LST-R09
+    - LFC-R01
+    - LFC-R02
+    - LFC-R03
+    - PLC-R01
+    - PLC-R02
+  plugin_schema_extension:
+    kind: job
+    producer: platform-lifecycle
+    consumers:
+    - procurement-models
+    - record-lifecycle
+    idempotency: plugin migrations run once per schema version recorded in SchemaDoc
+    on_failure: failed plugin migration aborts startup with a logged error; no partial schema is applied
+    rules:
+    - PLC-R01
+    - PLC-R02
+    - PLC-R03
+    - PLC-R04
+    - PLC-R05
+    - PLC-R06
+    - PLC-R07
+    - PLC-R08
+    - PLC-R09
+    - PLC-R10
+    - PLC-R11
+    - PLC-R12
+    - PRC-R01
+    - PRC-R02
+    - LFC-R01
+    - LFC-R02
+external:
+- CouchDB database and change feeds
+- docservice file storage (signed URLs)
+- content-type plugins (openprocurement.tenders/plans/bids/contracts)
+- public API clients (portals, aggregators, bots)
+structure:
+- 'openprocurement/api: Pyramid application and views'
+- 'openprocurement/core: auth, utils, request context'
+- 'plugins: content-type packages'
+- 'docservice: file storage microservice (external)'
+- 'tests: contract and functional tests'

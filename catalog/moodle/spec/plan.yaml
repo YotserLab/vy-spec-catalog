@@ -1,0 +1,173 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "PHP >=8.3, no framework; custom Moodle core under public/"
+  api: "per-component externallib web service functions over REST, token-authenticated"
+  database: "MySQL/MariaDB, PostgreSQL, Oracle or MSSQL behind the moodle_database abstraction"
+  frontend: "server-rendered Mustache templates plus ES modules; admin web services via externallib"
+  async: "cron scheduled tasks (admin/cli/cron.php) for long-running work"
+  extensibility: "plugin APIs for auth, enrolment, activity modules, blocks and local plugins"
+  security: "capability checks in hierarchical contexts (system, category, course, module, user)"
+decisions:
+  D01:
+    decision: "Gate every mutating action with capability checks inside contexts"
+    because: "the UI only hides what the backend would reject; contexts make permissions hierarchical (NF01)"
+    rejected: "UI-only hiding or global role booleans"
+    accepted_loss: "capability matrix complexity and per-request context resolution"
+    revisit_when: "context resolution cost dominates request time at scale"
+  D02:
+    decision: "Run destructive operations such as course and module deletion as scheduled tasks"
+    because: "deletion cascades through enrolments, grades and plugin data and must not block the request (NF02, ACT-R09, CRS-R12)"
+    rejected: "inline deletion inside the web request"
+    accepted_loss: "deletion is eventually consistent and needs a deletioninprogress flag"
+    revisit_when: "queue infrastructure replaces cron for background work"
+  D03:
+    decision: "Extend behavior through plugin APIs instead of core changes"
+    because: "auth, enrolment and activity types differ per institution; plugins keep core stable (USR-R01, ENR-R01)"
+    rejected: "hardcoding providers and activity types in core"
+    accepted_loss: "plugin compatibility contract to maintain across upgrades"
+    revisit_when: "plugin API limitations block a required integration"
+  D04:
+    decision: "Emit events from major actions for observing plugins"
+    because: "logging and analytics plugins need an audit trail of who did what and when (NF04)"
+    rejected: "point-to-point logging calls inside each feature"
+    accepted_loss: "event payload contract must stay backward compatible"
+    revisit_when: "event volume needs a dedicated message infrastructure"
+data_model:
+  CourseCategory:
+    fields: [id, parent, depth, path, sortorder, visible]
+    relations:
+      - {to: CourseCategory, kind: many-to-one, via: parent}
+      - {to: Course, kind: one-to-many, via: categoryid}
+  Course:
+    fields: [id, categoryid, fullname, shortname, format, visible, groupmode, startdate, enddate, enablecompletion]
+    relations:
+      - {to: CourseCategory, kind: many-to-one, via: categoryid}
+      - {to: CourseSection, kind: one-to-many, via: courseid}
+      - {to: EnrolmentInstance, kind: one-to-many, via: courseid}
+      - {to: Group, kind: one-to-many, via: courseid}
+      - {to: GradeItem, kind: one-to-many, via: courseid}
+  CourseSection:
+    fields: [courseid, sectionnum, name, visible]
+    relations:
+      - {to: Course, kind: many-to-one, via: courseid}
+  CourseRequest:
+    fields: [fullname, shortname, summary, categoryid, requesterid, reason, status]
+    relations:
+      - {to: CourseCategory, kind: many-to-one, via: categoryid}
+      - {to: User, kind: many-to-one, via: requesterid}
+  CourseModule:
+    fields: [id, courseid, section, modname, instance, visible, visibleoncoursepage, deletioninprogress]
+    relations:
+      - {to: Course, kind: many-to-one, via: courseid}
+      - {to: CourseSection, kind: many-to-one, via: section}
+      - {to: ActivityInstance, kind: one-to-one, via: "modname+instance"}
+      - {to: AvailabilityRule, kind: one-to-many, via: coursemoduleid}
+  ActivityInstance:
+    fields: [id, courseid, modname, instance, name]
+    relations:
+      - {to: Course, kind: many-to-one, via: courseid}
+  AvailabilityRule:
+    fields: [coursemoduleid, type, status, show, before, after]
+    relations:
+      - {to: CourseModule, kind: many-to-one, via: coursemoduleid}
+  CompletionCriterion:
+    fields: [course, criteriatype, module, gradeitem, role, duration]
+    relations:
+      - {to: Course, kind: many-to-one, via: course}
+      - {to: CourseModule, kind: many-to-one, via: module}
+      - {to: GradeItem, kind: many-to-one, via: gradeitem}
+  EnrolmentInstance:
+    fields: [id, courseid, enrol, status, roleid, password, timemodified]
+    relations:
+      - {to: Course, kind: many-to-one, via: courseid}
+      - {to: Role, kind: many-to-one, via: roleid}
+      - {to: Enrolment, kind: one-to-many, via: enrolid}
+      - {to: GuestAccess, kind: one-to-one, via: instanceid}
+  Enrolment:
+    fields: [userid, enrolid, status, timestart, timeend]
+    relations:
+      - {to: EnrolmentInstance, kind: many-to-one, via: enrolid}
+      - {to: User, kind: many-to-one, via: userid}
+  SelfEnrolmentOptions: [maxenrolled, cohortid, notifyall, groupkeys]
+  GuestAccess:
+    fields: [instanceid, password, temporary]
+    relations:
+      - {to: EnrolmentInstance, kind: many-to-one, via: instanceid}
+  GradeItem:
+    fields: [id, courseid, itemname, itemtype, itemnumber, gradepass, aggregationcoef, hidden]
+    relations:
+      - {to: Course, kind: many-to-one, via: courseid}
+      - {to: GradeCategory, kind: many-to-one, via: itemtype}
+      - {to: GradeGrade, kind: one-to-many, via: itemid}
+  GradeGrade:
+    fields: [userid, itemid, rawgrade, finalgrade, overridden, locked]
+    relations:
+      - {to: GradeItem, kind: many-to-one, via: itemid}
+      - {to: User, kind: many-to-one, via: userid}
+  GradeCategory:
+    fields: [courseid, fullname, aggregation, aggregateonlygraded, keephigh, drop_lowest]
+    relations:
+      - {to: Course, kind: many-to-one, via: courseid}
+  GradeScale:
+    fields: [courseid, name, scale]
+    relations:
+      - {to: Course, kind: many-to-one, via: courseid}
+  Group:
+    fields: [id, courseid, name, enrolmentkey, picture]
+    relations:
+      - {to: Course, kind: many-to-one, via: courseid}
+      - {to: GroupMember, kind: one-to-many, via: groupid}
+      - {to: GroupingGroup, kind: many-to-many, via: groupid}
+  Grouping:
+    fields: [id, courseid, name]
+    relations:
+      - {to: Course, kind: many-to-one, via: courseid}
+      - {to: GroupingGroup, kind: one-to-many, via: groupingid}
+  GroupMember:
+    fields: [groupid, userid]
+    relations:
+      - {to: Group, kind: many-to-one, via: groupid}
+      - {to: User, kind: many-to-one, via: userid}
+  GroupingGroup:
+    fields: [groupingid, groupid]
+    relations:
+      - {to: Grouping, kind: many-to-one, via: groupingid}
+      - {to: Group, kind: many-to-one, via: groupid}
+  User: [id, username, email, auth, confirmed, suspended, deleted, mnethostid]
+  Role:
+    fields: [id, name, shortname, archetype, contextlevel]
+    relations:
+      - {to: RoleAssignment, kind: one-to-many, via: roleid}
+  RoleAssignment:
+    fields: [userid, roleid, contextid, component, itemid]
+    relations:
+      - {to: User, kind: many-to-one, via: userid}
+      - {to: Role, kind: many-to-one, via: roleid}
+  AuthPlugin: [name, auth]
+  Cohort: [id, name, contextid, visible, component]
+  ProfileField: [datatype, shortname, name, required, lockfield]
+contracts:
+  web_services_api:
+    kind: http
+    producer: [courses, enrolments, activities, users, grades, groups]
+    consumers: ["Moodle client", "external integration"]
+    idempotency: "token-authenticated calls act as the user; writes honor the same capability checks (USR-R11)"
+    rules: [USR-R11, CRS-R01, ENR-R04, GRD-R01]
+  event_dispatch:
+    kind: event
+    producer: [courses, activities]
+    consumers: ["logstore plugin", "analytics plugin"]
+    idempotency: "each action emits one event; observers must tolerate duplicate delivery on retry"
+    on_failure: "observer failures are logged and never roll back the originating action (NF04)"
+    rules: [CRS-R12, ACT-R09, GRP-R07]
+  scheduled_tasks:
+    kind: job
+    producer: courses
+    consumers: ["cron task runner"]
+    idempotency: "tasks are re-entrant; deletion uses the deletioninprogress flag to avoid double work (ACT-R09)"
+    on_failure: "failed tasks retry on the next cron run and keep their progress state"
+    rules: [ACT-R09, ENR-R12, CRS-R12]
+  enrolment_plugin_contract: "enrolment plugins implement enrol/unenrol/status hooks per course -> ENR-R01, ENR-R09"
+  auth_plugin_contract: "auth plugins implement login flows and password resets -> USR-R01, USR-R10"
+external: ["Moodle client", "external integration", "logstore plugin", "analytics plugin", "authentication plugin", "enrolment plugin", "cron task runner", "LDAP server", "OAuth2 provider"]
+structure: "Moodle core: public/ components (course, enrol, grade, group, user, mod), lib/, admin/cli/cron.php"

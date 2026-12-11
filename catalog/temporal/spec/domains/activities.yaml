@@ -1,0 +1,61 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: activities
+prefix: ACT
+summary: Activity scheduling, task dispatch, timeout hierarchy, retry policy defaults and validation, heartbeat-driven cancellation and at-least-once execution semantics.
+entities:                   # Entity: [fields]
+  ActivityTask: [activity_id, activity_type, task_queue, attempt, scheduled_time, timeouts]
+  ActivityRetryPolicy: [initial_interval, backoff_coefficient, maximum_interval, maximum_attempts, non_retryable_error_types]
+  ActivityHeartbeat: [details, cancel_requested, last_heartbeat_time]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  ActivityTask: "scheduled -> started -> completed | failed | canceled | timed_out"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  workflow_developer: [schedule, heartbeat, cancel, describe]
+  worker: [poll, complete, fail, heartbeat_report]
+  cluster_operator: [na: "activity execution is governed by the workflow that scheduled it, not operator APIs"]
+rules:
+  ACT-R01: Scheduling an activity creates an activity task on a task queue carrying schedule_to_start, schedule_to_close, start_to_close and optional heartbeat timeouts.
+  ACT-R02: schedule_to_close bounds the total activity lifetime including all retries; exceeding schedule_to_start, start_to_close, schedule_to_close or heartbeat timeout marks the attempt timed_out.
+  ACT-R03: The default activity retry policy uses a 1 second initial interval, backoff coefficient 2.0, maximum interval equal to 100 times the initial interval when unset, and unlimited attempts when maximum attempts is unset.
+  ACT-R04: Retry delay grows exponentially from the initial interval by the backoff coefficient and is capped at the maximum interval; error types listed as non-retryable skip retries entirely.
+  ACT-R05: "An explicit retry policy is validated at schedule time: backoff coefficient must be at least 1, maximum interval must be at least the initial interval, and maximum attempts must be non-negative."
+  ACT-R06: Workers heartbeat running activities and the server stores heartbeat details and propagates cancellation requests through heartbeat responses.
+  ACT-R07: "Activity cancellation is cooperative: the server only learns the worker stopped when it reports the cancellation, and missed heartbeats surface as heartbeat timeouts."
+  ACT-R08: An activity that misses its heartbeat timeout is treated as timed_out and is retried according to the retry policy.
+  ACT-R09: "Activity execution is at-least-once: a worker that crashes after completing work may cause the activity to run again, so idempotency is the caller's responsibility."
+  ACT-R10: Activity results and failures are recorded as history events when the worker completes or fails the task; retries are scheduled through activity retry timer events.
+  ACT-R11: Local activities execute inside the workflow worker process without task-queue dispatch and use separate timeout and retry settings.
+  ACT-R12: When maximum attempts is reached or a non-retryable error occurs, the activity execution fails and the failure is reported back through the completing workflow task.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  ACT-UC01:
+    priority: P1
+    story: Workflow schedules an activity and a worker executes it
+    rules: [ACT-R01, ACT-R02, ACT-R10]
+    acceptance:
+      - "Given a workflow schedules an activity, when a worker polls the activity task queue, then the activity task is dispatched with its timeouts"
+      - "Given a worker finishes the task, when it reports completion, then the result is recorded in history and the workflow task is rescheduled"
+  ACT-UC02:
+    priority: P1
+    story: Activity retries after a transient failure
+    rules: [ACT-R03, ACT-R04, ACT-R05]
+    acceptance:
+      - "Given an activity with default retry policy fails once, when the failure is retryable, then it is rescheduled after about 1 second with doubled delay on subsequent failures"
+      - "Given an activity fails with a non-retryable error type, when it reports failure, then no retry is scheduled"
+  ACT-UC03:
+    priority: P2
+    story: Worker heartbeats a long-running activity and receives cancellation
+    rules: [ACT-R06, ACT-R07, ACT-R08]
+    acceptance:
+      - "Given a long activity heartbeats periodically, when the workflow cancels it, then the heartbeat response carries the cancellation request to the worker"
+      - "Given heartbeats stop beyond the heartbeat timeout, when the timeout fires, then the attempt is marked timed_out and retried"
+  ACT-UC04:
+    priority: P3
+    story: Workflow uses a local activity for fast operations
+    rules: [ACT-R11]
+    acceptance:
+      - "Given a workflow schedules a local activity, when the workflow task runs, then the activity executes in-process without a server task queue dispatch"
+edge_cases:               # "situation -> ACT-R01" (each one points to a rule)
+- "Worker crashes after finishing work -> ACT-R09"
+- "Heartbeat gap exceeds timeout -> ACT-R08"
+- "Retry policy with backoff below 1 -> ACT-R05"
+- "Non-retryable failure type -> ACT-R04"

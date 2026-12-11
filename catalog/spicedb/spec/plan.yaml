@@ -1,0 +1,157 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go gRPC server (authzed/spicedb) exposing schema, permission, watch and bulk services"
+  api: "protobuf-defined gRPC API; preshared-key auth per call, optional TLS, health/metrics endpoints"
+  datastore: "pluggable datastore driver: PostgreSQL, MySQL, Spanner, CockroachDB or in-memory dev store"
+  dispatch: "in-process dispatch cache that walks schema-defined permission graphs asynchronously"
+decisions:
+  D01:
+    decision: "Zanzibar-style model: store namespace schema plus relationship tuples and compute permissions at read time"
+    because: "Reified per-user permissions would need rewrites on every tuple change; tuple storage scales to billions of relationships (SCH-R01, REL-R01)"
+    rejected: "Precomputed ACL lists per resource or user"
+    accepted_loss: "Check latency depends on dispatch cache warmth (SRV-R06); graph walks cost CPU"
+    revisit_when: "P99 check latency cannot meet the caller's SLO even with warm dispatch"
+  D02:
+    decision: "Zedtoken-based consistency: every mutation returns a revision token and reads may pin minimize_latency, at_least_as_fresh, at_exact_snapshot or fully_consistent"
+    because: "CON-R01..R08: callers choose freshness vs latency; read-your-writes chaining comes free via returned tokens"
+    rejected: "Single global strong-consistency mode only"
+    accepted_loss: "Token lifecycle and mismatched-instance handling add client complexity (CON-R07, CON-R09)"
+    revisit_when: "Clients consistently misuse tokens and stale reads cause incidents"
+  D03:
+    decision: "Caveats as CEL expressions stored on tuples and evaluated with per-request context at check time"
+    because: "PER-R07/REL-R03: conditional access (IP ranges, timestamps) without rewriting tuples when context changes"
+    rejected: "External policy engine call per check"
+    accepted_loss: "CEL evaluation cost on every check touching a caveated tuple; context must be supplied by callers"
+    revisit_when: "Caveat evaluation dominates check latency or CEL expressiveness is insufficient"
+  D04:
+    decision: "Pluggable datastore backends with capability gating for expiration and watch"
+    because: "STR-R01/STR-R08: operators pick PostgreSQL, MySQL, Spanner, CockroachDB or in-memory; features degrade per backend capability"
+    rejected: "Single embedded datastore"
+    accepted_loss: "Feature matrix per datastore; dev/prod behavior drift (expiration, watch)"
+    revisit_when: "A required datastore cannot support a core feature"
+data_model:
+  NamespaceDefinition:
+    fields: [name, relations, permissions]
+    relations:
+      - {to: Relation, kind: one-to-many, via: name}
+      - {to: Permission, kind: one-to-many, via: name}
+      - {to: Namespace, kind: one-to-one, via: name}
+  Relation:
+    fields: [name, type, caveat]
+    relations:
+      - {to: NamespaceDefinition, kind: many-to-one, via: namespace}
+  Permission:
+    fields: [name, expression]
+    relations:
+      - {to: NamespaceDefinition, kind: many-to-one, via: namespace}
+  Relationship:
+    fields: [resource, relation, subject, caveat, expiration]
+    relations:
+      - {to: NamespaceDefinition, kind: many-to-one, via: resource}
+      - {to: RelationshipUpdate, kind: one-to-many, via: relationship}
+  RelationshipUpdate:
+    fields: [operation, relationship, optional_caveat]
+    relations:
+      - {to: Relationship, kind: many-to-one, via: relationship}
+      - {to: Precondition, kind: many-to-one, via: precondition}
+  Precondition:
+    fields: [operation, filter]
+    relations: []
+  CheckRequest:
+    fields: [resource, permission, subject, context]
+    relations:
+      - {to: Consistency, kind: many-to-one, via: consistency}
+  CheckResult:
+    fields: [permissionship, zed_token]
+    relations:
+      - {to: ZedToken, kind: many-to-one, via: zed_token}
+  LookupResult:
+    fields: [resource_id, subject]
+    relations: []
+  ZedToken:
+    fields: [revision, schema_hash, datastore_instance]
+    relations:
+      - {to: Datastore, kind: many-to-one, via: datastore_instance}
+      - {to: Revision, kind: many-to-one, via: revision}
+  Consistency:
+    fields: [requirement]
+    relations: []
+  Datastore:
+    fields: [type, config]
+    relations:
+      - {to: Namespace, kind: one-to-many, via: datastore}
+      - {to: Revision, kind: one-to-many, via: datastore_instance}
+  Revision:
+    fields: [id, timestamp]
+    relations:
+      - {to: Datastore, kind: many-to-one, via: datastore}
+  Namespace:
+    fields: [name, config]
+    relations:
+      - {to: NamespaceDefinition, kind: one-to-one, via: name}
+      - {to: Datastore, kind: many-to-one, via: datastore}
+  Request:
+    fields: [method, message, metadata, consistency]
+    relations:
+      - {to: Consistency, kind: many-to-one, via: consistency}
+  Response:
+    fields: [message, zed_token]
+    relations:
+      - {to: ZedToken, kind: many-to-one, via: zed_token}
+contracts:
+  grpc_api:
+    kind: http
+    producer: api-server
+    consumers: [permissions, relationships, schema, consistency, "client application"]
+    idempotency: "Unary gRPC calls carry preshared-key auth and optional consistency fields; writes validate against active schema before storing (SRV-R02, SRV-R08)"
+    rules: [SRV-R01, SRV-R02, SRV-R04, SRV-R08, SRV-R09]
+  permission_checks:
+    kind: http
+    producer: permissions
+    consumers: ["client application", datastore]
+    idempotency: "Check/lookup/expand evaluate at the request's chosen consistency revision; results never memoized across revisions (PER-R01..R03, PER-R11, CON-R03)"
+    rules: [PER-R01, PER-R02, PER-R03, PER-R04, PER-R05, PER-R06, PER-R08, PER-R09]
+  schema_writes:
+    kind: http
+    producer: schema
+    consumers: [datastore, "schema administrator"]
+    idempotency: "Schema write replaces the full definition atomically and must compile; reads return text plus hash used in zedtokens (SCH-R05, SCH-R06, SCH-R09)"
+    on_failure: "Invalid schema is rejected with errors and never partially applied (SCH-R05)"
+    rules: [SCH-R01, SCH-R02, SCH-R03, SCH-R05, SCH-R06, SCH-R09]
+  relationship_writes:
+    kind: http
+    producer: relationships
+    consumers: [datastore, consistency, "relationship writer"]
+    idempotency: "CREATE/TOUCH/DELETE semantics with optional caveat, expiration and preconditions; duplicate updates in one call rejected (REL-R02, REL-R05, REL-R11)"
+    on_failure: "Failed precondition rejects the whole call; expired tuples simply stop granting access (REL-R04, REL-R05)"
+    rules: [REL-R02, REL-R03, REL-R04, REL-R05, REL-R10, REL-R11]
+  watch_stream:
+    kind: event
+    producer: relationships
+    consumers: ["client application", permissions]
+    idempotency: "Watch streams changes ordered by revision so consumers resume from a cursor (PER-R10, STR-R07)"
+    on_failure: "Stream resumes from the last seen revision cursor; datastore without watch capability rejects the call (STR-R08)"
+    rules: [PER-R10, STR-R07, STR-R08]
+  bulk_sync:
+    kind: job
+    producer: relationships
+    consumers: [datastore, "relationship writer"]
+    idempotency: "Bulk export streams tuples with a revision cursor for incremental sync; bulk import writes in batches at chosen consistency (REL-R08, REL-R09)"
+    on_failure: "Failed batches are retried by the caller using the last committed revision cursor"
+    rules: [REL-R08, REL-R09, REL-R10]
+  dispatch_resolution:
+    kind: job
+    producer: permissions
+    consumers: [datastore]
+    idempotency: "Dispatch workers resolve permission graphs asynchronously and cache edges; check latency depends on cache warmth (SRV-R06, STR-R05)"
+    on_failure: "Cache miss recomputes the graph from the datastore at the request revision; no stale results across revisions (PER-R11)"
+    rules: [SRV-R06, STR-R05, PER-R11]
+external:
+  - "client application"
+  - "schema administrator"
+  - "relationship writer"
+  - "PostgreSQL"
+  - "MySQL"
+  - "Spanner"
+  - "CockroachDB"
+structure: "cmd/spicedb main, pkg/ shared libraries, internal/ services (dispatch, datastore drivers, graph), proto/ API definitions, magefiles/ build"

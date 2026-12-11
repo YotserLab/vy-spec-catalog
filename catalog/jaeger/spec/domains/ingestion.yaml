@@ -1,0 +1,80 @@
+domain: ingestion
+prefix: ING
+summary: "Span intake: OTLP, Jaeger agent/thrift, Zipkin and Kafka receivers feeding the collector pipeline, plus the storage exporter that persists batches."
+patterns: [adapter, embedded-queue]
+pattern_details:
+  adapter:
+    roles:
+      target: "collector telemetry pipeline / tracestore.Writer"
+      adapter: ["storageexporter.TraceWriter", "storageexporter connector"]
+    evidence: ["cmd/jaeger/internal/exporters/storageexporter/exporter.go", "cmd/jaeger/internal/exporters/storageexporter/factory.go", "cmd/jaeger/internal/all-in-one.yaml"]
+    note: "protocol receivers (OTLP, Jaeger thrift/agent, Zipkin, Kafka) are contrib components wired in collector YAML; the in-repo storage exporter adapts span batches to tracestore.Writer"
+  embedded-queue:
+    roles:
+      producer: "storage exporter batches"
+      queue: "collector sending queue (default 8192 requests, blocking on overflow)"
+      consumer: "tracestore.Writer"
+    evidence: ["cmd/jaeger/internal/exporters/storageexporter/config.go", "cmd/jaeger/internal/exporters/storageexporter/config_queue_test.go", "cmd/jaeger/internal/all-in-one.yaml"]
+entities:
+  SpanBatch:
+  - trace_id
+  - span_id
+  - service_name
+  - operation
+  - start_time
+  - duration
+  - tags
+  ReceiverEndpoint:
+  - protocol
+  - port
+  - encoding
+  ExportQueue:
+  - size
+  - consumers
+  - batch_min
+  - flush_timeout
+states:
+  SpanBatch: received -> queued -> batched -> written | rejected
+  ExportQueue: open -> filling -> flushing -> blocked_on_overflow
+permissions:
+  operator:
+  - configure_receiver
+  - configure_exporter
+  - configure_queue
+rules:
+  ING-R01: "The all-in-one binary runs OTLP receivers on gRPC 4317 and HTTP 4318 by default, Jaeger receivers on gRPC 14250, thrift_http 14268, thrift_binary 6832 and thrift_compact 6831, and Zipkin on 9411."
+  ING-R02: "Running jaeger with no --config flag uses the embedded all-in-one configuration with an in-memory storage backend capped at 100000 traces."
+  ING-R03: "The jaeger receiver accepts Jaeger thrift binary, compact and HTTP formats plus the Jaeger agent UDP protocol, converting spans into OTLP internally."
+  ING-R04: "The kafka receiver consumes span records from configured topics with a configurable encoding (otlp_proto or jaeger formats) and initial offset."
+  ING-R05: "The storage exporter resolves its named trace storage backend at startup and writes each batch synchronously through the storage writer contract."
+  ING-R06: "Before writing, the storage exporter chains sanitizers: empty or missing service names become empty-service-name, empty span names become empty-span-name, invalid UTF-8 is replaced and negative durations are clamped to 1 nanosecond."
+  ING-R07: "The exporter queue defaults to 8192 queued requests, one consumer, batch minimum 8192 items and 200ms flush timeout, and blocks producers on overflow rather than dropping."
+  ING-R08: "When storage rejects spans terminally (RejectedSpansError), a dead-letter capable pipeline can re-route exactly those spans while the rest of the batch is acknowledged."
+  ING-R09: "Receivers and exporters are wired declaratively in the collector YAML pipelines section; a traces pipeline lists receivers, processors and exporters."
+  ING-R10: "nopreceiver and nopexporter exist for testing pipelines without real endpoints, and debugexporter prints received telemetry for local debugging."
+use_cases:
+  ING-UC01:
+    priority: P1
+    story: Instrumented services export OTLP spans that land in storage
+    rules: [ING-R01, ING-R05, ING-R06, ING-R07]
+    acceptance:
+    - "Given an OTLP gRPC receiver on 4317 and storage exporter on memory backend, when spans arrive, then sanitized batches are written to the trace store"
+    - "Given a span with empty service.name, when the exporter writes it, then the stored service name is empty-service-name"
+  ING-UC02:
+    priority: P1
+    story: Operator ingests historical or buffered spans from Kafka
+    rules: [ING-R04, ING-R09]
+    acceptance:
+    - "Given a kafka receiver on topic jaeger-spans with otlp_proto encoding, when records arrive, then spans enter the traces pipeline and offsets advance"
+  ING-UC03:
+    priority: P2
+    story: Operator runs a smoke-test pipeline without real endpoints
+    rules: [ING-R10]
+    acceptance:
+    - "Given nop receiver and nop exporter wired in a pipeline, when spans are generated, then they are accepted and discarded without error"
+edge_cases:
+  - "span with missing service name -> ING-R06"
+  - "negative span duration -> ING-R06"
+  - "queue full on overflow -> ING-R07"
+  - "kafka record in unsupported encoding -> ING-R04"
+  - "storage writer startup failure -> ING-R05"

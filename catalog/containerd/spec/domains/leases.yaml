@@ -1,0 +1,78 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: leases
+prefix: LSE
+summary: Leases and garbage collection - lease lifecycle protecting resources, GC reference labels, and the scheduled mark-and-sweep collector.
+patterns: [repository, embedded-queue]
+pattern_details:
+  repository:
+    roles:
+      manager: leases.Manager
+      metadata: metadata lease store
+    evidence: ["core/leases/lease.go", "core/metadata/leases.go", "plugins/services/leases/"]
+    note: "leases and resource labels persisted in bolt buckets behind leases.Manager"
+  embedded-queue:
+    roles:
+      scheduler: gcScheduler
+      collector: pkg/gc scheduler
+    evidence: ["plugins/gc/scheduler.go", "pkg/gc/"]
+    note: "periodic mark-and-sweep garbage collection runs as a daemon-internal scheduler, not an external queue"
+entities:
+  Lease:
+  - id
+  - labels
+  - expiration
+  - resource_refs
+  GCResource:
+  - type
+  - labels
+  - refs
+  GCScheduler:
+  - pause_threshold
+  - deletion_threshold
+  - mutation_threshold
+  - schedule_delay
+states:
+  Lease: created -> active -> expired -> deleted
+  GCResource: referenced -> unreferenced -> collected
+permissions:
+  client_application: [create_lease, add_resource_to_lease, delete_lease, set_gc_labels]
+  daemon_operator: [configure_gc_scheduler]
+rules:
+  LSE-R01: A lease is a named resource created by a client; resources associated with a lease context are retained until the lease expires or is deleted.
+  LSE-R02: The Go client's WithLease creates a lease with a default 24-hour expiration so abandoned resources are eventually collectible.
+  LSE-R03: A lease may be set on any API request via the containerd-lease gRPC header, causing created resources to be attached to that lease.
+  LSE-R04: Leases can carry labels; containerd.io/gc.expire (rfc3339) makes the GC delete the lease after that time.
+  LSE-R05: containerd.io/gc.root marks a resource as a GC root; it and everything it references are kept regardless of other references.
+  LSE-R06: GC reference labels (containerd.io/gc.ref.content, gc.ref.snapshot.<snapshotter>, gc.bref.*) declare relationships the GC must honor when marking.
+  LSE-R07: containerd.io/gc.flat on a lease ignores label references of leased resources; references from elsewhere still count.
+  LSE-R08: The GC scheduler keeps the metadata database unlocked at least ~98% of the time by scheduling runs based on measured lock pause time.
+  LSE-R09: GC runs after deletions, after mutation_threshold database writes (default 100), or on schedule_delay; deletion_threshold=0 means deletions do not trigger immediate GC.
+  LSE-R10: A synchronous GC can be requested during resource removal so freed space is reclaimed immediately when requested.
+  LSE-R11: Content, snapshots and images with no lease, no root label and no incoming references are garbage collected; in-use resources survive.
+  LSE-R12: Deleting a lease removes its resource associations; resources that lose all protection become eligible for the next GC pass.
+use_cases:
+  LSE-UC01:
+    priority: P1
+    story: Client protects resources during a multi-step operation with a lease
+    rules: [LSE-R01, LSE-R02, LSE-R03]
+    acceptance:
+    - "Given a context created via WithLease, when content and snapshots are ingested, then they are attached to the lease and survive until it is deleted or expires"
+    - "Given the client crashes, when 24 hours pass, then the lease expires and its unreferenced resources become collectible"
+  LSE-UC02:
+    priority: P1
+    story: GC reclaims unreferenced image content
+    rules: [LSE-R05, LSE-R08, LSE-R11]
+    acceptance:
+    - "Given an image removed and no leases or labels referencing its blobs, when GC runs, then the blobs and snapshots are deleted while referenced content remains"
+  LSE-UC03:
+    priority: P2
+    story: Client pins a snapshot chain as a GC root
+    rules: [LSE-R05, LSE-R06]
+    acceptance:
+    - "Given a snapshot labeled gc.root, when GC runs, then the snapshot and all snapshots/content it references are retained even without a lease"
+edge_cases:
+- Lease expires mid-operation -> LSE-R02, LSE-R12
+- Circular GC references -> LSE-R05, LSE-R06
+- GC scheduled while database busy -> LSE-R08
+- Flat lease with externally referenced resources -> LSE-R07

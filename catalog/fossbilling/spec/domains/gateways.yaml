@@ -1,0 +1,141 @@
+domain: gateways
+prefix: GAT
+summary: Payment gateways, transaction lifecycle and settlement, gateway refunds, subscriptions and saved payment methods.
+patterns: [adapter, strategy, state-machine]
+pattern_details:
+  adapter:
+    roles:
+      target: Payment_AdapterAbstract
+      adapter: [Stripe, PayPalEmail, PayPalAutoPay, ClientBalance, Custom]
+      adaptee: ["provider payment APIs"]
+    evidence: ["src/library/Payment/AdapterAbstract.php", "src/library/Payment/Adapter/"]
+    note: "each payment gateway adapts the common abstract interface onto a provider API; Payment_Invoice/Item/Buyer DTOs carry the charge"
+  strategy:
+    roles:
+      context: ServicePayGateway
+      strategy: PayGateway.plugin
+      impls: ["Payment_Adapter_* subclasses"]
+    evidence: ["src/modules/Invoice/ServicePayGateway.php", "src/library/Payment/Adapter/"]
+    note: "the gateway record's plugin field selects which adapter handles the transaction"
+  state-machine:
+    roles:
+      entity: Transaction
+      states: [received, approved, processing, processed, error]
+      column: txn_status
+    evidence: ["src/modules/Invoice/Entity/Transaction.php", "src/modules/Invoice/ServiceTransaction.php"]
+    note: "transactions move through named statuses toward terminal processed or error"
+entities:
+  PayGateway:
+  - id
+  - title
+  - plugin
+  - environment
+  - visibility
+  PayGatewayProduct:
+  - id
+  - gateway_id
+  - product_id
+  Transaction:
+  - id
+  - invoice_id
+  - client_id
+  - gateway_id
+  - txn_id
+  - type
+  - status
+  - txn_status
+  - amount
+  - currency
+  - created_at
+  - updated_at
+  GatewayChargeAttempt:
+  - id
+  - invoice_id
+  - gateway_id
+  - status
+  - provider_object_id
+  GatewayRefundAttempt:
+  - id
+  - invoice_id
+  - gateway_id
+  - status
+  - fingerprint
+  - refund_id
+  PayGatewayCustomer:
+  - id
+  - client_id
+  - gateway_id
+  - token
+  Subscription:
+  - id
+  - client_id
+  - gateway_id
+  - sid
+  - rel_type
+  - rel_id
+  - period
+  - amount
+  - currency
+  - status
+states:
+  Transaction: received -> approved -> processing -> processed | error
+  Subscription: active -> canceled | active -> past_due
+permissions:
+  admin:
+  - configure
+  - reconcile_refunds
+  - manage_subscriptions
+  client:
+  - pay_invoice
+  - manage_saved_methods
+  - cancel_subscription
+  cron:
+  - process_webhooks
+  - renew_subscriptions
+rules:
+  GAT-R01: Pay gateways are admin-configured providers with plugin, environment and per-product visibility; credentials are stored server-side.
+  GAT-R02: Transactions move through received, approved, processing and processed or error, with a separate gateway completion flag.
+  GAT-R03: Gateway receipts are deduplicated by provider object id so a replayed webhook does not record the payment twice.
+  GAT-R04: "A clearing transaction settles atomically: it validates the invoice is unpaid or paid and the amount covers the balance before marking paid."
+  GAT-R05: A gateway refund first creates a pending attempt with a fingerprint of invoice, lines and amount; it blocks further refunds until reconciled by refund id or dismissed by admin.
+  GAT-R06: Subscription status updates apply only when the gateway sid and gateway id match the stored link.
+  GAT-R07: Subscription cancellation is immediate or at period end and is confirmed either by a matching gateway callback or by admin action.
+  GAT-R08: A subscription renewal generates a fresh invoice for the linked order through the invoice service.
+  GAT-R09: Saved payment methods enable off-session charges and autopay; free renewing orders may redirect the client to set up autopay.
+use_cases:
+  GAT-UC01:
+    priority: P1
+    story: Client pays an invoice through a gateway and the payment settles
+    rules:
+    - GAT-R02
+    - GAT-R03
+    - GAT-R04
+    acceptance:
+    - Given an unpaid issued invoice, when the gateway confirms payment, then a transaction is recorded and the invoice becomes paid
+    - Given the same webhook delivered twice, when processed again, then no duplicate payment is recorded
+    - Given a clearing payment for an already paid invoice, when settlement runs, then the state check decides whether to accept it
+  GAT-UC02:
+    priority: P1
+    story: Admin refunds a gateway payment and reconciles it
+    rules:
+    - GAT-R05
+    - INV-R08
+    acceptance:
+    - Given a paid invoice with a gateway payment, when admin initiates a refund, then a pending refund attempt is created and the gateway is called inside the credit-note transaction
+    - Given a pending refund attempt, when another refund is requested, then it is rejected until the attempt is reconciled or dismissed
+  GAT-UC03:
+    priority: P2
+    story: Client manages a gateway subscription
+    rules:
+    - GAT-R06
+    - GAT-R07
+    - GAT-R08
+    acceptance:
+    - Given an active subscription, when the client cancels at period end, then it stays active until the period expires
+    - Given a subscription renewal callback, when processed, then a new invoice is generated for the order
+    - Given a status callback with a mismatched sid, when applied, then it is ignored
+edge_cases:
+- Webhook replay with same provider id -> GAT-R03
+- Refund attempted while another is pending -> GAT-R05
+- Subscription callback for wrong gateway -> GAT-R06
+- Bank debit clearing delays reminders -> INV-R12

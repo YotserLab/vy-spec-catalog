@@ -1,0 +1,89 @@
+domain: tickets
+prefix: TIC
+summary: Creation, lifecycle, permissions, contact timestamps, merging and assignment behavior of support tickets.
+patterns: [state-machine]
+pattern_details:
+  state-machine:
+    roles:
+      context: "Ticket"
+      states: ["new", "open", "pending reminder", "pending close", "closed", "merged", "removed"]
+    evidence: ["app/models/ticket/state.rb", "db/seeds/ticket_states.rb", "db/seeds/ticket_state_types.rb"]
+    note: "tickets carry a Ticket::State grouped by StateType categories with transitions enforced by core workflows, triggers and SLA escalations"
+entities:
+  Ticket: [id, number, title, group_id, state_id, priority_id, owner_id, customer_id, organization_id, note, first_response_at, close_at, last_close_at, last_contact_at, last_contact_agent_at, last_contact_customer_at, last_owner_update_at, article_count, escalation_at, pending_time, preferences, created_at, updated_at]
+  Article: [id, ticket_id, type_id, sender_id, from, to, subject, body, internal, message_id, origin_by_id, preferences, created_at, updated_at]
+  State: [id, name, state_type_id, next_state_id, ignore_escalation, default_create, default_follow_up, default_close, active]
+  Priority: [id, name, default_create, ui_icon, ui_color, active]
+  Group: [id, name, active, assignment_timeout, follow_up_possible, reopen_time_in_days]
+states:
+  Ticket: "new -> open -> closed | pending reminder | pending action | merged; closed -> open when reopening is permitted; pending action -> configured next state"
+  Article: "draft input -> created -> communication | internal | system"
+permissions:
+  admin: [destroy, configure_states, configure_priorities]
+  agent: [create, read, update, merge, assign, add_articles]
+  customer: [create, read_own, update_own, follow_up]
+  system: [process_pending, auto_unassign, merge_housekeeping]
+rules:
+  TIC-R01: "Every ticket must belong to a group; attempting to create one without group_id fails authorization validation before persistence."
+  TIC-R02: "A missing ticket number is generated before creation, the number must be unique, and generation gives up after 49,999 collisions."
+  TIC-R03: "Ticket titles are limited to 250 characters by the datastore, and whitespace, tab and carriage-return characters are each replaced by a plain space before saving."
+  TIC-R04: "A new ticket without an explicit state receives the single state flagged default_create; without an explicit priority it receives the single priority flagged default_create."
+  TIC-R05: "A ticket without an owner is assigned to the system user id 1, and a non-closed ticket whose owner is inactive, lacks ticket.agent or lacks full access to its group is reset to that unassigned owner."
+  TIC-R06: "An unknown customer supplied by email is validated, looked up case-insensitively and otherwise created active without a password; a phone customer is normalized and rejected when the normalized number has fewer than 6 characters."
+  TIC-R07: "When the state changes to a type that is not pending reminder or pending action, pending_time is cleared; any saved pending_time has its seconds reset to zero."
+  TIC-R08: "The pending processor handles due tickets in batches of 500: pending action tickets move to their state's configured next_state, while pending reminder tickets emit a reminder_reached event without changing state."
+  TIC-R09: "Entering a closed state sets close_at once and refreshes last_close_at when the state changes or no previous close time exists."
+  TIC-R10: "The first public, non-internal agent communication article sets first_response_at once; if the ticket is still in the default_create state, that article moves it to the default_follow_up state."
+  TIC-R11: "Public non-internal communication articles update last_contact_at plus the customer or agent contact timestamp; system and internal articles do not update those contact timestamps."
+  TIC-R12: "A ticket cannot merge into itself or into a ticket already in the merged state; a successful merge moves articles and links in one transaction, then sets the source ticket to merged and owner to system user id 1."
+  TIC-R13: "Outside import mode, only one state may use the merged state type, and that merged state cannot be edited beyond audit metadata or destroyed."
+  TIC-R14: "Agent ticket access is checked per group and action (read, create, change, full or delete); customers can access only their own tickets or tickets of a shared organization they belong to, and only a user with the global admin permission may destroy a ticket."
+  TIC-R15: "For active groups with a nonzero assignment_timeout, the auto-unassign processor scans at most 600 candidate tickets per group and resets owners to system user id 1 when the last owner update is older than the timeout."
+use_cases:
+  TIC-UC01:
+    priority: P1
+    story: Agent creates a ticket for a customer with defaults applied
+    rules: [TIC-R01, TIC-R02, TIC-R04, TIC-R05, TIC-R06]
+    acceptance:
+      - "Given a valid group and a new customer email, when the agent creates the ticket, then a unique numbered ticket is saved with default state, default priority and an active customer"
+      - "Given no group, when the agent creates the ticket, then creation is rejected before the ticket is persisted"
+  TIC-UC02:
+    priority: P1
+    story: Agent answers a new customer ticket and the ticket becomes open work
+    rules: [TIC-R10, TIC-R11]
+    acceptance:
+      - "Given a ticket in the default_create state, when the agent sends a public communication article, then first_response_at is set and the state becomes the default_follow_up state"
+      - "Given an internal note, when the agent saves it, then neither first_response_at nor the public contact timestamps are set by that note"
+  TIC-UC03:
+    priority: P1
+    story: System processes due pending tickets
+    rules: [TIC-R07, TIC-R08]
+    acceptance:
+      - "Given a pending action ticket whose pending_time is in the past, when the processor runs, then the ticket moves to the configured next state"
+      - "Given a ticket leaving a pending state manually, when it is saved, then pending_time is cleared"
+  TIC-UC04:
+    priority: P2
+    story: Agent merges a duplicate ticket into the main ticket
+    rules: [TIC-R12, TIC-R13]
+    acceptance:
+      - "Given two different unmerged tickets, when the agent merges the duplicate into the main ticket, then the duplicate becomes merged and its articles belong to the main ticket"
+      - "Given the target is already merged, when the agent attempts the merge, then the operation is rejected as unprocessable"
+  TIC-UC05:
+    priority: P2
+    story: Customer follows up on a ticket in a shared organization
+    rules: [TIC-R14]
+    acceptance:
+      - "Given the ticket organization is shared and the customer belongs to it, when the customer reads the ticket, then access is granted"
+      - "Given the customer belongs to another organization, when the customer reads the ticket, then access is denied"
+  TIC-UC06:
+    priority: P3
+    story: System unassigns stale tickets in a group with assignment timeout
+    rules: [TIC-R15]
+    acceptance:
+      - "Given an owned open ticket whose last owner update is older than the group timeout, when auto-unassign runs, then the owner becomes the system user"
+edge_cases:
+  - "Ticket number generation collides repeatedly until the 49,999th attempt -> TIC-R02"
+  - "Customer phone number normalizes to fewer than 6 characters -> TIC-R06"
+  - "Pending action state has no configured next state and is not processed -> TIC-R08"
+  - "Merged state is edited or deleted outside import mode -> TIC-R13"
+  - "Bulk auto-unassign group has more than 600 candidate tickets -> TIC-R15"

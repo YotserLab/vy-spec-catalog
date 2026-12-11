@@ -1,0 +1,72 @@
+domain: monitoring
+prefix: MON
+summary: "Monitors with threshold evaluation, automations (trigger + action), outbound webhooks, Slack and email notifications."
+patterns: [observer, strategy, state-machine, embedded-queue]
+pattern_details:
+  observer:
+    roles:
+      subject: "entity change events (event_source + event_actions)"
+      listeners: [Trigger, entityChangeQueueProcessor, Automation]
+    evidence: ["worker/src/queues/entityChangeQueue.ts", "worker/src/queues/webhooks.ts", "packages/shared/src/domain/automations.ts"]
+    note: "triggers subscribe to event sources/actions with filters; matching events execute bound automations"
+  strategy:
+    roles:
+      strategy: ActionType
+      impls: [WEBHOOK, SLACK]
+    evidence: ["packages/shared/src/domain/automations.ts", "packages/shared/prisma/schema.prisma"]
+    note: "action config discriminated by type; execution dispatches on action.type"
+  state-machine:
+    roles:
+      entity: [Monitor, AutomationExecution]
+      states: "monitor severity ok|warning|alert|no_data|unknown; execution pending->completed|error|cancelled"
+    evidence: ["packages/shared/prisma/schema.prisma", "worker/src/features/monitor-runner/index.ts"]
+  embedded-queue:
+    roles:
+      queues: [MonitorQueue, NotificationQueue, WebhookQueue, EntityChangeQueue]
+    evidence: ["packages/shared/src/server/queues.ts", "worker/src/queues/monitorQueue.ts", "worker/src/queues/webhooks.ts"]
+entities:
+  Monitor: [id, project_id, name, view, filters, metric, window_ms, cadence_ms, threshold_operator, alert_threshold, warning_threshold, severity, status, next_run_at, trigger_ids]
+  Automation: [id, project_id, name, trigger_id, action_id]
+  Trigger: [id, project_id, event_source, event_actions, filter, status]
+  Action: [id, project_id, type, config]
+  AutomationExecution: [id, automation_id, status, scheduled_at, executed_at, error]
+  SlackIntegration: [id, project_id, team_id, team_name, bot_token, installer_user_id]
+  NotificationPreference: [id, user_id, project_id, channel, type, enabled]
+states:
+  Monitor: "active -> paused | error_bad_query; severity unknown -> ok | warning | alert | no_data"
+  AutomationExecution: "pending -> completed | error | cancelled"
+permissions:
+  project_member: [create monitors, automations, webhooks; subscribe to notifications]
+  project_admin: [manage Slack integration, monitor configuration]
+  project_viewer: [read monitors and automation executions]
+  worker: [evaluate monitors on schedule, dispatch actions, send notifications]
+rules:
+  MON-R01: "A monitor evaluates a metric query over views OBSERVATIONS, SCORES_NUMERIC, SCORES_CATEGORICAL, SCORES_BOOLEAN or BILLABLE_UNITS within a sliding windowMs on a cadenceMs schedule."
+  MON-R02: "The monitor compares the metric against warningThreshold and alertThreshold using an operator GT, GTE, LT, LTE, EQ or NEQ; severity resolves to OK, WARNING, ALERT, NO_DATA or UNKNOWN and is tracked with severityChangedAt."
+  MON-R03: "Only monitors in ACTIVE status are evaluated by the scheduler; PAUSED and ERROR_BAD_QUERY monitors are skipped; evaluations are sharded by schedulerBatchId with nextRunAt scheduling."
+  MON-R04: "On a severity breach the monitor fires its linked triggerIds through automations; renotify and noData policies control repeat alerts and missing-data behavior, and alertedAt records the last alert."
+  MON-R05: "An automation pairs a Trigger (eventSource such as trace or prompt, eventActions like created/updated/deleted, optional filter) with an Action of type WEBHOOK, SLACK, GITHUB_DISPATCH or PAGERDUTY."
+  MON-R06: "Each automation execution is recorded with status PENDING, COMPLETED, ERROR or CANCELLED; webhook actions carry URL, method, headers and a secret reference in their config."
+  MON-R07: "A project connects at most one Slack workspace via SlackIntegration storing an encrypted bot token; only the installing user's Slack identity may use private channels."
+  MON-R08: "In-app notifications such as comment mentions are sent over the EMAIL channel and can be muted per user, project, channel and type via NotificationPreference."
+  MON-R09: "The number of monitors per project is limited by the org plan entitlement (for example 2 on cloud Hobby, 100 on Enterprise)."
+use_cases:
+  MON-UC01:
+    priority: P1
+    story: Engineer alerts the team when error rate spikes
+    rules: [MON-R01, MON-R02, MON-R03, MON-R04, MON-R05]
+    acceptance:
+      - "Given a monitor on observation ERROR count over 5 minutes, when the value exceeds alertThreshold, then severity becomes ALERT and linked webhooks fire"
+      - "Given a PAUSED monitor, when the scheduler runs, then it is skipped"
+  MON-UC02:
+    priority: P2
+    story: Team wires Slack alerts for prompt changes
+    rules: [MON-R05, MON-R06, MON-R07]
+    acceptance:
+      - "Given a trigger on prompt updated and a SLACK action, when a prompt changes, then a message is posted and the execution recorded"
+edge_cases:
+  - "Metric returns no data -> MON-R02, MON-R04"
+  - "Threshold warning above alert -> MON-R02"
+  - "Webhook endpoint down -> MON-R06"
+  - "Monitor limit reached on plan -> MON-R09"
+  - "Private Slack channel by non-installer -> MON-R07"

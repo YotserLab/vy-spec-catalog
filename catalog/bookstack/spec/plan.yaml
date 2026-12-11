@@ -1,0 +1,174 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "PHP on Laravel"
+  frontend: "server-rendered Blade plus Vue/TypeScript components for the WYSIWYG editor"
+  persistence: "relational database via Laravel (MySQL/MariaDB default; PostgreSQL, SQL Server, SQLite supported)"
+  storage: "local filesystem disk for images and attachments, S3-compatible optional"
+  cache_queue: "file cache and sync queue by default; redis/memcached optional"
+decisions:
+  D01:
+    decision: "Effective permissions are denormalized into joint_permissions rows rebuilt on each entity save"
+    because: "reads become a flat lookup filtered at the database level instead of walking role and restriction graphs per request (PER-R07, PER-R09, NF02)"
+    rejected: "evaluating role permissions and item restrictions on every request"
+    accepted_loss: "every write pays a permission-cache rebuild"
+    revisit_when: "write volume makes rebuild cost dominate"
+  D02:
+    decision: "Content hierarchy is shelves -> books -> chapters -> pages with slugs unique per parent scope and a slug-history table"
+    because: "nested URLs stay readable while renames keep old links resolving (STR-R03, STR-R04, STR-R05)"
+    rejected: "globally unique flat slugs or id-only URLs"
+    accepted_loss: "slug collisions need suffix handling within each parent"
+    revisit_when: "URL structure requirements change"
+  D03:
+    decision: "Deletion is a soft-delete into a recycle bin with a configurable purge lifetime (default 30 days)"
+    because: "users can restore accidental deletes while storage is still bounded (LIF-R01, LIF-R08)"
+    rejected: "immediate hard delete or permanent trash"
+    accepted_loss: "trashed content still occupies storage until purged"
+    revisit_when: "compliance requires immediate erasure"
+  D04:
+    decision: "Search is a per-term scored index table rebuilt on each entity save, not a full-text engine"
+    because: "scoring weights (name, headings, tags) and permission filtering stay in SQL with no external service (SEA-R01..SEA-R08)"
+    rejected: "external search engine dependency"
+    accepted_loss: "large wikis pay re-index cost per save"
+    revisit_when: "catalog size outgrows the term table"
+data_model:
+  Bookshelf:
+    fields: ["id: int", "name: string", "slug: string", "image_id: ref", "owned_by: ref", "created_by: ref", "updated_by: ref", "deleted_at: timestamp"]
+    relations:
+      - {to: Image, kind: many-to-one, via: image_id}
+      - {to: User, kind: many-to-one, via: owned_by}
+  Book:
+    fields: ["id: int", "name: string", "slug: string", "image_id: ref", "default_template_id: ref", "sort_rule_id: ref", "owned_by: ref", "deleted_at: timestamp"]
+    relations:
+      - {to: Image, kind: many-to-one, via: image_id}
+      - {to: Page, kind: many-to-one, via: default_template_id}
+      - {to: User, kind: many-to-one, via: owned_by}
+      - {to: Chapter, kind: one-to-many, via: book_id}
+      - {to: Page, kind: one-to-many, via: book_id}
+  Chapter:
+    fields: ["id: int", "book_id: ref", "name: string", "slug: string", "priority: int", "default_template_id: ref", "owned_by: ref", "deleted_at: timestamp"]
+    relations:
+      - {to: Book, kind: many-to-one, via: book_id}
+      - {to: Page, kind: many-to-one, via: default_template_id}
+      - {to: User, kind: many-to-one, via: owned_by}
+      - {to: Page, kind: one-to-many, via: book_id}
+  Page:
+    fields: ["id: int", "book_id: ref", "chapter_id: ref", "name: string", "slug: string", "priority: int", "draft: bool", "editor: string", "template: bool", "revision_count: int", "owned_by: ref", "deleted_at: timestamp"]
+    relations:
+      - {to: Book, kind: many-to-one, via: book_id}
+      - {to: Chapter, kind: many-to-one, via: chapter_id}
+      - {to: User, kind: many-to-one, via: owned_by}
+      - {to: PageContent, kind: one-to-many, via: page_id}
+      - {to: PageRevision, kind: one-to-many, via: page_id}
+      - {to: PageUpdateDraft, kind: one-to-many, via: page_id}
+  SlugHistory:
+    fields: ["sluggable_type: string", "sluggable_id: ref", "slug: string", "parent_slug: string", "created_at: timestamp"]
+    relations: []
+  PageContent:
+    fields: ["page_id: ref", "name: string", "html: text", "markdown: text", "text: text", "editor: string"]
+    relations:
+      - {to: Page, kind: many-to-one, via: page_id}
+  PageRevision:
+    fields: ["page_id: ref", "revision_number: int", "name: string", "html: text", "markdown: text", "slug: string", "book_slug: string", "changelog: string", "type: enum", "created_by: ref", "created_at: timestamp"]
+    relations:
+      - {to: Page, kind: many-to-one, via: page_id}
+      - {to: User, kind: many-to-one, via: created_by}
+  PageUpdateDraft:
+    fields: ["page_id: ref", "user_id: ref", "name: string", "html: text", "markdown: text"]
+    relations:
+      - {to: Page, kind: many-to-one, via: page_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  Role:
+    fields: ["id: int", "display_name: string", "system_name: string", "external_auth_id: string", "mfa_enforced: bool"]
+    relations:
+      - {to: EntityPermission, kind: one-to-many, via: role_id}
+      - {to: JointPermission, kind: one-to-many, via: role_id}
+  RolePermission:
+    fields: ["id: int", "name: string"]
+    relations: []
+  User:
+    fields: ["id: int", "email: string", "system_name: string", "external_auth_id: string", "last_activity_at: timestamp"]
+    relations:
+      - {to: JointPermission, kind: one-to-many, via: owner_id}
+      - {to: Deletion, kind: one-to-many, via: deleted_by}
+      - {to: PageRevision, kind: one-to-many, via: created_by}
+      - {to: PageUpdateDraft, kind: one-to-many, via: user_id}
+      - {to: Image, kind: one-to-many, via: created_by}
+      - {to: Attachment, kind: one-to-many, via: created_by}
+  EntityPermission:
+    fields: ["restrictable_type: string", "restrictable_id: ref", "role_id: ref", "action: string"]
+    relations:
+      - {to: Role, kind: many-to-one, via: role_id}
+  JointPermission:
+    fields: ["role_id: ref", "entity_type: string", "entity_id: ref", "action: string", "status: int", "owner_id: ref", "has_permission: bool", "has_permission_own: bool"]
+    relations:
+      - {to: Role, kind: many-to-one, via: role_id}
+      - {to: User, kind: many-to-one, via: owner_id}
+  Deletion:
+    fields: ["id: int", "deleted_by: ref", "deletable_type: string", "deletable_id: ref", "created_at: timestamp"]
+    relations:
+      - {to: User, kind: many-to-one, via: deleted_by}
+  ContentEntity:
+    fields: ["id: int", "deleted_at: timestamp"]
+    relations: []
+  SearchTerm:
+    fields: ["entity_type: string", "entity_id: ref", "term: string", "score: float"]
+    relations: []
+  SearchOptions:
+    fields: ["search: string", "exacts: list", "types: list", "tags: list", "filters: map"]
+    relations: []
+  Image:
+    fields: ["id: int", "name: string", "url: string", "path: string", "type: enum", "uploaded_to: ref", "created_by: ref", "updated_by: ref"]
+    relations:
+      - {to: User, kind: many-to-one, via: created_by}
+      - {to: User, kind: many-to-one, via: updated_by}
+  Attachment:
+    fields: ["id: int", "name: string", "path: string", "external: bool", "order: int", "uploaded_to: ref", "created_by: ref", "updated_by: ref"]
+    relations:
+      - {to: User, kind: many-to-one, via: created_by}
+      - {to: User, kind: many-to-one, via: updated_by}
+contracts:
+  content_http_api:
+    kind: http
+    producer: structure
+    consumers: ["bookstack api clients"]
+    idempotency: "Create/update endpoints are conventional REST; slugs and priorities are server-assigned (STR-R03, STR-R06)"
+    rules: [STR-R01, STR-R03, STR-R06, STR-R07, STR-R08]
+  page_editor_saves:
+    kind: http
+    producer: revisions
+    consumers: ["bookstack web ui"]
+    idempotency: "Publishing runs in a transaction storing a numbered revision; auto-saved update drafts only change when content differs (REV-R05, REV-R09, REV-R10)"
+    rules: [REV-R01, REV-R05, REV-R07, REV-R09, REV-R10]
+  search_queries:
+    kind: http
+    producer: search
+    consumers: ["bookstack web ui", "bookstack api clients"]
+    idempotency: "na: read-only queries; results permission-filtered at the database level (PER-R09)"
+    rules: [SEA-R05, SEA-R07, SEA-R08, SEA-R09]
+  upload_handling:
+    kind: http
+    producer: uploads
+    consumers: ["bookstack web ui"]
+    idempotency: "Attachment names are unique per page; replacing a user/drawio image keeps the same record (UPL-R05, UPL-R09)"
+    rules: [UPL-R04, UPL-R05, UPL-R06, UPL-R09, UPL-R10]
+  recycle_bin_purge:
+    kind: job
+    producer: lifecycle
+    consumers: ["bookstack scheduler"]
+    idempotency: "Purge only removes deletions older than the configured lifetime; restore skips entities whose parent is still trashed (LIF-R05, LIF-R08)"
+    on_failure: "na: scheduled purge is idempotent; failed purges retry on the next run"
+    rules: [LIF-R05, LIF-R07, LIF-R08, LIF-R11]
+  permission_rebuild:
+    kind: job
+    producer: permissions
+    consumers: ["bookstack scheduler"]
+    idempotency: "Joint-permission rebuild is deterministic per entity save; reruns reproduce the same rows (PER-R07, PER-R08)"
+    on_failure: "na: rebuild runs synchronously on save; failures surface as save errors"
+    rules: [PER-R07, PER-R08, PER-R09, PER-R12]
+external:
+  - "mysql/mariadb database"
+  - "local filesystem storage"
+  - "bookstack web ui"
+  - "bookstack api clients"
+  - "bookstack scheduler"
+structure: "na: standard Laravel app/ + resources/ layout from upstream BookStackApp/BookStack"

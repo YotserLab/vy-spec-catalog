@@ -1,0 +1,119 @@
+domain: rules
+prefix: RUL
+summary: Rule groups loaded from files, recording rules that precompute series, alerting rules with pending/firing lifecycle, and the ALERTS and ALERTS_FOR_STATE self-metrics.
+patterns: [strategy, state-machine]
+pattern_details:
+  strategy:
+    roles:
+      strategy: rules.Rule
+      impls: [RecordingRule, AlertingRule]
+    evidence: ["rules/rule.go", "rules/recording.go", "rules/alerting.go", "rules/manager.go"]
+    note: "rule groups hold recording and alerting rules behind the common Rule.Eval interface"
+  state-machine:
+    roles:
+      context: Alert
+      states: [StateInactive, StatePending, StateFiring]
+    evidence: ["rules/alerting.go"]
+    note: "alerts transition inactive -> pending -> firing with keep_firing_for and for-duration guards"
+entities:
+  RuleGroup:
+  - name
+  - interval
+  - rules
+  - evaluation_time
+  - last_evaluation
+  RecordingRule:
+  - name
+  - record
+  - expr
+  - labels
+  - health
+  - last_error
+  AlertingRule:
+  - name
+  - expr
+  - for_duration
+  - keep_firing_for
+  - labels
+  - annotations
+  - health
+  - last_error
+  Alert:
+  - labels
+  - annotations
+  - state
+  - active_at
+  - value
+  - keep_firing_since
+states:
+  Alert: inactive -> pending -> firing | inactive
+  RuleGroup: loaded -> evaluating -> degraded | reloaded
+permissions:
+  operator:
+  - configure_rule_files
+  - reload_rules
+  - view_rule_health
+rules:
+  RUL-R01: A rule group evaluates all its rules sequentially at its own interval, which defaults to the server evaluation interval when not set.
+  RUL-R02: A recording rule writes every result sample as a new time series named by its record field, merged with the rule's configured labels.
+  RUL-R03: An alerting rule turns each vector element of its expression into an alert carrying alertname equal to the rule name plus expanded label and annotation templates.
+  RUL-R04: An alert stays inactive until its expression returns a matching element, then becomes pending until it has been continuously true for the for duration.
+  RUL-R05: An alert transitions from pending to firing only after the for duration has elapsed; if the expression stops matching earlier it returns to inactive.
+  RUL-R06: With keep_firing_for set, a firing alert remains firing for that duration after its expression stops matching before resolving.
+  RUL-R07: Each active alert instance is published as an ALERTS series with value 1 and state label, plus an ALERTS_FOR_STATE series carrying the activation timestamp.
+  RUL-R08: A rule evaluation failure marks that rule's health as error and records last_error without aborting evaluation of the remaining rules in the group.
+  RUL-R09: Duplicate alert label sets produced by one evaluation of a rule are rejected with a duplicate alert label set error.
+  RUL-R10: Rule files are re-parsed on configuration reload; groups that disappear are stopped and restored groups resume from their last state.
+  RUL-R11: Alert and annotation template expansion failures are rendered as an error-expansion placeholder in the label value instead of failing the evaluation.
+  RUL-R12: A group whose rules depend on series produced by earlier rules in the same group sees them only from the next evaluation, since evaluations are sequential.
+  RUL-R13: When a rule stops returning a series it returned in the previous evaluation, a staleness marker is appended for that series.
+use_cases:
+  RUL-UC01:
+    priority: P1
+    story: Operator precomputes an expensive query as a recording rule
+    rules:
+    - RUL-R01
+    - RUL-R02
+    acceptance:
+    - Given a recording rule with a record name, when its group evaluates, then a new series named by record exists with the rule labels attached
+    - Given a group interval of 30s, when the global interval is 1m, then the group evaluates every 30s
+  RUL-UC02:
+    priority: P1
+    story: Alerting rule fires only after sustained condition
+    rules:
+    - RUL-R03
+    - RUL-R04
+    - RUL-R05
+    - RUL-R06
+    acceptance:
+    - Given an alert with for 5m, when the expression matches for only 2m then stops, then the alert returns to inactive without firing
+    - Given the expression matches for 5m continuously, when the next evaluation runs, then the alert becomes firing and ALERTS reports value 1
+    - Given keep_firing_for 10m and the expression stops matching, when 5m elapse, then the alert is still firing
+  RUL-UC03:
+    priority: P2
+    story: Operations inspect alert lifecycle self-metrics
+    rules:
+    - RUL-R07
+    - RUL-R08
+    acceptance:
+    - Given a pending alert, when ALERTS_FOR_STATE is queried, then it returns the timestamp when the alert first became active
+    - Given a rule whose expression errors, when evaluation runs, then the rule health shows error and last_error while sibling rules still evaluate
+  RUL-UC04:
+    priority: P2
+    story: Operator reloads rules without losing alert state
+    rules:
+    - RUL-R10
+    acceptance:
+    - Given a firing alert, when the config is reloaded with the same rule files, then the alert keeps its active_at timestamp
+    - Given a rule removed from the files, when reload completes, then that rule stops evaluating and its alerts resolve
+  RUL-UC05:
+    priority: P3
+    story: Alert label templating handles missing fields gracefully
+    rules:
+    - RUL-R03
+    - RUL-R11
+    acceptance:
+    - Given an annotation referencing an absent label, when the alert is created, then the annotation contains an error-expansion placeholder
+edge_cases:
+- Two vector elements hashing to the same alert label set abort that rule's evaluation with a duplicate label set error -> RUL-R09
+- Restored groups resume pending alerts from their persisted state after a restart instead of restarting the for clock -> RUL-R10

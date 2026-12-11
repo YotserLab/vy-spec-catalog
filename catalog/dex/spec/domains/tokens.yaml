@@ -1,0 +1,146 @@
+domain: tokens
+prefix: TOK
+summary: Token endpoint grants, ID and access token claims, refresh-token lifecycle and rotation, client credentials, token exchange and introspection.
+patterns: [strategy, ports-and-adapters]
+pattern_details:
+  strategy:
+    roles:
+      context: [tokens.RefreshStore, tokens.LookupRefreshToken]
+      strategy: RefreshStrategy
+    evidence: ["server/tokens/refresh_strategy.go", "server/tokens/refresh_store.go", "server/tokens/refresh_lookup.go"]
+    note: "RefreshStrategy policy object decides refresh-token aging, reuse windows and whether rotation applies"
+  ports-and-adapters:
+    roles:
+      port: Signer
+      adapters: [local, vault, mock]
+      rotation: rotationStrategy
+    evidence: ["server/signer/signer.go", "server/signer/local.go", "server/signer/vault.go", "server/signer/rotation.go"]
+    note: "signing keys plug in behind the Signer interface with pluggable rotation backends"
+entities:
+  AuthCode:
+  - id
+  - client_id
+  - redirect_uri
+  - nonce
+  - scopes
+  - connector_id
+  - connector_data
+  - claims
+  - expiry
+  - session_id
+  - auth_time
+  - pkce
+  RefreshToken:
+  - id
+  - token
+  - obsolete_token
+  - created_at
+  - last_used
+  - client_id
+  - connector_id
+  - connector_data
+  - claims
+  - scopes
+  - nonce
+  RefreshTokenRef:
+  - id
+  - client_id
+  - created_at
+  - last_used
+  - session_id
+  OfflineSessions:
+  - user_id
+  - conn_id
+  - refresh
+  - connector_data
+  Keys:
+  - signing_key
+  - signing_key_pub
+  - verification_keys
+  - next_rotation
+states:
+  AuthCode: issued -> redeemed | expired
+  RefreshToken: issued -> active -> rotated -> expired | revoked
+permissions:
+  client_app:
+  - exchange_authorization_code
+  - refresh_tokens
+  - client_credentials
+  - token_exchange
+  resource_server:
+  - introspect_token
+  connector_admin:
+  - list_refresh_tokens
+  - revoke_refresh_tokens
+rules:
+  TOK-R01: An authorization code is single-use - redemption deletes it atomically before minting, so a concurrent second redemption fails with invalid_grant.
+  TOK-R02: Code exchange requires client authentication, a non-expired code bound to that client, the same redirect_uri as the authorization request, and a valid PKCE code_verifier when a challenge was stored.
+  TOK-R03: Every token response includes an access token; an ID token is added only when openid was requested, and a refresh token only under TOK-R06.
+  TOK-R04: ID token claims are scope-gated - email adds email and email_verified, profile adds name and preferred_username, groups adds groups, federated:id adds federated_claims - and nonce, auth_time and sid are carried from the authorization.
+  TOK-R05: The ID token audience contains the client ID plus trusted peer IDs named by cross-client scopes, azp is set when more than one audience exists, sub encodes the userID+connectorID pair, and at_hash/c_hash bind the access token and code.
+  TOK-R06: A refresh token is issued only when the connector implements refresh, allows the refresh_token grant, and the client requested offline_access.
+  TOK-R07: With rotation enabled each refresh replaces the token secret; the previous token stays redeemable only inside the configured reuse interval and then returns the rotated token - later reuse fails as invalid_grant.
+  TOK-R08: Refresh tokens expire by absolute lifetime from creation and/or inactivity window from last use, each disabled when zero; expired or revoked lookups return invalid_grant.
+  TOK-R09: A refresh token presented by a client other than the one it was issued to is rejected as claimed-by-another-client and answered with invalid_grant.
+  TOK-R10: A refresh request may narrow scopes but never widen beyond the originally authorized set; omitted scopes default to the original set.
+  TOK-R11: With sessions enabled, refresh resolves identity from stored UserIdentity claims without calling upstream; without sessions it calls the connector's Refresh with stored connector data.
+  TOK-R12: An upstream invalid_grant or a user-revoked signal during refresh maps to invalid_grant so clients start a new login instead of retrying.
+  TOK-R13: client_credentials requires a confidential client, issues tokens whose subject is the client ID, never issues refresh tokens, and rejects the offline_access and federated:id scopes.
+  TOK-R14: Token exchange (RFC 8693) requires connector_id naming a connector that verifies subject tokens; subject_token_type must be an ID or access token and requested_token_type defaults to access token or may request an ID token, returning a single token plus issued_token_type.
+  TOK-R15: Introspection reports active=false with HTTP 200 for unknown, expired, revoked or wrong-secret tokens; for clients with refreshTokenLifetime=session it also reports inactive when the token's sid names an ended session.
+use_cases:
+  TOK-UC01:
+    priority: P1
+    story: Client redeems an authorization code for tokens
+    rules:
+    - TOK-R01
+    - TOK-R02
+    - TOK-R03
+    - TOK-R05
+    acceptance:
+    - Given a valid code, client credentials, matching redirect_uri and PKCE verifier, when the client posts to /token, then access, ID and optionally refresh tokens are issued
+    - Given the same code redeemed twice, when the second request arrives, then it fails with invalid_grant
+    - Given a code issued to client A, when client B presents it, then it fails with invalid_grant
+  TOK-UC02:
+    priority: P1
+    story: Client refreshes an access token
+    rules:
+    - TOK-R06
+    - TOK-R07
+    - TOK-R08
+    - TOK-R10
+    - TOK-R11
+    acceptance:
+    - Given a valid refresh token and offline_access originally granted, when the client refreshes with a narrower scope, then new tokens are issued with the narrowed scopes
+    - Given a refresh requesting a scope outside the original set, when the request arrives, then it fails with invalid_request
+    - Given rotation enabled and reuse interval elapsed, when the old token is replayed, then it fails with invalid_grant
+  TOK-UC03:
+    priority: P2
+    story: Confidential client obtains machine tokens
+    rules:
+    - TOK-R13
+    acceptance:
+    - Given a confidential client posting client_credentials with profile scope, when the grant runs, then tokens carry the client ID as subject and no refresh token
+    - Given a public client attempting client_credentials, when the grant runs, then it fails with unauthorized_client
+    - Given offline_access requested, when the grant runs, then it fails with invalid_scope
+  TOK-UC04:
+    priority: P2
+    story: Client exchanges a subject token for a new token
+    rules:
+    - TOK-R14
+    acceptance:
+    - Given a valid ID token subject_token and connector_id of a verifying connector, when the client requests an access token, then a single access token with issued_token_type is returned
+    - Given an unsupported subject_token_type, when the request arrives, then it fails with invalid_request
+  TOK-UC05:
+    priority: P3
+    story: Resource server introspects a token
+    rules:
+    - TOK-R15
+    acceptance:
+    - Given an expired access token, when a resource server posts it to /token/introspect, then the response is HTTP 200 with active=false
+    - Given a session-bound client's token whose session ended, when it is introspected, then it reports active=false even before token expiry
+edge_cases:
+- Two clients race to redeem the same refresh token inside the reuse window -> the obsolete token returns the already-rotated token instead of failing -> TOK-R07
+- Refresh token minted before sessions were enabled has no UserIdentity -> refresh fails invalid_grant under sessions -> TOK-R11
+- Refresh token presented by introspection without client binding still validates secret and expiry -> TOK-R15, TOK-R08
+- Auth code deleted before signing fails leaves the code spent -> replay safety prioritized over retry -> TOK-R01

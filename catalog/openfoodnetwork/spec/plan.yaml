@@ -1,0 +1,109 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  framework: "Ruby on Rails monolith with engines (catalog, web, order_management, dfc_provider)"
+  database: "PostgreSQL via ActiveRecord"
+  cache_queue: "Redis with Sidekiq and sidekiq-scheduler for background jobs"
+  frontend: "HAML server-rendered admin plus AngularJS shopper UI (shakapacker/sprockets)"
+  payments: "Stripe and PayPal SDKs behind order payment states"
+  auth: "Devise plus OpenID Connect for the Data Food Consortium realm"
+  api: "JSON:API style endpoints documented with rswag"
+decisions:
+  D01:
+    decision: "Single Rails deployable split into engines (catalog, web, order_management, dfc_provider)"
+    because: "upstream ships one application with engine boundaries; constraints.infra_allowed lists postgresql, redis and sidekiq"
+    rejected: "separately deployed per-domain services"
+    accepted_loss: "engine boundaries are weaker than network isolation"
+    revisit_when: "a service extraction is justified by scale or team ownership"
+  D02:
+    decision: "Order, cycle and subscription lifecycles modeled with state_machines-activerecord"
+    because: "checkout and order-cycle transitions need explicit states, transition guards and history"
+    rejected: "ad-hoc status flag columns without transition rules"
+    accepted_loss: "the state machine DSL constrains the most complex transitions"
+    revisit_when: "transitions outgrow the state machine DSL"
+  D03:
+    decision: "Recurring and deferred work (proxy orders, mails, sync) runs on Sidekiq over Redis"
+    because: "order-cycle schedules and subscription proxy orders are asynchronous by nature"
+    rejected: "synchronous in-request processing of cycle work"
+    accepted_loss: "job retries and queue monitoring become operational concerns"
+    revisit_when: "job volume outgrows a single Sidekiq deployment"
+  D04:
+    decision: "Financial and catalog records use paranoia-style soft-deletes"
+    because: "vouchers, fees and orders must remain explainable historically per NF04"
+    rejected: "hard deletes with separate archive tables"
+    accepted_loss: "every query must respect the deleted_at default scope"
+    revisit_when: "soft-delete scoping leaks into hot read paths"
+  D05:
+    decision: "Data Food Consortium integration via the dfc_provider engine and datafoodconsortium-connector with OpenID Connect"
+    because: "wholesale buyers require DFC-compliant catalog and order exchange"
+    rejected: "custom bilateral integrations per buyer"
+    accepted_loss: "DFC specification changes require connector updates"
+    revisit_when: "DFC publishes a new connector version"
+data_model:
+  Enterprise: {fields: [id, name, sells, visible, is_primary_producer, permalink, owner_id]}
+  Exchange: {fields: [id, order_cycle_id, sender_id, receiver_id, incoming], relations: [{to: OrderCycle, kind: many-to-one, via: order_cycle_id}, {to: Enterprise, kind: many-to-one, via: sender_id}, {to: Enterprise, kind: many-to-one, via: receiver_id}]}
+  ExchangeVariant: {fields: [exchange_id, variant_id], relations: [{to: Exchange, kind: many-to-one, via: exchange_id}, {to: Variant, kind: many-to-one, via: variant_id}]}
+  EnterpriseFee: {fields: [id, enterprise_id, fee_type, name, calculator_type, inherits_tax_category, tax_category_id], relations: [{to: Enterprise, kind: many-to-one, via: enterprise_id}]}
+  Product: {fields: [id, name, variants]}
+  Variant: {fields: [id, product_id, sku, price, on_demand, deleted], relations: [{to: Product, kind: many-to-one, via: product_id}]}
+  OrderCycle: {fields: [id, name, coordinator_id, orders_open_at, orders_close_at, opened_at, processed_at, mails_sent]}
+  OrderCycleSchedule: {fields: [order_cycle_id, schedule_id], relations: [{to: OrderCycle, kind: many-to-one, via: order_cycle_id}, {to: Schedule, kind: many-to-one, via: schedule_id}]}
+  Schedule: {fields: [id, order_cycle_ids]}
+  DistributorPaymentMethod: {fields: [id, distributor_id, payment_method_id], relations: [{to: Enterprise, kind: many-to-one, via: distributor_id}]}
+  DistributorShippingMethod: {fields: [id, distributor_id, shipping_method_id], relations: [{to: Enterprise, kind: many-to-one, via: distributor_id}]}
+  Order: {fields: [id, number, state, payment_state, shipment_state, order_cycle_id, distributor_id, customer_id, user_id, email, total], relations: [{to: OrderCycle, kind: many-to-one, via: order_cycle_id}, {to: Enterprise, kind: many-to-one, via: distributor_id}, {to: Customer, kind: many-to-one, via: customer_id}, {to: SpreeUser, kind: many-to-one, via: user_id}]}
+  LineItem: {fields: [id, order_id, variant_id, quantity, price], relations: [{to: Order, kind: many-to-one, via: order_id}, {to: Variant, kind: many-to-one, via: variant_id}]}
+  Payment: {fields: [id, order_id, amount, state], relations: [{to: Order, kind: many-to-one, via: order_id}]}
+  Shipment: {fields: [id, order_id, state, shipping_rates], relations: [{to: Order, kind: many-to-one, via: order_id}]}
+  StateChange: {fields: [order_id, name, previous_state, next_state], relations: [{to: Order, kind: many-to-one, via: order_id}]}
+  SpreeOrder: {fields: [id, state, order_cycle_id], relations: [{to: OrderCycle, kind: many-to-one, via: order_cycle_id}]}
+  OrderBalance: {fields: [order_id, amount, label], relations: [{to: Order, kind: one-to-one, via: order_id}]}
+  SpreeAdjustment: {fields: [id, order_id, originator_type, amount, included_tax, label, state], relations: [{to: Order, kind: many-to-one, via: order_id}]}
+  Voucher: {fields: [id, enterprise_id, code, type, amount, external_voucher_id], relations: [{to: Enterprise, kind: many-to-one, via: enterprise_id}]}
+  Customer: {fields: [id, enterprise_id, user_id, email, code, customer_type, first_name, last_name, enterprise_name, enterprise_abn], relations: [{to: Enterprise, kind: many-to-one, via: enterprise_id}, {to: SpreeUser, kind: many-to-one, via: user_id}]}
+  CustomerAccountTransaction: {fields: [id, customer_id, amount, balance, currency, payment_id], relations: [{to: Customer, kind: many-to-one, via: customer_id}, {to: Payment, kind: many-to-one, via: payment_id}]}
+  SpreeUser: {fields: [id, email, admin, confirmed_at]}
+  Subscription: {fields: [id, shop_id, customer_id, schedule_id, shipping_method_id, payment_method_id, begins_at, ends_at, paused_at, canceled_at], relations: [{to: Enterprise, kind: many-to-one, via: shop_id}, {to: Customer, kind: many-to-one, via: customer_id}, {to: Schedule, kind: many-to-one, via: schedule_id}]}
+  SubscriptionLineItem: {fields: [id, subscription_id, variant_id, quantity], relations: [{to: Subscription, kind: many-to-one, via: subscription_id}, {to: Variant, kind: many-to-one, via: variant_id}]}
+  ProxyOrder: {fields: [id, subscription_id, order_cycle_id, order_id, canceled_at], relations: [{to: Subscription, kind: many-to-one, via: subscription_id}, {to: OrderCycle, kind: many-to-one, via: order_cycle_id}, {to: SpreeOrder, kind: many-to-one, via: order_id}]}
+contracts:
+  checkout_flow:
+    kind: http
+    producer: orders
+    consumers: [catalog, customers, order_cycles, adjustments]
+    rules: [ORD-R01, ORD-R07, ORD-R09, ORD-R10]
+  payment_gateways:
+    kind: http
+    producer: orders
+    consumers: ["Stripe", "PayPal"]
+    rules: [ORD-R03, ORD-R04, SUB-R03]
+  proxy_order_sync:
+    kind: job
+    producer: subscriptions
+    consumers: [order_cycles, orders]
+    idempotency: "one proxy order per subscription per order cycle; re-sync updates the same proxy instead of duplicating"
+    on_failure: "sync retries on the next cycle transition and canceled proxies stay canceled per SUB-R06 and SUB-R08"
+    rules: [SUB-R04, SUB-R05, SUB-R06, SUB-R08, OCD-R05]
+  cycle_notifications:
+    kind: job
+    producer: order_cycles
+    consumers: [customers, subscriptions]
+    idempotency: "mails_sent and processed_at flags make mailer runs idempotent per cycle"
+    on_failure: "failed mailer runs leave the flags unset so the next scheduler pass retries"
+    rules: [OCD-R04, OCD-R05, SUB-R08]
+  dfc_integration:
+    kind: http
+    producer: catalog
+    consumers: ["Data Food Consortium connector"]
+    rules: [CAT-R04, CAT-R05, OCD-R01]
+external:
+  - "Stripe"
+  - "PayPal"
+  - "Data Food Consortium connector"
+  - "OpenID Connect identity provider (DFC realm)"
+  - "SMTP email server"
+  - "shopper browsers and AngularJS storefront"
+structure:
+  - "app/: Rails models, services, controllers and workers"
+  - "engines/: catalog, web, order_management, dfc_provider Rails engines"
+  - "config/ and db/: configuration and schema"
+  - "app/workers or lib/: Sidekiq jobs"

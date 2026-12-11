@@ -1,0 +1,85 @@
+domain: storage
+prefix: STR
+summary: "Trace persistence: pluggable storage backends behind a shared reader/writer contract, span sanitization, memory ring buffer, badger embedded store, remote grpc backend and search capabilities."
+patterns: [ports-and-adapters, factory, adapter]
+pattern_details:
+  ports-and-adapters:
+    roles:
+      core: ["tracestore.Reader", "tracestore.Writer"]
+      adapters: ["memory", "badger", "cassandra", "elasticsearch", "opensearch", "clickhouse", "grpc"]
+    evidence: ["internal/storage/v2/api/tracestore/reader.go", "internal/storage/v2/api/tracestore/writer.go", "internal/storage/v2/"]
+    note: "all backends implement the v2 tracestore reader/writer contract; backend selected by config"
+  factory:
+    roles:
+      factory: "tracestore.Factory (per-backend factories under internal/storage/v2/*)"
+      products: ["tracestore.Reader", "tracestore.Writer"]
+    evidence: ["internal/storage/v2/api/tracestore/factory.go", "internal/storage/v2/"]
+  adapter:
+    roles:
+      adapter: ["v1adapter.TraceReader", "v1adapter.TraceWriter", "v1adapter.DepReader"]
+      adaptee: ["tracestore.Reader", "tracestore.Writer"]
+      target: "v1 storage API"
+    evidence: ["internal/storage/v2/v1adapter/"]
+    note: "v1adapter translates the legacy v1 query/write API onto v2 backends"
+entities:
+  TraceStore:
+  - backend_type
+  - traces
+  - dependencies
+  Trace:
+  - trace_id
+  - spans
+  - start_time
+  - duration
+  - service_names
+  DependencyLink:
+  - parent
+  - child
+  - call_count
+states:
+  Trace: written -> indexed -> searchable -> archived
+  TraceStore: configured -> started -> serving | degraded
+permissions:
+  operator:
+  - configure_backend
+  - query_traces
+  - archive_traces
+rules:
+  STR-R01: "Trace backends are named under jaeger_storage backends and support memory, badger, cassandra, elasticsearch, opensearch, clickhouse and grpc remote storage."
+  STR-R02: "WriteTraces is contractually synchronous: it returns nil only after the batch is durably persisted; Elasticsearch/OpenSearch writing is asynchronous by default as an explicit RFC deviation."
+  STR-R03: "Memory storage stores traces in a ring buffer bounded by max_traces, which must be greater than zero and applies per tenant when tenancy is enabled."
+  STR-R04: "GetTraces returns single-use iterators of ptrace.Traces chunks that never mix spans from multiple traces; large traces may split across consecutive chunks."
+  STR-R05: "FindTraces, FindTraceIDs and FindTraceSummaries share the same query parameters; summaries fall back to client-side aggregation when the backend cannot compute them natively."
+  STR-R06: "FindSpans returns pages of individual spans matching a query and may be unsupported by a backend, which reports ErrUnsupported."
+  STR-R07: "Search depth is capped at MaxSearchDepth 10000 and results are paginated with opaque page tokens."
+  STR-R08: "Backends that reject spans with terminal errors return RejectedSpansError identifying each rejected span so callers can re-route poison pills while retrying transient failures."
+  STR-R09: "GetServices and GetOperations only return names observed within the backend's retention period."
+  STR-R10: "Badger provides an embedded LSM key-value backend requiring no external service, suitable for single-node deployments."
+  STR-R11: "The grpc backend forwards storage operations to a remote Jaeger remote-storage endpoint, enabling centralized storage for agents and queries."
+  STR-R12: "Dependency links between services are stored separately from spans and served by the dependency reader for the service map."
+use_cases:
+  STR-UC01:
+    priority: P1
+    story: Operator stores spans in the embedded memory backend for all-in-one use
+    rules: [STR-R01, STR-R03, ING-R05]
+    acceptance:
+    - "Given memory backend with max_traces 100000, when more than 100000 traces are written, then the oldest traces are evicted from the ring buffer"
+  STR-UC02:
+    priority: P1
+    story: Query service retrieves traces by ID and by search parameters
+    rules: [STR-R04, STR-R05, STR-R07]
+    acceptance:
+    - "Given two stored traces, when GetTraces is called with both IDs, then chunks are returned grouped per trace without mixing"
+    - "Given a query with limit, when more results exist, then a next page token is returned"
+  STR-UC03:
+    priority: P2
+    story: Operator inspects the service dependency graph
+    rules: [STR-R12]
+    acceptance:
+    - "Given stored spans with parent-child service references, when dependencies are queried, then deduplicated service links with call counts are returned"
+edge_cases:
+  - "trace larger than chunk limits -> STR-R04"
+  - "backend without summary support -> STR-R05"
+  - "terminally rejected span -> STR-R08"
+  - "max_traces zero -> STR-R03"
+  - "search depth above 10000 -> STR-R07"

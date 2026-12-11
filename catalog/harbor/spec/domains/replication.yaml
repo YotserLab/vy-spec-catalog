@@ -1,0 +1,115 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: replication
+prefix: REP
+summary: "Cross-registry replication policies: source and destination registries, namespace filters, schedule and manual triggers, deletion propagation, speed limits and execution tracking."
+patterns: [state-machine, embedded-queue, repository, adapter]
+pattern_details:
+  state-machine:
+    roles:
+      context: job.Execution
+      states: [PendingStatus, ScheduledStatus, RunningStatus, SuccessStatus, ErrorStatus, StoppedStatus]
+    evidence: ["src/common/job/models/models.go", "src/pkg/task/model.go", "src/jobservice/runner/redis.go"]
+    note: "replication executions are jobservice jobs moving through pending/scheduled/running/success/error/stopped"
+  embedded-queue:
+    roles:
+      scheduler: scheduler
+      jobs: [periodic_job, replication execution]
+    evidence: ["src/pkg/scheduler/scheduler.go", "src/pkg/scheduler/periodic_job.go", "src/pkg/task/execution.go"]
+    note: "scheduled and manual replication triggers enqueue executions processed by the jobservice"
+  repository:
+    roles:
+      store: replication manager/dao
+      impls: [pkg/replication/dao]
+    evidence: ["src/pkg/replication/manager.go", "src/pkg/replication/dao", "src/pkg/replication/model/model.go"]
+    note: "replication policies and executions persisted via manager + ORM dao"
+  adapter:
+    roles:
+      adapter: reg adapter factory
+      adaptee: remote registry API
+      target: reg.Manager
+    evidence: ["src/pkg/reg/adapter/adapter.go", "src/pkg/reg/adapter", "src/pkg/reg/manager.go"]
+    note: "destination/source registries plug in through RegisterFactory-registered adapters"
+entities:
+  ReplicationPolicy:
+    - id
+    - name
+    - description
+    - creator
+    - src_registry_id
+    - dest_registry_id
+    - dest_namespace
+    - dest_namespace_replace_count
+    - override
+    - enabled
+    - trigger
+    - filters
+    - replicate_deletion
+    - speed_kb
+    - copy_by_chunk
+    - single_active_replication
+  ReplicationExecution:
+    - id
+    - policy_id
+    - trigger
+    - status
+    - start_time
+    - end_time
+  ReplicationResource:
+    - resource_type
+    - namespace
+    - repository
+    - tag
+    - digest
+    - deleted
+states:
+  ReplicationPolicy: "disabled -> enabled -> disabled"
+  ReplicationExecution: "Pending -> Running -> Success | Error | Stopped"
+permissions:
+  system_admin: [create, edit, delete, execute, view_executions]
+  project_admin: [create, edit, delete, execute, view_executions]
+  developer: [view_executions]
+  robot: [execute]
+rules:
+  REP-R01: A replication policy copies artifacts from a source registry to a destination registry, optionally across namespaces.
+  REP-R02: dest_namespace rewrites the target namespace and dest_namespace_replace_count controls how many namespace segments are replaced.
+  REP-R03: Filters restrict which resources replicate using resource type, namespace and repository/tag pattern criteria.
+  REP-R04: Trigger kinds are manual for on-demand execution and schedule with a cron expression for recurring runs.
+  REP-R05: replicate_deletion propagates artifact deletions from source to destination when enabled; otherwise only additions and updates replicate.
+  REP-R06: override controls whether destination artifacts with the same digest are overwritten or skipped.
+  REP-R07: speed_kb throttles replication bandwidth per policy; copy_by_chunk enables chunked copying for large artifacts.
+  REP-R08: single_active_replication ensures only one execution per policy runs at a time; concurrent triggers are rejected.
+  REP-R09: Each execution records per-resource results; failures mark individual resources failed without aborting the whole run.
+  REP-R10: Replication executions move through the shared job lifecycle Pending, Running, Success, Error and Stopped.
+  REP-R11: Completed and failed replication executions emit REPLICATION notification events for subscribed webhooks.
+  REP-R12: Executing a disabled policy is rejected with a precondition error for both manual and scheduled triggers.
+use_cases:
+  REP-UC01:
+    priority: P1
+    story: Admin replicates a project to a disaster-recovery registry nightly
+    rules: [REP-R01, REP-R04, REP-R05]
+    acceptance:
+      - "Given a policy from registry A to registry B with cron trigger, when the schedule fires, then artifacts replicate and deletions propagate"
+  REP-UC02:
+    priority: P1
+    story: Admin filters replication to one namespace
+    rules: [REP-R01, REP-R03]
+    acceptance:
+      - "Given a filter on namespace 'prod', when replication runs, then only repositories under prod are copied"
+  REP-UC03:
+    priority: P2
+    story: Developer triggers manual replication on demand
+    rules: [REP-R04, REP-R09]
+    acceptance:
+      - "Given a manual-trigger policy, when executed, then an execution record lists per-resource success or failure"
+  REP-UC04:
+    priority: P3
+    story: Admin throttles replication bandwidth
+    rules: [REP-R07]
+    acceptance:
+      - "Given speed_kb set to 1024, when artifacts copy, then transfer rate is capped at 1MB/s"
+edge_cases:
+  - "Concurrent trigger with single_active_replication -> REP-R08"
+  - "Destination artifact exists with same digest -> REP-R06"
+  - "Namespace rewrite misconfiguration -> REP-R02"
+  - "Disabled policy execution rejected -> REP-R12"

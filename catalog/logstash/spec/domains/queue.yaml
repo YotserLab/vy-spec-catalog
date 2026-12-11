@@ -1,0 +1,67 @@
+domain: queue
+prefix: QUE
+summary: Queueing layer covering memory versus persisted queue, page/checkpoint mechanics, capacity limits, drain behavior and crash recovery.
+patterns: [factory, embedded-queue]
+pattern_details:
+  factory:
+    roles:
+      factory: QueueFactoryExt
+      products: [JRubyWrappedAckedQueueExt, JrubyWrappedSynchronousQueueExt]
+    evidence: ["logstash-core/src/main/java/org/logstash/ackedqueue/QueueFactoryExt.java"]
+    note: "queue.type memory|persisted selects the bounded synchronous queue or the acked page store at pipeline construction"
+  embedded-queue:
+    roles:
+      queue: org.logstash.ackedqueue.Queue
+      pages: [Page, PageFactory]
+      checkpoints: Checkpoint
+      batches: [AckedBatch, AckedReadBatch]
+    evidence: ["logstash-core/src/main/java/org/logstash/ackedqueue/Queue.java", "logstash-core/src/main/java/org/logstash/ackedqueue/io/", "logstash-core/src/main/java/org/logstash/ackedqueue/Checkpoint.java"]
+    note: "persisted queue writes fixed-size pages, checkpoints acknowledgements and replays unacked pages after crash"
+entities:
+  Queue:
+  - type
+  - capacity
+  - page capacity
+  - checkpoint settings
+states:
+  Queue: configured -> active -> drained | stopped
+permissions:
+  operator:
+  - select_queue_type
+  - tune_queue_capacity
+  - drain_queue
+rules:
+  QUE-R01: queue.type selects between memory (in-heap, lost on crash) and persisted (on-disk acked queue surviving restarts); memory is the default.
+  QUE-R02: The persisted queue stores events in fixed-size pages under path.queue with page_capacity defaulting to 64mb.
+  QUE-R03: queue.max_bytes caps total persisted queue size (default 1024mb) and queue.max_events caps event count, with 0 meaning unlimited.
+  QUE-R04: Acknowledgements are checkpointed after configurable counts of acks and writes or a time interval, bounding replay scope on crash.
+  QUE-R05: queue.checkpoint.retry controls whether failed checkpoint writes are retried, trading durability for availability.
+  QUE-R06: queue.compression optionally compresses persisted pages with levels none, speed, balanced, size or disabled.
+  QUE-R07: queue.drain makes the pipeline wait for the queue to empty before shutting down, used mainly with the memory queue.
+  QUE-R08: On startup the persisted queue replays unacknowledged pages from the last checkpoint, recovering events written before a crash.
+  QUE-R09: When the persisted queue reaches capacity, input ingestion is throttled until workers acknowledge enough events to free space.
+  QUE-R10: pipeline.buffer.type selects heap or direct memory for in-flight batch buffers, trading GC pressure for off-heap capacity.
+use_cases:
+  QUE-UC01:
+    priority: P1
+    story: Operator enables persisted queue so a crash does not lose in-flight events
+    rules:
+    - QUE-R01
+    - QUE-R02
+    - QUE-R08
+    acceptance:
+    - Given queue.type persisted and events written but not yet acked, when Logstash crashes and restarts, then those events are replayed from disk
+    - Given queue.type memory, when the process dies, then queued events are lost
+  QUE-UC02:
+    priority: P2
+    story: Queue fills under load and inputs throttle instead of dropping data
+    rules:
+    - QUE-R03
+    - QUE-R04
+    - QUE-R09
+    acceptance:
+    - Given max_bytes reached and outputs stalled, when inputs keep producing, then ingestion slows until acks free capacity
+edge_cases:
+  - "Crash between write and checkpoint -> QUE-R08"
+  - "Checkpoint write fails -> QUE-R05"
+  - "queue.drain with slow consumers -> QUE-R07"

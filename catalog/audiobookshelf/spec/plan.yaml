@@ -1,0 +1,232 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Node.js + Express 4 REST API"
+  database: "SQLite via Sequelize ORM (server/Database.js)"
+  auth: "express-session + passport/passport-jwt for API keys; optional OpenID Connect via openid-client"
+  realtime: "socket.io for live listening activity"
+  media: "direct file streaming plus on-demand HLS transcoding through the external ffmpeg binary (BinaryManager)"
+  background: "in-process TaskManager, CronManager and filesystem Watcher (no external queue)"
+  email: "nodemailer over SMTP"
+  frontend: "separate Vue SPA client served by the same server"
+decisions:
+  D01:
+    decision: "Persist everything in embedded SQLite through Sequelize"
+    because: "single-node self-hosted app per constraints.infra_allowed; zero external services to operate"
+    rejected: "PostgreSQL/MySQL requiring a separate database server"
+    accepted_loss: "no multi-instance or horizontal scaling"
+    revisit_when: "multi-server deployments become a requirement"
+  D02:
+    decision: "Transcode to HLS on demand per playback session using the ffmpeg binary"
+    because: "NF01 requires progressive streaming; NF02 keeps CPU work off the request path via background tasks"
+    rejected: "pre-transcoding the whole library at scan time"
+    accepted_loss: "CPU spikes and latency on first play of incompatible codecs"
+    revisit_when: "playback volume makes on-demand transcoding a bottleneck"
+  D03:
+    decision: "Issue API keys as JWTs validated independently of the session user"
+    because: "third-party players need stateless scoped credentials (USR-R07, ACC-R08)"
+    rejected: "requiring full user sessions for every client"
+    accepted_loss: "revocation relies on the key's active flag and expiry"
+    revisit_when: "finer-grained per-key revocation or rotation is needed"
+  D04:
+    decision: "Fetch metadata lazily from external providers and cache results"
+    because: "provider APIs are slow and rate-limited; NF02 forbids blocking API responses"
+    rejected: "eager metadata sync of the whole catalog"
+    accepted_loss: "stale metadata until caches expire or are purged (OPS-R06)"
+    revisit_when: "metadata freshness becomes a hard requirement"
+data_model:
+  Author:
+    fields: [id, name]
+  Series:
+    fields: [id, name, description]
+  Book:
+    fields: [id, title, subtitle, publishedYear, publisher, description, isbn, asin, language, explicit, abridged, duration, narrators, audioFiles, ebookFile, chapters, tags, genres]
+    relations:
+      - {to: Author, kind: many-to-many, via: bookAuthors}
+      - {to: Series, kind: many-to-many, via: seriesBooks}
+      - {to: Collection, kind: many-to-many, via: collectionBooks}
+      - {to: Playlist, kind: many-to-many, via: playlistItems}
+      - {to: MediaProgress, kind: one-to-many, via: mediaItemId}
+      - {to: PlaybackSession, kind: one-to-many, via: mediaItemId}
+      - {to: MediaItemShare, kind: one-to-many, via: mediaItemId}
+  Podcast:
+    fields: [id, title, author, feedURL, releaseDate, explicit, autoDownloadEpisodes, autoDownloadSchedule, maxEpisodesToKeep, maxNewEpisodesToDownload]
+    relations:
+      - {to: Author, kind: many-to-one, via: author}
+      - {to: PodcastEpisode, kind: one-to-many, via: episodes}
+      - {to: Feed, kind: one-to-many, via: entityId}
+      - {to: MediaProgress, kind: one-to-many, via: podcastId}
+  PodcastEpisode:
+    fields: [id, title, pubDate, audioFile, ebookFile]
+    relations:
+      - {to: Podcast, kind: many-to-one, via: podcastId}
+      - {to: MediaProgress, kind: one-to-many, via: mediaItemId}
+      - {to: PlaybackSession, kind: one-to-many, via: mediaItemId}
+      - {to: Playlist, kind: many-to-many, via: playlistItems}
+      - {to: MediaItemShare, kind: one-to-many, via: mediaItemId}
+  Collection:
+    fields: [id, name, description, books]
+    relations:
+      - {to: Book, kind: many-to-many, via: books}
+      - {to: Feed, kind: one-to-many, via: entityId}
+  Playlist:
+    fields: [id, name, description, mediaItems]
+    relations:
+      - {to: Book, kind: many-to-many, via: mediaItems}
+      - {to: PodcastEpisode, kind: many-to-many, via: mediaItems}
+      - {to: Feed, kind: one-to-many, via: entityId}
+  Library:
+    fields: [id, name, displayOrder, icon, mediaType(book|podcast), provider, lastScan, settings, folders]
+    relations:
+      - {to: LibraryFolder, kind: one-to-many, via: folders}
+      - {to: LibraryItem, kind: one-to-many, via: items}
+      - {to: Task, kind: one-to-many, via: data}
+  LibraryFolder:
+    fields: [id, path, libraryId]
+    relations:
+      - {to: Library, kind: many-to-one, via: libraryId}
+  LibraryItem:
+    fields: [id, ino, path, relPath, mediaId, mediaType, isFile, isMissing, isInvalid, libraryFiles, title fields]
+    relations:
+      - {to: Library, kind: many-to-one, via: libraryId}
+  MediaProgress:
+    fields: [id, userId, mediaItemId, mediaItemType, duration, currentTime, isFinished, finishedAt, hideFromContinueListening, ebookLocation, ebookProgress, podcastId]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: Book, kind: many-to-one, via: mediaItemId}
+      - {to: PodcastEpisode, kind: many-to-one, via: mediaItemId}
+      - {to: Podcast, kind: many-to-one, via: podcastId}
+  Session:
+    fields: [id, ipAddress, userAgent, createdAt, lastOnlineAt, token]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  PlaybackSession:
+    fields: [id, userId, mediaItemId, mediaItemType, displayTitle, displayAuthor, duration, playMethod, mediaPlayer, startTime, currentTime, timeListening, coverPath, mediaMetadata]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: Book, kind: many-to-one, via: mediaItemId}
+      - {to: PodcastEpisode, kind: many-to-one, via: mediaItemId}
+      - {to: Stream, kind: one-to-many, via: sessionId}
+  Device:
+    fields: [deviceId, clientName, clientVersion, deviceName, deviceVersion, ipAddress]
+  User:
+    fields: [id, username, email, pash, type(root|admin|user|guest), token, isActive, isLocked, lastSeen, permissions, bookmarks, extraData]
+    relations:
+      - {to: ApiKey, kind: one-to-many, via: userId}
+      - {to: MediaProgress, kind: one-to-many, via: userId}
+      - {to: PlaybackSession, kind: one-to-many, via: userId}
+      - {to: UserPermissions, kind: one-to-one, via: userId}
+  ApiKey:
+    fields: [id, name, description, userId, expiresAt, lastUsedAt, isActive, permissions]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  UserPermissions:
+    fields: [accessExplicitContent, delete, update, download, upload, selectedTagsNotAccessible, itemTagsSelected, libraries]
+    relations:
+      - {to: Library, kind: many-to-many, via: libraries}
+  MediaItemShare:
+    fields: [id, slug, mediaItemId, mediaItemType, expiresAt, createdBy]
+    relations:
+      - {to: Book, kind: many-to-one, via: mediaItemId}
+      - {to: PodcastEpisode, kind: many-to-one, via: mediaItemId}
+      - {to: User, kind: many-to-one, via: createdBy}
+  Feed:
+    fields: [id, title, entityType, entityId, feedURL, lastUpdated]
+    relations:
+      - {to: FeedEpisode, kind: one-to-many, via: feedId}
+  FeedEpisode:
+    fields: [id, feedId, title, pubDate, audioURL, ebookURL]
+    relations:
+      - {to: Feed, kind: many-to-one, via: feedId}
+  Task:
+    fields: [id, type, data, progress, status]
+  Backup:
+    fields: [id, fullPath, createdAt, size]
+  Stream:
+    fields: [id, sessionId, ffmpeg, playlistPath, segmentLength]
+    relations:
+      - {to: PlaybackSession, kind: many-to-one, via: sessionId}
+contracts:
+  rest-api:
+    kind: http
+    producer: [access, users, sessions, catalog, libraries, progress, sharing, operations]
+    consumers: ["media players"]
+    idempotency: "reads are idempotent; mutations use per-endpoint permission checks (ACC-R02)"
+    rules: [ACC-R01, ACC-R02, ACC-R08]
+  playback-stream:
+    kind: http
+    producer: operations
+    consumers: ["media players"]
+    idempotency: "GET range requests stream progressively; repeatable without side effects (OPS-R04)"
+    rules: [OPS-R02, OPS-R03, OPS-R04, SES-R02]
+  hls-transcode:
+    kind: job
+    producer: sessions
+    consumers: [operations]
+    idempotency: "stream keyed by sessionId; a new play reuses or replaces the open session (SES-R06)"
+    on_failure: "ffmpeg failure aborts the stream; the client falls back to direct streaming or an error"
+    rules: [OPS-R02, OPS-R03]
+  library-scan:
+    kind: job
+    producer: libraries
+    consumers: [operations, catalog]
+    idempotency: "tasks are queued with progress and polled; re-running a scan is safe (OPS-R01)"
+    on_failure: "task status becomes failed and the error is logged; the library retries on the next scan"
+    rules: [LIB-R02, LIB-R05, OPS-R01]
+  podcast-ingestion:
+    kind: job
+    producer: libraries
+    consumers: [catalog]
+    idempotency: "episodes matched by GUID/audio URL; retention caps bound re-downloads (LIB-R07, LIB-R08)"
+    on_failure: "failed fetch records a sync error; the next cron run retries (LIB-R02)"
+    rules: [LIB-R07, LIB-R08]
+  listening-presence:
+    kind: event
+    producer: sessions
+    consumers: ["media players"]
+    idempotency: "socket.io events are best-effort; clients reconcile via REST"
+    on_failure: "dropped events only delay presence display; REST session endpoints remain authoritative (SES-R04)"
+    rules: [SES-R03, SES-R04]
+  rss-feed:
+    kind: http
+    producer: sharing
+    consumers: ["podcast clients"]
+    idempotency: "feed URL returns current episodes; regeneration replaces content atomically (SHA-R05)"
+    rules: [SHA-R05, SHA-R06]
+  share-session:
+    kind: http
+    producer: sharing
+    consumers: [operations, "media players"]
+    idempotency: "one open share session per share via share_session_id cookie (SHA-R02)"
+    rules: [SHA-R01, SHA-R02, SHA-R03]
+  metadata-providers:
+    kind: http
+    producer: "metadata providers"
+    consumers: [catalog]
+    idempotency: "lookups are cached in ApiCacheManager; repeated requests hit cache (OPS-R06)"
+    rules: [CAT-R07, CAT-R08]
+  openid-login:
+    kind: http
+    producer: users
+    consumers: ["OIDC identity providers"]
+    idempotency: "OIDC callback links authOpenIDSub once per user (USR-R06)"
+    rules: [USR-R06]
+  backup-archive:
+    kind: job
+    producer: operations
+    consumers: []
+    idempotency: "each backup produces a new zip archive; restore is admin-only (OPS-R05)"
+    on_failure: "failed backup leaves no partial archive listed; error is logged for the admin"
+    rules: [OPS-R05]
+external:
+  - metadata providers
+  - podcast RSS sources
+  - podcast clients
+  - media players
+  - SMTP servers
+  - OIDC identity providers
+structure:
+  - server/express REST routers and SocketAuthority
+  - server/managers background and domain services
+  - server/providers external metadata providers
+  - server/scanner library scanning
+  - client Vue SPA

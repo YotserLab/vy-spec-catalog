@@ -1,0 +1,114 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  runtime: "Node.js LTS single process (server/ + Vue frontend build)"
+  backend: "Express HTTP/Socket.IO API with RedBean-node ORM on SQLite, Knex migrations"
+  frontend: "Vue 3 SPA built with Vite, served as static assets"
+  database: "SQLite file under /app/data (docker volume)"
+  scheduling: "in-process per-monitor heartbeat timers, no external queue"
+decisions:
+  D01:
+    decision: "Single-process Node.js server with embedded SQLite instead of a multi-service split"
+    because: "Self-hosted installs must run as one container with zero external dependencies; constraints forbid managed databases and brokers"
+    rejected: "Separate API/worker services with Postgres and Redis"
+    accepted_loss: "No horizontal scaling; one SQLite writer"
+    revisit_when: "Deployments need more than one replica or concurrent write throughput beyond SQLite"
+  D02:
+    decision: "Each monitor owns an in-process setTimeout heartbeat loop rather than a centralized cron or queue"
+    because: "NF01 requires per-check timeout of 80 percent of interval and self-healing after errors; per-monitor loops make retries local state"
+    rejected: "Centralized scheduler dispatching checks to workers"
+    accepted_loss: "Timer drift and one event loop shared by all monitors"
+    revisit_when: "An instance must schedule thousands of monitors with sub-second precision"
+  D03:
+    decision: "Integer-encoded heartbeat statuses (0 down, 1 up, 2 pending, 3 maintenance) with explicit important-beat transitions"
+    because: "Notification and resend semantics derive from transition types, not levels; MON-R05 encodes this directly"
+    rejected: "Boolean up/down status with separate notification flags"
+    accepted_loss: "Pending and maintenance states are invisible to naive status consumers"
+    revisit_when: "A public API contract requires richer status enums"
+  D04:
+    decision: "Public status pages served from the same process with response caching cleared on important beats"
+    because: "NF03 requires immediate reflection of state changes without hammering the database on every page view"
+    rejected: "Pre-rendered static pages or a separate status service"
+    accepted_loss: "Cache invalidation couples status pages to the heartbeat write path"
+    revisit_when: "Status pages need CDN-scale traffic isolation"
+data_model:
+  Monitor:
+    fields: ["id: integer pk", "name: string", "type: enum", "interval: integer seconds", "retryInterval: integer seconds", "timeout: integer seconds", "maxretries: integer", "resendInterval: integer", "upsideDown: boolean", "active: boolean", "pushToken: string", "url: string", "created_at: timestamp"]
+    relations:
+      - {to: Heartbeat, kind: one-to-many, via: monitor_id}
+      - {to: MonitorMaintenance, kind: one-to-many, via: monitor_id}
+      - {to: MonitorGroup, kind: one-to-many, via: monitor_id}
+  Heartbeat:
+    fields: ["id: integer pk", "monitor_id: fk Monitor", "time: timestamp", "status: integer 0-3", "msg: string", "duration: float seconds", "important: boolean", "retries: integer", "downCount: integer"]
+    relations:
+      - {to: Monitor, kind: many-to-one, via: monitor_id}
+  Maintenance:
+    fields: ["id: integer pk", "title: string", "description: string", "strategy: enum", "active: boolean", "user_id: fk user", "created_at: timestamp"]
+    relations:
+      - {to: MaintenanceTimeslot, kind: one-to-many, via: maintenance_id}
+      - {to: MonitorMaintenance, kind: one-to-many, via: maintenance_id}
+  MaintenanceTimeslot:
+    fields: ["id: integer pk", "maintenance_id: fk Maintenance", "start_date: timestamp", "end_date: timestamp"]
+    relations:
+      - {to: Maintenance, kind: many-to-one, via: maintenance_id}
+  MonitorMaintenance:
+    fields: ["maintenance_id: fk Maintenance", "monitor_id: fk Monitor"]
+    relations:
+      - {to: Maintenance, kind: many-to-one, via: maintenance_id}
+      - {to: Monitor, kind: many-to-one, via: monitor_id}
+  StatusPage:
+    fields: ["id: integer pk", "slug: string unique", "title: string", "description: string", "icon: string", "published: boolean", "showTags: boolean", "custom_css: string", "created_at: timestamp"]
+    relations:
+      - {to: Incident, kind: one-to-many, via: status_page_id}
+      - {to: MonitorGroup, kind: one-to-many, via: group_id}
+  Incident:
+    fields: ["id: integer pk", "status_page_id: fk StatusPage", "title: string", "content: string", "style: enum", "pin: boolean", "active: boolean", "created_date: timestamp", "last_updated_date: timestamp"]
+    relations:
+      - {to: StatusPage, kind: many-to-one, via: status_page_id}
+  MonitorGroup:
+    fields: ["monitor_id: fk Monitor", "group_id: fk StatusPage group", "send_url: string", "custom_url: string", "weight: integer"]
+    relations:
+      - {to: Monitor, kind: many-to-one, via: monitor_id}
+      - {to: StatusPage, kind: many-to-one, via: group_id}
+contracts:
+  heartbeat_loop:
+    kind: job
+    producer: monitors
+    consumers: [monitors, status_pages]
+    idempotency: "beats are append-only; push beats inside the skew window are deduplicated per MON-R09"
+    on_failure: "failed checks retry per MON-R02/MON-R03 and end down; json-query failures skip retries per MON-R04"
+    rules: [MON-R02, MON-R03, MON-R05, MON-R08, MON-R09]
+  push_heartbeat_endpoint:
+    kind: http
+    producer: push_clients
+    consumers: monitors
+    idempotency: "in-window pushes do not insert duplicate heartbeat rows (MON-R09)"
+    rules: [MON-R08, MON-R09]
+  notification_dispatch:
+    kind: event
+    producer: monitors
+    consumers: [notification_providers]
+    idempotency: "resend is counted in downCount beats so repeated sends are spaced by resendInterval (MON-R07)"
+    on_failure: "provider delivery errors are logged per provider config; the beat itself is already recorded"
+    rules: [MON-R06, MON-R07, MON-R13]
+  status_page_public_api:
+    kind: http
+    producer: status_page_visitors
+    consumers: status_pages
+    idempotency: "GET responses are cached and invalidated on important beats (STP-R04)"
+    rules: [STP-R01, STP-R03, STP-R04, STP-R09]
+  maintenance_window_api:
+    kind: http
+    producer: operator
+    consumers: maintenance
+    idempotency: "na: maintenance CRUD is operator-driven; timeslots are replaced as a set"
+    rules: [MNT-R01, MNT-R02, MNT-R03]
+external:
+  - monitored_services
+  - push_clients
+  - notification_providers
+  - status_page_visitors
+  - operator
+structure:
+  - "server/: Express API, monitor beat loop, notification and status page logic"
+  - "db/: Knex migrations and SQLite schema"
+  - "src/: Vue 3 admin frontend"

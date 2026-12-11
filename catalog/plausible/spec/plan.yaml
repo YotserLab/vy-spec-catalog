@@ -1,0 +1,172 @@
+stack:
+  backend: "Elixir / Phoenix 1.8 + Ecto"
+  database: "ClickHouse for events + PostgreSQL for relational data"
+  frontend: "React 18 + TypeScript dashboard inside Phoenix"
+  jobs: "Oban on PostgreSQL"
+  billing: "Paddle hosted checkout and webhooks"
+  ingestion: "tracker JS snippet POSTing to /api/event"
+decisions:
+  D01:
+    decision: "Identify visitors by a rotating salted hash of user agent, IP, site domain and hostname root domain instead of cookies"
+    because: "privacy-by-design is the product differentiator and raw IPs must never be stored (NF01)"
+    rejected: "cookie-based and fingerprint-based visitor tracking"
+    accepted_loss: "cross-site visitor identity is impossible and sessions are approximate"
+    revisit_when: "a privacy-preserving browser identity standard is widely adopted"
+  D02:
+    decision: "Store raw events in ClickHouse and relational state in PostgreSQL"
+    because: "columnar scans over high-cardinality event data are the analytics workload (NF03)"
+    rejected: "PostgreSQL-only storage for events"
+    accepted_loss: "two databases to operate, migrate and keep consistent"
+    revisit_when: "event volume or ClickHouse operational cost outgrows the benefit"
+  D03:
+    decision: "Run background jobs with Oban on PostgreSQL"
+    because: "keeps the self-host footprint to the two required databases in constraints.infra_allowed"
+    rejected: "a dedicated broker such as RabbitMQ or Redis"
+    accepted_loss: "job throughput is bounded by PostgreSQL"
+    revisit_when: "job volume saturates PostgreSQL workers"
+data_model:
+  Subscription:
+    fields: [id, team_id, type, paddle_subscription_id, paddle_plan_id, billing_subscription_id, billing_interval, status, next_bill_amount, next_bill_date, last_bill_date, currency_code]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+      - {to: Plan, kind: many-to-one, via: paddle_plan_id}
+  Plan:
+    fields: [generation, kind, features, monthly_pageview_limit, site_limit, team_member_limit, volume, data_retention_in_years, monthly_product_id, yearly_product_id]
+    relations: []
+  EnterprisePlan:
+    fields: [id, team_id, paddle_plan_id, billing_interval, monthly_pageview_limit, site_limit, team_member_limit, hourly_api_request_limit]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+  GracePeriod:
+    fields: [end_date, is_over, manual_lock]
+    relations: []
+  Goal:
+    fields: [id, site_id, event_name, page_path, scroll_threshold, display_name, currency, custom_props]
+    relations:
+      - {to: Site, kind: many-to-one, via: site_id}
+  Funnel:
+    fields: [id, site_id, name, funnel_type, strict_order, first_and_last]
+    relations:
+      - {to: Site, kind: many-to-one, via: site_id}
+  FunnelStep:
+    fields: [id, funnel_id, goal_id, step_order]
+    relations:
+      - {to: Funnel, kind: many-to-one, via: funnel_id}
+      - {to: Goal, kind: many-to-one, via: goal_id}
+  EventRequest:
+    fields: [remote_ip, user_agent, event_name, uri, hostname, pathname, referrer, domains, ip_classification, hash_mode, props, scroll_depth, engagement_time, interactive, tracker_script_version, timestamp]
+    relations: []
+  ClickhouseEvent:
+    fields: [site_id, name, hostname, pathname, user_id, session_id, meta_key, meta_value, timestamp]
+    relations:
+      - {to: Site, kind: many-to-one, via: site_id}
+      - {to: Session, kind: many-to-one, via: session_id}
+  Session:
+    fields: [session_id, site_id, user_id, hostname, entry_page, exit_page, is_bounce, duration, pageviews, events, referrer_source, utm_source, utm_medium, utm_campaign, country_code, browser, operating_system, screen_size, start, timestamp]
+    relations:
+      - {to: Site, kind: many-to-one, via: site_id}
+  ShieldRule:
+    fields: [id, site_id, action, inet, hostname, page_path, country_code]
+    relations:
+      - {to: Site, kind: many-to-one, via: site_id}
+  SessionSalt:
+    fields: [salt, inserted_at]
+    relations: []
+  Site:
+    fields: [id, domain, domain_changed_from, domain_changed_at, timezone, public, consolidated, onboarding_status, allowed_event_props, ingest_rate_limit_threshold, ingest_rate_limit_scale_seconds, stats_start_date, team_id]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+      - {to: Segment, kind: one-to-many, via: site_id}
+      - {to: Goal, kind: one-to-many, via: site_id}
+      - {to: Funnel, kind: one-to-many, via: site_id}
+      - {to: SharedLink, kind: one-to-many, via: site_id}
+      - {to: ShieldRule, kind: one-to-many, via: site_id}
+      - {to: Session, kind: one-to-many, via: site_id}
+      - {to: StatsQuery, kind: one-to-many, via: site_id}
+  SharedLink:
+    fields: [id, site_id, name, slug, password_hash, segment_id]
+    relations:
+      - {to: Site, kind: many-to-one, via: site_id}
+      - {to: Segment, kind: many-to-one, via: segment_id}
+  Segment:
+    fields: [id, site_id, name, type, segment_data]
+    relations:
+      - {to: Site, kind: many-to-one, via: site_id}
+  StatsQuery:
+    fields: [site_id, metrics, dimensions, filters, date_range, order_by, pagination, include, timezone, consolidated_site_ids]
+    relations:
+      - {to: Site, kind: many-to-one, via: site_id}
+  ApiKey:
+    fields: [id, user_id, team_id, scopes, name, key]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+  FilterTree:
+    fields: [operator, dimension, clauses, modifiers]
+    relations: []
+  Team:
+    fields: [id, identifier, name, trial_expiry_date, accept_traffic_until, locked, setup_complete, hourly_api_request_limit, policy, grace_period]
+    relations:
+      - {to: GracePeriod, kind: one-to-one, via: grace_period}
+      - {to: Site, kind: one-to-many, via: team_id}
+      - {to: Membership, kind: one-to-many, via: team_id}
+      - {to: Subscription, kind: one-to-many, via: team_id}
+      - {to: ApiKey, kind: one-to-many, via: team_id}
+  Membership:
+    fields: [id, team_id, user_id, role, is_autocreated]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+  TeamInvitation:
+    fields: [id, team_id, email, role, inviter_id, invitation_id]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+  GuestMembership:
+    fields: [id, team_membership_id, site_id, role]
+    relations:
+      - {to: Membership, kind: many-to-one, via: team_membership_id}
+      - {to: Site, kind: many-to-one, via: site_id}
+  GuestInvitation:
+    fields: [id, team_invitation_id, site_id, role, invitation_id]
+    relations:
+      - {to: TeamInvitation, kind: many-to-one, via: team_invitation_id}
+      - {to: Site, kind: many-to-one, via: site_id}
+  SiteTransfer:
+    fields: [id, site_id, email, transfer_id, transfer_guests, initiator_id, destination_team_id]
+    relations:
+      - {to: Site, kind: many-to-one, via: site_id}
+      - {to: Team, kind: many-to-one, via: destination_team_id}
+contracts:
+  tracker_ingest:
+    kind: http
+    producer: Plausible tracker script
+    consumers: [ingestion]
+    idempotency: "Each request is an independent event batch; duplicates are not deduplicated because events are append-only"
+    rules: [ING-R01, ING-R02, ING-R04, ING-R06]
+  stats_api:
+    kind: http
+    producer: stats
+    consumers: [API clients]
+    idempotency: "Queries are read-only and safe to retry"
+    rules: [STA-R02, STA-R04, STA-R14]
+  paddle_webhooks:
+    kind: http
+    producer: Paddle
+    consumers: [billing]
+    idempotency: "Subscription upserts are idempotent on the provider subscription id (BIL-R04)"
+    rules: [BIL-R03, BIL-R04, BIL-R06]
+  event_pipeline:
+    kind: queue
+    producer: ingestion
+    consumers: [stats]
+    idempotency: "Buffered events are appended once; session updates use sign -1/+1 row pairs (ING-R12)"
+    on_failure: "After retries the event is dropped; ingestion already answered 202 so senders cannot probe drops (NF02)"
+    rules: [ING-R09, ING-R12, STA-R04]
+external:
+  - Plausible tracker script
+  - Paddle
+  - API clients
+  - SMTP provider
+structure:
+  backend: lib/plausible (Phoenix contexts per domain)
+  tracker: tracker/ (JS snippet)
+  frontend: assets/js/dashboard (React)
+  config: config/ (runtime.exs per deployment)

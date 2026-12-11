@@ -1,0 +1,131 @@
+domain: payments
+prefix: PAY
+summary: Payment attempts, gateway-routed transactions with per-operation state machines, payment control plugins and retry scheduling.
+patterns: [state-machine, plugin-architecture, adapter, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      context: "PaymentAutomatonRunner / PaymentStateMachineHelper"
+      states: "per-operation Initiated -> Completed pairs (Authorize, Capture, Purchase, Refund, Void, Credit, Chargeback)"
+    evidence: ["payment/src/main/java/org/killbill/billing/payment/core/sm/"]
+  plugin-architecture:
+    roles:
+      hooks: "PaymentControlPlugin via ControlPluginRunner"
+      modules: ["AuthorizeControlOperation", "CaptureControlOperation", "RefundControlOperation", "VoidControlOperation", "CreditControlOperation", "PurchaseControlOperation", "ChargebackControlOperation"]
+    evidence: ["payment/src/main/java/org/killbill/billing/payment/core/sm/control/", "payment/src/main/java/org/killbill/billing/payment/retry/"]
+    note: "control plugins decide retry/abort per attempt; core only schedules retries"
+  adapter:
+    roles:
+      target: "payment core (PaymentPluginDispatcher)"
+      adapter: "payment gateway plugins"
+      adaptee: "external payment provider APIs"
+    evidence: ["payment/src/main/java/org/killbill/billing/payment/dispatcher/PaymentPluginDispatcher.java", "payment/src/main/java/org/killbill/billing/payment/provider/"]
+  embedded-queue:
+    roles:
+      producer: "retry service"
+      queue: "payment retry notification keys"
+      consumer: "janitor completing stuck attempts"
+    evidence: ["payment/src/main/java/org/killbill/billing/payment/retry/", "payment/src/main/java/org/killbill/billing/payment/core/janitor/"]
+entities:
+  Payment:
+  - id
+  - account_id
+  - payment_method_id
+  - amount
+  - currency
+  - state
+  PaymentAttempt:
+  - id
+  - payment_id
+  - state
+  - retries
+  PaymentTransaction:
+  - id
+  - payment_id
+  - transaction_type
+  - state
+  - amount
+  - currency
+  PaymentMethod:
+  - id
+  - account_id
+  - plugin_name
+  - is_default
+states:
+  PaymentTransaction: init -> pending -> success | failed | errored
+  PaymentAttempt: initiated -> processing -> completed | aborted | requires_payment_action
+permissions:
+  api_integrator:
+  - create_payment
+  - create_payment_attempt
+  - create_payment_method
+  - purchase
+  - authorize
+  - capture
+  - refund
+  - credit
+  - void_payment
+  - chargeback
+rules:
+  PAY-R01: Each payment transaction type runs its own state machine with operations AUTHORIZE, PURCHASE, CAPTURE, CREDIT, REFUND, VOID and CHARGEBACK, each moving from INIT to PENDING, SUCCESS, FAILED or ERRORED based on the gateway result.
+  PAY-R02: Payment state machines are configurable per tenant through XML state machine configuration rather than hard-coded transitions.
+  PAY-R03: A payment groups one or more attempts; an attempt groups one or more transactions of different types.
+  PAY-R04: Incomplete payment attempts stuck in the initial state are detected and completed by a scheduled janitor task.
+  PAY-R05: Incomplete payment transactions in non-terminal states are also completed by the janitor.
+  PAY-R06: Failed payments are retried through a chain of payment control plugins; each plugin decides whether to retry, abort or mark the attempt successful.
+  PAY-R07: A scheduled retry is keyed by payment attempt id and the list of payment control plugin names, and is dispatched through a dedicated retry notification queue.
+  PAY-R08: Payment operations are routed to the gateway plugin registered for the payment method's plugin name.
+  PAY-R09: Payment methods are stored per account and plugin, and an account may designate a default payment method.
+  PAY-R10: Invoice payments link payment transactions to invoices so invoice paid, refunded and balance amounts stay consistent.
+  PAY-R11: Payment info and error events reported by plugins are propagated as bus events for invoice and audit consumers.
+use_cases:
+  PAY-UC01:
+    priority: P1
+    story: Integrator charges an invoice through a stored payment method
+    rules:
+    - PAY-R01
+    - PAY-R03
+    - PAY-R08
+    - PAY-R10
+    acceptance:
+    - Given an account with a default payment method, when the integrator creates a payment for an invoice, then a PURCHASE transaction runs through its state machine and the invoice balance updates on success
+    - Given a gateway that returns PENDING, when the transaction completes asynchronously, then the transaction moves to SUCCESS or FAILED
+  PAY-UC02:
+    priority: P1
+    story: System retries a failed payment through payment control plugins
+    rules:
+    - PAY-R06
+    - PAY-R07
+    acceptance:
+    - Given a failed payment attempt, when a payment control plugin schedules a retry, then a retry notification is queued for the configured time
+    - Given a plugin that decides not to retry, when the control chain finishes, then the attempt moves to a terminal state
+  PAY-UC03:
+    priority: P2
+    story: Janitor recovers payments interrupted mid-flight
+    rules:
+    - PAY-R04
+    - PAY-R05
+    acceptance:
+    - Given an attempt left in its initial state, when the janitor runs, then the attempt is completed or moved forward
+  PAY-UC04:
+    priority: P2
+    story: Integrator authorizes and later captures a payment
+    rules:
+    - PAY-R01
+    - PAY-R03
+    acceptance:
+    - Given an account, when the integrator authorizes a payment, then an AUTH transaction reaches AUTH_SUCCESS before any capture
+    - Given a successful authorization, when the integrator captures an amount, then a CAPTURE transaction records the captured amount
+  PAY-UC05:
+    priority: P3
+    story: Integrator issues a refund or credit against a successful payment
+    rules:
+    - PAY-R01
+    - PAY-R10
+    acceptance:
+    - Given a successful purchase, when the integrator refunds part of it, then a REFUND transaction succeeds and the invoice refunded amount updates
+edge_cases:
+- Gateway returns EXCEPTION -> PAY-R01
+- Attempt never completed after process crash -> PAY-R04
+- Payment control plugin chain exhausted -> PAY-R06
+- Retry scheduled while another attempt is in flight -> PAY-R07

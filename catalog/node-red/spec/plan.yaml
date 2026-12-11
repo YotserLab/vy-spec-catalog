@@ -1,0 +1,123 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  runtime: "Node.js process (@node-red/runtime) executing flows; admin API served by @node-red/editor-api on Express"
+  editor: "browser editor (@node-red/editor-client) plus palette registry (@node-red/registry and @node-red/nodes)"
+  storage: "pluggable stores: local filesystem JSON (default), memory, or external context stores such as redis/mongodb"
+  api: "HTTP admin/runtime API under /flows, /nodes, /contexts, /credentials with revision-checked deploys"
+decisions:
+  D01:
+    decision: "The active flow set is a single JSON document deployed atomically with revision checks"
+    because: "the editor and API clients need a consistent snapshot; partial deploys apply only the addressed tabs/nodes (FLW-R04, FLW-R08)"
+    rejected: "per-node incremental persistence without a deploy boundary"
+    accepted_loss: "a rejected deploy leaves the previous configuration fully intact but unsaved edits are lost"
+    revisit_when: "hot-reload of individual nodes without full deploys becomes a requirement"
+  D02:
+    decision: "Credentials are encrypted at rest with a key from runtime settings and masked in every API response"
+    because: "flows and credentials are readable through the admin API; secrets must never round-trip in clear (CRD-R05, CRD-R08)"
+    rejected: "plaintext credential storage relying on filesystem permissions only"
+    accepted_loss: "losing the credential key makes stored secrets unrecoverable"
+    revisit_when: "operators need external secret-manager integration beyond env-provided keys"
+  D03:
+    decision: "Context stores are pluggable: in-memory default with file, redis and mongodb backends selected by settings"
+    because: "flows need shared state across restarts but deployments vary; the store contract stays identical (CTX-R01, CTX-R05)"
+    rejected: "a single hard-coded persistence backend"
+    accepted_loss: "behavior differs subtly per backend (capacity, TTL support)"
+    revisit_when: "a backend cannot honor the store contract and needs a new adapter"
+  D04:
+    decision: "Deploys tolerate missing node types by loading placeholder nodes flagged as missing"
+    because: "flows authored on machines with extra node sets must still load on minimal installs; the gap is surfaced, not fatal (REG-R06, REG-R08)"
+    rejected: "rejecting any deploy that references unregistered types"
+    accepted_loss: "flows can run degraded until the missing modules are installed"
+    revisit_when: "safe-mode enforcement needs to block missing types entirely"
+  D05:
+    decision: "Editor and runtime share one Node.js process; the editor is static assets served by the runtime"
+    because: "a flow tool should start with a single command and no separate frontend deploy (constraints.infra_allowed)"
+    rejected: "separate editor and runtime services"
+    accepted_loss: "editor and runtime share the process lifecycle and event loop"
+    revisit_when: "headless runtime-only deployments need to strip editor assets"
+data_model:
+  FlowTab:
+    fields: [id, label, disabled, env, nodes]
+    relations:
+      - {to: NodeInstance, kind: one-to-many, via: z}
+      - {to: FlowConfig, kind: many-to-one, via: "config.flows membership"}
+  FlowConfig:
+    fields: [id, type, z, wires, links, disabled, name, env]
+  ConfigNode:
+    fields: [id, type, users]
+    relations:
+      - {to: NodeTypeInfo, kind: many-to-one, via: type}
+  NodeInstance:
+    fields: [id, type, z, wires, name, disabled, alias, users]
+    relations:
+      - {to: FlowTab, kind: many-to-one, via: z}
+      - {to: NodeTypeInfo, kind: many-to-one, via: type}
+      - {to: ConfigNode, kind: many-to-many, via: users}
+      - {to: CredentialSet, kind: one-to-many, via: node_id}
+  NodeSet:
+    fields: [id, name, version, types, icons, user]
+    relations:
+      - {to: NodeTypeInfo, kind: one-to-many, via: "NodeSet.types membership"}
+  NodeTypeInfo:
+    fields: [type, id, name, version, module, enabled, palette_label]
+  Message:
+    fields: [_msgid, payload, error, complete, topic, status]
+  ContextStore:
+    fields: [name, module, is_default, opened]
+    relations:
+      - {to: ContextEntry, kind: one-to-many, via: store}
+  ContextEntry:
+    fields: [scope, key, store, value]
+    relations:
+      - {to: ContextStore, kind: many-to-one, via: store}
+  CredentialSet:
+    fields: [node_id, values, dirty]
+    relations:
+      - {to: NodeInstance, kind: many-to-one, via: node_id}
+  CredentialDefinition:
+    fields: [type, fields, secret]
+    relations:
+      - {to: NodeTypeInfo, kind: many-to-one, via: type}
+  RuntimeEvent:
+    fields: [id, payload, retain, timestamp]
+  AuditEntry:
+    fields: [event, user, id, error]
+    relations:
+      - {to: RuntimeEvent, kind: many-to-one, via: id}
+contracts:
+  runtime_api:
+    kind: http
+    producer: flows
+    consumers: [api_client, editor_browser]
+    idempotency: "deploys carry a revision and are rejected when stale; reads return the last committed config (FLW-R04, FLW-R09)"
+    rules: [FLW-R01, FLW-R04, FLW-R08, FLW-R10, NOD-R01, NOD-R04]
+  event_bus:
+    kind: event
+    producer: nodes
+    consumers: [events, editor_browser]
+    idempotency: "every emitted event gets a unique id; retained events are replayed to late subscribers (EVT-R02, EVT-R05)"
+    on_failure: "non-retained events are dropped for offline subscribers; delivery errors are journaled as audit entries without blocking node execution (EVT-R04, EVT-R07)"
+    rules: [EVT-R01, EVT-R02, EVT-R04, EVT-R05, EVT-R07]
+  context_store:
+    kind: queue
+    producer: contexts
+    consumers: [nodes]
+    idempotency: "context get/set is keyed by scope+key+store; writes are last-write-wins per key (CTX-R02, CTX-R04)"
+    on_failure: "when the configured store fails, operations fall back to the default in-memory store and the failure is surfaced (CTX-R06, CTX-R08)"
+    rules: [CTX-R01, CTX-R02, CTX-R04, CTX-R06, CTX-R08]
+  credential_access:
+    kind: http
+    producer: credentials
+    consumers: [nodes]
+    idempotency: "credential reads decrypt per access; API responses expose only masked values (CRD-R06, CRD-R08)"
+    rules: [CRD-R03, CRD-R05, CRD-R06, CRD-R08, CRD-R10]
+external:
+  - editor_browser
+  - api_client
+  - context_store_backend
+  - npm_registry
+structure:
+  - "packages/node_modules/@node-red/runtime: flow execution engine"
+  - "packages/node_modules/@node-red/editor-api: admin HTTP API (Express)"
+  - "packages/node_modules/@node-red/editor-client: browser editor"
+  - "packages/node_modules/@node-red/nodes: bundled node types"

@@ -1,0 +1,231 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+# Migrated to spec_version 2 (constraints, ADR-lite decisions, structured data_model/contracts).
+stack:
+  language: Go >= 1.26 single static binary
+  template_engine: HCL2 (hashicorp/hcl) with legacy JSON template support
+  plugin_protocol: RPC over stdin/stdout, gob by default with optional protobuf
+  state: in-memory per run; no database
+  artifact_store: local filesystem output directory
+  telemetry: go-checkpoint HTTPS calls with opt-out
+decisions:
+  D01:
+    decision: Keep builders, provisioners, post-processors and data sources as external plugin processes
+    because: core ships without any cloud SDK; plugins isolate target-specific code and keep the CLI small
+      (constraints.infra_allowed)
+    rejected: linking every builder into the core binary
+    accepted_loss: RPC serialization cost and plugin version skew on every component call
+    revisit_when: plugin startup overhead becomes the build bottleneck
+  D02:
+    decision: Orchestrate builds in-process with bounded parallelism instead of a job queue
+    because: NF01 bounds concurrency with -parallelism; a CLI run is short-lived so a queue adds nothing
+      (constraints.infra_allowed)
+    rejected: a persistent job queue or daemon
+    accepted_loss: no resume of interrupted builds; -on-error cleanup must run in-process
+    revisit_when: upstream adds resumable builds
+  D03:
+    decision: Describe templates in HCL2 with typed variables and keep JSON only via fix/hcl2_upgrade
+    because: HCL2 gives validation, sensitive masking and expressions; JSON stays for backward compatibility
+      (constraints.infra_allowed)
+    rejected: dropping JSON template support immediately
+    accepted_loss: two template parsers to maintain during migration
+    revisit_when: JSON template usage drops to zero upstream
+data_model:
+  Artifact:
+    fields:
+    - builder_id
+    - files
+    - builder_metadata
+    - id
+    relations:
+    - to: Build
+      kind: many-to-one
+      via: builder_id
+  Manifest:
+    fields:
+    - output_path
+    - artifact_files
+    - builder_type
+    - build_name
+    - custom_data
+    relations:
+    - to: Artifact
+      kind: one-to-one
+      via: artifact_files
+  SBOM:
+    fields:
+    - name
+    - format
+    - compressed_data
+  HCPRegistryConfig:
+    fields:
+    - bucket_name
+    - description
+    - labels
+    - bucket_labels
+  Build:
+    fields:
+    - name
+    - type
+    - builder
+    - provisioners
+    - post_processors
+    - cleanup_provisioner
+    - on_error
+    - debug
+    relations:
+    - to: Artifact
+      kind: one-to-many
+      via: builder
+    - to: Provisioner
+      kind: one-to-many
+      via: provisioners
+    - to: PostProcessor
+      kind: one-to-many
+      via: post_processors
+  Provisioner:
+    fields:
+    - type
+    - only_except
+    - pause_before
+    - timeout
+    - max_retries
+    - continue_on_error
+  PostProcessor:
+    fields:
+    - type
+    - name
+    - config
+    - keep_input_artifact
+    relations:
+    - to: Artifact
+      kind: one-to-many
+      via: config
+  Command:
+    fields:
+    - name
+    - flags
+    - exit_code
+  CliArgs:
+    fields:
+    - template_path
+    - variables
+    - var_files
+    - only
+    - except
+    - parallelism
+    - on_error
+    - debug
+    - force
+    relations:
+    - to: Template
+      kind: many-to-one
+      via: template_path
+  Plugin:
+    fields:
+    - name
+    - type
+    - version
+    - path
+    - source
+  Component:
+    fields:
+    - type
+    - name
+    - plugin
+    relations:
+    - to: Plugin
+      kind: many-to-one
+      via: plugin
+  PluginSet:
+    fields:
+    - builders
+    - provisioners
+    - post_processors
+    - data_sources
+  Template:
+    fields:
+    - directory
+    - files
+    - variables
+    - sources
+    - builds
+    - datasources
+    relations:
+    - to: Variable
+      kind: one-to-many
+      via: variables
+    - to: SourceBlock
+      kind: one-to-many
+      via: sources
+    - to: BuildBlock
+      kind: one-to-many
+      via: builds
+  Variable:
+    fields:
+    - name
+    - type
+    - default
+    - description
+    - sensitive
+    - validations
+    - values
+  SourceBlock:
+    fields:
+    - type
+    - name
+    - config
+  BuildBlock:
+    fields:
+    - name
+    - sources
+    - provisioners
+    - post_processors
+    - error_cleanup_provisioner
+    relations:
+    - to: SourceBlock
+      kind: many-to-many
+      via: sources
+    - to: Provisioner
+      kind: many-to-many
+      via: provisioners
+    - to: PostProcessor
+      kind: many-to-many
+      via: post_processors
+    - to: Provisioner
+      kind: many-to-one
+      via: error_cleanup_provisioner
+contracts:
+  hcp-registry-upload:
+    kind: http
+    producer: artifacts
+    consumers:
+    - HCP Packer
+    idempotency: upload is keyed by bucket and build iteration; re-runs overwrite the same iteration
+    rules:
+    - ART-R08
+    - ART-R09
+    - ART-R10
+    - ART-R11
+  plugin-download:
+    kind: http
+    producer: plugins
+    consumers:
+    - GitHub Releases
+    idempotency: init installs each required_plugins entry once; installed versions are verified on re-run
+    rules:
+    - PLG-R05
+    - PLG-R06
+    - CMD-R12
+  checkpoint-telemetry:
+    kind: http
+    producer: commands
+    consumers:
+    - checkpoint.hashicorp.com
+    idempotency: one checkpoint call per invocation; result cached via the signature file
+    rules:
+    - CMD-R09
+external:
+- HCP Packer
+- GitHub Releases
+- checkpoint.hashicorp.com
+- cloud builder backends

@@ -1,0 +1,87 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: accounts
+prefix: ACC
+summary: User accounts with KDF-derived password verification, two-factor providers, sessions and password reset flows.
+patterns: [strategy, command, factory, ports-and-adapters]
+pattern_details:
+  strategy:
+    roles:
+      context: TwoFactorProvidersUser
+      strategy: IOrganizationTwoFactorTokenProvider
+      impls: [AuthenticatorTokenProvider, EmailTokenProvider, DuoUniversalTokenProvider, OrganizationDuoUniversalTokenProvider, WebAuthnTokenProvider, YubicoOtpTokenProvider, TwoFactorRememberTokenProvider]
+    evidence: ["src/Core/Auth/Identity/TokenProviders/", "src/Core/Auth/Models/TwoFactorProvider.cs"]
+    note: "two-factor provider selected per user config from token-provider implementations"
+  command:
+    roles:
+      invoker: AccountsController
+      commands: [RegisterUserCommand, AssertWebAuthnLoginCredentialCommand, CreateWebAuthnLoginCredentialCommand, StartTwoFactorWebAuthnRegistrationCommand, UserVerificationOtpCommand]
+    evidence: ["src/Core/Auth/UserFeatures/"]
+    note: "each account operation is an I*Command/ICommand object with a single ExecuteAsync"
+  factory:
+    roles:
+      factories: [TwoFactorUserVerificationTokenableFactory, ITwoFactorUserVerificationTokenableFactory]
+    evidence: ["src/Core/Auth/Models/Business/Tokenables/TwoFactorUserVerificationTokenableFactory.cs"]
+    note: "tokenable factory builds time-limited verification tokens for two-factor flows"
+  ports-and-adapters:
+    roles:
+      port: IUserRepository
+      adapters: [Infrastructure.Dapper.Repositories.UserRepository, Infrastructure.EntityFramework.Repositories.UserRepository]
+    evidence: ["src/Core/Repositories/IUserRepository.cs", "src/Infrastructure.Dapper/Repositories/UserRepository.cs", "src/Infrastructure.EntityFramework/Repositories/UserRepository.cs"]
+    note: "Core declares the repository port; Dapper and EF provide interchangeable adapters"
+entities:
+  User: [id, email, email_verified, master_password_hash, kdf, kdf_iterations, kdf_memory, kdf_parallelism, two_factor_providers, security_stamp, key, public_key, private_key, signed_public_key, force_password_reset, failed_login_count, last_failed_login_date]
+  Device: [id, user_id, name, type, identifier]
+  AuthRequest: [id, user_id, type, expires]
+states:
+  User: "active -> force_password_reset -> active | deleted"
+  Device: "active -> revoked -> deleted"
+permissions:
+  user: [register, login, change_password, reset_password, manage_devices, enable_two_factor, rotate_key]
+  api_client: [authenticate_with_api_key]
+rules:
+  ACC-R01: User email is the unique login identifier and must be verified before full account use.
+  ACC-R02: Passwords are verified server-side through a KDF whose type and parameters are stored per user, supporting PBKDF2-SHA256 and Argon2id.
+  ACC-R03: Failed login attempts increment a counter and timestamp on the user record used for abuse tracking.
+  ACC-R04: A successful or reset password change updates the password hash, revision dates and last-password-change timestamp atomically.
+  ACC-R05: Setting ForcePasswordReset marks the account so the next login must complete a password change before normal use.
+  ACC-R06: Password reset completion replaces the stored password hash, updates revision and last-password-change timestamps, and sets ForcePasswordReset.
+  ACC-R07: Two-factor authentication is configured through named providers stored on the user and can be fully reset by an authorized administrator flow.
+  ACC-R08: Users hold an asymmetric key pair used to rotate and re-wrap the symmetric vault key; the signed public key is what others trust.
+  ACC-R09: Devices are registered per user with a name and type and can be individually revoked.
+  ACC-R10: Organizations enrolled in account recovery store per-member reset-password keys enabling admin-initiated master password resets.
+  ACC-R11: An admin account-recovery reset requires the organization feature enabled, the policy enabled, and a confirmed or recoverable member enrolled with a valid reset-password key.
+  ACC-R12: Admin account recovery can reset the master password, reset two-factor, or both, and pushes a logout to the user's sessions.
+use_cases:
+  ACC-UC01:
+    priority: P1
+    story: User registers and logs in with email and master password
+    rules: [ACC-R01, ACC-R02]
+    acceptance:
+      - "Given a new email, when registration completes, then a user record with KDF parameters and password hash is created"
+      - "Given correct credentials, when login runs, then authentication succeeds; given a wrong password, then it fails without leaking which factor was wrong"
+  ACC-UC02:
+    priority: P1
+    story: User resets a forgotten password via email token
+    rules: [ACC-R06, ACC-R05]
+    acceptance:
+      - "Given a reset request, when the reset completes, then the password hash is replaced and ForcePasswordReset is set"
+  ACC-UC03:
+    priority: P1
+    story: Organization admin recovers a member's account
+    rules: [ACC-R11, ACC-R12]
+    acceptance:
+      - "Given an org with UseResetPassword and the policy enabled, when an enrolled member is recovered, then the master password can be reset and the user is logged out"
+      - "Given a member without a valid reset-password key, when recovery is attempted, then it is rejected"
+  ACC-UC04:
+    priority: P2
+    story: User enables two-factor and manages devices
+    rules: [ACC-R07, ACC-R09]
+    acceptance:
+      - "Given an authenticated user, when a two-factor provider is enabled, then it is stored on the user record"
+      - "Given a registered device, when it is revoked, then it can no longer be used for verification"
+edge_cases:
+  - "Reset token reused after consumption -> ACC-R06"
+  - "Admin recovery attempted on non-enrolled member -> ACC-R11"
+  - "Key Connector user targeted by admin password reset -> ACC-R11"
+  - "Failed login counter grows unbounded -> ACC-R03"

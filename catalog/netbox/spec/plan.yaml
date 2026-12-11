@@ -1,0 +1,176 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language_runtime: Python with Django and Django REST Framework
+  datastore: PostgreSQL as the required database
+  cache_queue: Redis for caching and django-rq background jobs
+  api: REST via DRF plus a Strawberry GraphQL schema
+  delivery: synchronous change logging and queued webhook events
+decisions:
+  D01:
+    decision: Django monolith with per-app modules (dcim, ipam, tenancy, access, changes) sharing one database
+    because: upstream NetBox is a single Django project; constraints.infra_allowed assumes one app host with workers
+    rejected: splitting domains into separately deployed services
+    accepted_loss: one deployable couples all domains to the same release
+    revisit_when: a domain must scale or deploy independently
+  D02:
+    decision: object-level permissions enforced inside restricted querysets on every list and write
+    because: NF01 requires every object list and write filtered by effective permissions
+    rejected: permission checks only at the view or route layer
+    accepted_loss: queryset filtering adds join cost on every request
+    revisit_when: permission evaluation becomes a measurable bottleneck
+  D03:
+    decision: synchronous ObjectChange writes inside the mutation transaction plus queued webhook dispatch
+    because: NF02 requires change records atomic with the mutation; CHG-R10 serializes delete payloads eagerly at enqueue time
+    rejected: fully asynchronous change logging
+    accepted_loss: webhook delivery lags the mutation by queue latency
+    revisit_when: consumers need stronger ordering or lower webhook latency
+  D04:
+    decision: cached database fields for prefix containment, depth and child counts
+    because: NF03 keeps tree aggregates correct without recursive queries on every read
+    rejected: computing aggregates on demand per request
+    accepted_loss: cached fields must be maintained on every save path
+    revisit_when: aggregate drift proves maintenance costlier than query cost
+
+data_model:
+  User:
+    fields: [id, username, email, is_active, is_superuser, is_staff, date_joined, last_login]
+  Token:
+    fields: [id, user_id, key_digest, description, expires, allowed_ips, write_enabled]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  ObjectPermission:
+    fields: [id, name, description, enabled, object_types, actions, constraints, users, groups]
+    relations:
+      - {to: User, kind: many-to-many, via: users}
+  ObjectChange:
+    fields: [id, time, user_id, user_name, request_id, action, changed_object_type, changed_object_id, related_object_type, related_object_id, object_repr, message, prechange_data, postchange_data]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  EventRule:
+    fields: [id, name, type, action_object_type, action_object_id, enabled, conditions, action_type]
+  Webhook:
+    fields: [id, name, payload_url, http_method, http_content_type, additional_headers, body_template, secret, ssl_verification, ca_file_path, timeout]
+  Site:
+    fields: [id, name, slug, status, region_id, site_group_id, tenant_id, facility, description]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+  Rack:
+    fields: [id, site_id, location_id, rack_type_id, status, form_factor, width, u_height, starting_unit, airflow, tenant_id]
+    relations:
+      - {to: Site, kind: many-to-one, via: site_id}
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+  RackReservation:
+    fields: [id, rack_id, user_id, status, description]
+    relations:
+      - {to: Rack, kind: many-to-one, via: rack_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  DeviceType:
+    fields: [id, manufacturer_id, model, slug, u_height, is_full_depth, is_child_device]
+  Device:
+    fields: [id, device_type_id, role_id, site_id, rack_id, location_id, position, face, status, name, serial, platform_id, primary_ip4_id, primary_ip6_id, oob_ip_id, tenant_id]
+    relations:
+      - {to: DeviceType, kind: many-to-one, via: device_type_id}
+      - {to: Site, kind: many-to-one, via: site_id}
+      - {to: Rack, kind: many-to-one, via: rack_id}
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+      - {to: IPAddress, kind: many-to-one, via: primary_ip4_id}
+      - {to: IPAddress, kind: many-to-one, via: primary_ip6_id}
+  DeviceComponent:
+    fields: [id, device_id, name, label, type, cable_termination_id]
+    relations:
+      - {to: Device, kind: many-to-one, via: device_id}
+      - {to: CableTermination, kind: many-to-one, via: cable_termination_id}
+  Interface:
+    fields: [id, device_id, name, type, mode, parent_id, untagged_vlan_id, tagged_vlan_ids, primary_mac_address_id]
+    relations:
+      - {to: Device, kind: many-to-one, via: device_id}
+      - {to: Interface, kind: many-to-one, via: parent_id}
+      - {to: VLAN, kind: many-to-one, via: untagged_vlan_id}
+      - {to: VLAN, kind: many-to-many, via: tagged_vlan_ids}
+  Cable:
+    fields: [id, status, type, length, length_unit, color, profile_id]
+  CableTermination:
+    fields: [id, cable_id, cable_end, termination_type, termination_id]
+    relations:
+      - {to: Cable, kind: many-to-one, via: cable_id}
+  CablePath:
+    fields: [id, path, is_active, is_complete, is_split]
+  VRF:
+    fields: [id, name, rd, enforce_unique, description]
+  Prefix:
+    fields: [id, prefix, vrf_id, tenant_id, vlan_id, status, role_id, is_pool, mark_utilized, depth, children_count]
+    relations:
+      - {to: VRF, kind: many-to-one, via: vrf_id}
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+      - {to: VLAN, kind: many-to-one, via: vlan_id}
+  IPRange:
+    fields: [id, start_address, end_address, vrf_id, status, mark_populated]
+    relations:
+      - {to: VRF, kind: many-to-one, via: vrf_id}
+  IPAddress:
+    fields: [id, address, vrf_id, tenant_id, status, role, dns_name, assigned_object_type, assigned_object_id, nat_inside_id]
+    relations:
+      - {to: VRF, kind: many-to-one, via: vrf_id}
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+      - {to: IPAddress, kind: many-to-one, via: nat_inside_id}
+  VLANGroup:
+    fields: [id, name, slug, scope_type, scope_id, vid_ranges, min_vid, max_vid]
+  VLAN:
+    fields: [id, site_id, group_id, vid, name, tenant_id, status, role_id, qinq_svlan_id, qinq_role]
+    relations:
+      - {to: Site, kind: many-to-one, via: site_id}
+      - {to: VLANGroup, kind: many-to-one, via: group_id}
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+      - {to: VLAN, kind: many-to-one, via: qinq_svlan_id}
+  TenantGroup:
+    fields: [id, name, slug, parent_id, description]
+    relations:
+      - {to: TenantGroup, kind: many-to-one, via: parent_id}
+  Tenant:
+    fields: [id, name, slug, group_id, description]
+    relations:
+      - {to: TenantGroup, kind: many-to-one, via: group_id}
+  ContactGroup:
+    fields: [id, name, parent_id, description]
+    relations:
+      - {to: ContactGroup, kind: many-to-one, via: parent_id}
+  Contact:
+    fields: [id, name, email, phone, tenant_id, contact_group_id, contact_type_id, comments]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenant_id}
+      - {to: ContactGroup, kind: many-to-one, via: contact_group_id}
+
+contracts:
+  rest_api:
+    kind: http
+    producer: api_client
+    consumers: [dcim, ipam, tenancy, access]
+    idempotency: writes are plain CRUD; change logging makes retried mutations visible per CHG-R01
+    rules: [DCI-R01, DCI-R02, IPA-R01, IPA-R02, TEN-R01, ACC-R01]
+  graphql_api:
+    kind: http
+    producer: api_client
+    consumers: [dcim, ipam]
+    idempotency: queries are read-only; mutations follow the same permission and validation rules as REST
+    rules: [DCI-R02, IPA-R02, ACC-R05]
+  change_logging:
+    kind: event
+    producer: [dcim, ipam, tenancy, access]
+    consumers: [changes]
+    idempotency: each mutation writes exactly one ObjectChange per CHG-R01 and CHG-R02
+    on_failure: "na: logging is synchronous inside the mutation transaction per NF02, so it cannot fail independently"
+    rules: [CHG-R01, CHG-R02, CHG-R03, CHG-R04]
+  webhook_delivery:
+    kind: event
+    producer: changes
+    consumers: [webhook_consumer]
+    idempotency: event rules filter actions and object types; delete payloads serialize eagerly at enqueue time per CHG-R10
+    on_failure: "na: upstream webhook retry and dead-letter policy is not fully traced (A03)"
+    rules: [CHG-R05, CHG-R06, CHG-R07, CHG-R08, CHG-R09, CHG-R10, CHG-R11]
+
+external: [api_client, webhook_consumer]
+structure:
+  - netbox/ (Django project root)
+  - netbox/dcim, netbox/ipam, netbox/tenancy, netbox/users, netbox/extras (domain apps)
+  - netbox/netbox/api, netbox/netbox/graphql (API infrastructure)
+  - docs/ (per-model documentation)

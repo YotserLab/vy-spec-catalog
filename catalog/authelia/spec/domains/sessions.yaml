@@ -1,0 +1,111 @@
+domain: sessions
+prefix: SES
+summary: User sessions - encrypted session records, cookie strategies (session, CSRF, authz, user-agent binding), expiry/inactivity, regeneration and multi-domain support.
+patterns: [strategy, repository, adapter, proxy, cache]
+pattern_details:
+  strategy:
+    roles:
+      context: session.Provider
+      strategy: session.Strategy
+      impls: [strategy_cookies, strategy_csrf, strategy_expiration, strategy_user_agent_binding, strategy_authz]
+      resolver: Provider.GetStrategy(domain)
+    evidence: ["internal/session/types.go", "internal/session/strategy_cookies.go", "internal/session/strategy_csrf.go", "internal/session/strategy_expiration.go", "internal/session/strategy_user_agent_binding.go", "internal/session/strategy_authz.go"]
+    note: "a Strategy is resolved per cookie domain; cookie/CSRF/expiry/user-agent-binding are interchangeable strategy implementations"
+  repository:
+    roles:
+      repository: session.Repository
+      backend: session.Backend
+      consumer: session.Strategy
+    evidence: ["internal/session/types.go"]
+    note: "sessions persisted behind a Repository interface independent of the backend"
+  adapter:
+    roles:
+      adapter: BackendRepository
+      adapted: session.Backend
+      target: session.Repository
+    evidence: ["internal/session/types.go"]
+    note: "code comment: 'BackendRepository adapts a Backend to the Repository interface'"
+  proxy:
+    roles:
+      proxy: AuthzStrategy
+      real: session.Strategy
+    evidence: ["internal/session/types.go", "internal/session/strategy_authz.go"]
+    note: "AuthzStrategy is a restricted view of a Strategy exposing only what authz endpoints need"
+  cache:
+    roles:
+      cache: CachingContext
+      source: session.Repository
+      key: request duration
+    evidence: ["internal/session/types.go"]
+    note: "optional CachingContext retains the loaded session for the duration of a request"
+entities:
+  UserSession:
+  - username
+  - authentication_method_refs
+  - first_factor_authn_timestamp
+  - second_factor_authn_timestamp
+  - second_factor_possession_authn_timestamp
+  - keep_me_logged_in
+  - last_activity
+  - webauthn_state
+  - totp_state
+  - password_reset_state
+  - elevations
+  SessionRecord:
+  - session_id
+  - domain
+  - username
+  - data
+  - expires_at
+  - last_activity
+states:
+  UserSession: anonymous -> one_factor -> two_factor -> elevated | anonymous
+permissions:
+  end_user:
+  - load_session
+  - save_session
+  - regenerate_session
+  - destroy_session
+  admin:
+  - configure_session_cookies
+  - configure_session_expiry
+rules:
+  SES-R01: The session cookie carries only an opaque session identifier; the session payload is stored server-side encrypted and authenticated, scoped to the configured cookie domain.
+  SES-R02: A CSRF cookie carries a token derived from a per-session secret and is verified on state-changing requests; the authz cookie is domain-scoped and honored only on authorization endpoints.
+  SES-R03: Sessions expire after the configured absolute duration; inactivity timeout applies only to non-anonymous sessions without keep-me-logged-in.
+  SES-R04: Activity touches are rate-limited by a configured interval so requests do not rewrite the session on every hit.
+  SES-R05: Keep-me-logged-in sessions disable the inactivity timeout unless explicitly configured otherwise.
+  SES-R06: Saving an anonymous session that holds no state is discarded rather than persisted; sessions with pending flows (WebAuthn ceremony, password reset) are persisted anonymously.
+  SES-R07: Authentication-level changes regenerate the session identifier, moving the persisted record and preserving data.
+  SES-R08: Destroying a session removes the persisted record and expires the session, CSRF and authz cookies.
+  SES-R09: User-agent binding optionally ties the session to a digest of the user agent and is verified when enabled.
+  SES-R10: Multiple session cookie domains each get an independent strategy; authz endpoints resolve through the authz cookie while other endpoints use the session cookie.
+  SES-R11: A session save that races a destroy/regenerate is dropped and reported as superseded rather than overwriting newer state.
+  SES-R12: Remote-IP anchoring can bind sessions to the client IP when configured.
+use_cases:
+  SES-UC01:
+    priority: P1
+    story: Authenticated browser keeps a session across requests
+    rules: [SES-R01, SES-R02, SES-R03, SES-R04]
+    acceptance:
+    - Given a logged-in session, when requests arrive, then the identifier resolves the encrypted record and activity is touched at the configured interval
+    - Given the inactivity timeout elapsed, when the next request arrives, then the session is treated as anonymous
+  SES-UC02:
+    priority: P1
+    story: Session lifecycle on login level change and logout
+    rules: [SES-R07, SES-R08, SES-R11]
+    acceptance:
+    - Given a one-factor session, when the user completes the second factor, then the session id is regenerated preserving data
+    - Given an active session, when the user signs out, then the record is destroyed and all session cookies expired
+  SES-UC03:
+    priority: P2
+    story: Authorization endpoint uses the domain-scoped authz cookie
+    rules: [SES-R02, SES-R10, SES-R12]
+    acceptance:
+    - Given an authz request on a protected domain, when the authz cookie resolves, then authorization is evaluated without touching the portal session cookie
+    - Given remote-IP binding enabled, when the IP changes, then the session is rejected
+edge_cases:
+- Clock skew or concurrent saves -> superseded-save detection drops stale writes -> SES-R11
+- Anonymous session carrying a pending WebAuthn ceremony -> persisted despite no username -> SES-R06
+- Remember-me checked at login -> inactivity disabled for that session -> SES-R05
+- Session cookie presented on authz endpoint -> ignored in favor of authz cookie -> SES-R10

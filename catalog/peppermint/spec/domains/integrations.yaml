@@ -1,0 +1,75 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: integrations
+prefix: INT
+summary: Outbound webhooks, inbound IMAP email intake, outbound email templates and notification channels.
+patterns: [observer, adapter]
+pattern_details:
+  observer:
+    roles:
+      subject: Ticket lifecycle events
+      listeners: [sendWebhookNotification]
+    evidence: ["apps/api/src/controllers/ticket.ts", "apps/api/src/lib/notifications/webhook.ts"]
+    note: "registered Webhooks rows receive outbound HTTP payloads when ticket events fire; active flag gates delivery"
+  adapter:
+    roles:
+      adapter: ImapService.getImapConfig
+      adaptee: per-provider credentials
+      target: IMAP mailbox config
+    evidence: ["apps/api/src/lib/services/imap.service.ts", "apps/api/src/lib/imap.ts", "apps/api/src/main.ts"]
+    note: "EmailQueue serviceType selects gmail (XOAUTH2 token) vs other (password) connection configs; poller runs on a setInterval loop"
+entities:                   # Entity: [fields]
+  Webhooks: [id, name, url, type, active, secret, createdBy]
+  EmailQueue: [id, name, username, password, hostname, tls, active, teams, serviceType]
+  Imap_Email: [id, from, subject, body, text, html, emailQueueId]
+  Email: [id, active, user, pass, secure, host, reply, port, serviceType]
+  emailTemplate: [id, html, type]
+  notifications: [id, read, text, userId, ticketId]
+states: "na: webhooks, mailboxes, templates and notifications have no lifecycle beyond boolean flags"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  admin: [view, create, delete_webhooks, manage_email, manage_templates]
+  agent: [receive_notifications]
+  external_user: [receive_public_comment_emails]
+  imap_service: [poll_mailboxes, create_tickets, comment_replies]
+  webhook_consumer: [receive_events]
+rules:
+  INT-R01: A webhook requires name, url, type (ticket_created or ticket_status_changed), active flag, optional secret and the creating user id.
+  INT-R02: Only active webhooks receive events; every ticket creation fires ticket_created to all active webhooks of that type.
+  INT-R03: Every isComplete status change fires ticket_status_changed to all active webhooks; Discord URLs receive a username/avatar payload while others get a plain data body.
+  INT-R04: IMAP polling iterates all configured mailboxes, opens INBOX, fetches UNSEEN messages from today and marks them Seen after processing.
+  INT-R05: "An inbound email whose subject contains re: or ref: plus a ticket UUID becomes a public comment on that ticket; a missing UUID or unknown ticket aborts processing with an error."
+  INT-R06: An inbound email without reply markers creates a new ticket with fromImap true, priority low, sender as name/email and the HTML or text body as detail.
+  INT-R07: Reply comments extracted from quoted email keep only non-hidden, non-signature, non-quoted fragments.
+  INT-R08: Email queue entries support serviceType gmail (OAuth2 XOAUTH2) or other (password auth) with TLS on port 993 or plain on 143.
+  INT-R09: Outbound ticket emails cover created, assigned, comment and status events; public comments email the ticket's requester address.
+  INT-R10: In-app notifications record read state per user and link to a ticket; followers plus creator are notified except the actor.
+  INT-R11: Email templates are stored per Template type (ticket_created, ticket_status_changed, ticket_assigned, ticket_comment) as raw HTML managed via email_template::manage.
+  INT-R12: User notification flags gate which events produce outbound email for that user.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  INT-UC01:
+    priority: P1
+    story: Ticket creation fans out to webhooks and email
+    rules: [INT-R01, INT-R02, INT-R09]
+    acceptance:
+      - "Given an active ticket_created webhook, when a ticket is created, then the webhook receives the ticket payload"
+      - "Given an inactive webhook, when a ticket is created, then nothing is sent"
+  INT-UC02:
+    priority: P1
+    story: Customer emails become tickets or replies
+    rules: [INT-R04, INT-R05, INT-R06, INT-R07]
+    acceptance:
+      - "Given an unseen email with a ref: subject containing a known ticket UUID, when polled, then a public reply comment is added"
+      - "Given an unseen email without reply markers, when polled, then a new fromImap ticket is created with priority low"
+      - "Given a reply subject without a UUID, when processed, then an error is raised and no comment is created"
+  INT-UC03:
+    priority: P2
+    story: Followers get in-app notifications for ticket activity
+    rules: [INT-R10, INT-R12]
+    acceptance:
+      - "Given a ticket with followers, when its status changes, then each follower except the actor gets an unread notification"
+      - "Given a user who disabled comment notifications, when a comment is added, then no comment email is sent to them"
+edge_cases:
+  - "Webhook URL pointing to Discord gets a different payload shape -> INT-R03"
+  - "IMAP mailbox with serviceType other and no password -> skipped with error -> INT-R08"
+  - "Email reply to unknown ticket UUID -> INT-R05"
+  - "Gmail mailbox uses OAuth2 token refresh -> INT-R08"

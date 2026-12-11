@@ -1,0 +1,160 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "TypeScript monorepo (packages/backend, packages/frontend)"
+  api: "Fastify HTTP server with NestJS-style modules; Vue 3 + Vite frontend"
+  database: "PostgreSQL via TypeORM entities"
+  queues_cache: "Redis with BullMQ queues; per-user timeline lists and capped notification streams"
+  search: "Meilisearch optional for full-text search"
+  federation: "ActivityPub over HTTPS with HTTP signatures; inbound inbox plus outbound delivery queue"
+  storage: "local filesystem or S3-compatible blob store for drive files"
+decisions:
+  D01:
+    decision: "Fan out notes into per-user Redis timeline lists on write"
+    because: "timeline reads must not scan the notes table; DB fallback exists when fanout is disabled (NF01, TIM rules)"
+    rejected: "read-time fanout queries against the notes table"
+    accepted_loss: "storage amplification per user and lazy trim complexity"
+    revisit_when: "timeline list memory or trim cost grows beyond Redis headroom"
+  D02:
+    decision: "Deliver federation activities through BullMQ queues decoupled from API responses"
+    because: "remote inbox delivery is slow and retryable; API must answer 202 before processing (NF03, FED-R03)"
+    rejected: "synchronous outbound HTTP inside the request"
+    accepted_loss: "queue operational dependency on Redis"
+    revisit_when: "delivery volume needs partitioning beyond one queue"
+  D03:
+    decision: "Authenticate inbox requests with HTTP signatures plus a SHA-256 body digest"
+    because: "unsigned or tampered activities must be rejected before enqueueing (NF04, FED-R01, FED-R02)"
+    rejected: "unauthenticated or token-only inbox endpoints"
+    accepted_loss: "signature verification cost per request"
+    revisit_when: "a cheaper attestation mechanism becomes standard in ActivityPub"
+  D04:
+    decision: "Deduplicate drive files by md5 and evict oldest remote files at capacity"
+    because: "storage is bounded per user and remote content must not grow unboundedly (DRV rules)"
+    rejected: "store every upload as a new blob"
+    accepted_loss: "hash collisions share one blob and eviction deletes user-visible files"
+    revisit_when: "dedup by md5 proves insufficient for large binary types"
+data_model:
+  Note:
+    fields: [text, cw, visibility, localOnly, replyId, renoteId, channelId, fileIds, visibleUserIds, createdAt, deletedAt, repliesCount, renoteCount]
+    relations:
+      - {to: Channel, kind: many-to-one, via: channelId}
+      - {to: Poll, kind: one-to-many, via: noteId}
+  Poll:
+    fields: [noteId, choices, multiple, expiresAt]
+    relations:
+      - {to: Note, kind: many-to-one, via: noteId}
+  Channel: [name, isSensitive, allowRenoteToExternal]
+  TimelineList:
+    fields: [name, maxlen, noteIds]
+    relations:
+      - {to: Note, kind: many-to-many, via: noteIds}
+  Antenna:
+    fields: [name, src, userListId, keywords, excludeKeywords, hasUserList]
+    relations:
+      - {to: Following, kind: many-to-one, via: userListId}
+  Following:
+    fields: [followerId, followeeId, withReplies, isFollowerHibernated]
+    relations:
+      - {to: User, kind: many-to-one, via: followerId}
+      - {to: User, kind: many-to-one, via: followeeId}
+  User:
+    fields: [username, usernameLower, host, isSuspended, isBot, isLocked, avatarId, bannerId]
+    relations:
+      - {to: UserProfile, kind: one-to-one, via: userId}
+      - {to: Following, kind: one-to-many, via: followerId}
+      - {to: RoleAssignment, kind: one-to-many, via: userId}
+  UserProfile:
+    fields: [password, twoFactorEnabled, twoFactorSecret, twoFactorBackupSecret, notificationRecieveConfig, autoAcceptFollowed]
+    relations:
+      - {to: User, kind: one-to-one, via: userId}
+  FollowRequest:
+    fields: [followerId, followeeId]
+    relations:
+      - {to: User, kind: many-to-one, via: followerId}
+      - {to: User, kind: many-to-one, via: followeeId}
+  Blocking:
+    fields: [blockerId, blockeeId]
+    relations:
+      - {to: User, kind: many-to-one, via: blockerId}
+      - {to: User, kind: many-to-one, via: blockeeId}
+  Muting:
+    fields: [muterId, muteeId]
+    relations:
+      - {to: User, kind: many-to-one, via: muterId}
+      - {to: User, kind: many-to-one, via: muteeId}
+  UsedUsername: [username]
+  DriveFile:
+    fields: [name, type, size, md5, folderId, isLink, isSensitive, maybeSensitive, maybePorn, thumbnailUrl, userId, userHost]
+    relations:
+      - {to: DriveFolder, kind: many-to-one, via: folderId}
+      - {to: User, kind: many-to-one, via: userId}
+  DriveFolder:
+    fields: [name, parentId, userId]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: DriveFolder, kind: many-to-one, via: parentId}
+  Activity:
+    fields: [id, type, actor, object]
+    relations:
+      - {to: Actor, kind: many-to-one, via: actor}
+      - {to: InboxJob, kind: one-to-many, via: activity}
+  InboxJob:
+    fields: [activity, signature]
+    relations:
+      - {to: Activity, kind: many-to-one, via: activity}
+  Actor: [uri, lastFetchedAt, isSuspended]
+  Relay: [inbox, status]
+  Role:
+    fields: [name, policies]
+    relations:
+      - {to: RoleAssignment, kind: one-to-many, via: roleId}
+  RoleAssignment:
+    fields: [userId, roleId]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: Role, kind: many-to-one, via: roleId}
+  AbuseUserReport:
+    fields: [reporterId, targetUserId, comment, resolved, resolvedAs, forwarded, assigneeId]
+    relations:
+      - {to: User, kind: many-to-one, via: reporterId}
+      - {to: User, kind: many-to-one, via: targetUserId}
+      - {to: User, kind: many-to-one, via: assigneeId}
+  ModerationLog:
+    fields: [moderatorId, type, info]
+    relations:
+      - {to: User, kind: many-to-one, via: moderatorId}
+contracts:
+  activitypub_inbox:
+    kind: http
+    producer: "remote Misskey instance"
+    consumers: [federation]
+    idempotency: "Digest header must match SHA-256 of the raw body; duplicate deliveries are safe to reprocess"
+    rules: [FED-R01, FED-R02, FED-R03, FED-R04]
+  federation_delivery:
+    kind: queue
+    producer: federation
+    consumers: ["remote Misskey instance", "relay server"]
+    idempotency: "each activity is signed per target inbox; retries resend the same signed payload"
+    on_failure: "failed deliveries retry with backoff and are logged; inbox processing records per-item ok/reason (FED-R06)"
+    rules: [FED-R08, FED-R09, FED-R12]
+  timeline_fanout:
+    kind: event
+    producer: notes
+    consumers: [timelines]
+    idempotency: "fanout pushes are idempotent per user list; lazy trim bounds list length (TIM-R03)"
+    on_failure: "DB fallback serves timelines when fanout is disabled or a push is missed (NF01)"
+    rules: [TIM-R01, TIM-R04, TIM-R05]
+  drive_upload:
+    kind: http
+    producer: drive
+    consumers: ["Misskey client"]
+    idempotency: "re-uploading identical content deduplicates by md5 into one DriveFile"
+    rules: [DRV-R01, DRV-R02, DRV-R06]
+  abuse_notification:
+    kind: event
+    producer: moderation
+    consumers: ["Misskey client", "webhook endpoint", "SMTP server"]
+    idempotency: "report notifications are emitted once per report creation"
+    on_failure: "notification failures are logged and do not roll back the stored report"
+    rules: [MOD-R03, MOD-R04]
+external: ["remote Misskey instance", "relay server", "Misskey client", "webhook endpoint", "SMTP server", "push notification service"]
+structure: "pnpm monorepo: packages/backend (NestJS-style modules, TypeORM), packages/frontend (Vue 3), packages/shared"

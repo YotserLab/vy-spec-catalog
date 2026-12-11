@@ -1,0 +1,83 @@
+domain: ingestion
+prefix: ING
+summary: OTLP/Jaeger/Zipkin receivers, trace conversion and validation, per-tenant ingestion limits and distributor sharding to block-builders.
+entities:
+  PushRequest:
+  - tenant_id
+  - traces
+  - protocol
+  Trace:
+  - trace_id
+  - root_span
+  - spans
+  - tenant_id
+  Span:
+  - span_id
+  - trace_id
+  - name
+  - start_time
+  - end_time
+  - attributes
+  - status
+  BlockBuilderRing:
+  - partitions
+  - replication_factor
+  - healthy_count
+  IngestionLimiter:
+  - rate_limit_bytes
+  - burst_size_bytes
+  - max_traces
+states:
+  Trace: received -> validated -> partitioned -> persisted | rejected
+  PushRequest: received -> converted -> rate_checked -> sharded -> acknowledged | rejected
+permissions:
+  trace_producer:
+  - push_traces
+  operator:
+  - configure_ingestion_limits
+  - view_ingestion_metrics
+rules:
+  ING-R01: Tempo embeds OpenTelemetry Collector receivers and accepts traces over OTLP gRPC/HTTP, Jaeger thrift/grpc and Zipkin protocols.
+  ING-R02: Incoming spans are converted into Tempo's internal trace model with intrinsic fields such as service name, span name, duration and status.
+  ING-R03: Span attributes are validated and bounded by max_attribute_bytes; oversized attributes are truncated or the trace rejected per configuration.
+  ING-R04: Ingestion is rate-limited per tenant in bytes per second with a burst allowance, evaluated with a local or global strategy.
+  ING-R05: max_local_traces_per_user and max_global_traces_per_user cap the number of traces a tenant may hold in flight.
+  ING-R06: tenant_shard_size controls how many partitions a tenant's traces spread across; zero uses all available partitions.
+  ING-R07: Spans whose start or end time exceeds the configured creation grace period into the future are discarded.
+  ING-R08: The distributor hashes each trace by trace ID onto block-builder partitions and forwards the trace to its assigned partition.
+  ING-R09: A push is acknowledged after successful handoff to the partition writer; write failures surface as retryable errors to the producer.
+  ING-R10: Unsupported or malformed receiver payloads are rejected with protocol-appropriate error responses.
+use_cases:
+  ING-UC01:
+    priority: P1
+    story: Instrumented service pushes OTLP traces and Tempo shards them to block-builder partitions
+    rules:
+    - ING-R01
+    - ING-R02
+    - ING-R08
+    - ING-R09
+    acceptance:
+    - Given OTLP spans for tenant A, when the push arrives, then they convert to internal traces and each trace is assigned to a partition by trace ID
+    - Given a partition write failure, when the push is processed, then the producer receives a retryable error
+  ING-UC02:
+    priority: P1
+    story: A tenant exceeding its ingestion budget is throttled
+    rules:
+    - ING-R04
+    - ING-R05
+    - ING-R06
+    acceptance:
+    - Given ingestion_rate_limit_bytes exceeded for a tenant, when a push arrives, then it is rejected until the rate window refills
+    - Given max_global_traces_per_user reached, when a new trace arrives, then it is rejected while in-flight traces drain
+  ING-UC03:
+    priority: P2
+    story: Clock-skewed spans beyond the grace period are dropped without poisoning the tenant
+    rules:
+    - ING-R07
+    - ING-R10
+    acceptance:
+    - Given a span starting beyond now plus creation_grace_period, when it is ingested, then the span is discarded and the rest of the trace proceeds
+edge_cases:
+  - "Trace split across multiple pushes: spans with the same trace ID accumulate in the same partition regardless of arrival order (ING-R08)."
+  - "Duplicate span IDs within one trace: later spans overwrite or coexist per the dedup rules of the encoding layer (ING-R02)."
+  - "Empty trace with no spans: rejected during conversion before sharding (ING-R10)."

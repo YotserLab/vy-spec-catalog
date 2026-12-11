@@ -1,0 +1,86 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: access
+prefix: AC
+summary: "Accounts, roles and entitlements plus integrations surface: invites, API keys, outgoing webhooks, RSS feed imports, scheduled backups and admin quotas."
+patterns: [observer, embedded-queue]
+pattern_details:
+  observer:
+    roles:
+      subject: WebhookService
+      listeners: [WebhookQueue, webhookWorker]
+    evidence: ["packages/trpc/models/webhooks.service.ts", "apps/workers/workers/webhookWorker.ts"]
+    note: "triggerWebhook notifies every registered user webhook endpoint of bookmark create/update operations"
+  embedded-queue:
+    roles:
+      queue: [WebhookQueue, FeedQueue, BackupQueue]
+      worker: [webhookWorker, feedWorker, backupWorker]
+    evidence: ["packages/shared-server/src/queues.ts", "apps/workers/workers/"]
+    note: "deferred queues enqueue typed payloads processed by worker runners polling the queue client"
+entities:                   # Entity: [fields]
+  User: [id, email, role, bookmarkQuota, storageQuota, manualTierName]
+  Invite: [email, token, usedAt, invitedBy]
+  ApiKey: [id, userId, key]
+  Webhook: [url, token, events, userId]
+  Subscription: [userId, stripeCustomerId, status, tier]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Invite: "pending -> used | expired"
+  Subscription: "trialing -> active -> canceled | past_due | unpaid"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  user: [invite_users, manage_api_keys, manage_webhooks, configure_backups, subscribe]
+  admin: [set_quotas, set_browser_crawling, set_manual_tier, impersonate]
+  collaborator: [na: collaborators gain no account-level rights]
+  anonymous: [accept_invite_via_token, read_public_lists]
+rules:
+  AC-R01: "Users have role admin or user (default user); admins can set per-user bookmarkQuota, storageQuota, browserCrawlingEnabled and manualTierName overrides."
+  AC-R02: "manualTierName grants entitlements and blocks Stripe and in-app purchase syncs from downgrading the user until an active paid subscription exists."
+  AC-R03: "Subscriptions track Stripe billing (customer id, subscription id, status enum, tier free or paid, cancelAtPeriodEnd) and in-app purchases (store, productId, active or expired) as separate per-user records."
+  AC-R04: "Invites are email plus a unique token with usedAt; at most one active invite exists per email and a failure to send the invite email does not fail invite creation."
+  AC-R05: API keys are issued per user and authenticate programmatic access to the REST API on behalf of that user.
+  AC-R06: "Webhooks are per-user, capped by webhook.maxWebhooksPerUser, each with a URL, optional bearer token and a set of subscribed events; exceeding the cap is rejected."
+  AC-R07: "Webhook delivery POSTs JSON containing jobId, bookmarkId, userId, url, type and operation with an optional Authorization Bearer header, retrying up to retryTimes+1 attempts per subscribed webhook."
+  AC-R08: "Per-user backup settings are backupsEnabled (default false), frequency daily or weekly (default weekly) and retentionDays (default 30); produced backups are stored as backup-type assets."
+  AC-R09: "Public procedures expose only metadata and bookmarks of lists flagged public; every other endpoint requires an authenticated session or API key."
+  AC-R10: "Admin maintenance jobs purge bookmarks over quota, tidy orphaned assets and run data migrations outside the request path."
+  AC-R11: "RSS feed subscriptions are per-user with enabled flag, importTags option, lastFetchedAt and lastSuccessfulFetchAt; disabled feeds are never scheduled."
+  AC-R12: "Per-user preferences include timezone (default UTC), bookmarkClickAction, archiveDisplayBehaviour and reader-view font settings, all nullable to fall back to client defaults."
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  AC-UC01:
+    priority: P1
+    story: Admin invites a new user by email
+    rules: [AC-R04]
+    acceptance:
+      - "Given no active invite for the email, when an admin invites, then an invite with unique token is created"
+      - "Given an active invite already exists for the email, when inviting again, then it is rejected"
+  AC-UC02:
+    priority: P1
+    story: User registers a webhook for bookmark events
+    rules: [AC-R06, AC-R07]
+    acceptance:
+      - "Given a webhook subscribed to created events, when a bookmark is created, then a POST with the event payload is delivered with retries"
+      - "Given the user already has maxWebhooks webhooks, when creating another, then it is rejected"
+  AC-UC03:
+    priority: P2
+    story: Admin grants a free collaborator plan override
+    rules: [AC-R01, AC-R02]
+    acceptance:
+      - "Given manualTierName set, when a Stripe sync reports free tier, then entitlements are not downgraded"
+  AC-UC04:
+    priority: P2
+    story: User subscribes an RSS feed that imports tagged items
+    rules: [AC-R11]
+    acceptance:
+      - "Given an enabled feed with importTags, when the hourly job runs, then new items become bookmarks with source rss and feed tags applied"
+      - "Given the feed is disabled, when the scheduler runs, then no job is enqueued for it"
+  AC-UC05:
+    priority: P3
+    story: Anonymous visitor reads a public list
+    rules: [AC-R09]
+    acceptance:
+      - "Given a public list, when public endpoints are called without auth, then only that list's data is returned"
+      - "Given a private list, when public endpoints are called, then nothing is exposed"
+edge_cases:
+  - "Webhook endpoint down -> AC-R07 retries then gives up"
+  - "User over bookmark quota -> AC-R10 purge job and BM-R04 rejection"
+  - "Invite email send fails -> AC-R04 invite still created"
+# Answers: "yes ID[, ID]" (cite rule AC-R01, NF01, A01 or D01) | "na: reason" | "?" (pending)

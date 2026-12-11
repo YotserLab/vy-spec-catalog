@@ -1,0 +1,334 @@
+stack:
+  runtime: Java 21 single-process server built on Netty; TCP/UDP protocol decoders plus an HTTP REST API in one JVM
+  api: JAX-RS REST resources documented by openapi.yaml in the repository
+  database: JDBC with embedded H2 default; MySQL, PostgreSQL, SQL Server or MariaDB for production
+  cache: in-memory device, session and latest-position caches persisted through the database
+  notifications: pluggable notificator channels (mail, SMS, push, telegram, webhook, command)
+  frontend: separate web client consuming the REST API (out of scope)
+decisions:
+  D01:
+    decision: A single JVM process hosts protocol decoders, the REST API, the position pipeline and scheduled jobs
+    because: Self-hosted GPS tracking needs simple deployment and ingestion throughput must not be blocked by storage (NF01)
+    rejected: splitting ingestion, API and jobs into separately deployed services
+    accepted_loss: vertical scaling only; one node serves all protocols
+    revisit_when: ingestion volume or protocol count exceeds single-node capacity
+  D02:
+    decision: Positions flow through a fixed Netty handler chain and are persisted asynchronously
+    because: NF01 requires the I/O pipeline to stay unblocked by storage latency
+    rejected: synchronous database write per decoded position
+    accepted_loss: a small window where positions can be lost on a hard crash
+    revisit_when: durability requirements exceed what the async buffer provides
+  D03:
+    decision: Non-admin object access is granted through explicit owner-to-property permission pairs
+    because: Self-hosted multi-user tracking needs fine-grained sharing without an external authorization service
+    rejected: role-only access control lists
+    accepted_loss: permission management is a first-class API surface
+    revisit_when: the pair model outgrows its storage and query patterns
+  D04:
+    decision: Notification delivery fans out to channel plugins configured per rule
+    because: Operators need mail, SMS, push, telegram and webhook channels without core changes (NTF-R02)
+    rejected: a single hard-coded email channel
+    accepted_loss: per-channel configuration surface to maintain
+    revisit_when: channel count grows beyond plugin manageability
+data_model:
+  User:
+  - id
+  - name
+  - login
+  - email
+  - phone
+  - administrator
+  - manager
+  - readonly
+  - disabled
+  - deviceLimit
+  - userLimit
+  - deviceReadonly
+  - limitCommands
+  - disableReports
+  - fixedEmail
+  - temporary
+  - expirationTime
+  - totpKey
+  - map
+  Server:
+  - id
+  - registration
+  - readonly
+  - deviceReadonly
+  - limitCommands
+  - disableReports
+  - fixedEmail
+  - forceSettings
+  Session:
+    fields:
+    - userId
+    - token
+    - expiration
+    relations:
+    - to: User
+      kind: many-to-one
+      via: userId
+  Action:
+    fields:
+    - id
+    - actionTime
+    - userId
+    - userEmail
+    - address
+    - actionType
+    - objectType
+    - objectId
+    relations:
+    - to: User
+      kind: many-to-one
+      via: userId
+  Command:
+    fields:
+    - id
+    - type
+    - deviceId
+    - description
+    - attributes
+    - textChannel
+    relations:
+    - to: Device
+      kind: many-to-one
+      via: deviceId
+  QueuedCommand:
+    fields:
+    - id
+    - commandId
+    - deviceId
+    - sendAfter
+    relations:
+    - to: Command
+      kind: many-to-one
+      via: commandId
+    - to: Device
+      kind: many-to-one
+      via: deviceId
+  Device:
+    fields:
+    - id
+    - uniqueId
+    - name
+    - status
+    - groupId
+    - calendarId
+    - positionId
+    - disabled
+    - expirationTime
+    - attributes
+    relations:
+    - to: Group
+      kind: many-to-one
+      via: groupId
+    - to: Calendar
+      kind: many-to-one
+      via: calendarId
+    - to: Position
+      kind: one-to-one
+      via: positionId
+  Group:
+  - id
+  - name
+  LinkedDevice:
+    fields:
+    - id
+    - deviceId
+    - uniqueId
+    - linkedDeviceId
+    - attributes
+    relations:
+    - to: Device
+      kind: many-to-one
+      via: deviceId
+    - to: Device
+      kind: many-to-one
+      via: linkedDeviceId
+  Driver:
+  - id
+  - name
+  - uniqueId
+  Event:
+    fields:
+    - id
+    - type
+    - deviceId
+    - positionId
+    - geofenceId
+    - eventTime
+    - attributes
+    relations:
+    - to: Device
+      kind: many-to-one
+      via: deviceId
+    - to: Position
+      kind: many-to-one
+      via: positionId
+    - to: Geofence
+      kind: many-to-one
+      via: geofenceId
+  Geofence:
+    fields:
+    - id
+    - name
+    - description
+    - area
+    - geometry
+    - calendarId
+    - attributes
+    relations:
+    - to: Calendar
+      kind: many-to-one
+      via: calendarId
+  Calendar:
+  - id
+  - name
+  - data
+  Order:
+  - id
+  - uniqueId
+  - description
+  - fromAddress
+  - toAddress
+  Point:
+  - id
+  - name
+  - description
+  - latitude
+  - longitude
+  Attribute:
+  - id
+  - attribute
+  - type
+  Maintenance:
+  - id
+  - name
+  - type
+  - start
+  - period
+  Notification:
+    fields:
+    - id
+    - type
+    - notificators
+    - attributes
+    - always
+    - calendarId
+    - commandId
+    relations:
+    - to: Calendar
+      kind: many-to-one
+      via: calendarId
+    - to: Command
+      kind: many-to-one
+      via: commandId
+  Position:
+    fields:
+    - id
+    - deviceId
+    - protocol
+    - deviceTime
+    - fixTime
+    - serverTime
+    - latitude
+    - longitude
+    - altitude
+    - speed
+    - course
+    - accuracy
+    - attributes
+    - address
+    - archived
+    - business
+    relations:
+    - to: Device
+      kind: many-to-one
+      via: deviceId
+  Report:
+    fields:
+    - id
+    - type
+    - calendarId
+    - description
+    - attributes
+    relations:
+    - to: Calendar
+      kind: many-to-one
+      via: calendarId
+contracts:
+  device_position_ingest:
+    kind: event
+    producer: gps-devices
+    consumers:
+    - positions
+    idempotency: each frame is decoded and matched to a device by uniqueId; duplicates are harmless replays (POS-R01)
+    on_failure: undecodable frames are dropped and logged; outdated positions are filtered instead of stored (POS-R06)
+    rules: POS-R01, POS-R02, POS-R06
+  command_dispatch:
+    kind: queue
+    producer: commands
+    consumers:
+    - devices
+    idempotency: commands are stored entities; re-sending the same command creates a new row only on explicit API call (CMD-R10)
+    on_failure: offline devices keep commands as QueuedCommand rows delivered on reconnect (CMD-R04, CMD-R05)
+    rules: CMD-R03, CMD-R04, CMD-R05, CMD-R06
+  event_notification:
+    kind: event
+    producer: events
+    consumers:
+    - notifications
+    idempotency: each stored event is evaluated once against notification rules; duplicate suppression window applies (EVT-R12)
+    on_failure: a failing channel is logged per notificator and does not abort event processing (NTF-R09)
+    rules: NTF-R01, NTF-R03, NTF-R09, NTF-R10, EVT-R11
+  position_forwarding:
+    kind: event
+    producer: positions
+    consumers:
+    - forwarding-endpoints
+    idempotency: each processed position or event is forwarded once when forwarding is enabled (POS-R09)
+    on_failure: forwarding errors are logged and never affect the stored position
+    rules: POS-R09
+  rest_api:
+    kind: http
+    producer: api-clients
+    consumers:
+    - accounts
+    - devices
+    - positions
+    - commands
+    - reports
+    - groups-calendars
+    - audit-log
+    idempotency: GET reads are idempotent; mutating calls append an audit Action (AUD-R01); bearer sessions are revocable (ACC-R14)
+    rules: ACC-R06, ACC-R14, AUD-R01, POS-R07
+  report_generation:
+    kind: job
+    producer: reports
+    consumers:
+    - report-recipients
+    idempotency: reports are generated on demand per device/group and date range (RPT-R01)
+    on_failure: generation or email delivery errors surface to the caller; ingestion is unaffected (NF03)
+    rules: RPT-R01, RPT-R07, RPT-R08
+  identity_providers:
+    kind: http
+    producer: ldap-oidc-providers
+    consumers:
+    - accounts
+    idempotency: each login re-validates credentials or the OIDC assertion; auto-provisioning happens once per identity (ACC-R15)
+    rules: ACC-R02, ACC-R03, ACC-R15
+external:
+- gps-devices
+- api-clients
+- forwarding-endpoints
+- notification-channels
+- report-recipients
+- ldap-oidc-providers
+structure:
+- src/main/java/org/traccar
+- schema/
+- docker/
+- openapi.yaml
+- templates/

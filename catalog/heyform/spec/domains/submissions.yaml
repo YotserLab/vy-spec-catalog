@@ -1,0 +1,74 @@
+# Public submission endpoint: validation, limits, spam, privacy and payment answers.
+domain: submissions
+prefix: SUB
+summary: Anonymous respondents open a form, pass captcha/password/time checks, and their answers are validated, limited, categorized and stored.
+patterns: [repository, embedded-queue]
+pattern_details:
+  repository:
+    roles:
+      ports: [SubmissionRepository, SubmissionIpLimitRepository]
+      impls: [MongoSubmissionRepository, PgSubmissionRepository]
+      selector: DATABASE_DIALECT
+    evidence: ["packages/server/src/repository/submission/submission.repository.ts", "packages/server/src/repository/submission/mongo-submission.repository.ts", "packages/server/src/repository/submission/pg-submission.repository.ts", "packages/server/src/repository/submission-ip-limit/submission-ip-limit.repository.ts"]
+    note: "submission and IP-limit persistence behind abstract repositories with Mongo and Postgres backends"
+  embedded-queue:
+    roles:
+      jobs: [SubmissionNotificationQueue]
+      queue: bull
+      lock: redisService.withLock
+    evidence: ["packages/server/src/queue/submission-notification.queue.ts", "packages/server/src/service/submission.service.ts", "packages/server/src/service/redis.service.ts"]
+    note: "notifications are enqueued per submission; quota counting runs inside a per-form Redis lock"
+entities:
+  Submission: [id, formId, teamId, title, category, status, answers, hiddenFields, variables, ip, language, userAgent, startAt, endAt, pseudonymId]
+  SubmissionIpLimit: [formId, ip, count, expiredAt]
+states:
+  Submission: "received -> stored -> categorized -> exported | deleted"
+permissions:
+  respondent: [open published forms, submit answers within limits]
+  collaborator: [view, categorize, edit answers and delete submissions of assigned projects]
+  member: [view submissions of assigned projects]
+  owner: [full access to all submissions]
+rules:
+  SUB-R01: "Opening a form requires it to exist, be active, not suspended and inside its open window; each open increments the visit counter and returns an encrypted open token."
+  SUB-R02: "Completing a submission requires a valid open token; when the form has a password, a valid password token bound to the visitor is also required."
+  SUB-R03: "Answers are validated on the server against the published fields and logic; invalid submissions are rejected with per-field errors and nothing is stored."
+  SUB-R04: "A submission the logic marks as discarded, or a time-up partial submission with no valid answers, returns success but stores nothing and sends no notifications."
+  SUB-R05: "A per-form IP limit counts submissions per client IP (or per anonymous device id when configured by device) and rejects submissions over the configured count, honoring an optional time window."
+  SUB-R06: "When an IP-limited submission fails to store for another reason, the consumed IP count is released so the respondent can retry."
+  SUB-R07: "A per-form submission quota is enforced under a lock against the authoritative stored count; exceeding it rejects the submission."
+  SUB-R08: "Options configured with per-choice limits reject the submission naming the full option, checked under the same lock as the quota."
+  SUB-R09: "When spam filtering is enabled, answers and IP are checked and flagged submissions are categorized as spam instead of inbox."
+  SUB-R10: "When archive is disabled, submissions are stored with private status; otherwise they are public and categorized inbox by default."
+  SUB-R11: "When pseudonym generation is enabled, each stored submission gets a collision-retried XXXX-XXXX pseudonym id that is returned to the respondent."
+  SUB-R12: "Client IPs are stored with submissions unless disabled by configuration; when disabled, limits and dedup use an HMAC hash of the address instead."
+  SUB-R13: "Respondents behind shared NAT can be limited per device instead of per IP when the form enables limit-by-device."
+  SUB-R14: "Team members can recategorize submissions (inbox, spam, starred, archive), edit stored answers, mark as private and delete them; exports are produced on demand."
+  SUB-R15: "Each stored submission queues notification emails to the form owner and configured extra recipients in the form's language; per-form settings control reply-to, subject naming and skipping the owner, and failed recipients are retried without re-mailing successes."
+use_cases:
+  SUB-UC01:
+    priority: P1
+    story: Respondent completes a published form
+    rules: [SUB-R01, SUB-R02, SUB-R03, SUB-R10]
+    acceptance:
+      - "Given an open published form, when the respondent submits valid answers, then a submission is stored in the inbox category"
+      - "Given an invalid answer, when submitted, then the request fails with field errors and nothing is stored"
+  SUB-UC02:
+    priority: P1
+    story: Form enforces quota and IP limits
+    rules: [SUB-R05, SUB-R06, SUB-R07, SUB-R08, SUB-R13]
+    acceptance:
+      - "Given the quota is reached, when another submission arrives, then it is rejected with a quota error"
+      - "Given a failed store after IP check, when the error propagates, then the IP counter is released"
+  SUB-UC03:
+    priority: P2
+    story: Owner triages submissions
+    rules: [SUB-R09, SUB-R14]
+    acceptance:
+      - "Given spam filtering enabled, when a submission is flagged, then it lands in the spam category"
+      - "Given submissions in inbox, when the owner marks one starred, then its category updates"
+edge_cases:
+  - "Double submission past quota -> SUB-R07"
+  - "Full choice option -> SUB-R08"
+  - "Replay of open token after expiry -> SUB-R02"
+  - "Time limit reached mid-form -> SUB-R04"
+  - "IP storage disabled -> SUB-R12"

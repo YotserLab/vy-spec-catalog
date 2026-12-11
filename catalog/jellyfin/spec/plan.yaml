@@ -1,0 +1,167 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "C# .NET 10 ASP.NET Core Web API (Jellyfin.Server + Emby.Server.Implementations)"
+  database: "Entity Framework Core; SQLite default with SQL Server, PostgreSQL and MySQL providers"
+  realtime: "WebSocket sessions and SignalR-style real-time updates to connected clients"
+  media: "Filesystem-backed libraries scanned into a typed item tree; collections stored as folders on disk"
+  clients: "REST API consumed by web dashboard and third-party client apps with per-device access tokens"
+decisions:
+  D01:
+    decision: "Store playback progress, favorites, likes and ratings per user-item composite key with UTC ticks"
+    because: "Two users must have independent played, position, favorite and rating values for the same item (PLN-R10, PLN-R11, NF03)"
+    rejected: "Per-item global playback state"
+    accepted_loss: "Every progress report writes a keyed row instead of updating shared state"
+    revisit_when: "Storage volume of per-user rows becomes a scaling problem"
+  D02:
+    decision: "Enforce case-insensitive usernames via a stored NormalizedUsername and guard every User save with a RowVersion concurrency token"
+    because: "Collation-independent uniqueness and detection of concurrent writes on hot user records (NF01, NF02, USR-R02, USR-R15)"
+    rejected: "Database-collation-dependent uniqueness checks"
+    accepted_loss: "Every user save pays a concurrency-token check"
+    revisit_when: "EF concurrency conflicts show up in production telemetry"
+  D03:
+    decision: "Treat libraries as virtual folders over filesystem locations with periodic scans and a 45-second debounced realtime monitor"
+    because: "Network filesystem events are unreliable and delayed; scans plus debounce keep the item tree consistent without hammering the disk (LIB-R04..LIB-R06)"
+    rejected: "Realtime-only updates with no periodic full scan"
+    accepted_loss: "Changes can take up to ~45 seconds plus scan time to appear"
+    revisit_when: "Users demand near-instant library updates on fast local storage"
+  D04:
+    decision: "Bind access tokens to Device records and enforce session limits plus per-user device allowlists at authentication time"
+    because: "Re-authenticating a device revokes its old tokens and MaxActiveSessions bounds concurrent sessions (SES-R03, SES-R04, SES-R05, SES-R06)"
+    rejected: "Stateless long-lived tokens without device binding"
+    accepted_loss: "Token revocation requires device-record bookkeeping"
+    revisit_when: "Token volume outgrows the device table"
+  D05:
+    decision: "Evaluate resume and played thresholds server-side from configuration at playstate update time"
+    because: "Clients report raw progress; MinResumePct, MaxResumePct and audiobook minute thresholds decide played/resume centrally (PLN-R01..PLN-R07, A03)"
+    rejected: "Client-computed played state"
+    accepted_loss: "Threshold tuning requires server config changes, not client updates"
+    revisit_when: "Users need per-user resume threshold customization"
+data_model:
+  BoxSet:
+    fields: ["id: uuid", "name: string", "path: string", "linked_children: list", "display_order: enum", "is_locked: bool", "provider_ids: list", "library_folder_ids: list", "official_rating: string", "date_created: datetime", "date_modified: datetime"]
+    relations:
+      - {to: LinkedChild, kind: one-to-many, via: linked_children}
+      - {to: BaseItem, kind: one-to-one, via: id}
+  CollectionFolder:
+    fields: ["id: uuid", "name: string", "path: string", "children: list"]
+    relations:
+      - {to: BaseItem, kind: one-to-many, via: children}
+  LinkedChild:
+    fields: ["item_id: fk BaseItem", "linked_child_type: enum"]
+    relations:
+      - {to: BaseItem, kind: many-to-one, via: item_id}
+      - {to: BoxSet, kind: many-to-one, via: item_id}
+  VirtualFolderInfo:
+    fields: ["name: string", "locations: list of paths", "collection_type: enum", "library_options: LibraryOptions", "refresh_progress: int", "refresh_status: enum"]
+    relations:
+      - {to: LibraryOptions, kind: one-to-one, via: library_options}
+      - {to: MediaPathInfo, kind: one-to-many, via: locations}
+  LibraryOptions:
+    fields: ["enabled: bool", "enable_realtime_monitor: bool", "automatic_refresh_interval_days: int", "path_infos: list", "save_local_metadata: bool", "enable_internet_providers: bool", "enable_automatic_series_grouping: bool", "enable_embedded_titles: bool", "enable_embedded_episode_infos: bool", "season_zero_display_name: string", "automatically_add_to_collection: bool", "type_options: map", "preferred_metadata_language: string", "metadata_country_code: string"]
+    relations:
+      - {to: VirtualFolderInfo, kind: one-to-one, via: library_options}
+  BaseItem:
+    fields: ["id: uuid", "name: string", "path: string", "parent_id: fk BaseItem", "collection_type: enum", "source_type: enum", "is_locked: bool", "official_rating: string", "date_created: datetime", "date_modified: datetime", "primary_version_id: fk BaseItem"]
+    relations:
+      - {to: BaseItem, kind: many-to-one, via: parent_id}
+      - {to: BaseItem, kind: many-to-one, via: primary_version_id}
+      - {to: PlaybackProgressInfo, kind: one-to-many, via: item_id}
+      - {to: UserItemData, kind: one-to-many, via: item_id}
+      - {to: VersionResumeData, kind: one-to-many, via: version_id}
+  MediaPathInfo:
+    fields: ["path: string", "network_path: string"]
+    relations: []
+  PlaybackProgressInfo:
+    fields: ["item_id: fk BaseItem", "session_id: fk SessionInfo", "media_source_id: uuid", "audio_stream_index: int", "subtitle_stream_index: int", "is_paused: bool", "is_muted: bool", "position_ticks: long", "playback_start_time_ticks: long", "volume_level: int", "play_method: enum", "live_stream_id: uuid", "play_session_id: uuid", "repeat_mode: enum", "playback_order: enum", "now_playing_queue: list", "playlist_item_id: uuid"]
+    relations:
+      - {to: BaseItem, kind: many-to-one, via: item_id}
+      - {to: SessionInfo, kind: many-to-one, via: session_id}
+  UserItemData:
+    fields: ["key: composite user+item", "item_id: fk BaseItem", "played: bool", "played_percentage: float", "playback_position_ticks: long", "play_count: int", "last_played_date: datetime", "is_favorite: bool", "likes: list", "rating: int"]
+    relations:
+      - {to: BaseItem, kind: many-to-one, via: item_id}
+      - {to: User, kind: many-to-one, via: key}
+  VersionResumeData:
+    fields: ["version_id: fk BaseItem", "playback_position_ticks: long", "played: bool"]
+    relations:
+      - {to: BaseItem, kind: many-to-one, via: version_id}
+  SessionInfo:
+    fields: ["id: uuid", "user_id: fk User", "user_name: string", "client: string", "device_id: string", "device_name: string", "device_type: string", "application_version: string", "remote_end_point: string", "last_activity_date: datetime", "last_playback_check_in: datetime", "last_paused_date: datetime", "now_playing_item: fk BaseItem", "now_playing_queue: list", "playlist_item_id: uuid", "additional_users: list", "capabilities: list", "play_state: enum", "transcoding_info: map"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Device, kind: many-to-one, via: device_id}
+      - {to: BaseItem, kind: many-to-one, via: now_playing_item}
+      - {to: PlaybackProgressInfo, kind: one-to-many, via: session_id}
+  Device:
+    fields: ["id: uuid", "user_id: fk User", "app: string", "app_version: string", "device_name: string", "device_id: string", "access_token: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: SessionInfo, kind: one-to-many, via: device_id}
+  AuthenticationRequest:
+    fields: ["username: string", "password: string", "user_id: fk User", "app: string", "app_version: string", "device_id: string", "device_name: string", "remote_end_point: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  User:
+    fields: ["id: uuid", "username: string", "normalized_username: string uppercase", "password: string hash", "must_update_password: bool", "authentication_provider_id: string", "password_reset_provider_id: string", "invalid_login_attempt_count: int", "last_login_date: datetime", "last_activity_date: datetime", "login_attempts_before_lockout: int", "max_active_sessions: int", "enable_user_preference_access: bool", "max_parental_rating_score: int", "max_parental_rating_sub_score: int", "remote_client_bitrate_limit: int", "sync_play_access: enum", "row_version: int"]
+    relations:
+      - {to: Permission, kind: one-to-many, via: user_id}
+      - {to: SessionInfo, kind: one-to-many, via: user_id}
+      - {to: Device, kind: one-to-many, via: user_id}
+      - {to: UserItemData, kind: one-to-many, via: key}
+      - {to: UserPolicy, kind: one-to-one, via: id}
+  UserPolicy:
+    fields: ["is_hidden: bool", "is_disabled: bool", "enable_remote_access: bool", "enable_media_playback: bool", "enable_content_deletion: bool", "enable_content_downloading: bool", "enable_public_sharing: bool", "enable_collection_management: bool", "enable_subtitle_management: bool", "enable_all_devices: bool", "enable_all_folders: bool", "enable_all_channels: bool", "enabled_devices: list", "enabled_folders: list", "enabled_channels: list", "blocked_media_folders: list", "blocked_channels: list", "blocked_tags: list", "allowed_tags: list", "block_unrated_items: bool", "access_schedules: list", "login_attempts_before_lockout: int", "max_active_sessions: int", "max_parental_rating: int"]
+    relations: []
+  Permission:
+    fields: ["user_id: fk User", "kind: enum", "value: bool|string"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  AccessSchedule:
+    fields: ["day_of_week: enum", "start_time: time", "end_time: time"]
+    relations: []
+contracts:
+  media_browse_api:
+    kind: http
+    producer: [libraries, collections]
+    consumers: ["client apps"]
+    idempotency: "na: read endpoints; listings collapse collection children deterministically (COL-R10, LIB-R14)"
+    rules: "Item and collection listing respects library visibility, content-type inheritance and box-set collapse -> LIB-R14, COL-R10, COL-R11, COL-R12"
+  session_auth_api:
+    kind: http
+    producer: [sessions, users]
+    consumers: ["client apps"]
+    idempotency: "Re-authenticating on a device revokes its previous tokens before issuing new ones (SES-R03)"
+    rules: "Session creation enforces credentials, device allowlists, session limits and token binding -> SES-R01..SES-R06, USR-R05, USR-R06"
+  playback_progress_api:
+    kind: http
+    producer: [playback]
+    consumers: ["client apps"]
+    idempotency: "Reports without PositionTicks update only stream selections; duplicate progress reports converge on the same stored state (PLN-R13, PLN-R15)"
+    rules: "Progress reports drive resume, played state, play counts and per-user ratings -> PLN-R01..PLN-R11, SES-R09"
+  websocket_events:
+    kind: event
+    producer: [users, libraries, playback]
+    consumers: ["client apps"]
+    idempotency: "na: events are notifications; clients refetch authoritative state"
+    on_failure: "na: a disconnected client misses events and resyncs on reconnect; no server-side retry contract"
+    rules: "Lockout, library-options and user-data changes publish events to connected clients -> USR-R05, LIB-R07, PLN-R14"
+  library_scan_job:
+    kind: job
+    producer: [libraries]
+    consumers: [collections]
+    idempotency: "Scans are idempotent over the item tree; refresh progress and status are exposed per folder (LIB-R13)"
+    on_failure: "A failed scan leaves the previous item tree intact; the next scheduled or triggered refresh retries (LIB-R05, LIB-R06)"
+    rules: "Filesystem scans and debounced realtime triggers rebuild typed items and queue collection refreshes -> LIB-R05, LIB-R06, LIB-R10, COL-R07"
+  metadata_provider_lookup:
+    kind: http
+    producer: [libraries]
+    consumers: ["internet metadata providers"]
+    idempotency: "Locked items and locally saved metadata skip provider lookups (LIB-R15, COL-R09)"
+    on_failure: "na: provider failures leave embedded-title fallbacks and existing metadata unchanged (LIB-R15)"
+    rules: "Internet and embedded metadata providers enrich items unless locked or locally saved -> LIB-R15, COL-R05, COL-R09"
+external: ["client apps", "internet metadata providers", "external auth providers"]
+structure:
+  server: "Jellyfin.Server (ASP.NET Core host, DI, API controllers)"
+  implementations: "Emby.Server.Implementations + Jellyfin.Server.Implementations (users, sessions, libraries, playback)"
+  data: "Jellyfin.Data (EF Core entities and migrations)"
+  api: "Jellyfin.Api (REST contract models)"

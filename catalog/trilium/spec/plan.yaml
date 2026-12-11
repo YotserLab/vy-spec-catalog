@@ -1,0 +1,238 @@
+stack:
+  runtime: Node.js/TypeScript monorepo; server, desktop and standalone apps share trilium-core
+  database: SQLite via better-sqlite3 inside a single document directory
+  cache: in-memory becca-style layered caches that journal every mutation as entity_changes
+  api: built-in HTTP server with REST routes and ETAPI token endpoints
+  sync: document sync protocol over HTTPS with HMAC login and per-sector content hashes
+  encryption: protected notes encrypted with a session-only in-memory data key
+decisions:
+  D01:
+    decision: All notes, tree, attributes and sync state live in one SQLite document per user
+    because: Local-first single-user app needs zero-ops storage and transactional consistency (NF02)
+    rejected: a client-server database
+    accepted_loss: single-file size limits and no concurrent multi-user editing
+    revisit_when: documents outgrow what a single SQLite file handles practically
+  D02:
+    decision: Every mutation goes through layered in-memory caches that journal entity_changes before persistence
+    because: NF02 requires every change journaled for sync while reads stay fast
+    rejected: write-through persistence without a document cache
+    accepted_loss: memory footprint of caching the whole document
+    revisit_when: large documents cause memory pressure
+  D03:
+    decision: Protected-note encryption keys live only in memory for the session
+    because: 'NF03: nothing key-related is persisted unencrypted'
+    rejected: storing the data key beside the document
+    accepted_loss: protected notes require the passphrase each session
+    revisit_when: never
+  D04:
+    decision: Public share routes use a dedicated lightweight cache (Shaca) instead of the full document cache
+    because: 'SHA-R01: anonymous traffic must not load the whole document'
+    rejected: serving share routes from the main becca cache
+    accepted_loss: a second cache to keep consistent on unpublish
+    revisit_when: share traffic measurably impacts the main cache
+data_model:
+  Attribute:
+    fields:
+    - attributeId
+    - noteId
+    - type
+    - name
+    - value
+    - isInheritable
+    - position
+    - utcDateModified
+    relations:
+    - to: Note
+      kind: many-to-one
+      via: noteId
+  TaskStateDefinition:
+    fields:
+    - noteId
+    - title
+    - stateId
+    - isCompleted
+    - color
+    - iconClass
+    - isHidden
+    - markdownSymbol
+    relations:
+    - to: Note
+      kind: many-to-one
+      via: noteId
+  Note:
+    fields:
+    - noteId
+    - title
+    - type
+    - mime
+    - isProtected
+    - isArchived
+    - isDeleted
+    - deleteId
+    - blobId
+    - dateCreated
+    - dateModified
+    - utcDateCreated
+    - utcDateModified
+    - isVirtual
+    relations:
+    - to: Blob
+      kind: many-to-one
+      via: blobId
+  Attachment:
+    fields:
+    - attachmentId
+    - noteId
+    - title
+    - mime
+    - blobId
+    - position
+    relations:
+    - to: Note
+      kind: many-to-one
+      via: noteId
+    - to: Blob
+      kind: many-to-one
+      via: blobId
+  Blob:
+  - blobId
+  - content
+  - dateModified
+  Revision:
+    fields:
+    - revisionId
+    - noteId
+    - title
+    - description
+    - source
+    - isProtected
+    - dateLastEdited
+    - dateCreated
+    - utcDateLastEdited
+    - utcDateCreated
+    - blobId
+    relations:
+    - to: Note
+      kind: many-to-one
+      via: noteId
+    - to: Blob
+      kind: many-to-one
+      via: blobId
+  SearchExpression:
+  - tokens
+  - fulltextQuery
+  - attributeFilters
+  - scopes
+  SearchResult:
+    fields:
+    - noteId
+    - score
+    - title
+    - contentMatches
+    relations:
+    - to: Note
+      kind: many-to-one
+      via: noteId
+  ShareNote:
+    fields:
+    - noteId
+    - title
+    - isDeleted
+    relations:
+    - to: Note
+      kind: many-to-one
+      via: noteId
+  EtapiToken:
+  - etapiTokenId
+  - name
+  - tokenHash
+  - utcDateCreated
+  - utcDateModified
+  - isDeleted
+  ShacaEntry:
+    fields:
+    - noteId
+    - sharedNote
+    relations:
+    - to: Note
+      kind: many-to-one
+      via: noteId
+  EntityChange:
+  - entityName
+  - entityId
+  - isDeleted
+  - utcDateModified
+  - isErased
+  SyncContext:
+  - instanceId
+  - cookieJar
+  - serverMaxEntityChangeId
+  - blobUploads
+  Branch:
+    fields:
+    - branchId
+    - noteId
+    - parentNoteId
+    - notePosition
+    - isDeleted
+    relations:
+    - to: Note
+      kind: many-to-one
+      via: noteId
+    - to: Note
+      kind: many-to-one
+      via: parentNoteId
+contracts:
+  etapi_http:
+    kind: http
+    producer: etapi-clients
+    consumers:
+    - notes
+    - attributes
+    - tree
+    - search
+    idempotency: token hash lookup per request; tokens are named soft-deleted entities (SHA-R04, SHA-R05)
+    rules: SHA-R03, SHA-R04, SHA-R05, SHA-R06
+  sync_exchange:
+    kind: http
+    producer: sync-server
+    consumers:
+    - sync
+    idempotency: sector content hashes plus pullCursor make each push/pull round safely repeatable (SYN-R05, SYN-R09)
+    rules: SYN-R01, SYN-R03, SYN-R04, SYN-R05, SYN-R06, SYN-R09
+  share_routes:
+    kind: http
+    producer: share
+    consumers:
+    - anonymous-visitors
+    idempotency: share cache lookups are read-only; unpublish evicts the entry (SHA-R07)
+    rules: SHA-R01, SHA-R02, SHA-R07
+  revision_snapshot:
+    kind: job
+    producer: notes
+    consumers:
+    - notes
+    idempotency: interval and count caps plus named-snapshot exclusion prevent duplicate revisions (NOT-R11, NOT-R14)
+    on_failure: a failed snapshot retries on the next interval; protected notes need an active session (NOT-R12)
+    rules: NOT-R11, NOT-R12, NOT-R13, NOT-R14, NOT-R15
+  entity_change_journal:
+    kind: event
+    producer:
+    - notes
+    - tree
+    - attributes
+    - sync
+    consumers:
+    - sync
+    idempotency: each mutation appends exactly one entity_changes row before persistence (SYN-R03, ATT-R10)
+    on_failure: a journal write failure aborts the mutation so sync never silently misses a change
+    rules: SYN-R03, SYN-R04, ATT-R10, NOT-R15
+external:
+- sync-server
+- etapi-clients
+- anonymous-visitors
+structure:
+- apps/server
+- apps/desktop
+- packages/trilium-core
+- packages/etapi

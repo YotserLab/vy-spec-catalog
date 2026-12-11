@@ -1,0 +1,224 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "NestJS (TypeScript) server exposing REST and WebSocket endpoints, Prisma ORM over PostgreSQL"
+  database: "PostgreSQL with pgvector/vectorchord extensions for embeddings and full-text search"
+  queue: "BullMQ on Redis (Valkey) for all background jobs"
+  ml: "Python FastAPI machine-learning service running CLIP/face models (PyTorch/ONNX)"
+  clients: "React web SPA, Flutter mobile apps consuming the REST API and websockets"
+  storage: "filesystem or S3-compatible object storage for media and thumbnails"
+decisions:
+  D01:
+    decision: "Run every background task as a named BullMQ job on Redis queues"
+    because: "the asset pipeline (thumbnails, OCR, faces, duplicates, library scans) is long-running and resumable; SRH-R01 to SRH-R04 model exactly this"
+    rejected: "in-process worker threads inside the API"
+    accepted_loss: "an extra Redis service and job-state bookkeeping"
+    revisit_when: "constraints require a single process without external services"
+  D02:
+    decision: "Keep machine learning in a separate Python service"
+    because: "face detection, CLIP embeddings and OCR need PyTorch models that do not run inside the Node.js API"
+    rejected: "running ONNX models inside the NestJS process"
+    accepted_loss: "a second deployable with its own model weights and GPU/CPU sizing"
+    revisit_when: "constraints forbid running a second service or model runtime is replaced by an external API"
+  D03:
+    decision: "Store search embeddings in PostgreSQL via pgvector/vectorchord"
+    because: "NF-scale self-hosting favors one database; vector search shares backups and transactions with metadata"
+    rejected: "a dedicated vector database (e.g. Qdrant/Weaviate)"
+    accepted_loss: "index tuning limits at very large libraries"
+    revisit_when: "vector query latency or recall degrades at target library sizes"
+  D04:
+    decision: "Deduplicate uploads by checksum and make device uploads idempotent via deviceId+deviceAssetId"
+    because: "mobile retries and library rescans must not create duplicate assets (AST-R03, AST-R04, LIB-R04)"
+    rejected: "trusting client-supplied uniqueness only"
+    accepted_loss: "checksum computation cost on large files"
+    revisit_when: "perceptual dedup replaces checksum dedup for near-identical media"
+  D05:
+    decision: "Enforce a fine-grained requireAccess permission matrix with shared-resource ACLs for albums, links and partners"
+    because: "assets have no public visibility; access is derived per request from ownership, album roles, partners and shared links (AST-R11)"
+    rejected: "role-only checks without resource-level ACLs"
+    accepted_loss: "permission resolution on every request"
+    revisit_when: "a policy engine externalizes these checks"
+data_model:
+  User:
+    fields: [email, name, is_admin, status, profile, oauth_id, should_change_password]
+    relations: []
+  Session:
+    fields: [token, device_type, device_os, expires_at, updated_at]
+    relations:
+    - {to: User, kind: many-to-one, via: user_id}
+  ApiKey:
+    fields: [name, permissions, expires_at]
+    relations:
+    - {to: User, kind: many-to-one, via: user_id}
+  AuthChallenge:
+    fields: [type, expires_at, data]
+    relations: []
+  Asset:
+    fields: [owner_id, type, status, device_id, device_asset_id, file_created_at, local_date_time, duration, checksum, original_path, resized_path]
+    relations:
+    - {to: User, kind: many-to-one, via: owner_id}
+  AssetFile:
+    fields: [type, path, size]
+    relations:
+    - {to: Asset, kind: many-to-one, via: asset_id}
+  AssetJobStatus:
+    fields: [smart_search, ocr, duplicate_detection, faces]
+    relations:
+    - {to: Asset, kind: one-to-one, via: asset_id}
+  Album:
+    fields: [album_name, description, owner_id, album_thumbnail_asset_id, is_activity_enabled, is_pinned, order, deleted_at]
+    relations:
+    - {to: User, kind: many-to-one, via: owner_id}
+    - {to: Asset, kind: many-to-one, via: album_thumbnail_asset_id}
+  AlbumUser:
+    fields: [user_id, role, is_owner]
+    relations:
+    - {to: Album, kind: many-to-one, via: album_id}
+    - {to: User, kind: many-to-one, via: user_id}
+  AlbumAsset:
+    fields: [asset_id, order]
+    relations:
+    - {to: Album, kind: many-to-one, via: album_id}
+    - {to: Asset, kind: many-to-one, via: asset_id}
+  Library:
+    fields: [name, owner_id, import_paths, exclusion_patterns, concurrency, scan]
+    relations:
+    - {to: User, kind: many-to-one, via: owner_id}
+  LibraryAsset:
+    fields: [asset_id, path, status]
+    relations:
+    - {to: Library, kind: many-to-one, via: library_id}
+    - {to: Asset, kind: many-to-one, via: asset_id}
+  Memory:
+    fields: [owner_id, type, data, seen_at, algorithm]
+    relations:
+    - {to: User, kind: many-to-one, via: owner_id}
+  MemoryAsset:
+    fields: [memory_id, asset_id]
+    relations:
+    - {to: Memory, kind: many-to-one, via: memory_id}
+    - {to: Asset, kind: many-to-one, via: asset_id}
+  TimelineBucket:
+    fields: [time_bucket, asset_count]
+    relations: []
+  Person:
+    fields: [owner_id, name, thumbnail_path, is_hidden, birth_date]
+    relations:
+    - {to: User, kind: many-to-one, via: owner_id}
+  PersonUser:
+    fields: [person_id, user_id]
+    relations:
+    - {to: Person, kind: many-to-one, via: person_id}
+    - {to: User, kind: many-to-one, via: user_id}
+  PersonGroup:
+    fields: [owner_id, name, person_ids]
+    relations:
+    - {to: User, kind: many-to-one, via: owner_id}
+  Face:
+    fields: [asset_id, person_id, embedding, bbox]
+    relations:
+    - {to: Asset, kind: many-to-one, via: asset_id}
+    - {to: Person, kind: many-to-one, via: person_id}
+  Job:
+    fields: [name, queue, data, status]
+    relations: []
+  Workflow:
+    fields: [owner_id, name, triggers, steps]
+    relations:
+    - {to: User, kind: many-to-one, via: owner_id}
+  WorkflowStep:
+    fields: [workflow_id, type, config]
+    relations:
+    - {to: Workflow, kind: many-to-one, via: workflow_id}
+  SmartSearch:
+    fields: [asset_id, embedding]
+    relations:
+    - {to: Asset, kind: many-to-one, via: asset_id}
+  Ocr:
+    fields: [asset_id, text, bbox]
+    relations:
+    - {to: Asset, kind: many-to-one, via: asset_id}
+  Partner:
+    fields: [shared_by_id, shared_with_id]
+    relations:
+    - {to: User, kind: many-to-one, via: shared_by_id}
+    - {to: User, kind: many-to-one, via: shared_with_id}
+  SharedLink:
+    fields: [key, type, album_id, description, expires_at, allow_upload, allow_download, show_exif, password, slug]
+    relations:
+    - {to: Album, kind: many-to-one, via: album_id}
+    - {to: User, kind: many-to-one, via: user_id}
+  SharedLinkAsset:
+    fields: [shared_link_id, asset_id]
+    relations:
+    - {to: SharedLink, kind: many-to-one, via: shared_link_id}
+    - {to: Asset, kind: many-to-one, via: asset_id}
+  Tag:
+    fields: [owner_id, value, parent_id, color]
+    relations:
+    - {to: User, kind: many-to-one, via: owner_id}
+    - {to: Tag, kind: many-to-one, via: parent_id}
+  TagAsset:
+    fields: [tag_id, asset_id]
+    relations:
+    - {to: Tag, kind: many-to-one, via: tag_id}
+    - {to: Asset, kind: many-to-one, via: asset_id}
+  TagClosure:
+    fields: [ancestor_id, descendant_id, depth]
+    relations:
+    - {to: Tag, kind: many-to-one, via: ancestor_id}
+    - {to: Tag, kind: many-to-one, via: descendant_id}
+  Stack:
+    fields: [owner_id, primary_asset_id, asset_ids]
+    relations:
+    - {to: User, kind: many-to-one, via: owner_id}
+    - {to: Asset, kind: many-to-one, via: primary_asset_id}
+contracts:
+  asset_upload_api:
+    kind: http
+    producer: assets
+    consumers: [mobile_app, web_app]
+    idempotency: "deviceId+deviceAssetId dedupe makes retried mobile uploads safe (AST-R04)"
+    rules: [AST-R02, AST-R03, AST-R04]
+  background_job_pipeline:
+    kind: queue
+    producer: assets
+    consumers: [search-processing]
+    idempotency: "jobs are idempotent and re-queueing the same work item is safe (SRH-R02)"
+    on_failure: "failed jobs retry with backoff; per-asset job status tracks completion (SRH-R02, SRH-R13)"
+    rules: [SRH-R01, SRH-R02, SRH-R03, AST-R10]
+  ml_inference_service:
+    kind: http
+    producer: search-processing
+    consumers: [ml_service]
+    idempotency: "embeddings and detections are recomputed deterministically per asset"
+    rules: [SRH-R05, SRH-R06, PPL-R01, PPL-R07]
+  realtime_notifications:
+    kind: event
+    producer: assets
+    consumers: [web_app, mobile_app]
+    idempotency: "na: websocket notifications are fire-and-forget; clients refetch state"
+    on_failure: "na: missed notifications are recovered by client refetch"
+    rules: [ALB-R08, SHR-R03, LIB-R09]
+  shared_link_access:
+    kind: http
+    producer: sharing
+    consumers: [shared_guests]
+    idempotency: "read-only content access keyed by unguessable link key"
+    rules: [SHR-R04, SHR-R05, SHR-R06, SHR-R07, SHR-R08]
+  library_scan:
+    kind: job
+    producer: libraries
+    consumers: [libraries]
+    idempotency: "scans are serialized per library and matched by checksum/path so reruns do not duplicate (LIB-R04, LIB-R10)"
+    on_failure: "scan failures leave library assets marked offline until the next successful scan (LIB-R06)"
+    rules: [LIB-R02, LIB-R04, LIB-R05, LIB-R10]
+external:
+- mobile_app
+- web_app
+- ml_service
+- shared_guests
+structure:
+- server/src
+- machine-learning/immich_ml
+- web/src
+- mobile

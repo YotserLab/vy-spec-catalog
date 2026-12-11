@@ -1,0 +1,101 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+domain: search-processing
+prefix: SRH
+summary: "Asynchronous processing pipeline: BullMQ job queues, smart search and OCR text indexing, sidecar file writing and storage migrations."
+patterns: [command, observer, repository]
+pattern_details:
+  command:
+    roles:
+      invoker: JobService
+      command: JobItem (JobName union)
+      receiver: service OnJob handlers
+    evidence: ["server/src/services/job.service.ts", "server/src/types.ts", "server/src/enum.ts", "server/src/decorators.ts"]
+    note: "every background operation is a JobItem dispatched to exactly one @OnJob handler; onDone chains follow-up jobs"
+  observer:
+    roles:
+      subject: eventRepository EventMap
+      listeners: [OnEvent handlers across services]
+    evidence: ["server/src/repositories/event.repository.ts", "server/src/services/job.service.ts", "server/src/decorators.ts"]
+    note: "in-process JobStart/JobComplete style events fan out to @OnEvent subscribers"
+  repository:
+    roles:
+      repository: [JobRepository, SearchRepository, OcrRepository, StorageRepository]
+      base: Kysely<DB>
+    evidence: ["server/src/repositories/job.repository.ts", "server/src/repositories/search.repository.ts", "server/src/repositories/ocr.repository.ts", "server/src/repositories/storage.repository.ts"]
+    note: "queue state, search index rows and storage bookkeeping persist via Kysely repositories"
+
+entities:
+  Job:
+    - name
+    - queue
+    - data
+    - status
+  Workflow:
+    - owner_id
+    - name
+    - triggers
+    - steps
+  WorkflowStep:
+    - workflow_id
+    - type
+    - config
+  SmartSearch:
+    - asset_id
+    - embedding
+  Ocr:
+    - asset_id
+    - text
+    - bbox
+states:
+  Job: "queued -> active -> completed | failed | delayed"
+  Workflow: "draft -> active -> paused | archived"
+permissions:
+  user: [create_own_workflow, read_own, update_own, delete_own, run_own]
+  admin: [queue_jobs, read_all_jobs]
+  user: [read_own_jobs]
+rules:
+  SRH-R01: Every background task is a named job dispatched to a typed queue; each job name has exactly one registered handler enforced at startup.
+  SRH-R02: "Jobs are idempotent: re-queuing the same work item does not corrupt state, and failed jobs retry with backoff."
+  SRH-R03: Queue-all job names enqueue per-asset child jobs so bulk operations fan out without blocking the API.
+  SRH-R04: Job completion can chain follow-up jobs (e.g. thumbnails then video encode) through an onDone callback registry.
+  SRH-R05: Smart search embeds asset metadata and visual content into searchable vectors populated by a dedicated job.
+  SRH-R06: OCR jobs extract text regions with bounding boxes so assets are findable by visible text.
+  SRH-R07: Natural-language search queries are embedded and matched against stored embeddings to rank assets.
+  SRH-R08: Sidecar jobs write metadata back into original media files or companion files when configured.
+  SRH-R09: Storage template migrations move files between storage folder layouts without data loss, tracked per file.
+  SRH-R10: Integrity report jobs checksum stored files against the database to detect corruption or missing objects.
+  SRH-R11: Workflows let users define event-triggered automation (e.g. on asset upload) composed of typed steps.
+  SRH-R12: Workflow triggers fire on asset lifecycle events and execute steps asynchronously like manual jobs.
+  SRH-R13: Job status per asset tracks which processing stages (smart search, OCR, faces, duplicates) completed.
+  SRH-R14: Maintenance mode pauses non-essential queues while allowing admin operations to continue.
+  SRH-R15: Admins can manually queue named jobs (e.g. re-encode video, regenerate thumbnails) for specific assets.
+use_cases:
+  SRH-UC01:
+    priority: P1
+    story: Newly uploaded asset is processed end-to-end by the pipeline
+    rules: [SRH-R01, SRH-R03, SRH-R04, SRH-R13]
+    acceptance:
+      - "Given a new asset, when upload completes, then thumbnail, metadata, faces and smart-search jobs run and statuses update"
+  SRH-UC02:
+    priority: P1
+    story: User searches assets by natural language
+    rules: [SRH-R05, SRH-R07]
+    acceptance:
+      - "Given indexed assets, when the user submits a text query, then matching assets are returned ranked by similarity"
+  SRH-UC03:
+    priority: P2
+    story: User creates a workflow triggered on upload
+    rules: [SRH-R11, SRH-R12]
+    acceptance:
+      - "Given a workflow with an asset-upload trigger, when a matching asset arrives, then its steps execute asynchronously"
+  SRH-UC04:
+    priority: P3
+    story: Admin runs a storage migration after upgrade
+    rules: [SRH-R09]
+    acceptance:
+      - "Given a new storage template, when the migration job runs, then files are moved and database paths updated atomically per file"
+edge_cases:
+  - "Job handler missing at startup -> SRH-R01"
+  - "Job fails permanently after retries -> SRH-R02"
+  - "Search before indexing completes -> SRH-R05"
+  - "Sidecar write on read-only source -> SRH-R08"

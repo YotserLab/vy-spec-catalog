@@ -1,0 +1,115 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: groups
+prefix: GRP
+summary: "Consumer group coordination: generations, join and sync rebalancing, partition assignment, static membership and committed offset storage."
+patterns: [state-machine, strategy, event-sourcing]
+pattern_details:
+  state-machine:
+    roles:
+      entity: [ClassicGroup, ConsumerGroup]
+      states: [EMPTY, PREPARING_REBALANCE, COMPLETING_REBALANCE, STABLE, DEAD, ASSIGNING, RECONCILING]
+      guards: [ClassicGroupState.validPreviousStates, transitionValid]
+    evidence: ["group-coordinator/src/main/java/org/apache/kafka/coordinator/group/classic/ClassicGroupState.java", "group-coordinator/src/main/java/org/apache/kafka/coordinator/group/modern/consumer/ConsumerGroup.java"]
+    note: "each ClassicGroupState enumerates the previous states it may transition from; transitions through other paths are rejected"
+  strategy:
+    roles:
+      context: GroupCoordinatorService
+      strategy: PartitionAssignor
+      impls: [UniformAssignor, SimpleAssignor, RangeAssignor]
+    evidence: ["group-coordinator/src/main/java/org/apache/kafka/coordinator/group/assignor/"]
+    note: "server-side assignor implementation selected by group.consumer.assignors configuration"
+  event-sourcing:
+    roles:
+      store: CoordinatorRuntime
+      state: GroupCoordinatorShard
+      events: [CoordinatorRecord]
+    evidence: ["coordinator-common/src/main/java/org/apache/kafka/coordinator/common/runtime/CoordinatorRuntime.java", "group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupCoordinatorShard.java"]
+    note: "in-memory group state is rebuilt by replaying coordinator records appended to the __consumer_offsets log"
+entities:                   # Entity: [fields]
+  ConsumerGroup:
+  - group_id
+  - state
+  - generation
+  - members
+  GroupMember:
+  - member_id
+  - instance_id
+  - assignment
+  - session_deadline
+  OffsetCommit:
+  - group
+  - topic_partition
+  - offset
+  - metadata
+  - commit_timestamp
+  Coordinator:
+  - group_id
+  - broker
+  - epoch
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  ConsumerGroup: "empty -> preparing_rebalance -> completing_rebalance -> stable -> empty | dead"
+  GroupMember: "joining -> syncing -> stable -> leaving | fenced"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  consumer_app:
+  - join_group
+  - sync_group
+  - heartbeat
+  - leave_group
+  - commit_offsets
+  - fetch_offsets
+  - describe_group
+rules:
+  GRP-R01: The classic group protocol coordinates members through JoinGroup, SyncGroup, Heartbeat, LeaveGroup, OffsetCommit and OffsetFetch requests served by an elected group coordinator.
+  GRP-R02: On member join or failure the group advances to a new generation; all members must rejoin and the coordinator reassigns partitions across the new member set.
+  GRP-R03: Assignment strategies such as range, roundrobin, sticky and cooperative-sticky decide which member owns which partitions of each subscribed topic.
+  GRP-R04: Each generation has a unique id; members presenting a stale generation are fenced and their requests rejected.
+  GRP-R05: Cooperative rebalancing revokes only the partitions that move between members, avoiding the full stop-the-world pause of eager rebalancing.
+  GRP-R06: The group coordinator is elected per group on a broker, and group metadata plus committed offsets persist in the internal __consumer_offsets topic.
+  GRP-R07: Committed offsets are keyed by group, topic and partition and carry metadata and timestamp, enabling reset tooling and inspection.
+  GRP-R08: Static membership via group.instance.id lets a restarting member reclaim its previous assignment without triggering a full rebalance.
+  GRP-R09: A member that leaves cleanly sends LeaveGroup and its partitions are reassigned immediately; an unclean death waits for session.timeout.ms.
+  GRP-R10: Offset commits from a stale generation or expired session are rejected so old members cannot corrupt group state.
+  GRP-R11: The newer consumer protocol selected by group.protocol=consumer moves partition assignment to the broker while keeping group, offset and fencing semantics.
+  GRP-R12: Pending offset commits are flushed to the offsets topic on the configured commit interval and become visible after the flush completes.
+  GRP-R13: Committed offsets expire after offsets.retention.minutes default 10080 minutes once the group has no active members.
+  GRP-R14: DescribeGroups exposes each member's assignment, generation and coordinator so operators can debug rebalances.
+  GRP-R15: Group lifecycle transitions to Dead when the last member leaves and all its committed offsets have expired.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  GRP-UC01:
+    priority: P1
+    story: Consumers in a group split partitions without duplication
+    rules: [GRP-R01, GRP-R02, GRP-R03]
+    acceptance:
+    - "Given two members subscribed to one topic, when they join, then the coordinator assigns every partition to exactly one member"
+    - "Given a member joins later, when the new generation completes, then partitions are redistributed across all members"
+  GRP-UC02:
+    priority: P1
+    story: Committed offsets survive restarts
+    rules: [GRP-R06, GRP-R07, GRP-R12]
+    acceptance:
+    - "Given committed offsets, when all members leave and restart, then the group resumes from the last committed offsets"
+    - "Given a commit, when the offsets topic flush completes, then other group members can fetch the new offset"
+  GRP-UC03:
+    priority: P1
+    story: Failed member is detected and partitions reassigned
+    rules: [GRP-R02, GRP-R09, GRP-R10]
+    acceptance:
+    - "Given a member that dies without leaving, when session.timeout.ms elapses, then a rebalance assigns its partitions to survivors"
+    - "Given the dead member reconnects with the old generation, when it sends requests, then they are rejected as stale"
+  GRP-UC04:
+    priority: P2
+    story: Static member restarts without a rebalance
+    rules: [GRP-R08, GRP-R09]
+    acceptance:
+    - "Given group.instance.id set, when the member restarts within its session, then it rejoins with its previous assignment and no other member loses partitions"
+  GRP-UC05:
+    priority: P2
+    story: Operator inspects group state during an incident
+    rules: [GRP-R14, GRP-R15]
+    acceptance:
+    - "Given a group mid-rebalance, when DescribeGroups runs, then it shows members, generation and per-member assignments"
+edge_cases:
+- "Member dies mid-rebalance -> GRP-R02"
+- "Offset commit after rebalance from stale generation -> GRP-R10"
+- "All members leave permanently -> GRP-R15"

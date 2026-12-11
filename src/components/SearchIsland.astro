@@ -1,0 +1,197 @@
+---
+---
+
+<section class="rounded-xl border border-slate-800 bg-slate-900/70 p-4 sm:p-5 shadow-lg shadow-black/20">
+  <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
+    <label for="spec-search-input" class="text-sm font-medium text-slate-200">
+      Full-Text Search across Projects, Rules &amp; Stories
+    </label>
+    <span
+      id="sqlite-status"
+      class="inline-flex items-center gap-1.5 font-mono text-[11px] text-slate-400"
+    >
+      <span class="h-1.5 w-1.5 rounded-full bg-slate-500" id="sqlite-dot"></span>
+      SQLite WASM · idle
+    </span>
+  </div>
+
+  <div class="relative">
+    <input
+      id="spec-search-input"
+      type="search"
+      autocomplete="off"
+      placeholder="Search e.g. timezone, refund, RBAC, BKG-R01, webhook..."
+      class="w-full rounded-lg border border-slate-700 bg-inset px-4 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none focus:ring-2 focus:ring-sky-500/20"
+    />
+  </div>
+
+  <div id="search-results" class="mt-3 hidden space-y-2"></div>
+</section>
+
+<script>
+  import initSqlJs, { type Database } from "sql.js";
+
+  const input = document.getElementById("spec-search-input") as HTMLInputElement | null;
+  const statusEl = document.getElementById("sqlite-status");
+  const dotEl = document.getElementById("sqlite-dot");
+  const resultsEl = document.getElementById("search-results");
+
+  let dbPromise: Promise<Database> | null = null;
+
+  function setStatus(text: string, colorClass: string) {
+    if (!statusEl || !dotEl) return;
+    dotEl.className = `h-1.5 w-1.5 rounded-full ${colorClass}`;
+    statusEl.lastChild!.textContent = ` ${text}`;
+  }
+
+  async function getDb(): Promise<Database> {
+    if (!dbPromise) {
+      setStatus("SQLite WASM · loading...", "bg-amber-400 animate-pulse");
+      dbPromise = (async () => {
+        const [SQL, resp] = await Promise.all([
+          initSqlJs({ locateFile: () => "/wasm/sql-wasm.wasm" }),
+          fetch("/data/catalog-search.db"),
+        ]);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const buf = await resp.arrayBuffer();
+        const db = new SQL.Database(new Uint8Array(buf));
+        setStatus("SQLite WASM · FTS5 ready", "bg-emerald-400");
+        return db;
+      })().catch((err) => {
+        dbPromise = null;
+        setStatus("SQLite WASM · load failed", "bg-rose-500");
+        throw err;
+      });
+    }
+    return dbPromise;
+  }
+
+  interface SearchHit {
+    kind: string;
+    project_slug: string;
+    ref_id: string;
+    title: string;
+    body: string;
+  }
+
+  function escapeHtml(str: string): string {
+    return str
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function runSearch(db: Database, rawQuery: string): SearchHit[] {
+    const q = rawQuery.trim();
+    if (!q) return [];
+
+    // sql.js wasm has no FTS5 module — plain-table LIKE with ANDed tokens
+    const tokens = q
+      .replace(/[^\p{L}\p{N}_-]+/gu, " ")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 8);
+    if (tokens.length === 0) return [];
+
+    const where = tokens
+      .map(() => "(ref_id LIKE ? OR title LIKE ? OR body LIKE ?)")
+      .join(" AND ");
+    const params = tokens.flatMap((t) => {
+      const like = `%${t}%`;
+      return [like, like, like];
+    });
+
+    const stmt = db.prepare(
+      `SELECT kind, project_slug, ref_id, title, body FROM search WHERE ${where} LIMIT 120`,
+    );
+    stmt.bind(params);
+    const hits: SearchHit[] = [];
+    while (stmt.step()) {
+      hits.push(stmt.getAsObject() as unknown as SearchHit);
+    }
+    stmt.free();
+
+    // rank: exact ref_id > ref_id prefix > title match > body match; project/decision/contract slightly boosted over raw rules
+    const lowerQ = q.toLowerCase();
+    const kindBoost: Record<string, number> = { project: 15, decision: 10, contract: 8, rule: 5, story: 5 };
+    const score = (h: SearchHit): number => {
+      const ref = h.ref_id.toLowerCase();
+      const title = h.title.toLowerCase();
+      let s = kindBoost[h.kind] ?? 0;
+      if (ref === lowerQ) s += 100;
+      else if (ref.startsWith(lowerQ)) s += 50;
+      if (title.includes(lowerQ)) s += 30;
+      if (h.body.toLowerCase().includes(lowerQ)) s += 10;
+      return s;
+    };
+    return hits
+      .map((h) => ({ h, s: score(h) }))
+      .sort((a, b) => b.s - a.s)
+      .slice(0, 20)
+      .map((x) => x.h);
+  }
+
+  function renderHits(hits: SearchHit[], elapsedMs: number, query: string) {
+    if (!resultsEl) return;
+    if (!query.trim()) {
+      resultsEl.classList.add("hidden");
+      resultsEl.innerHTML = "";
+      return;
+    }
+
+    resultsEl.classList.remove("hidden");
+    if (hits.length === 0) {
+      resultsEl.innerHTML = `<p class="text-xs font-mono text-slate-400 py-2">No matches for "${escapeHtml(query)}" (${elapsedMs.toFixed(1)}ms).</p>`;
+      return;
+    }
+
+    const badgeColor: Record<string, string> = {
+      project: "border-sky-500/40 bg-sky-500/10 text-sky-300",
+      rule: "border-amber-500/40 bg-amber-500/10 text-amber-300",
+      story: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
+      decision: "border-violet-500/40 bg-violet-500/10 text-violet-300",
+      contract: "border-rose-500/40 bg-rose-500/10 text-rose-300",
+    };
+
+    resultsEl.innerHTML =
+      `<div class="text-[11px] font-mono text-slate-400">${hits.length} result(s) in ${elapsedMs.toFixed(1)}ms</div>` +
+      hits
+        .map(
+          (h) => `
+          <a href="/projects/${encodeURIComponent(h.project_slug)}"
+             class="block rounded-lg border border-slate-800 bg-inset p-3 hover:border-sky-500/50 transition-colors">
+            <div class="flex items-center gap-2 mb-1">
+              <span class="font-mono text-[10px] uppercase px-1.5 py-0.5 rounded border ${badgeColor[h.kind] ?? "border-slate-700 text-slate-300"}">${escapeHtml(h.kind)}</span>
+              <span class="font-mono text-xs text-sky-300">${escapeHtml(h.ref_id)}</span>
+              <span class="text-xs text-slate-400">in ${escapeHtml(h.project_slug)} / ${escapeHtml(h.title)}</span>
+            </div>
+            <p class="text-xs text-slate-300 line-clamp-2">${escapeHtml(h.body)}</p>
+          </a>`,
+        )
+        .join("");
+  }
+
+  if (input) {
+    input.addEventListener("focus", () => {
+      void getDb();
+    });
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    input.addEventListener("input", () => {
+      clearTimeout(timer);
+      const q = input.value;
+      if (!q.trim()) {
+        renderHits([], 0, "");
+        return;
+      }
+      timer = setTimeout(async () => {
+        const db = await getDb();
+        const t0 = performance.now();
+        const hits = runSearch(db, q);
+        renderHits(hits, performance.now() - t0, q);
+      }, 90);
+    });
+  }
+</script>

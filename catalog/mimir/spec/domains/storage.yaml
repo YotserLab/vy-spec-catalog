@@ -1,0 +1,105 @@
+domain: storage
+prefix: STO
+summary: Block lifecycle from ingester head compaction through store-gateway serving to compactor jobs, retention marking and deletion in object storage.
+patterns: [command, strategy]
+pattern_details:
+  command:
+    roles:
+      invoker: compactor scheduler
+      command: Job
+      receiver: executor
+    evidence: ["pkg/compactor/job.go", "pkg/compactor/executor.go", "pkg/compactor/bucket_compactor.go"]
+    note: "compaction work is packaged as Job objects carrying source blocks, level and tenant"
+  strategy:
+    roles:
+      context: Compactor
+      strategy: compaction planner
+      impls: [bucket compactor, split-merge compactor]
+    evidence: ["pkg/compactor/bucket_compactor.go", "pkg/compactor/split_merge_compactor.go", "pkg/compactor/split_merge_planner.go"]
+    note: "two compaction strategies coexist: classic bucket compaction and split-merge planning"
+entities:
+  Block:
+  - id
+  - tenant_id
+  - time_range
+  - source
+  - deletion_mark
+  CompactionJob:
+  - tenant_id
+  - level
+  - source_blocks
+  - status
+  BucketIndex:
+  - tenant_id
+  - blocks
+  - deletion_marks
+  RetentionPolicy:
+  - tenant_id
+  - retention_period
+states:
+  Block: head -> uploaded -> compacting -> compacted | marked_for_deletion -> deleted
+  CompactionJob: planned -> running -> succeeded | failed | retrying
+permissions:
+  operator:
+  - configure_block_ranges
+  - configure_retention
+  - trigger_tenant_deletion
+  - inspect_bucket_index
+rules:
+  STO-R01: When an ingester's in-memory head is compacted, the resulting block covers a fixed time range (2 hours by default) and is uploaded to the tenant's prefix in object storage.
+  STO-R02: The compactor plans jobs that merge blocks covering consecutive ranges drawn from a configured list of block ranges, each range divisible by the previous one.
+  STO-R03: The default block range ladder is 2 hours, then 12 hours, then 24 hours, producing progressively larger compacted blocks.
+  STO-R04: First-level compaction of freshly uploaded blocks waits a configured period (25 minutes by default) so all ingester replicas can upload their copies first.
+  STO-R05: Blocks containing only out-of-order samples wait a shorter dedicated period before compaction and can be compacted separately via an external label.
+  STO-R06: A compaction job that fails is retried a configurable number of times within the same run before being abandoned until the next cycle.
+  STO-R07: Blocks whose max time is more recent than the wait-period threshold are skipped by first-level compaction to avoid compacting blocks that may still receive late data.
+  STO-R08: Per-tenant retention marks every block whose newest sample is older than the tenant's retention period for deletion; a zero retention disables it.
+  STO-R09: A block marked for deletion is physically removed only after a configured deletion delay (12 hours by default), giving a grace window.
+  STO-R10: The blocks cleaner periodically rebuilds each tenant's bucket index listing blocks and deletion marks, and partial uploads without a deletion marker are repaired.
+  STO-R11: Compactor instances shard tenants through a ring so each tenant is compacted by exactly one instance at a time, honoring enabled and disabled tenant lists.
+  STO-R12: The store-gateway serves queries only for blocks present in the bucket index and not marked for deletion, loading block indexes on demand.
+  STO-R13: A block whose symbol table exceeds the configured threshold after compaction is marked no-compact so it is not fed into further compaction rounds.
+  STO-R14: Compaction concurrency and per-tenant max compaction time bound how many jobs run at once and how long a single tenant may occupy a compaction cycle.
+use_cases:
+  STO-UC01:
+    priority: P1
+    story: Fresh samples become queryable persisted blocks
+    rules:
+    - STO-R01
+    - STO-R04
+    - STO-R12
+    acceptance:
+    - Given samples ingested into the head, when head compaction finishes, then a 2h block is uploaded and becomes visible to the store-gateway
+    - Given a block uploaded 5 minutes ago, when compaction runs, then it is skipped until the wait period elapses
+  STO-UC02:
+    priority: P1
+    story: Compactor reduces block count over time
+    rules:
+    - STO-R02
+    - STO-R03
+    - STO-R06
+    acceptance:
+    - Given 2h blocks for a tenant, when the compactor runs, then it produces 12h blocks, and later 24h blocks
+    - Given a job fails mid-compaction, when retries remain, then it is retried within the same run
+  STO-UC03:
+    priority: P1
+    story: Operator enforces per-tenant retention
+    rules:
+    - STO-R08
+    - STO-R09
+    acceptance:
+    - Given retention of 30d for tenant acme, when blocks age past it, then they are marked and physically deleted after the deletion delay
+  STO-UC04:
+    priority: P2
+    story: Operator deletes a whole tenant
+    rules:
+    - STO-R10
+    - STO-R11
+    acceptance:
+    - Given tenant marked for deletion, when the cleaner runs, then all its blocks are removed and the bucket index reflects it
+edge_cases:
+- Block still receiving late samples near range boundary -> STO-R07
+- Partial block upload without deletion marker -> STO-R10
+- Two compactors racing on the same tenant -> STO-R11
+- Retention set to zero -> STO-R08
+- Symbol table too large after compaction -> STO-R13

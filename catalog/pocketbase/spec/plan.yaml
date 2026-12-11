@@ -1,0 +1,148 @@
+stack:
+  backend: "Go single binary (net/http routers per module)"
+  database: "embedded SQLite via modernc.org/sqlite (NF01)"
+  realtime: "server-sent events (SSE)"
+  js_hooks: "goja JavaScript VM for JSVM hooks"
+  files: "local filesystem storage with thumbnails"
+  auth: "built-in password, OAuth2, OTP and MFA"
+  admin_ui: "embedded SPA dashboard served by the binary"
+decisions:
+  D01:
+    decision: "Embed SQLite inside the binary instead of requiring an external database server"
+    because: "zero-dependency single-binary deployment is the core product promise (NF01, constraints.infra_allowed)"
+    rejected: "external PostgreSQL or MySQL server"
+    accepted_loss: "single-node write concurrency bounded by SQLite"
+    revisit_when: "multi-node or very high write concurrency becomes a requirement"
+  D02:
+    decision: "Express the five API rules as filter strings compiled into SQL WHERE clauses"
+    because: "one rule language enforces list/view/create/update/delete server-side without hand-written per-endpoint authz (NF02)"
+    rejected: "per-endpoint hand-written authorization code"
+    accepted_loss: "rule expressiveness is limited to the filter grammar"
+    revisit_when: "authorization needs logic beyond filter expressions"
+  D03:
+    decision: "Serve realtime updates over server-sent events"
+    because: "one-way server push fits record-change notifications without a websocket stack (NF04)"
+    rejected: "a bidirectional WebSocket protocol"
+    accepted_loss: "no client-to-server realtime channel"
+    revisit_when: "clients need low-latency bidirectional messaging"
+data_model:
+  Setting:
+    fields: [smtp, backups, batch, rateLimits, superuserIPs, logs]
+    relations: []
+  Backup:
+    fields: [key, size, modified]
+    relations: []
+  LogEntry:
+    fields: [id, level, message, created]
+    relations: []
+  BatchRequest:
+    fields: [method, url, body, headers]
+    relations: []
+  RateLimitRule:
+    fields: [label, audience, maxRequests, duration]
+    relations: []
+  AuthRecord:
+    fields: [id, collectionId, email, verified, emailVisibility, tokenKey]
+    relations:
+      - {to: Collection, kind: many-to-one, via: collectionId}
+      - {to: ExternalAuth, kind: one-to-many, via: recordRef}
+      - {to: OTP, kind: one-to-many, via: recordRef}
+      - {to: MFA, kind: one-to-many, via: recordRef}
+      - {to: AuthToken, kind: one-to-many, via: recordRef}
+      - {to: RealtimeClient, kind: one-to-many, via: authRecord}
+  ExternalAuth:
+    fields: [id, recordRef, collectionRef, provider, providerId]
+    relations:
+      - {to: AuthRecord, kind: many-to-one, via: recordRef}
+      - {to: Collection, kind: many-to-one, via: collectionRef}
+  OTP:
+    fields: [id, recordRef, collectionRef, password, expiresAt]
+    relations:
+      - {to: AuthRecord, kind: many-to-one, via: recordRef}
+      - {to: Collection, kind: many-to-one, via: collectionRef}
+  MFA:
+    fields: [id, recordRef, collectionRef, method, expiresAt]
+    relations:
+      - {to: AuthRecord, kind: many-to-one, via: recordRef}
+      - {to: Collection, kind: many-to-one, via: collectionRef}
+  AuthToken:
+    fields: [token, recordRef, type, expiresAt]
+    relations:
+      - {to: AuthRecord, kind: many-to-one, via: recordRef}
+  Collection:
+    fields: [id, name, type, listRule, viewRule, createRule, updateRule, deleteRule, fields, indexes, system, created, updated, options]
+    relations:
+      - {to: Field, kind: one-to-many, via: fields}
+      - {to: Record, kind: one-to-many, via: collectionId}
+  Field:
+    fields: [id, name, type, required, hidden, system, presentable, help, options]
+    relations:
+      - {to: Collection, kind: many-to-one, via: collectionId}
+  FileField:
+    fields: [name, maxSize, maxSelect, mimeTypes, thumbs, protected, required]
+    relations: []
+  StoredFile:
+    fields: [collection, recordId, filename, size]
+    relations:
+      - {to: Record, kind: many-to-one, via: recordId}
+      - {to: Collection, kind: many-to-one, via: collection}
+  FileToken:
+    fields: [token, recordRef, expiresAt]
+    relations:
+      - {to: AuthRecord, kind: many-to-one, via: recordRef}
+  RealtimeClient:
+    fields: [id, ip, subscriptions, authRecord, connectedAt]
+    relations:
+      - {to: AuthRecord, kind: many-to-one, via: authRecord}
+      - {to: RealtimeMessage, kind: one-to-many, via: clientId}
+  RealtimeMessage:
+    fields: [name, clientId, data]
+    relations:
+      - {to: RealtimeClient, kind: many-to-one, via: clientId}
+  Record:
+    fields: [id, collectionId, collectionName, created, updated, expand, fields]
+    relations:
+      - {to: Collection, kind: many-to-one, via: collectionId}
+      - {to: StoredFile, kind: one-to-many, via: recordId}
+contracts:
+  records_api:
+    kind: http
+    producer: records
+    consumers: [REST API clients]
+    idempotency: "CRUD calls map to record operations; list/view are safe to retry"
+    rules: [REC-R02, REC-R04, REC-R08, REC-R10]
+  auth_api:
+    kind: http
+    producer: auth
+    consumers: [REST API clients]
+    idempotency: "OTP and MFA challenges are single-use; token refresh is idempotent per token"
+    rules: [AUT-R01, AUT-R03, AUT-R05, AUT-R07]
+  realtime_stream:
+    kind: http
+    producer: realtime
+    consumers: [REST API clients]
+    idempotency: "SSE stream is read-only; clients reconnect and re-subscribe idempotently"
+    rules: [RTL-R02, RTL-R04, RTL-R06]
+  email_sending:
+    kind: job
+    producer: auth
+    consumers: [SMTP provider]
+    idempotency: "Each verification or reset email carries a unique token; retries send the same token"
+    on_failure: "SMTP failure is logged and the auth flow is not rolled back; the token stays valid until expiry (AUT-R11)"
+    rules: [AUT-R11, ADM-R05]
+  file_storage:
+    kind: http
+    producer: files
+    consumers: [REST API clients]
+    idempotency: "File download is read-only; protected downloads re-check viewRule per request (FIL-R05)"
+    rules: [FIL-R03, FIL-R05, FIL-R07]
+external:
+  - REST API clients
+  - OAuth2 identity providers
+  - SMTP provider
+  - S3-compatible object storage
+structure:
+  core: core/ (app, daos, validators)
+  apis: apis/ (record, collection, auth, file, realtime, backup routes)
+  ui: ui/ (embedded dashboard SPA)
+  mails: mails/ (email templates)

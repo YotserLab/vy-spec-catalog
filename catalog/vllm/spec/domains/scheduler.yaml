@@ -1,0 +1,92 @@
+domain: scheduler
+prefix: SCH
+summary: V1 continuous-batching scheduler that assigns each step's token budget across running and waiting requests, handles chunked prefill, decode cadence and KV-cache-driven preemption.
+patterns: [state-machine]
+pattern_details:
+  state-machine:
+    roles:
+      context: "Request"
+      states: ["WAITING", "WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR", "WAITING_FOR_REMOTE_KVS", "RUNNING", "PREEMPTED", "FINISHED"]
+    evidence: ["vllm/v1/request.py", "vllm/v1/core/sched/scheduler.py"]
+    note: "an inference request is an explicit RequestStatus enum moved by the scheduler between waiting, running, preempted and finished states"
+entities:
+  Scheduler:
+  - running_queue
+  - waiting_queue
+  - token_budget
+  - input_budget
+  - preemption_mode
+  SchedulerConfig:
+  - max_num_batched_tokens
+  - max_num_seqs
+  - enable_chunked_prefill
+  - long_prefill_token_threshold
+  ScheduledRequest:
+  - request
+  - num_new_tokens
+  - num_computed_tokens
+  - blocks
+states:
+  ScheduledRequest: waiting -> running -> preempted -> waiting
+permissions:
+  operator:
+  - configure_token_budget
+  - configure_chunked_prefill
+  - configure_preemption
+  api_client:
+  - submit_with_priority
+rules:
+  SCH-R01: Each scheduling step has no separate prefill or decode phase; every request simply advances num_computed_tokens toward num_tokens_with_spec within the step's token budget.
+  SCH-R02: The per-step token budget is max_num_batched_tokens (default 2048, or 256 per rank for batched data parallel) and additionally caps running requests at max_num_seqs (default 128).
+  SCH-R03: Running requests are scheduled first each step, then waiting requests are admitted while budget and free KV blocks remain.
+  SCH-R04: With chunked prefill enabled (default), a long prompt is split across steps so it cannot consume the whole batch budget in one step.
+  SCH-R05: long_prefill_token_threshold caps how many tokens one prefill chunk may take per step to protect decode latency, unless it is the only request.
+  SCH-R06: "When KV blocks cannot be allocated for a running request, the request is preempted: its blocks are freed, num_computed_tokens resets to zero and it returns to the waiting queue with num_preemptions incremented."
+  SCH-R07: Preempted requests recompute their KV from scratch; in-flight outputs are marked stale but still delivered so speculative-decode acceptance is not perturbed.
+  SCH-R08: Waiting requests are re-ordered to prefer those whose prompt prefix already has cached KV blocks, improving prefix-cache hit rate.
+  SCH-R09: A request whose prompt alone exceeds max_model_len is finished-ignored rather than scheduled.
+  SCH-R10: Waiting requests are ordered by (priority, arrival time) with smaller priority values served first; ties break by earlier arrival.
+  SCH-R11: Decode steps may be throttled or deferred on non-cadence-aligned steps for data-parallel prefill balancing while decodes still fill the step.
+  SCH-R12: Encoder/multimodal inputs consume a separate encoder token budget and are scheduled independently of decoder tokens.
+  SCH-R13: Speculative-decoding draft slots are reserved inside the input budget so drafts do not starve real token computation.
+  SCH-R14: When paused, the scheduler assigns zero token budget and schedules nothing until resumed.
+use_cases:
+  SCH-UC01:
+    priority: P1
+    story: Continuous batching mixes prefill and decode in one step
+    rules: [SCH-R01, SCH-R02, SCH-R03]
+    acceptance:
+      - "Given running decodes and a waiting prefill, when a step runs, then both advance within the same token budget"
+      - "Given the token budget exhausted mid-queue, when the step ends, then remaining requests wait for the next step"
+  SCH-UC02:
+    priority: P1
+    story: Long prompt is chunked instead of starving the batch
+    rules: [SCH-R04, SCH-R05]
+    acceptance:
+      - "Given a 100k-token prompt and a 2048-token budget, when scheduled, then the prompt is computed over many steps while decodes continue"
+      - "Given long_prefill_token_threshold set and other requests present, when a prefill chunk is scheduled, then it is capped at the threshold"
+  SCH-UC03:
+    priority: P1
+    story: KV pressure preempts a running request
+    rules: [SCH-R06, SCH-R07, SCH-R08]
+    acceptance:
+      - "Given free blocks insufficient for a decode step, when allocation fails, then a running request is preempted to waiting with computed tokens reset"
+      - "Given several waiting requests, when re-ordered, then the one with the largest cached prefix is admitted first"
+  SCH-UC04:
+    priority: P2
+    story: Priority requests jump the queue
+    rules: [SCH-R10]
+    acceptance:
+      - "Given a waiting request with priority 0 and one with priority 5, when budget allows one, then the priority 0 request is admitted"
+  SCH-UC05:
+    priority: P3
+    story: Speculative decoding reserves draft budget
+    rules: [SCH-R13]
+    acceptance:
+      - "Given speculative decoding enabled, when a step schedules, then draft slots are accounted inside the input budget"
+edge_cases:
+- Single huge prefill with no other requests -> SCH-R05
+- Preemption during streaming output -> SCH-R07
+- Prompt longer than max_model_len -> SCH-R09
+- Paused engine -> SCH-R14
+- Encoder inputs exceeding encoder budget -> SCH-R12

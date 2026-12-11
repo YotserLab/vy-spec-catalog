@@ -1,0 +1,102 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go single binary server (chi router) with store interfaces under store/ per aggregate"
+  database: "SQLite by default (DRONE_DATABASE_DRIVER=sqlite3); MySQL and PostgreSQL drivers supported"
+  rpc: "drone-runtime RPC between server and runner agents; runners poll for scheduled work"
+  coordination: "Redis via redsync for distributed locking when running multiple server replicas"
+  logs: "step logs streamed live to the server and persisted to a blob store (livelog)"
+decisions:
+  D01:
+    decision: "The server is SCM-agnostic: provider-specific code lives behind go-scm drivers and per-provider webhook parsers"
+    because: "one deployment must support GitHub, GitLab, Gitea, Bitbucket and others without forking (REP-R10, TRG-R01)"
+    rejected: "one server build per SCM provider"
+    accepted_loss: "provider quirks leak into webhook parsing and status mapping"
+    revisit_when: "a provider API change breaks the driver abstraction"
+  D02:
+    decision: "Build execution is delegated to external runner agents over RPC; the server only schedules stages and steps"
+    because: "pipeline steps run untrusted containerized code and must never execute inside the server process"
+    rejected: "executing steps in-process inside the Drone server"
+    accepted_loss: "server and runner availability are coupled; interrupted stages need resume handling (STG-R11)"
+    revisit_when: "runner protocol needs capabilities beyond stage/step scheduling"
+  D03:
+    decision: "Secrets are resolved server-side and injected into steps as masked environment values; YAML-declared secrets are decrypted only on the runner"
+    because: "runners and step logs are untrusted surfaces; secret values must never appear in API responses or logs (SEC-R03, SEC-R08, NF02)"
+    rejected: "client-side decryption of secrets inside the pipeline"
+    accepted_loss: "secret resolution adds a server round-trip per step"
+    revisit_when: "an external secret manager becomes the mandated source (SEC-R09)"
+data_model:
+  Build:
+    fields: [number, status, event, action, ref, trigger, parent, deploy, message, author, params]
+    relations:
+    - {to: Build, kind: many-to-one, via: parent}
+    - {to: Repository, kind: many-to-one, via: ref}
+  Repository:
+    fields: [namespace, name, slug, scm, visibility, active, trusted, protected, ignore_pulls, ignore_forks, throttle, timeout, counter, config]
+    relations:
+    - {to: Perm, kind: one-to-many, via: repo_uid}
+    - {to: Secret, kind: one-to-many, via: id}
+    - {to: Hook, kind: one-to-many, via: id}
+    - {to: Cron, kind: one-to-many, via: id}
+    - {to: Build, kind: one-to-many, via: ref}
+  Perm:
+    fields: [user_id, repo_uid, read, write, admin]
+    relations:
+    - {to: User, kind: many-to-one, via: user_id}
+    - {to: Repository, kind: many-to-one, via: repo_uid}
+  Secret:
+    fields: [repo_id, namespace, name, data, pull_request, pull_request_push]
+    relations:
+    - {to: Repository, kind: many-to-one, via: repo_id}
+  Stage:
+    fields: [name, number, kind, type, status, os, arch, depends_on, labels, limit, on_success, on_failure]
+    relations:
+    - {to: Stage, kind: many-to-many, via: depends_on}
+    - {to: Step, kind: one-to-many, via: number}
+  Step:
+    fields: [number, name, image, status, exit_code, detached]
+    relations: []
+  Hook:
+    fields: [event, action, ref, target, message, author, deployment]
+    relations:
+    - {to: Build, kind: one-to-many, via: id}
+  Cron:
+    fields: [name, expr, event, branch, target, disabled, next]
+    relations:
+    - {to: Repository, kind: many-to-one, via: id}
+  User:
+    fields: [login, email, admin, machine, active, token, refresh, expiry]
+    relations:
+    - {to: Session, kind: one-to-many, via: user_id}
+  Session:
+    fields: [user_id, created]
+    relations:
+    - {to: User, kind: many-to-one, via: user_id}
+contracts:
+  scm_webhook_ingest:
+    kind: http
+    producer: scm_provider
+    consumers: [triggers, repos]
+    idempotency: "each hook maps to at most one pending build per repository; signature verification gates every call (TRG-R01)"
+    rules: [TRG-R01, TRG-R02, TRG-R03, TRG-R04, REP-R10]
+  stage_scheduling:
+    kind: queue
+    producer: stages
+    consumers: [runner_agent]
+    idempotency: "stages are claimed atomically; a runner that dies leaves the stage resumable or failed (STG-R11)"
+    on_failure: "unclaimed or failed stages stay queued until a compatible runner picks them up or the build is cancelled"
+    rules: [STG-R03, STG-R05, STG-R07, BLD-R03]
+  commit_status_callback:
+    kind: http
+    producer: builds
+    consumers: [scm_provider]
+    idempotency: "status posts are keyed by commit SHA; repeated posts converge to the latest build state"
+    rules: [BLD-R04, BLD-R08]
+  log_streaming:
+    kind: event
+    producer: stages
+    consumers: [log_blob_store, developer]
+    idempotency: "log chunks carry sequence offsets; consumers can resume from the last persisted chunk"
+    on_failure: "a failed log write is retried by the agent; steps continue even if log persistence lags"
+    rules: [STG-R10, BLD-R10]
+external: [scm_provider, runner_agent, log_blob_store, developer]
+structure: "cmd/drone-server, server/, handler/, core/, store/, trigger/, operator/, scheduler/, plugin/, web/"

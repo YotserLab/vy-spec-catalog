@@ -1,0 +1,113 @@
+domain: points
+prefix: POI
+summary: Point write path covering upsert, partial update, delete and payload operations with WAL durability, ordering guarantees and shard routing.
+patterns: [embedded-queue]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: update_workers (update_worker, flush_workers, optimization_worker)
+      source: shard WAL ops
+      sink: segments
+    evidence: ["lib/collection/src/update_workers/", "lib/collection/src/update_handler.rs", "lib/shard/src/wal.rs", "lib/wal/"]
+    note: "point updates are WAL-logged then applied asynchronously by per-shard update workers"
+entities:
+  Point:
+  - id
+  - vector
+  - vectors
+  - payload
+  PointInsertOperation:
+  - points
+  - shard_key
+  - ordering
+  - wait
+  - timeout
+  UpdateOperation:
+  - points
+  - points_selector
+  - payload
+  - vectors
+  PointsSelector:
+  - point_ids
+  - filter
+  PointBatchOperation:
+  - operations
+states:
+  Point: received -> logged -> applied -> visible | deleted
+  UpdateOperation: validated -> dispatched -> applied | rejected
+permissions:
+  vector_client:
+  - upsert_points
+  - update_points
+  - delete_points
+  - set_payload
+  - clear_payload
+rules:
+  POI-R01: Point ids are either unsigned 64-bit integers or UUID strings, and must be unique within a collection.
+  POI-R02: Upsert inserts a new point or fully replaces an existing point's vectors and payload with the same id.
+  POI-R03: Batch update applies a sequence of point operations in one request, each dispatched to the shard owning its points.
+  POI-R04: Delete accepts a points selector of explicit ids or a filter expression, optionally narrowed by shard_key.
+  POI-R05: Payload operations set, overwrite or clear payload fields on selected points without modifying their vectors.
+  POI-R06: With wait false the request returns once the update is durably logged; with wait true it blocks until the update is applied and visible to reads.
+  POI-R07: Write ordering weak (default), medium or strong controls consistency guarantees; strong routes writes through the permanent leader.
+  POI-R08: Every update is appended to the owning shard's WAL before application so restarts can replay it.
+  POI-R09: Points route to shards by stable hash of the point id under automatic sharding or by the explicit shard_key under custom sharding.
+  POI-R10: Conditional upsert writes only when a payload filter matches the existing point, acting as a compare-and-set.
+  POI-R11: Points missing declared vectors or carrying vectors of the wrong size or datatype are rejected during validation.
+  POI-R12: An optional timeout bounds how long the request waits for the update to be applied.
+use_cases:
+  POI-UC01:
+    priority: P1
+    story: Application indexes embedding vectors with payloads
+    rules:
+    - POI-R01
+    - POI-R02
+    - POI-R09
+    - POI-R11
+    acceptance:
+    - Given a collection expecting 384-dim vectors, when a point with id 42, vector and payload is upserted, then it becomes searchable
+    - Given a point with a 128-dim vector, when upserted, then it is rejected for size mismatch
+  POI-UC02:
+    priority: P1
+    story: Application bulk-loads points with wait disabled
+    rules:
+    - POI-R03
+    - POI-R06
+    - POI-R08
+    acceptance:
+    - Given 10,000 points, when sent as batch upserts with wait=false, then each shard logs them to its WAL and acknowledges quickly
+  POI-UC03:
+    priority: P1
+    story: Application deletes points by payload filter
+    rules:
+    - POI-R04
+    acceptance:
+    - Given points tagged expired=true, when delete is called with that filter, then only matching points are removed
+  POI-UC04:
+    priority: P2
+    story: Application updates payloads without rewriting vectors
+    rules:
+    - POI-R05
+    acceptance:
+    - Given existing points, when set_payload adds a price field, then payloads update while vectors stay untouched
+  POI-UC05:
+    priority: P2
+    story: Application enforces per-region writes with custom sharding
+    rules:
+    - POI-R09
+    - POI-R07
+    acceptance:
+    - Given a custom-sharded collection, when a point is written with shard_key region_eu, then it lands only on shards for that key
+  POI-UC06:
+    priority: P3
+    story: Application performs conditional upsert
+    rules:
+    - POI-R10
+    acceptance:
+    - Given a point whose version payload equals 3, when conditional upsert requires version=3, then the write applies; otherwise it is skipped
+edge_cases:
+- Upsert with mismatched vector dimensions -> POI-R11
+- wait=true during shard unavailability -> POI-R12
+- Strong ordering while leader is down -> POI-R07
+- Delete selector matching millions of points -> POI-R04
+- Duplicate point id inside one batch -> POI-R03

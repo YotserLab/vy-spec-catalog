@@ -1,0 +1,178 @@
+domain: access
+prefix: ACC
+summary: Users, nestable roles and attachable policies carrying access flags and granular per-collection
+  permissions with dynamic variables, plus invite, registration and reset flows.
+patterns: [rbac-matrix, strategy]
+pattern_details:
+  rbac-matrix:
+    roles:
+      actors: [User, Role]
+      resolver: AccessService
+      matrix: [Policy, Access, Permission]
+      actions: [create, read, update, delete, share]
+    evidence: ["api/src/services/access.ts", "api/src/services/policies.ts", "api/src/services/permissions.ts", "api/src/database/migrations/20240806A-permissions-policies.ts"]
+    note: "directus_access attaches policies to roles or users; permission rows grant collection x action"
+  strategy:
+    roles:
+      context: providers
+      strategy: AuthDriver
+      impls: [LocalAuthDriver, OAuth2AuthDriver, OpenIDAuthDriver, LDAPAuthDriver, SAMLAuthDriver]
+    evidence: ["api/src/auth.ts", "api/src/auth/auth.ts", "api/src/auth/drivers/"]
+    note: "auth providers registered into a Map by name from env-configured driver classes"
+entities:
+  User:
+  - id
+  - email
+  - password
+  - first_name
+  - last_name
+  - status
+  - role
+  - provider
+  - external_identifier
+  - tfa_secret
+  - token
+  Role:
+  - id
+  - name
+  - icon
+  - description
+  - parent
+  Policy:
+  - id
+  - name
+  - icon
+  - ip_access
+  - enforce_tfa
+  - admin_access
+  - app_access
+  Permission:
+  - id
+  - policy
+  - collection
+  - action
+  - permissions
+  - validation
+  - presets
+  - fields
+  - limit
+  Access:
+  - id
+  - role
+  - user
+  - policy
+  - sort
+states:
+  User: draft -> invited -> unverified -> active -> suspended | archived | deleted
+  Role: created -> policies_attached -> nested_under_parent | deleted
+  Permission: created -> scoped -> deleted
+permissions:
+  admin:
+  - manage_users
+  - manage_roles
+  - manage_policies
+  - manage_permissions
+  - invite_user
+  app_user:
+  - read_own_permissions
+  - accept_invite
+  - reset_password
+  public:
+  - register_when_enabled
+  - reset_password
+rules:
+  ACC-R01: Access checks resolve to an accountability merged from every policy attached to the user directly or
+    through their role chain; admin_access true on any policy grants full access.
+  ACC-R02: A permission row grants one action (create, read, update, delete or share) on a collection, narrowed by
+    item filters, field lists, validation rules, presets and an optional item limit.
+  ACC-R03: The public accountability is a dedicated policy attached to the null role, holding the permissions
+    unauthenticated callers get.
+  ACC-R04: app_access and admin_access flags live on policies and are OR-merged; ip_access lists are unioned and
+    enforce_tfa is OR-merged across attached policies.
+  ACC-R05: Permission filters support dynamic variables ($CURRENT_USER, $CURRENT_ROLE, $CURRENT_ROLES,
+    $CURRENT_POLICIES) resolved per request from the caller data.
+  ACC-R06: Roles can nest under a parent role, and a user's effective policies are their own plus every policy on
+    the whole role chain.
+  ACC-R07: User emails are validated and unique case-insensitively, including duplicates inside a single batch.
+  ACC-R08: Passwords must match the auth_password_policy regex from settings and are stored argon2-hashed.
+  ACC-R09: Inviting creates a user with status invited and emails a JWT invite token scoped invite; accepting
+    requires that scope plus status invited and sets password and status active.
+  ACC-R10: Public self-registration is rejected unless enabled in settings and the requested role is in the
+    allowed registration roles; with email verification the user starts unverified and a scoped token activates
+    them.
+  ACC-R11: Password reset emails a JWT scoped password-reset carrying a hash of the current password, so the
+    token becomes invalid after any password change; reset requires an active user.
+  ACC-R12: The last remaining admin user can never be deleted or lose access.
+  ACC-R13: tfa_secret is never settable through the API, and provider and external_identifier are admin-only
+    fields.
+  ACC-R14: A policy's ip_access list restricts where its permissions apply and enforce_tfa requires two-factor
+    before access is granted.
+  ACC-R15: Permission reads merge in the minimal app permissions, and custom filter rules beyond the recommended
+    set are gated behind a license entitlement.
+use_cases:
+  ACC-UC01:
+    priority: P1
+    story: Admin composes roles and policies for a user
+    rules:
+    - ACC-R01
+    - ACC-R02
+    - ACC-R04
+    - ACC-R06
+    acceptance:
+    - Given a user whose role attaches a policy with read on articles, when they request an article, then the
+      item loads
+    - Given two attached policies, when app_access is true on either, then the user can open the app
+    - Given a nested child role, when it resolves, then policies on the parent chain apply too
+  ACC-UC02:
+    priority: P1
+    story: Public caller reads public items only
+    rules:
+    - ACC-R03
+    acceptance:
+    - Given no credentials, when a request hits a collection with a public read permission, then only filtered
+      items are returned
+    - Given no credentials, when a request hits a collection without public permission, then it is rejected
+  ACC-UC03:
+    priority: P1
+    story: Admin invites a user who activates
+    rules:
+    - ACC-R07
+    - ACC-R08
+    - ACC-R09
+    acceptance:
+    - Given an unused email, when the admin invites, then a user with status invited is created and a link is
+      sent
+    - Given the invite token and a policy-compliant password, when the invitee accepts, then the account turns
+      active
+    - Given a token signed for another scope, when it is used to accept, then the request is rejected
+  ACC-UC04:
+    priority: P1
+    story: User resets a forgotten password
+    rules:
+    - ACC-R11
+    acceptance:
+    - Given an active user, when the reset email is sent, then the token works exactly once until the password
+      changes
+    - Given a reset token used after a password change, when submitted, then it is rejected
+  ACC-UC05:
+    priority: P2
+    story: Permissions filter data per user dynamically
+    rules:
+    - ACC-R02
+    - ACC-R05
+    acceptance:
+    - Given a read permission filtered on owner equals $CURRENT_USER.id, when a user lists items, then only their
+      own rows return
+    - Given a permission limited to 100 rows, when a user lists items, then at most 100 rows return
+  ACC-UC06:
+    priority: P2
+    story: Last admin protection
+    rules:
+    - ACC-R12
+    acceptance:
+    - Given the only admin user, when an admin tries to delete or suspend them, then the request is rejected
+edge_cases:
+- A re-sent invite to an already invited user just re-emails the link; a role change on an invited user updates
+  the role -> ACC-R09
+- Deleting a user holding the last admin access is blocked by the remaining-admin check -> ACC-R12
+- Dynamic variables inside a public permission resolve to the public user context -> ACC-R05

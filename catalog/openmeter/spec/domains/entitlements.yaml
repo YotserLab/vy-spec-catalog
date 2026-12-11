@@ -1,0 +1,134 @@
+domain: entitlements
+prefix: ENT
+summary: Entitlement types, metered grant consumption, credit balances, usage periods, resets, rollover and balance snapshots.
+patterns: [strategy, observer]
+pattern_details:
+  strategy:
+    roles:
+      context: entitlement service
+      strategy: entitlement Connector
+      impls: [metered.Connector, boolean.Connector, static.Connector]
+    evidence: ["openmeter/entitlement/metered/connector.go", "openmeter/entitlement/boolean/connector.go", "openmeter/entitlement/static/connector.go"]
+    note: "entitlement type selects the connector implementation (metered consumption, boolean flag, static value)"
+  observer:
+    roles:
+      subject: [Subscription lifecycle, credit grants]
+      listeners: [openmeter/entitlement/hooks/subscription, openmeter/credit/hook/entitlement_hook.go]
+    evidence: ["openmeter/entitlement/hooks/subscription/", "openmeter/credit/hook/entitlement_hook.go"]
+    note: "subscription and credit hooks react to lifecycle changes to sync entitlements and balances"
+entities:
+  Entitlement:
+  - id
+  - customer_id
+  - feature_id
+  - type
+  - start
+  - end
+  - measurement_start
+  - deleted_at
+  - subscription_id
+  CreditGrant:
+  - id
+  - entitlement_id
+  - amount
+  - priority
+  - effective_from
+  - effective_to
+  - recurrence
+  - rollover_min
+  - rollover_max
+  Balance:
+  - entitlement_id
+  - at_time
+  - remaining_grants
+  - overage
+  UsagePeriod:
+  - entitlement_id
+  - start
+  - end
+  - anchor
+states:
+  Entitlement: inactive -> active -> expired | deleted
+  CreditGrant: scheduled -> active -> expired | voided
+  Balance: calculating -> snapshot_saved -> superseded
+permissions:
+  api_integrator:
+  - create_entitlement
+  - delete_entitlement
+  - override_entitlement
+  - grant_credit
+  - void_grant
+  - reset_usage_period
+  - query_balance
+  - query_balance_history
+  billing_admin:
+  - configure_usage_cache
+rules:
+  ENT-R01: Entitlement types are boolean (grants access while active), static (access plus immutable JSON config) and metered (access derived from usage and grants).
+  ENT-R02: An entitlement belongs to a customer and feature; at most one entitlement per feature is active for a customer at a time.
+  ENT-R03: An entitlement is active from its start or creation time until its end, which is exclusive, or until deletion.
+  ENT-R04: Deleting an entitlement ends it at a timestamp and overriding supersedes the previous definition without rewriting history.
+  ENT-R05: "Metered usage burns active grants in deterministic order: lower priority number first, then earlier expiry, then earlier creation."
+  ENT-R06: Usage not covered by grants becomes overage; a soft limit keeps allowing access after the balance is exhausted.
+  ENT-R07: A grant is an immutable time-effective allocation; voiding ends its effective period without changing its earlier meaning.
+  ENT-R08: Credit calculations use one-minute temporal resolution; a balance read at a sub-minute timestamp rounds up to include that partial minute.
+  ENT-R09: A usage-period reset constrains active grant balances by rollover limits and burns preserved overage from rolled-over balances in the new period.
+  ENT-R10: Balance snapshots are cached derived state at minute-aligned breakpoints; reads resume calculation from the newest usable snapshot.
+  ENT-R11: Metered measurement begins at the entitlement measurement start; earlier usage is excluded from the calculation.
+  ENT-R12: Entitlement value events are emitted on balance threshold crossings and usage-period resets; event consumers must process them idempotently.
+  ENT-R13: Entitlements may be created directly or materialized and superseded by subscription schedules.
+  ENT-R14: Usage periods partition metered usage over time; an explicit reset may retain the recurrence anchor or establish a new one.
+  ENT-R15: Crossing a future activation or expiry time does not by itself emit a value event, though reads reflect the new state immediately.
+use_cases:
+  ENT-UC01:
+    priority: P1
+    story: Integrator grants a customer metered access to a feature
+    rules:
+    - ENT-R01
+    - ENT-R02
+    - ENT-R03
+    - ENT-R05
+    acceptance:
+    - Given a customer without an entitlement for a feature, when the integrator creates a metered entitlement, then usage consumes its grants in priority order
+    - Given an active entitlement for the same feature, when a second is created, then it is rejected
+  ENT-UC02:
+    priority: P1
+    story: System computes remaining balance after usage
+    rules:
+    - ENT-R05
+    - ENT-R06
+    - ENT-R08
+    - ENT-R11
+    acceptance:
+    - Given grants with different priorities, when usage arrives, then lower priority grants burn first and uncovered usage becomes overage
+    - Given usage before the measurement start, when the balance is queried, then it is excluded
+  ENT-UC03:
+    priority: P2
+    story: Operator resets a usage period with rollover
+    rules:
+    - ENT-R09
+    - ENT-R14
+    acceptance:
+    - Given active grants with rollover limits, when a reset runs, then balances are clamped to rollover bounds and preserved overage is burnt in the new period
+  ENT-UC04:
+    priority: P2
+    story: Integrator queries balance history efficiently
+    rules:
+    - ENT-R10
+    - ENT-R08
+    acceptance:
+    - Given stored balance snapshots, when a history is requested, then calculation resumes from the newest usable snapshot at or before the query time
+  ENT-UC05:
+    priority: P3
+    story: Notification rules react to balance threshold crossings
+    rules:
+    - ENT-R12
+    - ENT-R15
+    acceptance:
+    - Given a balance-threshold rule, when recalculated usage crosses the threshold, then a value event is emitted for the rule
+    - Given only a future grant expiry passing, when no recalculation triggers, then no value event is emitted
+edge_cases:
+- Two grants same priority different expiry -> ENT-R05
+- Balance read mid-minute -> ENT-R08
+- Entitlement end boundary exclusive -> ENT-R03
+- Subscription-managed entitlement edit attempt -> ENT-R13

@@ -1,0 +1,227 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Python Django monolith (src/sentry) serving REST APIs, ingestion endpoints and admin"
+  frontend: "React/TypeScript SPA (static/app) built with Rsbuild, served by the Django app"
+  datastore: "PostgreSQL via Django ORM for org/project/group metadata; Snuba over ClickHouse for event storage"
+  streaming: "Kafka topics (events, transactions, attachments, outcomes) via confluent-kafka and sentry-kafka-schemas"
+  queue: "taskbroker gRPC workers for async event processing plus Redis for cache and digests"
+  ingest_edge: "sentry-relay (separate repo) as the DSN-facing proxy that normalizes and enqueues envelopes"
+decisions:
+  D01:
+    decision: "Buffer accepted events on Kafka topics consumed by workers that run grouping and persistence"
+    because: "constraints: infra_allowed includes Kafka-compatible event streaming; NF04 requires failed processing to retry through the task broker rather than lose events synchronously"
+    rejected: "Synchronous grouping and storage inside the ingestion request"
+    accepted_loss: "Event visibility is eventually consistent and depends on consumer lag"
+    revisit_when: "Upstream replaces Kafka or moves grouping into the ingest path"
+  D02:
+    decision: "Check quotas and rate limits before accepting an event so rejected payloads never reach grouping or storage"
+    because: "NF03 and ING-R08/R09/R10: quota checks run per category at org, project or key scope and drops are recorded with reasons"
+    rejected: "Accept-then-throttle, which would waste pipeline capacity on dropped events"
+    accepted_loss: "Quota counters must be checked on the hot path, adding latency and a consistency trade-off (QTA-R13)"
+    revisit_when: "Upstream moves enforcement downstream of acceptance"
+  D03:
+    decision: "Keep organizations, teams, projects, members and keys in PostgreSQL while events live in the Snuba/ClickHouse store"
+    because: "Upstream splits relational metadata (Django ORM) from high-volume event data queried through snuba-sdk; ORG-R01..R15 describe the relational model"
+    rejected: "Storing everything in one database"
+    accepted_loss: "Cross-domain queries must join Postgres metadata with Snuba event data"
+    revisit_when: "Upstream consolidates storage or replaces Snuba"
+  D04:
+    decision: "Run alert rule evaluation and notification fan-out asynchronously so ingestion never blocks"
+    because: "ALT-R12: notification actions run asynchronously; ALT-R07 frequency throttles repeat firings per group"
+    rejected: "Evaluating and delivering alerts inline during event processing"
+    accepted_loss: "Alert delivery latency depends on worker throughput"
+    revisit_when: "Upstream makes alert evaluation synchronous or changes the throttle model"
+data_model:
+  Organization:
+    fields: [id, slug, name, status, date_created, require_2fa, allowed_domains]
+    relations:
+      - {to: Team, kind: one-to-many, via: organization}
+      - {to: Project, kind: one-to-many, via: organization}
+      - {to: OrganizationMember, kind: one-to-many, via: organization}
+      - {to: Release, kind: one-to-many, via: organization}
+      - {to: ApiToken, kind: one-to-many, via: organization}
+  Team:
+    fields: [id, organization, slug, name]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: TeamMember, kind: one-to-many, via: team}
+  Project:
+    fields: [id, organization, slug, name, platform, status, first_event]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: ProjectKey, kind: one-to-many, via: project}
+      - {to: Group, kind: one-to-many, via: project}
+      - {to: AlertRule, kind: one-to-many, via: project}
+  OrganizationMember:
+    fields: [organization, user, role, is_active]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: TeamMember, kind: one-to-many, via: organization_member}
+  TeamMember:
+    fields: [team, organization_member, role]
+    relations:
+      - {to: Team, kind: many-to-one, via: team}
+      - {to: OrganizationMember, kind: many-to-one, via: organization_member}
+  ApiToken:
+    fields: [organization, scopes, token_last_characters]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+  ProjectKey:
+    fields: [public_key, secret_key, project, status, rate_limit_count, rate_limit_window]
+    relations:
+      - {to: Project, kind: many-to-one, via: project}
+      - {to: Event, kind: one-to-many, via: project}
+  EventEnvelope:
+    fields: [envelope_id, headers, items, item_types]
+    relations:
+      - {to: Event, kind: one-to-many, via: items}
+  Event:
+    fields: [event_id, project, group, timestamp, datetime, platform, type, level, title, culprit, message, exception, stacktrace, fingerprint, release, environment, tags, contexts, size, received]
+    relations:
+      - {to: Project, kind: many-to-one, via: project}
+      - {to: Group, kind: many-to-one, via: group}
+      - {to: Release, kind: many-to-one, via: release}
+  GroupingConfig:
+    fields: [config_id, enhancements, version]
+    relations:
+      - {to: GroupHash, kind: one-to-many, via: grouphash_metadata}
+  FingerprintRule:
+    fields: [match_condition, fingerprint_values, order, is_active]
+  GroupHash:
+    fields: [hash, project, grouphash_metadata, group, variant]
+    relations:
+      - {to: Project, kind: many-to-one, via: project}
+      - {to: Group, kind: many-to-one, via: group}
+  Group:
+    fields: [id, project, short_id, status, substatus, level, platform, message, culprit, times_seen, first_seen, last_seen, first_release, resolved_at, is_public, assignee, priority]
+    relations:
+      - {to: Project, kind: many-to-one, via: project}
+      - {to: Release, kind: many-to-one, via: first_release}
+      - {to: GroupHistory, kind: one-to-many, via: group}
+      - {to: AlertRuleTrigger, kind: one-to-many, via: group}
+      - {to: GroupRelease, kind: one-to-many, via: group}
+      - {to: GroupResolution, kind: one-to-many, via: group}
+  GroupHistory:
+    fields: [group, status, actor, release]
+    relations:
+      - {to: Group, kind: many-to-one, via: group}
+  AlertRule:
+    fields: [id, project, environment, label, conditions, filters, actions, frequency, status, owner_user, owner_team, source]
+    relations:
+      - {to: Project, kind: many-to-one, via: project}
+      - {to: Team, kind: many-to-one, via: owner_team}
+      - {to: AlertRuleTrigger, kind: one-to-many, via: rule}
+  AlertRuleTrigger:
+    fields: [rule, group, status, last_triggered, count]
+    relations:
+      - {to: AlertRule, kind: many-to-one, via: rule}
+      - {to: Group, kind: many-to-one, via: group}
+  AlertRuleFireHistory:
+    fields: [rule, group, status]
+    relations:
+      - {to: AlertRule, kind: many-to-one, via: rule}
+      - {to: Group, kind: many-to-one, via: group}
+  Release:
+    fields: [id, organization, version, ref, status, date_added, date_released, commit_count, projects]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: ReleaseHeadCommit, kind: one-to-many, via: release}
+      - {to: GroupRelease, kind: one-to-many, via: release}
+      - {to: GroupResolution, kind: one-to-many, via: release}
+  ReleaseHeadCommit:
+    fields: [release, repository, commit]
+    relations:
+      - {to: Release, kind: many-to-one, via: release}
+      - {to: Commit, kind: many-to-one, via: commit}
+  Commit:
+    fields: [organization, repository, key, message, author]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+  GroupRelease:
+    fields: [group, release, environment, date_added]
+    relations:
+      - {to: Group, kind: many-to-one, via: group}
+      - {to: Release, kind: many-to-one, via: release}
+  GroupResolution:
+    fields: [group, release, type]
+    relations:
+      - {to: Group, kind: many-to-one, via: group}
+      - {to: Release, kind: many-to-one, via: release}
+  QuotaScope:
+    fields: [name]
+  QuotaConfig:
+    fields: [scope, category, limit, window, refill, namespace]
+    relations:
+      - {to: QuotaScope, kind: many-to-one, via: scope}
+      - {to: QuotaUsage, kind: one-to-many, via: scope_id}
+  QuotaUsage:
+    fields: [scope_id, category, count, window_start, is_blocked]
+    relations:
+      - {to: QuotaScope, kind: many-to-one, via: scope_id}
+contracts:
+  envelope_ingest:
+    kind: http
+    producer: ingestion
+    consumers: [sentry_sdks, sentry_relay]
+    idempotency: "Each envelope item is validated and processed independently; missing event_id is generated during normalization (ING-R05, ING-R06)"
+    rules: [ING-R01, ING-R02, ING-R04, ING-R05, ING-R06, ING-R07, ING-R11, ING-R13, ING-R15]
+  quota_gate:
+    kind: http
+    producer: quotas
+    consumers: [ingestion]
+    idempotency: "An event counts against every matching quota; the strictest effective limit governs acceptance (QTA-R03, QTA-R12)"
+    rules: [QTA-R01, QTA-R02, QTA-R03, QTA-R04, QTA-R05, QTA-R06, QTA-R07, QTA-R08, QTA-R11, QTA-R12, QTA-R15, ING-R08, ING-R09, ING-R10]
+  grouping_pipeline:
+    kind: queue
+    producer: ingestion
+    consumers: [grouping, issues]
+    idempotency: "GroupHash records map hashes to groups and grouphash embeds the grouping config id, making regrouping deterministic per config version (GRP-R09, GRP-R12)"
+    on_failure: "Accepted events are handed to grouping asynchronously through the task broker; failures retry per NF04 instead of dropping the event"
+    rules: [ING-R12, GRP-R01, GRP-R02, GRP-R04, GRP-R05, GRP-R08, GRP-R10, GRP-R11, GRP-R13, GRP-R14, ISC-R08]
+  issue_lifecycle:
+    kind: event
+    producer: issues
+    consumers: [alerts, releases]
+    idempotency: "Status transitions are recorded in GroupHistory with actor and reason; regression detection uses resolved release and race windows (ISC-R03, ISC-R06, ISC-R07, ISC-R12)"
+    on_failure: "Event processing retries through the task broker per NF04; group state remains consistent because transitions are recorded atomically"
+    rules: [ISC-R02, ISC-R03, ISC-R04, ISC-R05, ISC-R06, ISC-R07, ISC-R08, ISC-R12, ISC-R14, REL-R08, REL-R09]
+  alert_delivery:
+    kind: event
+    producer: alerts
+    consumers: [email_channel, slack_workspace, pagerduty_service, webhook_endpoint]
+    idempotency: "Each rule has a frequency throttle in minutes limiting how often it can fire for the same group (ALT-R07)"
+    on_failure: "Notification actions run asynchronously so rule evaluation never blocks ingestion (ALT-R12); failures retry through the task broker per NF04"
+    rules: [ALT-R02, ALT-R06, ALT-R07, ALT-R11, ALT-R12, ALT-R15]
+  release_association:
+    kind: http
+    producer: releases
+    consumers: [ingestion, issues]
+    idempotency: "Every event carrying a release version creates a GroupRelease association; releases referenced as first_release cannot be deleted (REL-R08, REL-R10)"
+    rules: [REL-R01, REL-R03, REL-R04, REL-R05, REL-R08, REL-R09, REL-R10, REL-R12, REL-R13, REL-R14, REL-R15, ING-R15]
+  symbolication:
+    kind: job
+    producer: ingestion
+    consumers: [symbolicator]
+    idempotency: "Symbolication runs asynchronously after acceptance using uploaded source maps or debug files (ING-R14)"
+    on_failure: "Failures retry through the task broker per NF04; the unsymbolicated stack trace remains on the event"
+    rules: [ING-R13, ING-R14]
+  org_api:
+    kind: http
+    producer: organizations
+    consumers: [api_clients]
+    idempotency: "API tokens carry explicit scopes checked per endpoint method; broader scopes imply narrower ones (ORG-R07, ORG-R08)"
+    rules: [ORG-R01, ORG-R02, ORG-R03, ORG-R04, ORG-R06, ORG-R07, ORG-R08, ORG-R09, ORG-R10, ORG-R11, ORG-R12, ORG-R13, ORG-R14, ORG-R15]
+external:
+  - sentry_sdks
+  - sentry_relay
+  - snuba_event_store
+  - kafka_cluster
+  - taskbroker
+  - redis_cache
+  - symbolicator
+  - email_channel
+  - slack_workspace
+  - pagerduty_service
+  - webhook_endpoint
+  - api_clients
+structure: "src/sentry (Django apps per domain: ingestion/event_manager, grouping, issues, alerts, releases, quotas, organizations), src/sentry/api (REST endpoints), static/app (React SPA), self-hosted/ (Docker config), devservices/ (local services)"

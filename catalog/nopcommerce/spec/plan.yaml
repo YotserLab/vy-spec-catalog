@@ -1,0 +1,157 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "ASP.NET Core monolith (.NET 10): Nop.Web storefront + admin area, service layer with plugin contracts"
+  database: "EF Core over MS SQL Server by default; MySQL/MariaDB and PostgreSQL supported via FluentMigrator providers"
+  cache: "IMemoryCache/IDistributedCache with optional Redis for distributed deployments"
+  plugins: "plugin architecture: payment, shipping, discount-requirement, tax and widget providers behind service contracts"
+  api: "MVC controllers for storefront/admin plus a REST API area sharing the same services"
+decisions:
+  D01:
+    decision: "All money is decimal in the primary store currency and cart/order totals are recomputed from line items on every mutation"
+    because: "floating point and cached totals drift; recomputation keeps money exact and audit-friendly (NF01, constraints.infra_allowed)"
+    rejected: "storing totals incrementally without recompute"
+    accepted_loss: "every cart mutation pays a full totals pipeline"
+    revisit_when: "totals computation becomes a measured hot path needing caching"
+  D02:
+    decision: "Order placement is guarded by a per-customer mutex plus a minimum-order-placement-interval cache key"
+    because: "double submits and concurrent checkouts must not create duplicate orders; the guard is cheap and effective (NF02)"
+    rejected: "relying on client-side disable of the submit button"
+    accepted_loss: "legitimate rapid re-orders are delayed by the interval"
+    revisit_when: "B2B flows need sub-second repeat ordering"
+  D03:
+    decision: "Stock availability is sum(warehouse stock) minus reserved; reservations become booked stock when shipments are created"
+    because: "multi-warehouse inventory must reflect committed vs reserved units without overselling (NF03, SHP rules)"
+    rejected: "single global stock counter per product"
+    accepted_loss: "reservation bookkeeping adds rows on every cart/checkout mutation"
+    revisit_when: "real-time inventory sync across warehouses needs event-driven updates"
+  D04:
+    decision: "Discount evaluation uses a requirement tree (groups and rules) cached per discount, with cumulative stacking controlled per discount"
+    because: "promotions combine complex conditions; caching the tree keeps cart recalculation fast (NF04, DSC rules)"
+    rejected: "evaluating raw rule lists on every totals computation"
+    accepted_loss: "requirement tree cache must be invalidated on every discount write"
+    revisit_when: "discount rule complexity outgrows the tree model"
+  D05:
+    decision: "Payments, shipping rates and taxes are provider plugins behind service contracts; core owns the order state machine"
+    because: "merchants swap providers without forking core; the platform defines status callbacks and contracts (ORD payment/shipping status rules)"
+    rejected: "hard-coded single provider integrations"
+    accepted_loss: "plugin contract bugs surface as order lifecycle failures"
+    revisit_when: "plugin sandboxing or marketplace signing becomes necessary"
+data_model:
+  Product:
+    fields: [id, name, product_type, parent_grouped_product_id, published, visible_individually, price, old_price, product_cost, sku, manage_inventory_method, stock_quantity, warehouse_id, use_multiple_warehouses, backorder_mode, order_minimum_quantity, order_maximum_quantity, allowed_quantities, is_gift_card, call_for_price, customer_enters_price]
+    relations:
+      - {to: Product, kind: many-to-one, via: parent_grouped_product_id}
+      - {to: TierPrice, kind: one-to-many, via: product_id}
+      - {to: ProductWarehouseInventory, kind: one-to-many, via: product_id}
+      - {to: ProductAttributeCombination, kind: one-to-many, via: product_id}
+      - {to: OrderItem, kind: one-to-many, via: product_id}
+      - {to: ShoppingCartItem, kind: one-to-many, via: product_id}
+  TierPrice:
+    fields: [id, product_id, store_id, customer_role_id, quantity, price, start_date_utc, end_date_utc]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+  ProductWarehouseInventory:
+    fields: [id, product_id, warehouse_id, stock_quantity, reserved_quantity]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: Warehouse, kind: many-to-one, via: warehouse_id}
+  ProductAttributeCombination:
+    fields: [id, product_id, attributes_xml, stock_quantity, allow_out_of_stock_orders]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+  Discount:
+    fields: [id, name, discount_type, use_percentage, discount_percentage, discount_amount, maximum_discount_amount, start_date_utc, end_date_utc, requires_coupon_code, coupon_code, is_cumulative, discount_limitation, limitation_times, maximum_discounted_quantity, applied_to_sub_categories, is_active]
+    relations:
+      - {to: DiscountRequirement, kind: one-to-many, via: discount_id}
+      - {to: DiscountUsageHistory, kind: one-to-many, via: discount_id}
+  DiscountRequirement:
+    fields: [id, discount_id, parent_id, interaction_type, rule_system_name, is_group]
+    relations:
+      - {to: Discount, kind: many-to-one, via: discount_id}
+      - {to: DiscountRequirement, kind: many-to-one, via: parent_id}
+  DiscountUsageHistory:
+    fields: [id, discount_id, order_id, customer_id]
+    relations:
+      - {to: Discount, kind: many-to-one, via: discount_id}
+      - {to: Order, kind: many-to-one, via: order_id}
+  Order:
+    fields: [id, custom_order_number, order_guid, order_status, payment_status, shipping_status, order_total, refunded_amount, customer_id, store_id, payment_method_system_name, customer_ip, paid_date_utc, completed_date_utc, canceled_date_utc]
+    relations:
+      - {to: OrderItem, kind: one-to-many, via: order_id}
+      - {to: Shipment, kind: one-to-many, via: order_id}
+      - {to: DiscountUsageHistory, kind: one-to-many, via: order_id}
+  OrderItem:
+    fields: [id, order_id, product_id, quantity, unit_price, price_includes_tax, discount_amount, attributes_xml]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: ShipmentItem, kind: one-to-many, via: "ShipmentItem.order_item_id"}
+  ShoppingCartItem:
+    fields: [id, customer_id, product_id, quantity, attributes_xml, shopping_cart_type, store_id]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+  Warehouse:
+    fields: [id, name, priority, country_id, state_province_id, city, zip_postal_code, address, phone, fax]
+    relations:
+      - {to: ProductWarehouseInventory, kind: one-to-many, via: warehouse_id}
+  Shipment:
+    fields: [id, order_id, tracking_number, total_weight, shipped_date_utc, delivery_date_utc]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: ShipmentItem, kind: one-to-many, via: shipment_id}
+  ShipmentItem:
+    fields: [id, shipment_id, order_item_id, quantity]
+    relations:
+      - {to: Shipment, kind: many-to-one, via: shipment_id}
+      - {to: OrderItem, kind: many-to-one, via: order_item_id}
+  ShippingOption:
+    fields: [shipping_rate_computation_method_system_name, rate, name, transit_days, is_pickup_in_store]
+    relations:
+      - {to: ShippingMethod, kind: many-to-one, via: shipping_rate_computation_method_system_name}
+  ShippingMethod:
+    fields: [id, name, display_order]
+    relations:
+      - {to: ShippingOption, kind: one-to-many, via: shipping_rate_computation_method_system_name}
+contracts:
+  storefront_catalog:
+    kind: http
+    producer: catalog
+    consumers: [browser_client, discounts, orders]
+    idempotency: "catalog reads are side-effect free; price and stock reflect the current published state (CAT-R03, CAT-R08)"
+    rules: [CAT-R02, CAT-R03, CAT-R06, CAT-R08, CAT-R11]
+  discount_evaluation:
+    kind: http
+    producer: discounts
+    consumers: [orders, catalog]
+    idempotency: "discount application is recomputed on every totals pass; usage limits are enforced against DiscountUsageHistory (DSC-R05, DSC-R09)"
+    rules: [DSC-R02, DSC-R05, DSC-R07, DSC-R09, DSC-R12]
+  order_placement:
+    kind: http
+    producer: orders
+    consumers: [catalog, discounts, shipping, browser_client]
+    idempotency: "placement is guarded by customer mutex + interval key; totals are recomputed from line items before commit (NF01, NF02)"
+    rules: [ORD-R02, ORD-R04, ORD-R06, ORD-R09, ORD-R11]
+  payment_callback:
+    kind: event
+    producer: payment_gateway
+    consumers: [orders]
+    idempotency: "callbacks match by order_guid/payment_method and are applied once; duplicate notifications are no-ops (ORD-R07, ORD-R10)"
+    on_failure: "unmatched or failed callbacks leave payment_status pending; order capture/refund retries go through the payment provider contract (ORD-R08, ORD-R12)"
+    rules: [ORD-R05, ORD-R07, ORD-R08, ORD-R10, ORD-R12]
+  shipping_quote:
+    kind: http
+    producer: shipping
+    consumers: [orders, browser_client]
+    idempotency: "rate quotes are computed from package weight/destination and cached per cart; reservations convert to bookings on shipment (SHP-R03, SHP-R07)"
+    rules: [SHP-R02, SHP-R03, SHP-R05, SHP-R07, SHP-R10]
+external:
+  - browser_client
+  - payment_gateway
+  - shipping_rate_provider
+  - smtp_server
+  - task_scheduler
+structure:
+  - "src/Presentation/Nop.Web: storefront and admin MVC"
+  - "src/Libraries/Nop.*: service layer and plugins"
+  - "src/Plugins: provider plugins (payments, shipping, discounts)"
+  - "upgradescripts/: database migrations"

@@ -1,0 +1,112 @@
+domain: sync
+prefix: SYN
+summary: Sync engine core - change tracking, per-target sync state, deletions propagation, conflicts and E2EE upload.
+patterns: [strategy, outbox]
+pattern_details:
+  strategy:
+    roles:
+      context: "Synchronizer"
+      strategy: "BaseSyncTarget"
+      impls: [SyncTargetFilesystem, SyncTargetDropbox, SyncTargetOneDrive, SyncTargetWebDAV, SyncTargetNextcloud, SyncTargetJoplinServer, SyncTargetJoplinServerSAML, SyncTargetJoplinCloud, SyncTargetAmazonS3, SyncTargetMemory, SyncTargetNone]
+    evidence: ["packages/lib/BaseSyncTarget.ts", "packages/lib/SyncTargetRegistry.ts", "packages/lib/Synchronizer.ts"]
+    note: "sync target selected by stable numeric id persisted per profile"
+  outbox:
+    roles:
+      log: "item_changes rows journaled on every local mutation (ItemChange model)"
+      dispatcher: "Synchronizer draining the journal per target"
+    evidence: ["packages/lib/models/ItemChange.ts", "packages/lib/Synchronizer.ts", "packages/lib/services/ItemChangeUtils.ts"]
+    note: "item_changes doubles as the sync work queue and audit trail; per-target deleted_items rows are removed only after the target processes them"
+entities:
+  SyncItem:
+  - id
+  - item_type
+  - item_id
+  - item_location
+  - sync_target
+  - sync_time
+  - remote_item_updated_time
+  - sync_disabled
+  - sync_disabled_reason
+  - sync_warning_ignored
+  - force_sync
+  - base_body
+  - base_title
+  - base_conflict_note_id
+  ItemChange:
+  - id
+  - item_type
+  - item_id
+  - type
+  - source
+  - created_time
+  - before_change_item
+  DeletedItem:
+  - id
+  - item_type
+  - item_id
+  - sync_target
+  - deleted_time
+states: "na: sync state is tracked per item via flags (sync_time, item_location, sync_disabled) rather than a lifecycle enum"
+permissions:
+  user:
+  - synchronize
+  collaborator:
+  - synchronize
+rules:
+  SYN-R01: Every local change to a syncable item is recorded in item_changes with type CREATE (1), UPDATE (2) or DELETE (3) plus a change source.
+  SYN-R02: Each synced item has a sync_items row per sync target storing item_location, sync_time, remote_item_updated_time, sync_disabled and reason.
+  SYN-R03: Deleting an item creates a deleted_items entry per sync target; the entry is removed once the deletion has been processed by that target.
+  SYN-R04: When both local and remote versions changed since the last sync, the divergence is detected via sync_items base fields and sync_time.
+  SYN-R05: A content conflict is resolved by keeping the local version and creating an is_conflict duplicate of the incoming remote version.
+  SYN-R06: Note conflicts can be auto-merged when auto-merge is enabled; otherwise a manual conflict resolution flow is offered.
+  SYN-R07: Conflict state for a conflict note stores base title/body, remote title/body and remote_updated_time keyed by the conflict note id.
+  SYN-R08: The sync target is selected by a numeric setting; target ids are stable (none, memory, filesystem, OneDrive, Nextcloud, WebDAV, Dropbox, Joplin Server, Joplin Cloud).
+  SYN-R09: With E2EE enabled, item title/body are encrypted before upload and the encryption state travels with the item.
+  SYN-R10: Items can be excluded from sync via sync_disabled = 1 with a reason; a sync warning can be acknowledged via sync_warning_ignored.
+  SYN-R11: force_sync on a sync_items row forces re-upload of that item on the next sync.
+  SYN-R12: Revisions are syncable items and carry title_diff, body_diff and metadata_diff plus their own encryption state.
+  SYN-R13: Syncable item types include notes, folders, tags, resources and revisions; master keys and settings sync through dedicated channels.
+  SYN-R14: Sync targets are pluggable through a file-api driver interface supporting local filesystem and remote protocols.
+use_cases:
+  SYN-UC01:
+    priority: P1
+    story: Two devices converge on the same notebook state
+    rules: [SYN-R01, SYN-R02, SYN-R03, SYN-R04]
+    acceptance:
+      - "Given a note created on device A, when A syncs and device B syncs, then B creates the same note locally"
+      - "Given a note deleted on device A, when deletion syncs, then B's copy is deleted via the deleted_items tracking"
+      - "Given a note edited on both devices since last sync, when sync runs, then the divergence is detected"
+  SYN-UC02:
+    priority: P1
+    story: Sync engine handles a write-write conflict
+    rules: [SYN-R05, SYN-R06, SYN-R07]
+    acceptance:
+      - "Given both sides modified a note, when auto-merge is enabled, then a merged result is attempted"
+      - "Given auto-merge disabled or failing, when sync detects the conflict, then a conflict note copy is created linked to the original"
+      - "Given a conflict note, when the user resolves it, then base/remote state stored in conflict_note_states guides the resolution"
+  SYN-UC03:
+    priority: P2
+    story: User switches or configures the sync target
+    rules: [SYN-R08, SYN-R14]
+    acceptance:
+      - "Given target id 0 (none), when set, then no synchronization occurs"
+      - "Given a WebDAV/Dropbox/OneDrive/Nextcloud/Joplin Server target, when configured, then items upload through the file-api driver for that target"
+  SYN-UC04:
+    priority: P2
+    story: Profile with E2EE uploads encrypted items
+    rules: [SYN-R09, SYN-R12]
+    acceptance:
+      - "Given E2EE enabled, when a note syncs, then title and body are stored as encryption_cipher_text on the remote"
+      - "Given a locked note, when its revisions sync, then revision diffs carry their own encryption state"
+  SYN-UC05:
+    priority: P3
+    story: Item excluded from sync after a warning
+    rules: [SYN-R10, SYN-R11]
+    acceptance:
+      - "Given an item that triggers a sync warning, when the user ignores it, then sync_warning_ignored marks it and sync continues"
+      - "Given an item with sync_disabled = 1, when sync runs, then the item is skipped with its recorded reason"
+      - "Given force_sync = 1 on a sync item, when sync runs, then the item is re-uploaded"
+edge_cases:
+  - "Deletion synced back for an item already changed -> SYN-R03"
+  - "Switching sync target mid-history -> SYN-R08"
+  - "Encrypted conflict resolution -> SYN-R07"

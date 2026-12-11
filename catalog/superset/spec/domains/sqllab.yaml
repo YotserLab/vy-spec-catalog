@@ -1,0 +1,68 @@
+domain: sqllab
+prefix: SQL
+summary: SQL Lab query execution lifecycle, result handling, CTAS/CVAS creation, saved queries and asynchronous execution.
+patterns: [embedded-queue, state-machine]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: celery_app
+      worker: async_queries
+      job: Query
+    evidence: ["superset/tasks/celery_app.py", "superset/tasks/async_queries.py"]
+    note: "async SQL Lab queries executed as Celery tasks running inside the Superset codebase"
+  state-machine:
+    roles:
+      context: Query
+      states: [pending, running, success, failed, stopped, timed_out]
+    evidence: ["superset/models/sql_lab.py"]
+    note: "query execution lifecycle tracked via QueryStatus transitions"
+entities:
+  Query: [id, client_id, database_id, sql, status, executed_sql, selected_columns, rejected_columns, data, query_count, progress, error_message, rows, query_timeout, template_params]
+  SavedQuery: [id, label, sql, db_id, schema, catalog, description]
+states:
+  Query: "pending -> running -> success | failed | timed_out | stopped; running -> fetching -> success | failed"
+permissions:
+  admin: [all]
+  alpha: [create, run, save, export results]
+  gamma: [na: no SQL Lab access unless granted sql_lab role]
+  sql_lab: [run queries, create CTAS/CVAS if database flags allow]
+  public: [na]
+rules:
+  SQL-R01: Every executed statement creates a Query record with a client-generated client_id for idempotent correlation.
+  SQL-R02: Query status moves pending -> running -> fetching -> success, or to failed/timed_out/stopped; finished states are terminal.
+  SQL-R03: A stop request cannot overwrite a query already in success, failed or timed_out (FINISHED_QUERY_STATUSES).
+  SQL-R04: Result rows are capped by the database engine limit and the global SQL_MAX_ROW bound before serialization.
+  SQL-R05: "SQL Lab enforces per-database flags: CTAS requires allow_ctas, CVAS requires allow_cvas, and DML requires allow_dml, checked server-side before execution."
+  SQL-R06: When allow_run_async is enabled on the database, queries may execute asynchronously via Celery and results are polled by status.
+  SQL-R07: Jinja template parameters are rendered server-side per query; only whitelisted context variables are exposed to templates.
+  SQL-R08: Script-level mutation detection scans statements; SELECT-only scripts skip mutation checks, others are validated per engine rules.
+  SQL-R09: Saved queries store label, SQL, database, catalog and schema for reuse; they are owned by their creator.
+  SQL-R10: Query results can be exported to CSV using the same row limit applied at execution time.
+  SQL-R11: Query errors surface a structured SupersetError with an error type and level (warning vs error) rather than a bare exception.
+  SQL-R12: Estimate/cost preflight may run the statement under a dry-run mode where the engine supports it.
+use_cases:
+  SQL-UC01:
+    priority: P1
+    story: sql_lab user runs a SELECT and sees tabular results
+    rules: [SQL-R01, SQL-R02, SQL-R04]
+    acceptance:
+      - "Given a query window, when the user runs SELECT, then a Query record transitions to success with rows"
+      - "Given a result set larger than the limit, when fetched, then only the capped rows are returned"
+  SQL-UC02:
+    priority: P1
+    story: Alpha creates a table from a query result via CTAS
+    rules: [SQL-R05, SQL-R08]
+    acceptance:
+      - "Given a database with allow_ctas, when a CTAS statement runs, then the target table is created"
+      - "Given allow_ctas false, when CTAS is submitted, then the request is rejected with a permission error"
+  SQL-UC03:
+    priority: P2
+    story: User stops a long-running query
+    rules: [SQL-R02, SQL-R03]
+    acceptance:
+      - "Given a running query, when stop is requested, then status becomes stopped"
+      - "Given a query that already succeeded, when stop is requested, then the finished status is preserved"
+edge_cases:
+  - "Query exceeds timeout -> SQL-R02, status timed_out"
+  - "Async execution on a database without allow_run_async -> SQL-R06, runs synchronously"
+  - "Stop on finished query -> SQL-R03, status unchanged"

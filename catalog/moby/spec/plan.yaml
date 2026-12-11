@@ -1,0 +1,117 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go daemon (moby/moby) using runc for OCI container execution"
+  api: "versioned REST API over unix socket or TCP+TLS; minimum API version 1.24"
+  runtime: "overlayfs storage driver by default; optional containerd image store"
+  build: "BuildKit (moby/buildkit) for image builds with secrets and cache mounts"
+  extensibility: "pluggable network, volume and authorization drivers"
+  orchestration: "single-node engine; swarm mode is out of scope"
+decisions:
+  D01:
+    decision: "Expose a versioned REST API over unix socket or TCP+TLS"
+    because: "clients pin API versions; the socket is implicitly trusted and remote access requires TLS plus optional authz plugins (NF01, ACC rules)"
+    rejected: "unversioned or CLI-only control surface"
+    accepted_loss: "version compatibility matrix to maintain forever"
+    revisit_when: "a new transport makes HTTP versioning obsolete"
+  D02:
+    decision: "Restart containers with exponential backoff capped at one minute"
+    because: "crash-looping containers must not spin; backoff doubles from 100ms and resets after a 10 second run (NF02)"
+    rejected: "fixed-interval restart or immediate retry"
+    accepted_loss: "delayed recovery for transient crashes"
+    revisit_when: "workload patterns need per-policy backoff curves"
+  D03:
+    decision: "Conflict-check image deletion against running containers and references"
+    because: "deleting an in-use image must fail loudly; running containers are hard conflicts, stopped ones soft (NF03)"
+    rejected: "best-effort delete that orphans running containers"
+    accepted_loss: "delete requests can fail where users expect success"
+    revisit_when: "reference counting makes conflicts rare enough to relax"
+  D04:
+    decision: "Build images exclusively through BuildKit"
+    because: "the legacy builder was removed upstream; BuildKit provides layer cache, secrets and mount support (BLD rules)"
+    rejected: "maintaining a second builder path"
+    accepted_loss: "BuildKit becomes a hard dependency of the daemon"
+    revisit_when: "BuildKit is replaced upstream"
+  D05:
+    decision: "Extend the engine through network, volume and authorization plugins"
+    because: "drivers differ per platform and authz policies differ per deployment (ACC, NET, VOL rules)"
+    rejected: "hardcoding drivers and authz logic in the daemon"
+    accepted_loss: "plugin lifecycle and compatibility burden"
+    revisit_when: "plugin protocol limitations block a required driver"
+data_model:
+  APIRequest:
+    fields: [method, path, api_version, auth_token]
+    relations:
+      - {to: AuthorizationPlugin, kind: many-to-one, via: auth_token}
+  Listener: [protocol, address, tls]
+  AuthorizationPlugin: [name, rules]
+  BuildRequest:
+    fields: [context, dockerfile, tags, build_args, secrets, cache_from, platform]
+    relations:
+      - {to: BuildSession, kind: one-to-many, via: id}
+  BuildSession:
+    fields: [id, status, progress, result_image]
+    relations:
+      - {to: Image, kind: many-to-one, via: result_image}
+  Container:
+    fields: [id, name, image, state, exit_code, pid, created, started_at, finished_at, restart_policy, oom_killed]
+    relations:
+      - {to: Image, kind: many-to-one, via: image}
+      - {to: ExecInstance, kind: one-to-many, via: container_id}
+      - {to: NetworkEndpoint, kind: one-to-many, via: container_id}
+  ExecInstance:
+    fields: [id, container_id, pid, exit_code, running]
+    relations:
+      - {to: Container, kind: many-to-one, via: container_id}
+  Image:
+    fields: [id, repo_tags, repo_digests, size, os, architecture, created, parent_id]
+    relations:
+      - {to: Image, kind: many-to-one, via: parent_id}
+      - {to: ImageReference, kind: one-to-many, via: "name+tag"}
+  Registry: [name, mirrors, auth_config]
+  ImageReference:
+    fields: [name, tag, digest]
+    relations:
+      - {to: Image, kind: many-to-one, via: "name+tag"}
+      - {to: Registry, kind: many-to-one, via: name}
+  Network:
+    fields: [id, name, driver, scope, internal, ipam, options, containers]
+    relations:
+      - {to: NetworkEndpoint, kind: one-to-many, via: network_id}
+  NetworkEndpoint:
+    fields: [network_id, container_id, ipv4_address, ipv6_address, aliases, links, port_bindings]
+    relations:
+      - {to: Network, kind: many-to-one, via: network_id}
+      - {to: Container, kind: many-to-one, via: container_id}
+  Volume: [name, driver, mountpoint, labels, scope, options, anonymous]
+  Mount:
+    fields: [type, source, target, read_only]
+    relations:
+      - {to: Volume, kind: many-to-one, via: source}
+contracts:
+  docker_api:
+    kind: http
+    producer: [containers, images, networks, volumes, build]
+    consumers: ["Docker CLI", "Docker client SDK", "container orchestrator"]
+    idempotency: "mutating endpoints are idempotent where the API defines it (PUT-style updates); creates return 409 on conflict"
+    rules: [CON-R01, IMG-R01, NET-R01, VOL-R01, BLD-R01, ACC-R01]
+  build_session:
+    kind: job
+    producer: build
+    consumers: [images]
+    idempotency: "build cache makes identical rebuilds reuse layers; session id tracks progress"
+    on_failure: "failed sessions report status and logs; the daemon keeps no partial image"
+    rules: [BLD-R03, BLD-R08, BLD-R10]
+  registry_pull_push:
+    kind: http
+    producer: images
+    consumers: ["container registry"]
+    idempotency: "pulls deduplicate by digest; pushes are rejected when the manifest already exists unchanged"
+    rules: [IMG-R04, IMG-R05, IMG-R06, IMG-R09]
+  authz_plugin_check:
+    kind: http
+    producer: access
+    consumers: ["authorization plugin"]
+    idempotency: "authorization decisions are pure per request; plugins must answer allow/deny deterministically"
+    rules: [ACC-R04, ACC-R05, ACC-R06]
+external: ["Docker CLI", "Docker client SDK", "container orchestrator", "container registry", "authorization plugin", "network driver plugin", "volume driver plugin"]
+structure: "Go module: cmd/dockerd, daemon/, api/, builder/, volume/, libnetwork/, vendor/"

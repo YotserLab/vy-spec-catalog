@@ -1,0 +1,99 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Node.js/TypeScript monorepo; packages/core builds config, GraphQL schema and resolvers; packages/auth adds password/session auth"
+  api: "GraphQL served over Express (@apollo/server + @as-integrations/express5) with generated queries and mutations per list"
+  orm: "Prisma schema generated at runtime from list/field config; context.db exposes typed per-list delegates"
+  database: "SQLite, PostgreSQL or MySQL selected via db.provider and a Prisma connection url"
+  admin_ui: "React admin application driven by the admin-meta GraphQL endpoint (out of extraction scope)"
+decisions:
+  D01:
+    decision: "Generate the Prisma schema and the GraphQL schema from the same declarative list/field configuration"
+    because: "DAT-R02 and GQL-R01 require one source of truth so database columns, GraphQL types and admin metadata cannot drift apart"
+    rejected: "hand-written per-list database models and GraphQL resolvers"
+    accepted_loss: "schema changes depend on the Prisma migrate/db push flow rather than incremental DDL (DAT-R04)"
+    revisit_when: "a provider or ORM other than Prisma is required"
+  D02:
+    decision: "Enforce access control inside generated resolvers by AND-combining user filters with access-rule where-filters before execution"
+    because: "ACC-R04, ACC-R09 and GQL-R09 require denied items to be invisible even when callers supply their own where/orderBy inputs"
+    rejected: "post-fetch filtering in resolvers or relying on clients to respect permissions"
+    accepted_loss: "access functions may issue extra queries; mitigated by per-request caching (ACC-R10)"
+    revisit_when: "filter pushdown cannot express a required rule for a supported provider"
+  D03:
+    decision: "Support two session strategies: stateless HS256 JWTs and a pluggable stored SessionStore"
+    because: "AUT-R05 and AUT-R09 reflect the upstream dual model where jwtSessions and storedSessions share the same auth surface"
+    rejected: "a single session persistence mechanism for all deployments"
+    accepted_loss: "operators must choose and configure one strategy; tokens are opaque to the server in stored mode"
+    revisit_when: "a third session backend (for example Redis-backed) is added upstream"
+  D04:
+    decision: "Hash passwords with bcrypt at cost 10 and never persist plaintext"
+    because: "AUT-R03 and AUT-R04 require salted slow hashing compatible with existing hash verification"
+    rejected: "storing reversible encrypted passwords or using a faster unsalted hash"
+    accepted_loss: "bcrypt's 72-byte input limit truncates longer secrets"
+    revisit_when: "a password KDF migration (argon2) is adopted upstream"
+data_model:
+  List:
+    fields: [key, fields, hooks, access, graphql, db, ui, isSingleton, isDisabled]
+    relations:
+      - {to: Field, kind: one-to-many, via: fields}
+      - {to: Relationship, kind: one-to-many, via: fields}
+  Field:
+    fields: [path, type, validation, dbField, graphql, access, hooks, isIndexed, isUnique]
+  Relationship:
+    fields: [list, ref, many, manyRelation]
+    relations:
+      - {to: List, kind: many-to-one, via: list}
+      - {to: List, kind: many-to-one, via: ref}
+  AccessRule:
+    fields: [scope, operation, result, filter]
+  Context:
+    fields: [prisma, graphql, session, item]
+  Session:
+    fields: [token, item_id, strategy, issued_at, expires_at]
+  AuthList:
+    fields: [list_key, identity_field, password_field, session_strategy]
+    relations:
+      - {to: List, kind: many-to-one, via: list_key}
+  PasswordField:
+    fields: [hash, salt_cost]
+  Database:
+    fields: [provider, url, schema_name, schema]
+  PrismaSchema:
+    fields: [models, enums, relations]
+  DbAPI:
+    fields: [list_key, delegate]
+    relations:
+      - {to: List, kind: many-to-one, via: list_key}
+  GraphQLOperation:
+    fields: [name, kind, args, return_type]
+  FindManyArgs:
+    fields: [where, orderBy, take, skip, cursor]
+  MutationInput:
+    fields: [data, where, nested_relations]
+contracts:
+  generated-graphql-api:
+    kind: http
+    producer: graphql-api
+    consumers: ["external API clients"]
+    idempotency: "na: queries are read-only; mutations apply caller-supplied input once per request"
+    rules: "GQL-R01 GQL-R02 GQL-R03 GQL-R07 GQL-R09 GQL-R11"
+  session-authentication:
+    kind: http
+    producer: auth-sessions
+    consumers: ["external API clients"]
+    idempotency: "na: stateless JWT or stored-session lookup per request; no replay semantics"
+    rules: "AUT-R05 AUT-R06 AUT-R07 AUT-R08 AUT-R10"
+  admin-ui-metadata:
+    kind: screen
+    producer: lists-fields
+    consumers: ["admin browser UI"]
+    idempotency: "na: metadata is regenerated per request from list config"
+    rules: "KEY-R09 KEY-R12 GQL-R13"
+  prisma-schema-generation:
+    kind: job
+    producer: data-layer
+    consumers: ["Prisma CLI"]
+    idempotency: "schema printing is deterministic for identical list config; migrate applies pending diffs once"
+    on_failure: "migrate/db push exits non-zero and the deployment keeps the previous schema until rerun"
+    rules: "DAT-R02 DAT-R03 DAT-R04 DAT-R08"
+external: ["external API clients", "admin browser UI", "Prisma CLI"]
+structure: "packages/core (config, schema, resolvers), packages/auth (password/session), packages/fields-* (field types), apps generated per project"

@@ -1,0 +1,171 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Python on Twisted with Rust helper components for hot paths"
+  db: "PostgreSQL for persistent state (SQLite for development), LISTEN/NOTIFY for worker coordination"
+  api: "Matrix Client-Server API and Federation API over HTTP/JSON"
+  events: "content-addressed event ids with canonical JSON and depth ordering"
+  federation: "per-destination send queues packing PDUs and EDUs into signed transactions"
+  authn: "device-bound access tokens plus rotating single-use refresh tokens"
+decisions:
+  D01:
+    decision: "Event ids are hashes of canonical JSON content rather than server-assigned sequences"
+    because: "redelivery of the same PDU deduplicates naturally and identical content maps to the same id across servers (EV-R01, FE-R06)"
+    rejected: "per-server sequential event ids requiring origin lookup"
+    accepted_loss: "event ids carry no ordering information; depth and prev_events provide it"
+    revisit_when: "the event model changes in ways that break hash stability"
+  D02:
+    decision: "Rejected and outlier events are persisted instead of dropped"
+    because: "federated rooms must converge on consistent state even when dependencies arrive late (EV-R05, EV-R06, FE-R08, FE-R09)"
+    rejected: "drop-and-retry model that loses rejected-event evidence"
+    accepted_loss: "storage grows with events that could not yet be authorized"
+    revisit_when: "outlier accumulation becomes a storage or latency problem"
+  D03:
+    decision: "Outgoing federation traffic uses per-destination queues with exponential backoff"
+    because: "one unreachable server must not delay delivery to every other destination (FE-R10, FE-R11, NF04)"
+    rejected: "a single global send queue shared by all destinations"
+    accepted_loss: "per-destination queue bookkeeping and partial-failure states"
+    revisit_when: "destination count makes per-destination state too expensive"
+  D04:
+    decision: "Refresh tokens are single-use rotating pairs bound to a device with an ultimate session expiry"
+    because: "token replay windows must stay minimal while still allowing renewal (AU-R03, AU-R04, AU-R05, NF05)"
+    rejected: "long-lived static refresh tokens or stateless-only sessions"
+    accepted_loss: "every refresh costs a database write and token rotation"
+    revisit_when: "token volume makes the database write path a bottleneck"
+data_model:
+  UserAccount:
+    fields: [user_id, password_hash, deactivated, suspended]
+    relations:
+    - {to: Device, kind: one-to-many, via: user_id}
+    - {to: AccessToken, kind: one-to-many, via: user_id}
+    - {to: RefreshToken, kind: one-to-many, via: user_id}
+    - {to: ThirdPartyId, kind: one-to-many, via: user_id}
+    - {to: Membership, kind: one-to-many, via: user_id}
+  Device:
+    fields: [device_id, user_id, display_name]
+    relations:
+    - {to: UserAccount, kind: many-to-one, via: user_id}
+    - {to: AccessToken, kind: one-to-many, via: device_id}
+    - {to: RefreshToken, kind: one-to-many, via: device_id}
+    - {to: Session, kind: one-to-one, via: device_id}
+  AccessToken:
+    fields: [token, user_id, device_id, expiry]
+    relations:
+    - {to: UserAccount, kind: many-to-one, via: user_id}
+    - {to: Device, kind: many-to-one, via: device_id}
+    - {to: Session, kind: one-to-one, via: token}
+  RefreshToken:
+    fields: [token_id, user_id, device_id, expiry_ts, ultimate_session_expiry_ts, has_next_access_token_been_used, has_next_refresh_token_been_refreshed]
+    relations:
+    - {to: UserAccount, kind: many-to-one, via: user_id}
+    - {to: Device, kind: many-to-one, via: device_id}
+    - {to: Session, kind: one-to-one, via: token_id}
+  Session:
+    fields: [access_token, refresh_token, device_id, state]
+    relations:
+    - {to: Device, kind: many-to-one, via: device_id}
+    - {to: AccessToken, kind: many-to-one, via: access_token}
+    - {to: RefreshToken, kind: many-to-one, via: refresh_token}
+  ThirdPartyId:
+    fields: [medium, address, user_id]
+    relations:
+    - {to: UserAccount, kind: many-to-one, via: user_id}
+  Event:
+    fields: [event_id, room_id, sender, type, state_key, depth, content, auth_events, prev_events, signatures, rejected_reason, outlier]
+    relations:
+    - {to: Room, kind: many-to-one, via: room_id}
+    - {to: UserAccount, kind: many-to-one, via: sender}
+    - {to: StateSnapshot, kind: many-to-one, via: room_id}
+    - {to: RedactionEvent, kind: one-to-one, via: event_id}
+  StateSnapshot:
+    fields: [room_id, state_map, depth]
+    relations:
+    - {to: Room, kind: many-to-one, via: room_id}
+    - {to: Event, kind: one-to-many, via: room_id}
+  RedactionEvent:
+    fields: [event_id, redacts, content]
+    relations:
+    - {to: Event, kind: many-to-one, via: redacts}
+  FederationTransaction:
+    fields: [origin, pdus, edus, signatures]
+    relations:
+    - {to: ServerKey, kind: many-to-one, via: origin}
+  ServerKey:
+    fields: [server_name, key_id, verify_key, valid_until]
+    relations:
+    - {to: SendQueue, kind: one-to-many, via: destination}
+    - {to: FederationTransaction, kind: one-to-many, via: origin}
+  SendQueue:
+    fields: [destination, pending_pdus, pending_edus, retry_interval]
+    relations:
+    - {to: ServerKey, kind: many-to-one, via: destination}
+    - {to: FederationTransaction, kind: one-to-many, via: destination}
+  BackfillRequest:
+    fields: [room_id, from_token, limit, min_depth]
+    relations:
+    - {to: Room, kind: many-to-one, via: room_id}
+  Room:
+    fields: [room_id, creator, version, join_rule, unfederatable]
+    relations:
+    - {to: UserAccount, kind: many-to-one, via: creator}
+    - {to: Event, kind: one-to-many, via: room_id}
+    - {to: Membership, kind: one-to-many, via: room_id}
+    - {to: StateSnapshot, kind: one-to-one, via: room_id}
+    - {to: PowerLevelState, kind: one-to-one, via: room_id}
+    - {to: JoinRuleState, kind: one-to-one, via: room_id}
+  Membership:
+    fields: [user_id, membership, power_level, event_id]
+    relations:
+    - {to: UserAccount, kind: many-to-one, via: user_id}
+    - {to: Room, kind: many-to-one, via: room_id}
+    - {to: Event, kind: many-to-one, via: event_id}
+  PowerLevelState:
+    fields: [users_default, events_default, invite, kick, ban, redact]
+    relations:
+    - {to: Room, kind: many-to-one, via: room_id}
+  JoinRuleState:
+    fields: [join_rule, allow]
+    relations:
+    - {to: Room, kind: many-to-one, via: room_id}
+contracts:
+  client-server-api:
+    kind: http
+    producer: events
+    consumers: [Matrix clients]
+    idempotency: "send requests carry content-derived event_ids so retries are deduplicated; reads are safe to repeat (EV-R01, EV-R13)"
+    rules: [EV-R01, EV-R02, EV-R03, EV-R08, EV-R12, EV-R13, RM-R06, RM-R12]
+  login-and-tokens:
+    kind: http
+    producer: authn
+    consumers: [Matrix clients]
+    idempotency: "refresh consumes the presented token once and issues a rotated pair; replayed refresh tokens are rejected (AU-R03, AU-R04, AU-R11)"
+    rules: [AU-R01, AU-R02, AU-R03, AU-R04, AU-R05, AU-R07, AU-R11]
+  federation-send-queue:
+    kind: queue
+    producer: federation
+    consumers: [remote homeservers]
+    idempotency: "transactions are signed whole and capped at 50 PDUs plus EDUs; redelivered PDUs are ignored once known (FE-R04, FE-R06, FE-R10, NF03)"
+    on_failure: "failed sends retry per destination with exponential backoff; unreachable destinations are skipped until their retry time (FE-R11, NF04)"
+    rules: [FE-R04, FE-R06, FE-R10, FE-R11, FE-R12]
+  federation-receive:
+    kind: http
+    producer: remote homeservers
+    consumers: [federation]
+    idempotency: "each received PDU is re-authorized independently and known events are ignored unless they de-outlier stored events (FE-R01, FE-R06)"
+    rules: [FE-R01, FE-R02, FE-R03, FE-R05, FE-R07, FE-R14]
+  federation-backfill:
+    kind: http
+    producer: federation
+    consumers: [remote homeservers]
+    idempotency: "backfill requests are bounded by room minimum known depth and the requested limit; re-requests converge on the same events (FE-R08)"
+    rules: [FE-R08, EV-R06, EV-R13]
+external:
+- Matrix clients
+- remote homeservers
+- identity servers
+- push gateways (APNs/FCM/WebPush)
+- OIDC/SSO providers
+structure:
+- src/synapse/: Python homeserver modules for authn, rooms, events and federation
+- src/synapse/storage: database store implementations per domain
+- src/synapse/federation: send queues, transaction signing and backfill
+- docker/: container images and worker configuration

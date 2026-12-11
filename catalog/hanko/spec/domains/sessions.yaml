@@ -1,0 +1,95 @@
+domain: sessions
+prefix: SES
+summary: Session JWTs, session persistence, cookie handling, idle timeout, revocation, logout and session-limit eviction.
+patterns: [repository, state-machine]
+pattern_details:
+  repository:
+    roles:
+      store: Persister
+      impls: [sessionPersister]
+    evidence: ["backend/persistence/persister.go", "backend/persistence/session_persister.go", "backend/persistence/models/session.go"]
+    note: "session rows backing JWT validation are persisted and deleted through the persister"
+  state-machine:
+    roles:
+      context: Session
+      states: [active, idle_expired, revoked, logged_out, limit_evicted, deleted]
+      transitions: [logout, revoke, expireOnIdle, evictOldest]
+    evidence: ["backend/session/session.go", "backend/persistence/session_persister.go"]
+    note: "session lifecycle is row-backed: logout, revocation, idle timeout and limit eviction all delete the row"
+entities:
+  Session:
+  - id
+  - user_id
+  - session_id
+  - user_agent
+  - ip_address
+  - expires_at
+  - last_used
+  - tenant_id
+  SessionJWTClaims:
+  - sub
+  - session_id
+  - email
+  - username
+  - iat
+  - exp
+  - aud
+  - iss
+  - custom_template_claims
+states:
+  Session: active -> idle_expired | revoked | logged_out | limit_evicted | deleted
+permissions:
+  end_user:
+  - create_session
+  - validate_session
+  - logout
+  - list_sessions
+  - revoke_session
+  admin:
+  - list_sessions
+  - revoke_session
+  - delete_user_sessions
+rules:
+  SES-R01: A session JWT carries sub=user ID, a fresh UUIDv4 session_id claim, email/username when present, iat, exp, audience and optional issuer; custom claims may be injected via the configured JWT template.
+  SES-R02: The session JWT lifetime equals the configured session lifespan (default 12h) measured from issuance; the cookie MaxAge mirrors that lifespan.
+  SES-R03: Cookie attributes (name, domain, HttpOnly, SameSite, Secure) come from tenant session config; the token is also accepted via Authorization Bearer header on validate.
+  SES-R04: A session row is persisted per login recording user agent, IP address, expiry and last_used; validation requires both a valid JWT signature and an existing session row.
+  SES-R05: Successful validation refreshes last_used; when idle_timeout is configured, a session idle longer than the timeout is deleted, the cookie is cleared, and a session.delete.passive_expire webhook fires.
+  SES-R06: idle_expires_at in the validate response is min(last_used + idle_timeout, JWT exp) and is omitted when idle timeout is disabled.
+  SES-R07: Logout deletes the session row and clears the cookie; the JWT itself remains cryptographically valid but fails validation because the session row is gone.
+  SES-R08: Users and admins can list active sessions and revoke individual sessions; revocation deletes the row so the JWT is immediately invalid.
+  SES-R09: A configurable maximum concurrent sessions evicts the oldest sessions when exceeded, firing session.delete.limit webhooks.
+  SES-R10: Session deletion paths emit typed webhook subtypes distinguishing flow issuance, explicit logout, self-service revocation, admin revocation, idle expiry and limit eviction.
+use_cases:
+  SES-UC01:
+    priority: P1
+    story: Client validates a session cookie
+    rules:
+    - SES-R01
+    - SES-R04
+    - SES-R05
+    acceptance:
+    - Given a valid JWT and live session row, when /sessions/validate is called, then claims, expiration, idle_expires_at and organizations are returned
+    - Given a JWT whose session row was deleted, when validate is called, then is_valid=false
+    - Given a session idle beyond idle_timeout, when validate is called, then the session is deleted, the cookie cleared and the response reports invalid
+  SES-UC02:
+    priority: P1
+    story: User logs out
+    rules:
+    - SES-R03
+    - SES-R07
+    - SES-R10
+    acceptance:
+    - Given an active session, when logout runs, then the session row is deleted, the cookie cleared and a session.delete.explicit webhook fires
+  SES-UC03:
+    priority: P2
+    story: Session limit evicts oldest sessions
+    rules:
+    - SES-R09
+    - SES-R10
+    acceptance:
+    - Given max sessions configured and a new login exceeding the limit, when the session is created, then the oldest sessions are deleted with limit-eviction webhooks
+edge_cases:
+- JWT valid but session row missing (e.g. after admin revocation or DB restore) -> validate returns invalid -> SES-R04, SES-R07
+- Idle timeout longer than remaining JWT lifetime -> idle_expires_at clamps to JWT exp -> SES-R06
+- Bearer token used instead of cookie -> accepted by the same extractor lookup -> SES-R03

@@ -1,0 +1,130 @@
+domain: executions
+prefix: EXE
+summary: Execution records produced per trigger item, per-step results, failure semantics, resume via delay and synchronous responses.
+patterns: [command, embedded-queue, soft-delete]
+pattern_details:
+  command:
+    roles:
+      command: action command object
+      invoker: processActionStep
+      payload: [$, computedParameters]
+      exits: [EarlyExitError, AlreadyProcessedError, HttpError]
+    evidence: ["packages/backend/src/engine/action/process.js", "packages/backend/src/engine/steps/iterate.js"]
+    note: "step resolves its app command and invokes command.run($); special errors drive early exit / already-processed semantics"
+  embedded-queue:
+    roles:
+      queue: flowQueue (bullmq)
+      workers: flowWorker
+      scheduler: repeatable jobs
+      resume: [resumeStepId, resumeExecutionId, delay]
+    evidence: ["packages/backend/src/queues/flow.js", "packages/backend/src/workers/flow.js", "packages/backend/src/engine/index.js", "packages/backend/src/engine/steps/iterate.js"]
+    note: "flow jobs processed by in-app BullMQ workers; publish adds repeatable job, delay resumes mid-execution"
+  soft-delete:
+    roles:
+      subjects: [Execution]
+      flag: deleted_at
+      filter: ExtendedQueryBuilder
+    evidence: ["packages/backend/src/models/query-builder.js", "packages/backend/src/models/execution.js"]
+entities:
+  Execution:
+  - id
+  - flow_id
+  - test_run
+  - internal_id
+  - status
+  - deleted_at
+  - created_at
+  ExecutionStep:
+  - id
+  - execution_id
+  - step_id
+  - data_in
+  - data_out
+  - status
+  - error_details
+  - deleted_at
+states:
+  Execution: running -> success | failure
+  ExecutionStep: pending -> success | failure
+permissions:
+  automation_builder:
+  - list_executions
+  - view_execution
+  - test_run_flow
+  - delete_execution
+rules:
+  EXE-R01: Each processed trigger item creates one Execution with a test_run flag and a successful trigger ExecutionStep storing the step parameters as data_in and the raw item as data_out.
+  EXE-R02: Each action step appends an ExecutionStep recording computed parameters as data_in, raw output as data_out on success, and error details with status failure on error.
+  EXE-R03: Errors classified as early exit or already processed are not recorded as step failures.
+  EXE-R04: The parent Execution status is set to failure when its step is a failure and success otherwise, updated on every inserted step.
+  EXE-R05: When the trigger produces multiple initial data items, the engine creates one Execution per item and iterates them in reverse order.
+  EXE-R06: A failed action step does not stop the flow; iteration continues with the next step unless a filter or response step ends it.
+  EXE-R07: A filter step whose output is falsy stops the flow, returning HTTP 422 to synchronous webhook callers.
+  EXE-R08: A delay action on an asynchronous non-test run enqueues a resume job with the computed delay and returns, continuing the same execution at the next step.
+  EXE-R09: A respondWith or respondWithVoiceXml action returns its statusCode, headers and body to a synchronous webhook caller.
+  EXE-R10: Trigger items whose meta.internalId was already processed in the same execution are skipped via an already-processed signal in non-test runs.
+  EXE-R11: Test runs process only the first initial data item, can stop at a chosen step, and webhook or forms test runs replay the last stored execution step output.
+  EXE-R12: An error while gathering trigger initial data still creates an Execution with a failed trigger ExecutionStep carrying the error details.
+  EXE-R13: Each successful non-test ExecutionStep increments the owner's monthly consumed task count where cloud quotas apply.
+  EXE-R14: Executions can be filtered by flow name substring, status success or failure, and creation date range.
+use_cases:
+  EXE-UC01:
+    priority: P1
+    story: A webhook triggers a flow and each step records its result
+    rules:
+    - EXE-R01
+    - EXE-R02
+    - EXE-R04
+    acceptance:
+    - Given an active webhook flow, when a request arrives, then an Execution and a successful trigger ExecutionStep are created
+    - Given an action step that throws, when it runs, then its ExecutionStep has status failure with error details while the Execution reflects the failure
+    - Given all steps succeed, when the last step completes, then the Execution status is success
+  EXE-UC02:
+    priority: P1
+    story: Builder runs a test execution of a flow
+    rules:
+    - EXE-R11
+    - EXE-R01
+    acceptance:
+    - Given a draft flow, when the builder test-runs it, then only the first trigger item is processed and the run is flagged test_run
+    - Given a webhook trigger test run, when no prior output exists, then the trigger step produces no items
+  EXE-UC03:
+    priority: P1
+    story: Platform handles a failing action without losing the execution record
+    rules:
+    - EXE-R02
+    - EXE-R06
+    - EXE-R14
+    acceptance:
+    - Given an action step that fails, when the error is captured, then the step records failure details and iteration continues to the next step
+    - Given a failed execution, when the builder lists executions with status failure, then it appears in the filtered list
+  EXE-UC04:
+    priority: P2
+    story: Flow pauses itself with a delay step and resumes later
+    rules:
+    - EXE-R08
+    acceptance:
+    - Given an asynchronous published flow reaching a delay step, when the delay elapses, then a resume job continues the same execution at the next step
+    - Given a synchronous webhook flow, when it reaches a delay step, then the delay does not defer the response path
+  EXE-UC05:
+    priority: P2
+    story: Synchronous webhook caller receives the flow's response
+    rules:
+    - EXE-R07
+    - EXE-R09
+    acceptance:
+    - Given a sync webhook flow with respondWith, when the request arrives, then the caller receives the step's status code, headers and body
+    - Given the data is filtered out, when the filter step evaluates falsy, then the caller receives 422
+  EXE-UC06:
+    priority: P3
+    story: Polling trigger emits many items in one run
+    rules:
+    - EXE-R05
+    - EXE-R10
+    acceptance:
+    - Given a trigger emitting 3 new items, when the flow runs, then 3 separate Executions are created
+    - Given an item whose internalId was already processed, when it is emitted again, then it is skipped
+edge_cases:
+- A trigger emitting zero items on an async request produces no execution -> EXE-R05
+- Resume after delay reuses resumeExecutionId and resumeStepId so no new Execution is created -> EXE-R08
+- Cloud quota counts successful steps only, so failed steps do not consume quota -> EXE-R13

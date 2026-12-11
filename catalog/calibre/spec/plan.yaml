@@ -1,0 +1,196 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  core: "Python application; library is a folder with SQLite metadata.db as source of truth (NF01)"
+  database: "SQLite metadata.db with custom FTS index, versioned schema upgrade scripts (LIB-R11, NF03)"
+  conversion: "plugin-based engine: input-format and output-format plugins normalize to a shared document model"
+  devices: "driver-plugin contract (detect/open/books/upload/delete/sync_booklists) for USB, MTP, SD and network devices"
+  content_server: "embedded Python HTTP server with per-endpoint auth modes, basic/digest auth and IP ban list"
+  sync: "KOSync protocol for multi-device reading progress, annotations and book lists"
+  jobs: "background scheduled jobs (news download, metadata update, library check, catalog) with progress reporting"
+decisions:
+  D01:
+    decision: "The library is a folder: metadata.db holds metadata while ebook files live in per-book Author/Title (id)/ directories"
+    because: "files stay portable and inspectable; the database is the single metadata source of truth (NF01, LIB-R01)"
+    rejected: "a single archive or database blob storing ebook contents"
+    accepted_loss: "metadata and files can drift; library check job exists to repair inconsistencies (JOB-R06)"
+    revisit_when: "libraries grow beyond what folder scans and SQLite can serve"
+  D02:
+    decision: "Book deletion is soft: folders move to .trash/b or .trash/f and a capped sweep removes entries past expiry"
+    because: "accidental deletes are recoverable for at least one day while trash cannot grow unbounded (LIB-R07, LIB-R08, NF02)"
+    rejected: "immediate permanent deletion"
+    accepted_loss: "deleted books consume disk until the sweep runs"
+    revisit_when: "users need configurable per-library trash policies"
+  D03:
+    decision: "Conversion is plugin-based in both directions through a shared normalized document model"
+    because: "input plugins handle format quirks on read and output plugins on write, so new formats plug in without touching the engine (CVT-R01, CVT-R10)"
+    rejected: "per-format-pair converters"
+    accepted_loss: "conversion fidelity depends on each plugin's coverage of the document model"
+    revisit_when: "a target format needs semantics the document model cannot express"
+  D04:
+    decision: "Device support is entirely driver-plugin based behind a common contract, with device metadata written alongside ebook files"
+    because: "each e-reader vendor has its own index format; drivers encapsulate detection, upload and annotation readback (DEV-R01, DEV-R04)"
+    rejected: "hardcoded per-device integrations in core"
+    accepted_loss: "unsupported devices need a community driver plugin"
+    revisit_when: "a device class appears that cannot be driven through the common contract"
+  D05:
+    decision: "The content server mixes auth models per endpoint: static assets public, library data auth-gated only when enabled, unauthenticated writes opt-in"
+    because: "local use stays zero-config while remote access can be locked down per endpoint (SRV-R02, SRV-R04, NF04)"
+    rejected: "single global auth switch for all endpoints"
+    accepted_loss: "each endpoint must declare and enforce its own auth requirement"
+    revisit_when: "remote multi-user deployments need role-based access instead of per-endpoint flags"
+data_model:
+  Book:
+    fields: [id, title, sort, timestamp, pubdate, seriesIndex, authorSort, isbn, lccn, path, flags]
+    relations:
+      - {to: BookFormat, kind: one-to-many, via: BookFormat.bookId}
+      - {to: Cover, kind: one-to-many, via: Cover.bookId}
+      - {to: Identifier, kind: one-to-many, via: Identifier.bookId}
+      - {to: Note, kind: one-to-many, via: Note.bookId}
+      - {to: ConversionOption, kind: one-to-many, via: ConversionOption.bookId}
+      - {to: DeviceBook, kind: many-to-many, via: "matched by metadata (DEV-R10)"}
+      - {to: Category, kind: many-to-many, via: "category link tables (LIB-R03)"}
+  BookFormat:
+    fields: [bookId, format, name, uncompressedSize, data]
+    relations:
+      - {to: Book, kind: many-to-one, via: bookId}
+  Category:
+    fields: [type, name, id]
+    relations:
+      - {to: Book, kind: many-to-many, via: "category link tables (LIB-R03)"}
+  CustomColumn:
+    fields: [label, name, datatype, is_multiple, display, is_editable, is_category]
+    relations:
+      - {to: Book, kind: many-to-many, via: "custom column values keyed by book id (LIB-R04)"}
+  Identifier:
+    fields: [bookId, type, value]
+    relations:
+      - {to: Book, kind: many-to-one, via: bookId}
+  Cover:
+    fields: [bookId, uncompressedSize, data]
+    relations:
+      - {to: Book, kind: many-to-one, via: bookId}
+  Note:
+    fields: [bookId, title, text, created]
+    relations:
+      - {to: Book, kind: many-to-one, via: bookId}
+  VirtualLibrary:
+    fields: [name, query]
+    relations:
+      - {to: Book, kind: many-to-many, via: "saved search query (LIB-R09)"}
+  ConversionJob:
+    fields: [inputPath, inputFormat, outputFormat, options, outputProfile]
+    relations:
+      - {to: OutputProfile, kind: many-to-one, via: outputProfile}
+      - {to: ConversionOption, kind: many-to-one, via: "keyed by book+format (CVT-R04)"}
+  ConversionOption:
+    fields: [bookId, format, serializedOptions]
+    relations:
+      - {to: Book, kind: many-to-one, via: bookId}
+  OutputProfile:
+    fields: [name, deviceClass, fontSize, lineHeight, margins]
+  DeviceDriver:
+    fields: [name, deviceClass, formats, settings]
+    relations:
+      - {to: DetectedDevice, kind: one-to-many, via: "claimed device class (DEV-R02)"}
+      - {to: DeviceBook, kind: one-to-many, via: "books written per device (DEV-R04)"}
+  DetectedDevice:
+    fields: [name, uid, bus, mountpoint]
+    relations:
+      - {to: DeviceDriver, kind: many-to-one, via: "claimed by driver (DEV-R02)"}
+      - {to: DeviceBook, kind: one-to-many, via: "device filesystem"}
+  DeviceBook:
+    fields: [path, title, author, size, hasCover]
+    relations:
+      - {to: Book, kind: many-to-one, via: "matched library book (DEV-R10)"}
+      - {to: DeviceAnnotation, kind: one-to-many, via: DeviceAnnotation.bookPath}
+  DeviceAnnotation:
+    fields: [bookPath, type, text, page, timestamp]
+    relations:
+      - {to: DeviceBook, kind: many-to-one, via: bookPath}
+      - {to: Book, kind: many-to-one, via: "stored in last_read_positions/annotations (DEV-R07)"}
+  ScheduledJob:
+    fields: [name, schedule, lastRun, enabled]
+    relations:
+      - {to: JobResult, kind: one-to-many, via: JobResult.jobId}
+      - {to: NewsRecipe, kind: one-to-many, via: "news recipe jobs (JOB-R02)"}
+  NewsRecipe:
+    fields: [name, url, oldestArticle, autoCleanup, filters]
+  JobResult:
+    fields: [jobId, status, progress, error]
+    relations:
+      - {to: ScheduledJob, kind: many-to-one, via: jobId}
+  ServerUser:
+    fields: [username, passwordHash, permissions]
+  ServerLibrary:
+    fields: [id, uuid, path, enabled]
+    relations:
+      - {to: Book, kind: one-to-many, via: "library_id UUID (LIB-R14)"}
+  BanEntry:
+    fields: [key, failures, bannedUntil]
+  KosyncPeer:
+    fields: [deviceId, lastSync, books]
+    relations:
+      - {to: Book, kind: many-to-many, via: books}
+  MetadataSource:
+    fields: [name, capabilities, touchedFields, options]
+    relations:
+      - {to: SourcePrefs, kind: one-to-many, via: SourcePrefs.sourceName}
+      - {to: DownloadedMetadata, kind: one-to-many, via: "downloaded records (SCR-R03)"}
+  DownloadedMetadata:
+    fields: [title, authors, identifiers, comments, rating, series, coverUrl]
+    relations:
+      - {to: MetadataSource, kind: many-to-one, via: "source plugin (SCR-R01)"}
+      - {to: Book, kind: many-to-one, via: "merged into book metadata (SCR-R10)"}
+  SourcePrefs:
+    fields: [sourceName, selectedFields, timeout, customOptions]
+    relations:
+      - {to: MetadataSource, kind: many-to-one, via: sourceName}
+contracts:
+  content_server_api:
+    kind: http
+    producer: content-server
+    consumers: [library, kosync_peers, ebook_reader_devices]
+    idempotency: "book downloads use ETag caching keyed by book id, format, size and mtime (SRV-R07)"
+    rules: [SRV-R01, SRV-R02, SRV-R03, SRV-R04, SRV-R05, SRV-R06, SRV-R07, SRV-R11]
+  kosync_sync:
+    kind: event
+    producer: content-server
+    consumers: [kosync_peers]
+    idempotency: "sync exchanges are peer-to-peer document merges; repeated syncs converge (SRV-R08)"
+    on_failure: "a failed sync leaves both sides unchanged; peers retry on next connection"
+    rules: [SRV-R08]
+  on_demand_conversion:
+    kind: http
+    producer: conversion
+    consumers: [content-server]
+    idempotency: "converts a copy for download without modifying the stored book files (SRV-R10)"
+    on_failure: "failed conversions report the error and never present partial output as valid (CVT-R07)"
+    rules: [SRV-R10, CVT-R01, CVT-R07]
+  device_sync:
+    kind: job
+    producer: devices
+    consumers: [library, conversion]
+    idempotency: "uploads convert per device format preferences; deletes remove file plus device index (DEV-R03, DEV-R06)"
+    on_failure: "upload aborts with FreeSpaceError distinguishing main memory from SD card; no partial book presented (DEV-R05, DEV-R07)"
+    rules: [DEV-R01, DEV-R03, DEV-R04, DEV-R05, DEV-R06, DEV-R07, DEV-R10]
+  metadata_scraping:
+    kind: http
+    producer: scraper
+    consumers: [library, jobs]
+    idempotency: "identifier lookups are deterministic per (type, value); downloaded identifiers merge into the book set (SCR-R02, SCR-R10)"
+    on_failure: "source failures surface as errors to the caller; bulk update applies per-book results independently (SCR-R09, JOB-R05)"
+    rules: [SCR-R01, SCR-R02, SCR-R03, SCR-R05, SCR-R09, SCR-R10]
+  scheduled_jobs:
+    kind: job
+    producer: jobs
+    consumers: [library, scraper]
+    idempotency: "recipes skip articles older than oldestArticle cutoff on reruns (JOB-R03)"
+    on_failure: "a failed job reports its error and does not corrupt library state; jobs are independent (JOB-R09)"
+    rules: [JOB-R01, JOB-R02, JOB-R03, JOB-R04, JOB-R05, JOB-R06, JOB-R07, JOB-R08, JOB-R09]
+external:
+  - calibre_plugin_ecosystem
+  - kosync_peers
+  - ebook_reader_devices
+  - metadata_source_websites
+  - local_filesystem
+structure: "calibre/library (db, cache), calibre/conversion, calibre/devices, calibre/content_server, calibre/plugins (sources, fmts)"

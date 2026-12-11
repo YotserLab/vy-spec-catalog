@@ -1,0 +1,94 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Python 3"
+  packaging: "importable library plus bean-check CLI, built with meson"
+  persistence: "none; plain-text ledger files are the source of truth"
+  arithmetic: "decimal.Decimal for all amounts (NF01)"
+  extensibility: "in-process Python plugin modules invoked by the loader pipeline"
+decisions:
+  D01:
+    decision: "Ledger state is plain-text directives parsed into immutable entries"
+    because: "files stay human-editable, diff-able and auditable"
+    rejected: "database or binary storage as source of truth"
+    accepted_loss: "no safe concurrent writers on the same file"
+    revisit_when: "multi-user or networked ledger editing is required"
+  D02:
+    decision: "Validation runs as a mandatory post-plugin pass that cannot be skipped"
+    because: "plugins may legitimately repair unbalanced input, so residuals are only knowable after plugins run (PLG-R08)"
+    rejected: "rejecting unbalanced transactions during parse"
+    accepted_loss: "balance errors surface late in the pipeline"
+    revisit_when: "plugins need transactional rollback semantics"
+  D03:
+    decision: "Balance tolerance is inferred per currency from the smallest fractional digit in use, scaled by a configurable multiplier"
+    because: "per-currency scale avoids binary floating point without a global epsilon (NF01, NF04)"
+    rejected: "a single fixed epsilon for all currencies"
+    accepted_loss: "tolerance depends on which amounts have been observed"
+    revisit_when: "a currency with an unusual or changing minor unit appears"
+data_model:
+  Account:
+    fields: ["name: string colon-separated", "account_type: enum", "currencies: list", "booking: enum", "open_date: date", "close_date: date"]
+    relations:
+      - {to: Commodity, kind: many-to-many, via: currencies}
+      - {to: Posting, kind: one-to-many, via: account}
+      - {to: Position, kind: one-to-many, via: account}
+      - {to: Inventory, kind: one-to-many, via: account}
+  Commodity:
+    fields: ["symbol: string", "quote: bool", "meta: map"]
+    relations:
+      - {to: Position, kind: one-to-many, via: commodity}
+      - {to: Inventory, kind: one-to-many, via: commodity}
+  Directive:
+    fields: ["kind: enum", "date: date", "meta: map", "payload: any"]
+    relations: []
+  Transaction:
+    fields: ["date: date", "flag: string", "payee: string", "narration: string", "tags: list", "links: list", "postings: list"]
+    relations:
+      - {to: Posting, kind: one-to-many, via: postings}
+  Posting:
+    fields: ["account: string", "units: decimal", "cost: annotation", "price: annotation", "lot: annotation", "flag: string"]
+    relations:
+      - {to: Account, kind: many-to-one, via: account}
+  Position:
+    fields: ["account: string", "commodity: string", "units: decimal", "cost: decimal", "date: date", "lot_label: string"]
+    relations:
+      - {to: Account, kind: many-to-one, via: account}
+      - {to: Commodity, kind: many-to-one, via: commodity}
+  Inventory:
+    fields: ["account: string", "commodity: string", "positions: list"]
+    relations:
+      - {to: Account, kind: many-to-one, via: account}
+      - {to: Commodity, kind: many-to-one, via: commodity}
+      - {to: Position, kind: one-to-many, via: positions}
+  Plugin:
+    fields: ["module: string", "config: map", "entry_points: list"]
+    relations: []
+  LoadError:
+    fields: ["source: string", "message: string", "entry: ref"]
+    relations:
+      - {to: Directive, kind: many-to-one, via: entry}
+contracts:
+  ledger_file_load:
+    kind: job
+    producer: "ledger files"
+    consumers: [pipeline]
+    idempotency: "Same file and options yield the same entries and error list; results are cacheable by content hash (PLG-R10)"
+    on_failure: "Syntax and user-data problems are collected as LoadError records with filename and line metadata instead of aborting the load (LDG-R14, PLG-R09)"
+    rules: [PLG-R01, LDG-R14]
+  plugin_transform:
+    kind: job
+    producer: "python plugin modules"
+    consumers: [pipeline]
+    idempotency: "Plugins return new entry lists; entries are immutable so reruns are deterministic (NF03)"
+    on_failure: "Plugin output is re-validated; residual imbalance after plugins is reported as an error rather than a crash (PLG-R08)"
+    rules: [PLG-R02, PLG-R03, PLG-R08]
+  load_result:
+    kind: job
+    producer: pipeline
+    consumers: [transactions, booking]
+    idempotency: "Entries are immutable values; consumers can re-derive balances and inventories without side effects (NF03)"
+    on_failure: "na: synchronous in-process return of entries plus errors"
+    rules: [TXN-R02, BKG-R02, PLG-R07]
+external:
+  - "ledger files"
+  - "python plugin modules"
+structure: "na: single Python package mirroring upstream beancount/ modules; no extra layout prescribed"

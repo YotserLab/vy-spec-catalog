@@ -1,0 +1,223 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "PHP >=7.4 <8 with Laravel 8 framework"
+  architecture: "modular monolith; business code under src/Ushahidi/Modules/V5 with CQRS-style command/query handlers"
+  api: "REST JSON:API-style endpoints with sparse fieldsets and bulk operations"
+  database: "MySQL/MariaDB, one database per multisite deployment resolved by request host"
+  jobs: "Laravel scheduler/queue for data-source polling, webhook delivery and export jobs"
+  frontend: "separate platform-client SPA (out of scope)"
+decisions:
+  D01:
+    decision: "Database-per-deployment multisite instead of row-level tenant columns"
+    because: "NF01 gives each deployment full data isolation; DEP-R03 resolves the deployment-<id> connection from the request host"
+    rejected: "Shared database with site_id columns on every table"
+    accepted_loss: "N databases to migrate and back up for N deployments"
+    revisit_when: "Deployment counts grow beyond what per-site databases can be operated"
+  D02:
+    decision: "CQRS-style command/query handlers inside a modular monolith for the V5 API"
+    because: "The V5 modules separate write commands from read queries, matching the JSON:API resource model of NF04"
+    rejected: "Anemic CRUD controllers over Eloquent models for everything"
+    accepted_loss: "Two handler paths per resource to keep consistent"
+    revisit_when: "Module boundaries need independent deployable services"
+  D03:
+    decision: "Inbound channels converge on a single messages table deduplicated by data_source_message_id"
+    because: "ING-R02/ING-R07 let SMS, Twitter, IVR and email providers share one ingestion pipeline"
+    rejected: "Per-channel tables or per-channel post creation paths"
+    accepted_loss: "Provider quirks must be normalized into the common message structure"
+    revisit_when: "A channel needs semantics the common structure cannot express"
+  D04:
+    decision: "Surveys (forms) as stage/attribute templates driving post validation and auto-publish"
+    because: "SRV rules plus PST-R04 make approval workflow and field typing data-driven rather than code-driven"
+    rejected: "Hard-coded post types per use case"
+    accepted_loss: "Complex surveys need careful stage/attribute modeling"
+    revisit_when: "Survey expressiveness demands a schema registry"
+data_model:
+  User:
+    fields: ["id: integer pk", "email: string unique", "realname: string", "role: fk Role", "password: hashed"]
+    relations:
+      - {to: Role, kind: many-to-one, via: role}
+      - {to: Post, kind: one-to-many, via: user_id}
+      - {to: PostLock, kind: one-to-many, via: user_id}
+      - {to: Set, kind: one-to-many, via: user_id}
+      - {to: Media, kind: one-to-many, via: user_id}
+      - {to: ExportJob, kind: one-to-many, via: user_id}
+      - {to: Notification, kind: one-to-many, via: user_id}
+  Role:
+    fields: ["id: integer pk", "name: string", "description: string"]
+    relations:
+      - {to: User, kind: one-to-many, via: role}
+      - {to: RolePermission, kind: one-to-many, via: role_id}
+      - {to: SurveyRole, kind: one-to-many, via: role_id}
+  RolePermission:
+    fields: ["id: integer pk", "role_id: fk Role", "permission_id: fk Permission"]
+    relations:
+      - {to: Role, kind: many-to-one, via: role_id}
+  Apikey:
+    fields: ["id: integer pk", "api_key: string", "client_id: string", "client_secret: string hashed"]
+    relations: []
+  Site:
+    fields: ["id: integer pk", "subdomain: string", "domain: string", "tier: string", "status: enum", "deployed_date: date", "expiration_date: date", "extension_date: date", "db_host: string", "db_name: string", "db_username: string"]
+    relations: []
+  Message:
+    fields: ["id: integer pk", "parent_id: fk Message", "contact_id: fk Contact", "post_id: fk Post", "data_source: fk DataSource", "data_source_message_id: string", "title: string", "message: text", "datetime: timestamp", "type: enum sms|twitter|ivr|email", "status: enum", "user_id: fk User", "direction: enum inbound|outbound", "additional_data: json", "notification_post_id: fk Post"]
+    relations:
+      - {to: Message, kind: many-to-one, via: parent_id}
+      - {to: Contact, kind: many-to-one, via: contact_id}
+      - {to: Post, kind: many-to-one, via: post_id}
+      - {to: DataSource, kind: many-to-one, via: data_source}
+      - {to: User, kind: many-to-one, via: user_id}
+  Contact:
+    fields: ["id: integer pk", "contact_type: enum", "contact_value: string"]
+    relations:
+      - {to: Message, kind: one-to-many, via: contact_id}
+      - {to: Post, kind: one-to-many, via: contact_id}
+  DataSource:
+    fields: ["id: integer pk", "name: string", "service: enum", "enabled: boolean"]
+    relations:
+      - {to: Message, kind: one-to-many, via: data_source}
+  Category:
+    fields: ["id: integer pk", "parent_id: fk Category", "name: string", "slug: string unique"]
+    relations:
+      - {to: Category, kind: many-to-one, via: parent_id}
+      - {to: Category, kind: one-to-many, via: parent_id}
+  Set:
+    fields: ["id: integer pk", "user_id: fk User", "name: string", "description: string", "filter: json", "view: string", "view_options: json", "role: fk Role", "search: string", "featured: boolean"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Role, kind: many-to-one, via: role}
+      - {to: Notification, kind: one-to-many, via: set_id}
+  Layer:
+    fields: ["id: integer pk", "name: string"]
+    relations: []
+  Media:
+    fields: ["id: integer pk", "user_id: fk User", "mime: string", "caption: string", "o_filename: string", "o_size: integer", "o_width: integer", "o_height: integer"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Webhook:
+    fields: ["id: integer pk", "url: string", "events: list", "shared_secret: string"]
+    relations:
+      - {to: WebhookJob, kind: one-to-many, via: webhook_id}
+  WebhookJob:
+    fields: ["id: integer pk", "webhook_id: fk Webhook", "payload: json", "status: enum"]
+    relations:
+      - {to: Webhook, kind: many-to-one, via: webhook_id}
+  ExportJob:
+    fields: ["id: integer pk", "user_id: fk User", "entity_type: string", "filters: json", "status: enum", "url: string", "url_expiration: timestamp", "total_rows: integer", "total_batches: integer"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Notification:
+    fields: ["id: integer pk", "user_id: fk User", "set_id: fk Set"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Set, kind: many-to-one, via: set_id}
+  Post:
+    fields: ["id: integer pk", "parent_id: fk Post", "form_id: fk Survey", "status: enum draft|published|archived", "user_id: fk User", "type: string", "title: string", "slug: string", "content: text", "author_email: string", "author_realname: string", "contact_id: fk Contact", "published_to: list roles", "locale: string", "post_date: timestamp", "hide_author: boolean", "hide_time: boolean", "hide_location: boolean"]
+    relations:
+      - {to: Post, kind: many-to-one, via: parent_id}
+      - {to: Survey, kind: many-to-one, via: form_id}
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Contact, kind: many-to-one, via: contact_id}
+      - {to: PostValue, kind: one-to-many, via: post_id}
+      - {to: PostLock, kind: one-to-many, via: post_id}
+      - {to: Message, kind: one-to-many, via: post_id}
+  PostValue:
+    fields: ["id: integer pk", "post_id: fk Post", "form_attribute_id: fk Attribute", "value: typed"]
+    relations:
+      - {to: Post, kind: many-to-one, via: post_id}
+      - {to: Attribute, kind: many-to-one, via: form_attribute_id}
+  PostLock:
+    fields: ["id: integer pk", "post_id: fk Post", "user_id: fk User", "expires: timestamp"]
+    relations:
+      - {to: Post, kind: many-to-one, via: post_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  Survey:
+    fields: ["id: integer pk", "parent_id: fk Survey", "name: string", "description: string", "type: enum", "disabled: boolean", "require_approval: boolean", "everyone_can_create: boolean", "color: string", "hide_author: boolean", "hide_time: boolean", "hide_location: boolean", "targeted_survey: boolean", "base_language: string"]
+    relations:
+      - {to: Survey, kind: many-to-one, via: parent_id}
+      - {to: Stage, kind: one-to-many, via: form_id}
+      - {to: SurveyRole, kind: one-to-many, via: form_id}
+      - {to: Post, kind: one-to-many, via: form_id}
+  Stage:
+    fields: ["id: integer pk", "form_id: fk Survey", "label: string", "priority: integer", "icon: string", "required: boolean", "type: enum", "show_when_published: boolean", "task_is_internal_only: boolean"]
+    relations:
+      - {to: Survey, kind: many-to-one, via: form_id}
+      - {to: Attribute, kind: one-to-many, via: form_stage_id}
+  Attribute:
+    fields: ["id: integer pk", "form_stage_id: fk Stage", "key: string", "label: string", "input: string", "type: enum", "required: boolean", "default: string", "options: json", "cardinality: enum", "config: json", "response_private: boolean"]
+    relations:
+      - {to: Stage, kind: many-to-one, via: form_stage_id}
+      - {to: PostValue, kind: one-to-many, via: form_attribute_id}
+  SurveyRole:
+    fields: ["id: integer pk", "form_id: fk Survey", "role_id: fk Role"]
+    relations:
+      - {to: Survey, kind: many-to-one, via: form_id}
+      - {to: Role, kind: many-to-one, via: role_id}
+contracts:
+  site_routing:
+    kind: http
+    producer: site_visitors
+    consumers: deployments
+    idempotency: "host-based site resolution is read-only; the default site fallback is deterministic per DEP-R01"
+    rules: [DEP-R01, DEP-R03, DEP-R05]
+  inbound_message_polling:
+    kind: job
+    producer: data_source_providers
+    consumers: ingestion
+    idempotency: "data_source_message_id deduplicates provider retries (ING-R02); polling is per enabled source (ING-R10)"
+    on_failure: "failed provider fetch leaves the source enabled for the next poll; per-message status tracks failures (ING-R05)"
+    rules: [ING-R02, ING-R03, ING-R05, ING-R07, ING-R10]
+  inbound_message_callback:
+    kind: http
+    producer: data_source_providers
+    consumers: ingestion
+    idempotency: "callback payloads deduplicated by data_source_message_id (ING-R02)"
+    rules: [ING-R03, ING-R07]
+  outbound_message_delivery:
+    kind: job
+    producer: ingestion
+    consumers: [messaging_providers]
+    idempotency: "delivery status is tracked back onto the message (ING-R06)"
+    on_failure: "failed sends keep message status failed/unknown for retry or manual resend (ING-R05, ING-R06)"
+    rules: [ING-R05, ING-R06]
+  webhook_delivery:
+    kind: job
+    producer: organization
+    consumers: [webhook_endpoints]
+    idempotency: "each delivery is a WebhookJob row with its own status, so retries are per-job (ORG-R05, ORG-R06)"
+    on_failure: "failed deliveries stay visible as WebhookJob status for operator retry (ORG-R06)"
+    rules: [ORG-R05, ORG-R06]
+  export_job:
+    kind: job
+    producer: organization
+    consumers: [hdx, browser_downloads]
+    idempotency: "export jobs are recorded rows; rerunning creates a new job rather than mutating results (ORG-R08)"
+    on_failure: "job status field exposes failure; result URL carries an expiration (ORG-R08)"
+    rules: [ORG-R08, ORG-R09]
+  posts_api:
+    kind: http
+    producer: api_clients
+    consumers: posts
+    idempotency: "post creation is transactional per PST-R03; status transitions are guarded by PST-R05/PST-R06"
+    rules: [PST-R02, PST-R03, PST-R04, PST-R06, PST-R08]
+  access_api:
+    kind: http
+    producer: api_clients
+    consumers: access
+    idempotency: "read-only permission evaluation; API keys authenticate per ACC rules"
+    rules: [ACC-R02, ACC-R04, ACC-R07, ACC-R09]
+external:
+  - site_visitors
+  - api_clients
+  - data_source_providers
+  - messaging_providers
+  - webhook_endpoints
+  - hdx
+  - browser_downloads
+  - sms_providers
+  - twitter
+  - email_servers
+structure:
+  - "src/Ushahidi/Modules/V5: CQRS handlers per module (posts, surveys, ingestion, access, deployments, organization)"
+  - "app/: Laravel skeleton (routing, providers, config)"
+  - "database/: migrations and seeds per deployment"
+  - "docker/: docker-compose with mariadb and app containers"

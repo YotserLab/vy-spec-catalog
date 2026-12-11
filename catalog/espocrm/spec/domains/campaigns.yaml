@@ -1,0 +1,75 @@
+domain: campaigns
+prefix: CMP
+summary: Campaigns, target lists with per-target opt-out, mass email queue creation and throttled sending, tracking URLs, unsubscribe and campaign activity logging.
+patterns: [embedded-queue, state-machine, observer, soft-delete]
+pattern_details:
+  embedded-queue:
+    roles:
+      scheduler: Core\Job\CronUtil
+      jobs: [Jobs\ProcessMassEmail]
+      workers: [Tools\MassEmail\QueueCreator, Tools\MassEmail\SendingProcessor]
+    evidence: ["application/Espo/Modules/Crm/Jobs/", "application/Espo/Modules/Crm/Tools/MassEmail/"]
+entities:
+  Campaign: [id, name, status, type, startDate, endDate, description, budget, targetLists, excludingTargetLists, assignedUserId, teams, createdAt, modifiedAt, deleted]
+  MassEmail: [id, name, status, campaignId, emailTemplateId, targetLists, excludingTargetLists, fromAddress, replyToAddress, scheduledAt, createdAt, modifiedAt, deleted]
+  EmailQueueItem: [id, massEmailId, targetId, targetType, status, emailAddress, isTest, attemptCount, sentAt, createdAt, deleted]
+  TargetList: [id, name, type, description, targetStatus, assignedUserId, teams, entryCount, createdAt, modifiedAt, deleted]
+  Target: [id, name, emailAddress, phoneNumber, optOut, deleted]
+  CampaignTrackingUrl: [id, campaignId, name, url, action, message, isInternal, createdAt, deleted]
+  CampaignLogRecord: [id, campaignId, parentType, parentId, action, actionDate, objectType, objectId, queueItemId, bouncedType, createdAt, deleted]
+states:
+  Campaign: "Planning -> Active | Inactive | Complete"
+  MassEmail: "Draft -> Pending -> In Process -> Complete | Failed"
+  EmailQueueItem: "Pending -> Sending -> Sent | Failed"
+permissions:
+  marketing_agent: [create, read, edit, launch_mass_email, opt_out_target]
+  admin: [configure_campaigns]
+  system: [create_queue, throttle_send, track_open, track_click, process_unsubscribe, log_action]
+rules:
+  CMP-R01: "Campaign type is one of Email, Newsletter, Informational Email, Web, Television, Radio or Mail with customization disabled; informational campaigns are exempt from opt-out suppression and tracking URLs."
+  CMP-R02: "Mass email queue creation requires status Pending for non-test runs and first deletes existing Pending and Failed queue items of that mass email, so re-queueing never duplicates or resurrects sent items."
+  CMP-R03: "Queue creation skips targets without an email address, addresses erased with the ERASED: prefix, invalid email addresses, and opted-out addresses unless the campaign is informational; excluding target lists subtract their members from recipients."
+  CMP-R04: "Sending is throttled by a per-hour cap defaulting to 10000 sent queue items per hour across the system plus an optional per-batch cap; hitting the cap defers remaining items to the next scheduled run."
+  CMP-R05: "Each queue item can be attempted at most 3 times before it is marked Failed; a mass email becomes Complete only when no processable items remain, and missing email template marks it Failed with all pending items failed."
+  CMP-R06: "Queue items transition Pending to Sending before dispatch and end as Sent with sentAt and the target email address, or Failed when the target is missing, lacks an address or the address is invalid or opted out for non-informational campaigns."
+  CMP-R07: "When massEmailVerp is enabled the envelope sender is rewritten to encode the queue item id as a bounce return path so bounced deliveries can be attributed to the exact recipient."
+  CMP-R08: "Opt-out is stored as an optedOut column on the target-list-to-target relation, so a contact can be opted out of one list while staying subscribed in another; cancellation restores the same relation column."
+  CMP-R09: "The public unsubscribe entry point requires either a queue item id or an email address with a matching hash, both without authentication, and opting out through it marks the shared email address record as opted out."
+  CMP-R10: "Tracking URLs rewrite links in mass emails through the campaign entry point; when the campaign type is Informational Email no tracking URLs are embedded at all."
+  CMP-R11: "A tracking URL with action Redirect forwards to the target url while action Show Message renders the configured message instead; clicks are only logged when identifiers resolve."
+  CMP-R12: "Every campaign action is logged as a CampaignLogRecord with types covering sent, opened, clicked, opted-in, opted-out, bounced with hard or soft sub-type and lead-created, and logging a click implicitly logs an open first."
+  CMP-R13: "Opened tracking uses a one-pixel image entry point keyed by queue item id; it records the open once per queue item even if the image is loaded repeatedly."
+use_cases:
+  CMP-UC01:
+    priority: P1
+    story: Marketing agent launches a newsletter mass email
+    rules: [CMP-R02, CMP-R03, CMP-R04, CMP-R05, CMP-R06]
+    acceptance:
+      - "Given a pending mass email over a target list, when the scheduled job runs, then queue items are created only for valid non-opted-out addresses"
+      - "Given 10000 items already sent in the last hour, when the job runs again, then no further items are sent in that run"
+      - "Given a queue item failing a third attempt, when the send finishes, then the item is Failed and no fourth retry occurs"
+  CMP-UC02:
+    priority: P1
+    story: Recipient unsubscribes from marketing email
+    rules: [CMP-R08, CMP-R09, CMP-R12]
+    acceptance:
+      - "Given a valid unsubscribe link hash, when the recipient confirms, then the email address becomes opted out and an opted-out log record is written"
+      - "Given a recipient opted out of one target list, when a different list is mailed, then the per-list opt-out does not suppress the other list membership"
+  CMP-UC03:
+    priority: P2
+    story: Campaign manager measures engagement
+    rules: [CMP-R10, CMP-R11, CMP-R12, CMP-R13]
+    acceptance:
+      - "Given a clicked tracking url, when the entry point runs, then both an opened and a clicked log record exist for the queue item"
+      - "Given an informational campaign, when emails are composed, then no tracking links are embedded"
+  CMP-UC04:
+    priority: P2
+    story: Bounce processing invalidates dead addresses
+    rules: [CMP-R07, CMP-R12]
+    acceptance:
+      - "Given VERP enabled and a hard bounce returned, when the bounce is recognized, then a bounced log record with hard type is written"
+edge_cases:
+  - "mass email re-queued while some items already sent -> CMP-R02"
+  - "target in both target and excluding lists -> CMP-R03"
+  - "informational campaign to opted-out address -> CMP-R03, CMP-R01"
+  - "unsubscribe link without valid hash -> CMP-R09"

@@ -1,0 +1,68 @@
+domain: inputs
+prefix: IN
+summary: Input plugin lifecycle, record collection into tagged chunks and ingestion backpressure limits (memory buffer and rate gate).
+patterns: [plugin-architecture, state]
+pattern_details:
+  plugin-architecture:
+    roles:
+      registry: flb_plugin
+      plugins: [in_tail, in_http, in_forward, in_dummy]
+    evidence: ["src/flb_plugin.c", "include/fluent-bit/flb_input_plugin.h", "plugins/in_tail/tail.c"]
+    note: "input plugins are registered structs with init/collect/pause/resume callbacks loaded by name"
+  state:
+    roles:
+      context: InputInstance
+      states: [initializing, running, paused, stopping, stopped]
+    evidence: ["src/flb_input.c", "src/flb_input_thread.c", "include/fluent-bit/flb_input_plugin.h"]
+    note: "engine drives init->collect->pause/resume lifecycle; rate gate flips running<->paused"
+entities:
+  InputInstance:
+  - plugin
+  - tag
+  - chunk_size
+  - chunk_timeout
+  - mem_buf_limit
+  - processors
+  - rate_gate limits
+  EventRecord:
+  - fields
+  - timestamp
+states:
+  InputInstance: initializing -> running -> paused -> running | stopping | stopped
+permissions:
+  operator:
+  - configure_input
+  - view_input_metrics
+rules:
+  IN-R01: Each input section in the configuration instantiates one plugin instance with its own parameters and lifecycle from init to destroy.
+  IN-R02: Every event produced by an input is appended to the chunk associated with its configured tag; different tags create independent chunks.
+  IN-R03: A chunk is handed to the router when it reaches its configured chunk size or has been idle for the configured flush timeout.
+  IN-R04: When an input's buffered in-memory data exceeds mem_buf_limit, ingestion is paused and resumes only after buffered data drops below the rate-gate resume ratio.
+  IN-R05: rate_gate limits bytes and records per sliding window independently; exceeding a limit pauses ingestion until the measured rate falls below the resume ratio.
+  IN-R06: Input plugins that support the processors option run each configured processor chain on every record before appending it to the chunk.
+  IN-R07: An input plugin that fails initialization aborts engine startup with an error instead of running a degraded pipeline.
+  IN-R08: A runtime collection error in one input is logged and retried on the plugin schedule without terminating the other inputs.
+use_cases:
+  IN-UC01:
+    priority: P1
+    story: Operator configures a tail input watching a log file and events flow into tagged chunks
+    rules:
+    - IN-R01
+    - IN-R02
+    - IN-R03
+    acceptance:
+    - Given a valid input section, when the engine starts, then one plugin instance collects events into chunks of its tag
+    - Given two inputs with different tags, when both produce events, then separate chunks exist per tag
+  IN-UC02:
+    priority: P1
+    story: Engine applies backpressure when an input buffers more than its memory limit
+    rules:
+    - IN-R04
+    - IN-R05
+    acceptance:
+    - Given mem_buf_limit reached and outputs stalled, when the input keeps producing, then ingestion pauses until buffered data drains below the resume ratio
+    - Given rate_gate bytes limit exceeded, when the window rate falls below resume_ratio, then ingestion resumes automatically
+edge_cases:
+  - "Input produces faster than outputs drain and mem_buf_limit is 0 -> IN-R04"
+  - "Input plugin init fails (missing dependency) -> IN-R07"
+  - "Two inputs share the same tag -> IN-R02"

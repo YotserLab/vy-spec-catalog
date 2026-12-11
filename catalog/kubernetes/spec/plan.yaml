@@ -1,0 +1,179 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "kube-apiserver: Go REST server exposing every resource with watch/continue semantics over the storage layer"
+  storage: "etcd v3 backend reached through the registry/storage interfaces (NF01)"
+  scheduler: "kube-scheduler: filter/score/reserve/permit/bind plugin framework over an internal priority scheduling queue (NF02, NF05)"
+  controllers: "kube-controller-manager: leader-elected reconciliation loops driving rate-limited workqueues (NF03, NF04)"
+  nodes: "kubelet agents on worker nodes that execute bound pods through CRI runtimes and CNI plugins"
+  authn_authz: "union authorizer chain (RBAC, Node, Webhook, ABAC modes) behind webhook/token authentication"
+decisions:
+  D01:
+    decision: "All resources are served through a REST API backed by etcd with resourceVersion optimistic concurrency"
+    because: "consistency-critical writes must conflict instead of silently overwriting (NF01, OBJ-R03, OBJ-R12)"
+    rejected: "last-write-wins storage without version checks"
+    accepted_loss: "every writer must handle 409 conflicts and retry"
+    revisit_when: "a transactional multi-object API is required"
+  D02:
+    decision: "Scheduling is best-effort and non-transactional: a pod that fits no node stays Pending with a structured diagnosis"
+    because: "scheduling must never block other pods on a single unplaceable pod (NF02, SCH-R02)"
+    rejected: "two-phase commit style atomic placement across the cluster"
+    accepted_loss: "bind-time resource reservation is cache-based, not a global lock (SCH-R05)"
+    revisit_when: "guaranteed placement semantics become a requirement"
+  D03:
+    decision: "Controllers reconcile asynchronously through per-item rate-limited workqueues with exponential backoff"
+    because: "a failing item must not starve other items in the same controller (NF03, CTR-R01)"
+    rejected: "synchronous reconciliation on every watch event"
+    accepted_loss: "convergence is eventual, not immediate"
+    revisit_when: "workloads need synchronous apply-style guarantees"
+  D04:
+    decision: "The control plane replicates horizontally; only the Lease holder runs controller-manager loops"
+    because: "leader election through Lease objects keeps exactly one reconciler active per controller (NF04, CTR-R02)"
+    rejected: "a single active controller-manager replica"
+    accepted_loss: "failover waits for lease expiry before another replica takes over"
+    revisit_when: "lease failover latency becomes user-visible"
+  D05:
+    decision: "Authorization is a union of configured authorizers evaluated in order, failing closed on NoOpinion"
+    because: "operators compose RBAC, Node, Webhook and ABAC modes without a single point of policy truth (RBA-R01, RBA-R02, RBA-R03)"
+    rejected: "one monolithic authorizer with hard-coded rules"
+    accepted_loss: "effective permissions are the union of all authorizers, harder to audit"
+    revisit_when: "a single-policy decision engine replaces the chain"
+data_model:
+  MutatingWebhookConfiguration:
+    fields: [name, rules, failure_policy, reinvocation_policy, timeout_seconds, client_config]
+    relations: []
+  ValidatingWebhookConfiguration:
+    fields: [name, rules, failure_policy, timeout_seconds]
+    relations: []
+  AdmissionPlugin:
+    fields: [name, order, applies_to_resource]
+    relations: []
+  Controller:
+    fields: [name, workqueue, sync_handler, rate_limiter]
+    relations: []
+  ReplicaSet:
+    fields: [spec.replicas, spec.selector, status.replicas, status.ready_replicas]
+    relations:
+    - {to: Pod, kind: one-to-many, via: spec.selector}
+    - {to: ObjectMeta, kind: many-to-one, via: metadata}
+  Deployment:
+    fields: [spec.replicas, spec.strategy, spec.revision_history_limit, status.conditions]
+    relations:
+    - {to: ReplicaSet, kind: one-to-many, via: owner_references}
+    - {to: ObjectMeta, kind: many-to-one, via: metadata}
+  Job:
+    fields: [spec.completions, spec.parallelism, spec.backoff_limit, spec.ttl_seconds_after_finished, spec.active_deadline_seconds]
+    relations:
+    - {to: Pod, kind: one-to-many, via: owner_references}
+    - {to: ObjectMeta, kind: many-to-one, via: metadata}
+  DaemonSet:
+    fields: [spec.template, spec.update_strategy]
+    relations:
+    - {to: Pod, kind: one-to-many, via: spec.template}
+    - {to: ObjectMeta, kind: many-to-one, via: metadata}
+  StatefulSet:
+    fields: [spec.service_name, spec.pod_management_policy, spec.update_strategy]
+    relations:
+    - {to: Pod, kind: one-to-many, via: owner_references}
+    - {to: ObjectMeta, kind: many-to-one, via: metadata}
+  GarbageCollector:
+    fields: [graph, attempt_to_delete]
+    relations:
+    - {to: ObjectMeta, kind: many-to-one, via: graph}
+  Pod:
+    fields: [phase, spec.node_name, spec.node_selector, spec.affinity, spec.tolerations, spec.containers.resources, spec.priority, spec.priority_class_name, status.container_statuses]
+    relations:
+    - {to: Node, kind: many-to-one, via: spec.node_name}
+    - {to: ObjectMeta, kind: many-to-one, via: metadata}
+  ObjectMeta:
+    fields: [name, namespace, uid, resource_version, generation, labels, annotations, owner_references, finalizers, creation_timestamp, deletion_timestamp, deletion_grace_period_seconds]
+    relations: []
+  CustomResource:
+    fields: [api_version, kind, spec, status]
+    relations:
+    - {to: ObjectMeta, kind: many-to-one, via: metadata}
+  Role:
+    fields: [rules, namespace]
+    relations:
+    - {to: PolicyRule, kind: one-to-many, via: rules}
+    - {to: ObjectMeta, kind: many-to-one, via: metadata}
+  ClusterRole:
+    fields: [rules, aggregation_rule]
+    relations:
+    - {to: PolicyRule, kind: one-to-many, via: rules}
+    - {to: ObjectMeta, kind: many-to-one, via: metadata}
+  RoleBinding:
+    fields: [role_ref, subjects, namespace]
+    relations:
+    - {to: Role, kind: many-to-one, via: role_ref}
+    - {to: ClusterRole, kind: many-to-one, via: role_ref}
+    - {to: Subject, kind: many-to-many, via: subjects}
+    - {to: ObjectMeta, kind: many-to-one, via: metadata}
+  ClusterRoleBinding:
+    fields: [role_ref, subjects]
+    relations:
+    - {to: ClusterRole, kind: many-to-one, via: role_ref}
+    - {to: Subject, kind: many-to-many, via: subjects}
+    - {to: ObjectMeta, kind: many-to-one, via: metadata}
+  PolicyRule:
+    fields: [verbs, api_groups, resources, resource_names, non_resource_urls]
+    relations: []
+  Subject:
+    fields: ["kind (User, Group, ServiceAccount)", name, namespace, api_group]
+    relations: []
+  Node:
+    fields: [status.allocatable, status.conditions, spec.taints, spec.unschedulable]
+    relations:
+    - {to: Pod, kind: one-to-many, via: spec.node_name}
+    - {to: ObjectMeta, kind: many-to-one, via: metadata}
+  SchedulingCycle:
+    fields: [filter, score, reserve, permit, bind]
+    relations: []
+contracts:
+  rest_api:
+    kind: http
+    producer: api_clients
+    consumers: [objects, rbac]
+    idempotency: "writes carry resourceVersion for optimistic concurrency; unconditional updates and deletes are idempotent by object name (OBJ-R03)"
+    rules: [OBJ-R03, OBJ-R11, OBJ-R12, OBJ-R14]
+  admission_webhooks:
+    kind: http
+    producer: admission
+    consumers: [admission_webhook_endpoints]
+    idempotency: "mutating webhooks may be reinvoked at most once per chain when an earlier mutation changed the object (ADM-R02, ADM-R04)"
+    rules: [ADM-R01, ADM-R02, ADM-R03, ADM-R04, ADM-R12, ADM-R14]
+  pod_binding:
+    kind: job
+    producer: scheduling
+    consumers: [objects]
+    idempotency: "binding sets spec.nodeName once; a pod with nodeName set is skipped by later cycles (SCH-R01)"
+    on_failure: "unplaceable pods stay Pending with a structured fit-error diagnosis instead of blocking other pods (SCH-R02, NF02)"
+    rules: [SCH-R01, SCH-R02, SCH-R04, SCH-R05, SCH-R06]
+  controller_reconcile:
+    kind: job
+    producer: controllers
+    consumers: [objects]
+    idempotency: "sync handlers are level-based: reprocessing the same object converges to desired state (CTR-R01)"
+    on_failure: "sync failures requeue the item with exponential backoff capped by the rate limiter (CTR-R01, NF03)"
+    rules: [CTR-R01, CTR-R05, CTR-R06, CTR-R08, CTR-R11, CTR-R12, CTR-R14]
+  leader_election:
+    kind: job
+    producer: controllers
+    consumers: [etcd]
+    idempotency: "Lease acquisition is renewed on a TTL; only the current holder runs reconcile loops (CTR-R02, NF04)"
+    on_failure: "losing the lease stops reconciliation; another replica takes over after lease expiry (CTR-R02)"
+    rules: [CTR-R02]
+  cascading_deletion:
+    kind: job
+    producer: controllers
+    consumers: [objects]
+    idempotency: "the garbage collector deletes an object only when all owners are gone and no finalizers block it (CTR-R03, OBJ-R07)"
+    on_failure: "objects with pending finalizers remain in Terminating until each finalizer owner clears its entry (OBJ-R07, OBJ-R08)"
+    rules: [CTR-R03, CTR-R04, OBJ-R07, OBJ-R08, OBJ-R09, OBJ-R10]
+  rbac_evaluation:
+    kind: http
+    producer: rbac
+    consumers: [api_server]
+    idempotency: "authorization is a pure per-request decision; role and binding changes propagate via watch-driven cache invalidation (RBA-R13)"
+    rules: [RBA-R01, RBA-R02, RBA-R04, RBA-R05, RBA-R06, RBA-R07, RBA-R13, RBA-R14]
+external: [etcd, kubelet, admission_webhook_endpoints, api_server, api_clients]
+structure: "Go monorepo (kubernetes/kubernetes): staging/src/k8s.io/api (types), pkg/registry + staging/src/k8s.io/apiserver (API server), pkg/scheduler, cmd/kube-controller-manager, staging/src/k8s.io/kubectl"

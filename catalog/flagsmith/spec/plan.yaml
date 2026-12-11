@@ -1,0 +1,457 @@
+stack:
+  backend: Django 5 + Django REST Framework API with Celery task queue
+  database: PostgreSQL via Django ORM; optional DynamoDB edge store for identity overrides
+  edge: Python edge API serving environment documents and identity overrides
+  storage: S3-compatible object storage for exports and large payloads
+  frontend: React SPA admin and dashboard (out of scope)
+decisions:
+  D01:
+    decision: Serve SDK evaluation from a generated environment document cached per api_key instead of per-flag lookups
+    because: NF01 requires fast cacheable flag evaluation; one document fetch per client satisfies it
+    rejected: per-flag REST calls on every evaluation
+    accepted_loss: the document must be rebuilt and re-cached on every flag change
+    revisit_when: evaluation latency or document size becomes a bottleneck
+  D02:
+    decision: Store edge identity overrides as DynamoDB documents keyed by a composite key
+    because: NF02 requires low-latency edge evaluation and constraints.infra_allowed includes DynamoDB
+    rejected: querying PostgreSQL from the edge
+    accepted_loss: a second storage engine that must be kept in sync
+    revisit_when: edge traffic outgrows the DynamoDB cost model
+  D03:
+    decision: Use soft-delete plus django-simple-history audit tables on all models
+    because: NF03 requires traceable and exportable change history
+    rejected: hard deletes with log-only auditing
+    accepted_loss: storage growth and more complex queries
+    revisit_when: retention requirements force physical purges
+  D04:
+    decision: Deterministic bucketing via mvHashingSalt and the identity composite key option
+    because: NF04 requires the same identity to always land in the same multivariate variant
+    rejected: random per-request allocation
+    accepted_loss: rebalancing requires changing salts or keys
+    revisit_when: hash distribution problems appear at scale
+data_model:
+  PermissionModel:
+    fields:
+    - key
+    - description
+    - type
+  UserPermissionGroup:
+    fields:
+    - id
+    - organisationId
+    - name
+    relations:
+    - to: Organisation
+      kind: many-to-one
+      via: organisationId
+  UserPermissionGroupProjectPermission:
+    fields:
+    - id
+    - groupId
+    - projectId
+    - permissions
+    - admin
+    relations:
+    - to: UserPermissionGroup
+      kind: many-to-one
+      via: groupId
+  UserPermissionGroupEnvironmentPermission:
+    fields:
+    - id
+    - groupId
+    - environmentId
+    - permissions
+    - admin
+    relations:
+    - to: UserPermissionGroup
+      kind: many-to-one
+      via: groupId
+    - to: Environment
+      kind: many-to-one
+      via: environmentId
+  UserProjectPermission:
+    fields:
+    - id
+    - userId
+    - projectId
+    - permissions
+    - admin
+  UserEnvironmentPermission:
+    fields:
+    - id
+    - userId
+    - environmentId
+    - permissions
+    - admin
+    relations:
+    - to: Environment
+      kind: many-to-one
+      via: environmentId
+  ChangeRequest:
+    fields:
+    - id
+    - title
+    - description
+    - userId
+    - projectId
+    - environmentId
+    - committedAt
+    - committedById
+    - ignoreConflicts
+    - liveFrom
+    relations:
+    - to: Environment
+      kind: many-to-one
+      via: environmentId
+  ChangeRequestApproval:
+    fields:
+    - id
+    - changeRequestId
+    - userId
+    - approvedAt
+    relations:
+    - to: ChangeRequest
+      kind: many-to-one
+      via: changeRequestId
+  ChangeRequestGroupAssignment:
+    fields:
+    - id
+    - changeRequestId
+    - groupId
+    relations:
+    - to: ChangeRequest
+      kind: many-to-one
+      via: changeRequestId
+    - to: UserPermissionGroup
+      kind: many-to-one
+      via: groupId
+  ChangeSet:
+    fields:
+    - id
+    - changeRequestId
+    - liveFrom
+    relations:
+    - to: ChangeRequest
+      kind: many-to-one
+      via: changeRequestId
+  Environment:
+    fields:
+    - id
+    - projectId
+    - name
+    - apiKey
+    - uuid
+    - minimumChangeRequestApprovals
+    - allowClientTraits
+    - hideDisabledFlags
+    - hideSensitiveData
+    - useV2FeatureVersioning
+    - useIdentityCompositeKeyForHashing
+    - isCreating
+    - firstEvaluatedAt
+    - updatedAt
+  EnvironmentAPIKey:
+    fields:
+    - id
+    - environmentId
+    - key
+    - name
+    - expiresAt
+    - active
+    - createdAt
+    relations:
+    - to: Environment
+      kind: many-to-one
+      via: environmentId
+  Webhook:
+    fields:
+    - id
+    - environmentId
+    - url
+    - secret
+    - enabled
+    - triggers
+    relations:
+    - to: Environment
+      kind: many-to-one
+      via: environmentId
+  Feature:
+    fields:
+    - id
+    - projectId
+    - name
+    - description
+    - defaultEnabled
+    - initialValue
+    - type
+    - isArchived
+    - isServerKeyOnly
+    - owners
+    - groupOwners
+  FeatureState:
+    fields:
+    - id
+    - featureId
+    - environmentId
+    - identityId
+    - featureSegmentId
+    - enabled
+    - liveFrom
+    - version
+    - environmentFeatureVersionId
+    - mvHashingSalt
+    relations:
+    - to: Feature
+      kind: many-to-one
+      via: featureId
+    - to: Environment
+      kind: many-to-one
+      via: environmentId
+    - to: Identity
+      kind: many-to-one
+      via: identityId
+  FeatureStateValue:
+    fields:
+    - id
+    - featureStateId
+    - type
+    - booleanValue
+    - integerValue
+    - stringValue
+    relations:
+    - to: FeatureState
+      kind: many-to-one
+      via: featureStateId
+  MultivariateFeatureOption:
+    fields:
+    - id
+    - featureId
+    - type
+    - stringValue
+    - integerValue
+    - booleanValue
+    relations:
+    - to: Feature
+      kind: many-to-one
+      via: featureId
+  MultivariateFeatureStateValue:
+    fields:
+    - id
+    - featureStateId
+    - multivariateFeatureOptionId
+    - percentageAllocation
+    relations:
+    - to: FeatureState
+      kind: many-to-one
+      via: featureStateId
+    - to: MultivariateFeatureOption
+      kind: many-to-one
+      via: multivariateFeatureOptionId
+  Identity:
+    fields:
+    - id
+    - environmentId
+    - identifier
+    - createdDate
+    - systemTraits
+    relations:
+    - to: Environment
+      kind: many-to-one
+      via: environmentId
+  Trait:
+    fields:
+    - id
+    - identityId
+    - traitKey
+    - traitValue
+    - valueType
+    relations:
+    - to: Identity
+      kind: many-to-one
+      via: identityId
+  IdentityFeatureState:
+    fields:
+    - id
+    - identityId
+    - featureId
+    - enabled
+    - featureStateValueId
+    relations:
+    - to: Identity
+      kind: many-to-one
+      via: identityId
+    - to: Feature
+      kind: many-to-one
+      via: featureId
+  OrganisationWebhook:
+    fields:
+    - id
+    - organisationId
+    - name
+    - url
+    - secret
+    - enabled
+    relations:
+    - to: Organisation
+      kind: many-to-one
+      via: organisationId
+  Integration:
+    fields:
+    - id
+    - organisationId
+    - provider
+    - config
+    - enabled
+    relations:
+    - to: Organisation
+      kind: many-to-one
+      via: organisationId
+  Organisation:
+    fields:
+    - id
+    - name
+    - webhookNotificationEmail
+    - hasRequestedFeatures
+    - stopServingFlags
+    - restrictProjectCreateToAdmin
+    - persistTraitData
+    - blockAccessToAdmin
+    - featureAnalytics
+    - force2fa
+    - targetingKey
+    - isDeleted
+  UserOrganisation:
+    fields:
+    - id
+    - userId
+    - organisationId
+    - role
+    - isActive
+    - dateJoined
+    relations:
+    - to: Organisation
+      kind: many-to-one
+      via: organisationId
+  Subscription:
+    fields:
+    - id
+    - organisationId
+    - plan
+    - maxSeats
+    - maxApiCalls
+    - billingStatus
+    - paymentMethod
+    - subscriptionId
+    relations:
+    - to: Organisation
+      kind: many-to-one
+      via: organisationId
+  Segment:
+    fields:
+    - id
+    - projectId
+    - name
+    - description
+    - version
+    - versionOf
+    - changeRequestId
+    - isSystemSegment
+    - managedBy
+    relations:
+    - to: ChangeRequest
+      kind: many-to-one
+      via: changeRequestId
+  SegmentRule:
+    fields:
+    - id
+    - segmentId
+    - ruleId
+    - type
+    - priority
+    relations:
+    - to: Segment
+      kind: many-to-one
+      via: segmentId
+  Condition:
+    fields:
+    - id
+    - ruleId
+    - property
+    - operator
+    - value
+    relations:
+    - to: SegmentRule
+      kind: many-to-one
+      via: ruleId
+contracts:
+  environment_document:
+    kind: http
+    producer: environments
+    consumers:
+    - Flagsmith SDK clients
+    idempotency: read-only GET; Last-Modified style updated-at header enables caching
+    rules:
+    - ENV-R04
+    - ENV-R06
+    - FET-R05
+    - ENV-R13
+  identify_api:
+    kind: http
+    producer: identities
+    consumers:
+    - Flagsmith SDK clients
+    idempotency: 'identify is upsert-like: unknown identifiers are created once then reused'
+    rules:
+    - IDT-R01
+    - IDT-R02
+    - IDT-R05
+    - IDT-R06
+    - IDT-R07
+  webhook_delivery:
+    kind: event
+    producer: integrations
+    consumers:
+    - Webhook receivers
+    idempotency: HMAC-signed payload per event type; receivers dedupe by payload
+    on_failure: INT-R04 retries up to 3 times, then logs and optionally emails
+    rules:
+    - INT-R01
+    - INT-R02
+    - INT-R03
+    - INT-R04
+    - INT-R05
+    - INT-R09
+  provider_callbacks:
+    kind: event
+    producer: features
+    consumers:
+    - integrations
+    idempotency: feature lifecycle hooks fire once per committed change
+    on_failure: provider callback failures are logged and never block the feature lifecycle
+    rules:
+    - INT-R06
+    - INT-R07
+    - FET-R09
+  change_request_commit:
+    kind: http
+    producer: change-requests
+    consumers:
+    - features
+    - segments
+    - identities
+    idempotency: commit sets committed_at/committed_by once; re-commit is rejected
+    rules:
+    - CRQ-R02
+    - CRQ-R03
+    - CRQ-R04
+    - CRQ-R06
+    - CRQ-R10
+external:
+- Flagsmith SDK clients
+- Webhook receivers
+- GitHub
+- GitLab
+- Chargebee
+- DynamoDB
+- SendGrid
+structure: 'na: upstream repository layout is out of scope; the spec describes the product surface only'

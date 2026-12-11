@@ -1,0 +1,263 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Ruby on Rails engine (spree/core)"
+  api: "Versioned REST APIs v3 (Store, Admin, Seller) with prefixed string identifiers"
+  database: "ActiveRecord on MySQL, PostgreSQL or SQLite"
+  cache_queue: "Redis for caching and ActiveJob/que backends"
+  payments: "Pluggable payment-method engines calling external gateways"
+  frontend: "Separate storefront and dashboard packages outside core"
+decisions:
+  D01:
+    decision: "Replace the single order state machine with three orthogonal axes - status, payment_status and fulfillment_status - written only by one status updater"
+    because: "Payment, refund and fulfillment records evolve independently; a single derived writer keeps the axes consistent (ORD-R04, ORD-R05, ORD-R06)."
+    rejected: "One linear order state machine encoding payment and fulfillment progress"
+    accepted_loss: "Callers must read three fields instead of one state and cannot infer payment progress from status alone"
+    revisit_when: "A new lifecycle axis is introduced that the updater cannot derive"
+  D02:
+    decision: "Ship a headless commerce engine: core plus separate versioned APIs and storefront/dashboard packages"
+    because: "Merchants and marketplaces need custom channels and UIs; core stays focused on domain rules (CHK-R15, PAY-R11)."
+    rejected: "A monolithic platform with the admin UI and storefront bundled into core"
+    accepted_loss: "Adopters must assemble, host and version more packages themselves"
+    revisit_when: "na: architectural direction is stable"
+  D03:
+    decision: "Model payments, taxes, shipping rates and pricing as pluggable provider engines behind core contracts"
+    because: "Providers differ per market and must be swapped without core changes; gateway calls carry idempotency keys and stay outside DB transactions (NF03, PAY-R03)."
+    rejected: "Hardcoded integrations with a single gateway, tax engine and carrier API"
+    accepted_loss: "The provider contract surface must stay backward compatible across minor releases (A04)"
+    revisit_when: "A provider API change forces a breaking contract revision"
+  D04:
+    decision: "Expose prefixed opaque identifiers (cart_, prod_, promo_) in APIs instead of raw integer primary keys"
+    because: "Prefixed ids prevent enumeration, clarify resource kinds and allow server-side resolution (A06, ORD-R03)."
+    rejected: "Exposing database primary keys directly in public API payloads"
+    accepted_loss: "Every API lookup pays an extra server-side resolution step"
+    revisit_when: "na: identifier scheme is contractual"
+data_model:
+  Cart:
+    fields: [id, token, customer_id, market_id, channel_id, currency, locale, email, ship_address_id, bill_address_id, coupon_code, gift_card_id, completed_at, total, item_total, payment_total, outstanding_balance]
+    relations:
+      - {to: CartLineItem, kind: one-to-many, via: cart_id}
+      - {to: Order, kind: one-to-many, via: cart_id}
+      - {to: OrderGroup, kind: one-to-one, via: cart_id}
+      - {to: GiftCard, kind: many-to-one, via: gift_card_id}
+      - {to: Payment, kind: one-to-many, via: cart_id}
+      - {to: CouponCode, kind: one-to-many, via: cart_id}
+      - {to: OrderPromotion, kind: one-to-many, via: cart_id}
+      - {to: Fulfillment, kind: one-to-many, via: cart_id}
+  CartLineItem:
+    fields: [id, cart_id, variant_id, quantity, price, custom_fields]
+    relations:
+      - {to: Cart, kind: many-to-one, via: cart_id}
+  PaymentSession:
+    fields: [id, external_id, status, payment_method_id, currency, amount, expires_at]
+    relations:
+      - {to: Payment, kind: one-to-many, via: payment_session_id}
+  Order:
+    fields: [id, number, status, payment_status, fulfillment_status, currency, email, customer_id, cart_id, order_group_id, seller_id, market_id, total, item_total, delivery_total, discount_total, fee_total, tax_total, completed_at, canceled_at]
+    relations:
+      - {to: Cart, kind: many-to-one, via: cart_id}
+      - {to: OrderGroup, kind: many-to-one, via: order_group_id}
+      - {to: LineItem, kind: one-to-many, via: order_id}
+      - {to: Return, kind: one-to-many, via: order_id}
+      - {to: Exchange, kind: one-to-many, via: order_id}
+      - {to: Claim, kind: one-to-many, via: order_id}
+      - {to: Payment, kind: one-to-many, via: order_id}
+      - {to: Refund, kind: one-to-many, via: order_id}
+      - {to: Fulfillment, kind: one-to-many, via: order_id}
+      - {to: OrderPromotion, kind: one-to-many, via: order_id}
+      - {to: CouponCode, kind: one-to-many, via: order_id}
+  LineItem:
+    fields: [id, order_id, variant_id, quantity, price, price_source, amount, discount_total, tax_total]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: FulfillmentItem, kind: one-to-many, via: line_item_id}
+      - {to: Discount, kind: one-to-many, via: line_item_id}
+  OrderGroup:
+    fields: [id, cart_id]
+    relations:
+      - {to: Cart, kind: many-to-one, via: cart_id}
+      - {to: Order, kind: one-to-many, via: order_group_id}
+  Return:
+    fields: [id, order_id, status, reason_id, stock_location_id]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: StockLocation, kind: many-to-one, via: stock_location_id}
+  Exchange:
+    fields: [id, order_id, status]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  Claim:
+    fields: [id, order_id, status, reason_id]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  Payment:
+    fields: [id, number, amount, currency, status, payment_method_id, source_id, payment_session_id, response_code, order_id, cart_id]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Cart, kind: many-to-one, via: cart_id}
+      - {to: PaymentSession, kind: many-to-one, via: payment_session_id}
+      - {to: PaymentCaptureEvent, kind: one-to-many, via: payment_id}
+      - {to: Refund, kind: one-to-many, via: payment_id}
+  Refund:
+    fields: [id, payment_id, order_id, amount, currency, transaction_id, status, refund_reason_id, originator_type, originator_id]
+    relations:
+      - {to: Payment, kind: many-to-one, via: payment_id}
+      - {to: Order, kind: many-to-one, via: order_id}
+  GiftCard:
+    fields: [id, code, amount, amount_used, amount_authorized, currency, status, customer_id]
+    relations:
+      - {to: Cart, kind: one-to-many, via: gift_card_id}
+  StoreCredit:
+    fields: [id, user_id, amount, amount_used, currency, category, originator_type, originator_id]
+    relations: []
+  PaymentCaptureEvent:
+    fields: [id, payment_id, amount, status]
+    relations:
+      - {to: Payment, kind: many-to-one, via: payment_id}
+  Fulfillment:
+    fields: [id, number, order_id, cart_id, status, cost, currency, stock_location_id, delivery_method_id, tracking, fulfilled_at, delivered_at]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Cart, kind: many-to-one, via: cart_id}
+      - {to: StockLocation, kind: many-to-one, via: stock_location_id}
+      - {to: DeliveryMethod, kind: many-to-one, via: delivery_method_id}
+      - {to: FulfillmentItem, kind: one-to-many, via: fulfillment_id}
+      - {to: DeliveryRate, kind: one-to-many, via: fulfillment_id}
+      - {to: Discount, kind: one-to-many, via: fulfillment_id}
+  FulfillmentItem:
+    fields: [id, fulfillment_id, line_item_id, variant_id, quantity, status]
+    relations:
+      - {to: Fulfillment, kind: many-to-one, via: fulfillment_id}
+      - {to: LineItem, kind: many-to-one, via: line_item_id}
+  DeliveryMethod:
+    fields: [id, name, store_id, seller_id, storefront_visible, pickup_point_provider, fulfillment_provider]
+    relations:
+      - {to: Fulfillment, kind: one-to-many, via: delivery_method_id}
+      - {to: DeliveryRate, kind: one-to-many, via: delivery_method_id}
+  DeliveryRate:
+    fields: [id, fulfillment_id, delivery_method_id, cost, selected, unpriced]
+    relations:
+      - {to: Fulfillment, kind: many-to-one, via: fulfillment_id}
+      - {to: DeliveryMethod, kind: many-to-one, via: delivery_method_id}
+  StockLocation:
+    fields: [id, store_id, name, backorderable, propagate_all_variants]
+    relations:
+      - {to: StockLevel, kind: one-to-many, via: stock_location_id}
+      - {to: Fulfillment, kind: one-to-many, via: stock_location_id}
+      - {to: Return, kind: one-to-many, via: stock_location_id}
+  StockLevel:
+    fields: [id, stock_location_id, variant_id, count_on_hand, backorderable]
+    relations:
+      - {to: StockLocation, kind: many-to-one, via: stock_location_id}
+      - {to: StockMovement, kind: one-to-many, via: stock_level_id}
+  StockMovement:
+    fields: [id, stock_level_id, quantity, kind, cause_type, cause_id, reason]
+    relations:
+      - {to: StockLevel, kind: many-to-one, via: stock_level_id}
+  Promotion:
+    fields: [id, name, code, kind, match_policy, usage_limit, starts_at, expires_at, advertise, promotion_category_id]
+    relations:
+      - {to: PromotionRule, kind: one-to-many, via: promotion_id}
+      - {to: PromotionAction, kind: one-to-many, via: promotion_id}
+      - {to: CouponCode, kind: one-to-many, via: promotion_id}
+      - {to: OrderPromotion, kind: one-to-many, via: promotion_id}
+      - {to: Discount, kind: one-to-many, via: promotion_id}
+  PromotionRule:
+    fields: [id, promotion_id, type, preferred_match_policy, preferences]
+    relations:
+      - {to: Promotion, kind: many-to-one, via: promotion_id}
+  PromotionAction:
+    fields: [id, promotion_id, type, preferences]
+    relations:
+      - {to: Promotion, kind: many-to-one, via: promotion_id}
+      - {to: Discount, kind: one-to-many, via: promotion_action_id}
+  CouponCode:
+    fields: [id, code, promotion_id, state, order_id, cart_id, deleted_at]
+    relations:
+      - {to: Promotion, kind: many-to-one, via: promotion_id}
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Cart, kind: many-to-one, via: cart_id}
+  OrderPromotion:
+    fields: [id, order_id, promotion_id, cart_id]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Promotion, kind: many-to-one, via: promotion_id}
+      - {to: Cart, kind: many-to-one, via: cart_id}
+  Discount:
+    fields: [id, kind, amount, currency, line_item_id, fulfillment_id, promotion_id, promotion_action_id, code]
+    relations:
+      - {to: LineItem, kind: many-to-one, via: line_item_id}
+      - {to: Fulfillment, kind: many-to-one, via: fulfillment_id}
+      - {to: Promotion, kind: many-to-one, via: promotion_id}
+      - {to: PromotionAction, kind: many-to-one, via: promotion_action_id}
+  Price:
+    fields: [id, variant_id, price_list_id, amount, compare_at_amount, currency, price_source]
+    relations:
+      - {to: PriceList, kind: many-to-one, via: price_list_id}
+      - {to: PriceHistory, kind: one-to-many, via: price_id}
+  PriceList:
+    fields: [id, name, store_id, catalog_id, status, match_policy, currency, price_adjustment_percentage, starts_at, ends_at]
+    relations:
+      - {to: Catalog, kind: many-to-one, via: catalog_id}
+      - {to: Price, kind: one-to-many, via: price_list_id}
+      - {to: PriceRule, kind: one-to-many, via: price_list_id}
+  PriceRule:
+    fields: [id, price_list_id, type, preferred_match_policy, preferences]
+    relations:
+      - {to: PriceList, kind: many-to-one, via: price_list_id}
+  Catalog:
+    fields: [id, name, store_id, parent_id]
+    relations:
+      - {to: Catalog, kind: many-to-one, via: parent_id}
+      - {to: CatalogPrice, kind: one-to-many, via: catalog_id}
+      - {to: PriceList, kind: one-to-many, via: catalog_id}
+  CatalogPrice:
+    fields: [id, catalog_id, variant_id, amount, currency]
+    relations:
+      - {to: Catalog, kind: many-to-one, via: catalog_id}
+  PriceHistory:
+    fields: [id, price_id, amount, currency]
+    relations:
+      - {to: Price, kind: many-to-one, via: price_id}
+contracts:
+  cart-checkout-completion:
+    kind: job
+    producer: checkout
+    consumers: [orders, payments]
+    idempotency: "unique orders.cart_id plus replay path returns the existing order (CHK-R06, ORD-R03)"
+    on_failure: "Cart stays in draft; completion error is surfaced to the shopper and can be retried"
+    rules: "three-phase prepare/payment/finalize pipeline -> CHK-R05; expected-total recheck inside lock -> CHK-R07"
+  payment-gateway-calls:
+    kind: http
+    producer: payments
+    consumers: [payment-gateway]
+    idempotency: "gateway calls carry the idempotency key spree-<payment.number> outside DB transactions (NF03)"
+    rules: "atomic claim before capture -> PAY-R03; capture/void compare-and-swap -> PAY-R05, PAY-R06"
+  order-lifecycle-events:
+    kind: event
+    producer: orders
+    consumers: [webhook-subscribers, storefront]
+    idempotency: "order completion emits lifecycle events once; repeated completion replays without re-emitting (CHK-R12, ORD-R03)"
+    on_failure: "Event delivery failures are retried by the dispatcher; order state is already committed"
+    rules: "status/payment_status/fulfillment_status derived axes -> ORD-R04; cancellation releases payments and fulfillments -> ORD-R12"
+  stock-movement-writes:
+    kind: event
+    producer: fulfillment
+    consumers: [orders, pricing]
+    idempotency: "allocation and release movements are written once per fulfillment transition (FUL-R03, FUL-R04)"
+    on_failure: "Movement write fails inside the same transaction as the fulfillment change, so stock and fulfillment never diverge"
+    rules: "allocated/released movement kinds -> FUL-R03, FUL-R04; available pool math -> FUL-R05, FUL-R06"
+  post-sale-returns-api:
+    kind: http
+    producer: orders
+    consumers: [admin-dashboard]
+    idempotency: "return/exchange/claim transitions are state-machine guarded and repeatable reads are safe"
+    rules: "return and exchange state machines -> ORD domain; restock on receive -> FUL-R14"
+external:
+  - payment-gateway
+  - shipping-carrier
+  - tax-provider
+  - pricing-provider
+  - webhook-subscribers
+  - storefront
+  - admin-dashboard
+structure: "spree/core engine, spree/api (Store/Admin/Seller v3), spree/dashboard, spree/storefront, spree/emails"

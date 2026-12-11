@@ -1,0 +1,249 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+# Migrated to spec_version 2 (constraints, ADR-lite decisions, structured data_model/contracts).
+stack:
+  backend: PHP with CakePHP 5 REST API
+  database: MySQL/MariaDB or PostgreSQL with cross-database SQL
+  crypto: OpenPGP end-to-end; per-recipient armored ciphertext plus a server GnuPG key
+  auth: JWT sessions issued by the API (auth internals out of scope)
+  mail: lorenzo/cakephp-email-queue plugin for queued email
+  plugins: PassboltCe feature plugins under plugins/
+decisions:
+  D01:
+    decision: Encrypt every secret per-recipient with OpenPGP and store only ciphertext server-side
+    because: NF01 requires the API to never handle plaintext; per-recipient Secret rows map permissions
+      to keys (constraints.infra_allowed)
+    rejected: server-side encryption with a master key
+    accepted_loss: losing all recipient keys makes secrets unrecoverable; rotation needs client-side key
+      management
+    revisit_when: the V5 metadata encryption model lands upstream
+  D02:
+    decision: Resolve permissions at query time from direct user and group grants
+    because: NF03 makes membership changes effective without rewriting stored permissions
+    rejected: materialized per-user permission tables
+    accepted_loss: every read pays a group-membership join
+    revisit_when: query latency forces caching upstream
+  D03:
+    decision: Keep resources metadata-only and push secret payloads into per-user Secret rows
+    because: RES-R01 and RES-R02 separate searchable metadata from encrypted blobs so listing never decrypts
+    rejected: a single encrypted blob per resource
+    accepted_loss: N secret rows per resource and per-recipient writes on every share
+    revisit_when: secret storage moves to a different envelope upstream
+data_model:
+  Gpgkey:
+    fields:
+    - id
+    - userId
+    - armoredKey
+    - bits
+    - uid
+    - keyId
+    - fingerprint
+    - type
+    - expires
+    - keyCreated
+    - deleted
+    relations:
+    - to: User
+      kind: many-to-one
+      via: userId
+  Group:
+    fields:
+    - id
+    - name
+    - deleted
+    - created
+    - modified
+  GroupUser:
+    fields:
+    - id
+    - groupId
+    - userId
+    - isAdmin
+    - created
+    relations:
+    - to: Group
+      kind: many-to-one
+      via: groupId
+    - to: User
+      kind: many-to-one
+      via: userId
+  Resource:
+    fields:
+    - id
+    - name
+    - resourceTypeId
+    - metadataKeyId
+    - metadataKeyType
+    - expired
+    - deleted
+    - created
+    - modified
+    relations:
+    - to: ResourceType
+      kind: many-to-one
+      via: resourceTypeId
+    - to: Gpgkey
+      kind: many-to-one
+      via: metadataKeyId
+  Secret:
+    fields:
+    - id
+    - resourceId
+    - userId
+    - data
+    - secretRevisionId
+    - createdBy
+    - modifiedBy
+    relations:
+    - to: Resource
+      kind: many-to-one
+      via: resourceId
+    - to: User
+      kind: many-to-one
+      via: userId
+    - to: SecretRevision
+      kind: many-to-one
+      via: secretRevisionId
+  SecretRevision:
+    fields:
+    - id
+    - resourceId
+    - userId
+    - data
+    - created
+    relations:
+    - to: Resource
+      kind: many-to-one
+      via: resourceId
+    - to: User
+      kind: many-to-one
+      via: userId
+  ResourceType:
+    fields:
+    - id
+    - name
+    - definitionSlug
+    - deleted
+  Favorite:
+    fields:
+    - id
+    - userId
+    - foreignKey
+    - foreignModel
+    - created
+    relations:
+    - to: User
+      kind: many-to-one
+      via: userId
+    - to: Resource
+      kind: many-to-one
+      via: foreignKey
+  Permission:
+    fields:
+    - id
+    - aco
+    - acoForeignKey
+    - aro
+    - aroForeignKey
+    - type
+    - created
+    - modified
+    relations:
+    - to: Resource
+      kind: many-to-one
+      via: acoForeignKey
+  User:
+    fields:
+    - id
+    - username
+    - roleId
+    - active
+    - profileId
+    - lastLoggedIn
+    - created
+    - modified
+    - deleted
+    relations:
+    - to: Profile
+      kind: many-to-one
+      via: profileId
+  Profile:
+    fields:
+    - id
+    - firstName
+    - lastName
+    - userId
+    - created
+    - modified
+    relations:
+    - to: User
+      kind: many-to-one
+      via: userId
+contracts:
+  secrets-api:
+    kind: http
+    producer: resources
+    consumers:
+    - Passbolt clients
+    idempotency: secret writes are revisioned; replaying the same revision converges
+    rules:
+    - RES-R01
+    - RES-R02
+    - RES-R03
+    - RES-R04
+    - RES-R07
+    - RES-R08
+  sharing-api:
+    kind: http
+    producer: sharing
+    consumers:
+    - Passbolt clients
+    idempotency: a permission is unique per aco, aro and resource; re-granting converges (SHR-R06)
+    rules:
+    - SHR-R01
+    - SHR-R03
+    - SHR-R04
+    - SHR-R05
+    - SHR-R06
+    - SHR-R09
+  group-membership:
+    kind: http
+    producer: groups
+    consumers:
+    - sharing
+    idempotency: membership add and remove are idempotent; access revokes immediately on removal
+    rules:
+    - GRP-R01
+    - GRP-R08
+    - GRP-R09
+    - SHR-R08
+  gpg-key-registration:
+    kind: http
+    producer: gpg-keys
+    consumers:
+    - Passbolt clients
+    idempotency: re-registering the same key converges; rotation adds a new key while old keys stay for
+      decryption
+    rules:
+    - KEY-R01
+    - KEY-R02
+    - KEY-R04
+    - KEY-R06
+    - KEY-R07
+    - KEY-R09
+  user-lifecycle-api:
+    kind: http
+    producer: users
+    consumers:
+    - Passbolt clients
+    idempotency: activation, deactivation and soft delete are idempotent state flags
+    rules:
+    - USR-R01
+    - USR-R02
+    - USR-R03
+    - USR-R05
+    - USR-R06
+    - USR-R09
+external:
+- Passbolt clients
+- SMTP relay

@@ -1,0 +1,147 @@
+domain: orders
+prefix: ORD
+summary: Order checkout state machine, line items, adjustments, totals recalculation, addresses and order lifecycle.
+patterns: [state-machine]
+pattern_details:
+  state-machine:
+    roles:
+      context: "Spree::Order"
+      states: cart address delivery payment confirm complete canceled resumed returned awaited_return
+      machine: ["state_machine definition in Spree::Order", "Spree::StateChange"]
+    evidence: [core/app/models/spree/order.rb, core/app/models/spree/state_change.rb]
+    note: order checkout flow and order lifecycle modeled as explicit state machines recording state changes
+entities:
+  Order:
+  - id
+  - number
+  - store_id
+  - user_id
+  - email
+  - state
+  - payment_state
+  - shipment_state
+  - currency
+  - item_total
+  - shipment_total
+  - adjustment_total
+  - total
+  - payment_total
+  - promo_total
+  - included_tax_total
+  - additional_tax_total
+  - completed_at
+  - guest_token
+  - bill_address_id
+  - ship_address_id
+  LineItem:
+  - id
+  - order_id
+  - variant_id
+  - quantity
+  - price
+  - currency
+  - cost_price
+  Adjustment:
+  - id
+  - order_id
+  - adjustable_type
+  - adjustable_id
+  - label
+  - amount
+  - source_type
+  - source_id
+  Address:
+  - id
+  - user_id
+  - firstname
+  - lastname
+  - address1
+  - city
+  - zipcode
+  - country_id
+  - phone
+states:
+  Order: cart -> address -> delivery -> payment -> confirm -> complete | complete -> canceled | complete -> awaiting_return -> returned | canceled -> resumed
+permissions:
+  customer:
+  - view_own
+  - modify_own_before_complete
+  - add_address
+  merchant_admin:
+  - view_all
+  - modify_any
+  - cancel
+  - resume
+  guest:
+  - checkout_with_guest_token
+rules:
+  ORD-R01: An order requires a store and a unique case-sensitive order number generated before validation on create.
+  ORD-R02: Checkout steps are configurable and always end with complete; the default sequence is cart, address, delivery, payment, confirm, complete.
+  ORD-R03: Order state transitions only move forward through configured checkout steps; backward or skipped steps are rejected.
+  ORD-R04: An order cannot leave the cart state without at least one line item.
+  ORD-R05: Order email is required once the order leaves cart or address states, and must be a valid email format when present.
+  ORD-R06: A line item requires a variant, a quantity greater than zero and a numeric price.
+  ORD-R07: Line item total equals price times quantity before tax and promotion adjustments; adjustment amounts may be negative.
+  ORD-R08: Order total equals item_total plus shipment_total plus adjustment_total; payment_total equals the sum of completed payments minus their refunds.
+  ORD-R09: Before completing, the order validates line item availability, promotion eligibility, non-deleted variants, inventory units and payments covering the total.
+  ORD-R10: A payment_failed transition moves the order from confirm back to payment state so the customer can retry payment.
+  ORD-R11: A completed order can only be canceled while its shipment_state is nil, ready, backorder or pending; shipped orders cannot be canceled.
+  ORD-R12: Canceling a completed order releases claimed promotion usage and voids eligible payments; resuming a canceled order reclaims promotion usage.
+  ORD-R13: When the order does not require payment, the payment step is skipped and checkout proceeds directly to confirm and complete.
+  ORD-R14: A customer can only see and modify orders linked to their user account or guest token; staff see all orders.
+  ORD-R15: Order payment_state is derived as failed, void, balance_due, credit_owed or paid from outstanding balance and payment validity.
+use_cases:
+  ORD-UC01:
+    priority: P1
+    story: Customer checks out a cart through address, delivery, payment and confirm to complete
+    rules:
+    - ORD-R02
+    - ORD-R03
+    - ORD-R04
+    - ORD-R05
+    - ORD-R09
+    acceptance:
+    - Given a cart with line items and a valid address, when the customer advances each checkout step, then the order reaches complete and completed_at is set
+    - Given an empty cart, when the customer tries to advance past cart, then the transition is blocked by the line items guard
+    - Given an order in confirm with insufficient payment, when completion is attempted, then ensure payments cover the total fails
+  ORD-UC02:
+    priority: P1
+    story: Customer payment fails during confirm and returns to payment step
+    rules:
+    - ORD-R10
+    acceptance:
+    - Given an order in confirm whose payment processing fails, when payment_failed fires, then the order state becomes payment
+    - Given the order is already in complete, when payment_failed is attempted, then no transition occurs
+  ORD-UC03:
+    priority: P1
+    story: Merchant cancels a completed order that has not shipped
+    rules:
+    - ORD-R11
+    - ORD-R12
+    acceptance:
+    - Given a completed order with shipment_state pending, when cancel is requested, then the order becomes canceled and promotion usage is released
+    - Given a completed order already shipped, when cancel is requested, then the transition is rejected
+  ORD-UC04:
+    priority: P2
+    story: Merchant resumes a canceled order after restocking
+    rules:
+    - ORD-R12
+    - ORD-R15
+    acceptance:
+    - Given a canceled order whose line item variants are still available, when resume runs, then the order returns to resumed and promotion usage is reclaimed
+    - Given a canceled order with a deleted variant, when resume runs, then the resumed transition fails validation
+  ORD-UC05:
+    priority: P2
+    story: Adding and removing line items recalculates order totals
+    rules:
+    - ORD-R06
+    - ORD-R07
+    - ORD-R08
+    acceptance:
+    - Given an order with one line item, when a second line item is added, then item_total and total increase by the new line total
+    - Given a line item removed, when totals recalculate, then order total decreases and inventory units are destroyed
+edge_cases:
+- Promotion total changes between payment and completion -> ORD-R09 fails with promotion_total_changed_before_complete
+- Line item variant deleted after cart -> ORD-R09 blocks completion and resume revalidates -> ORD-R12
+- Zero-total order skips payment step -> ORD-R13
+- Concurrent recalculation publishes order_recalculated event after transaction commit -> ORD-R08

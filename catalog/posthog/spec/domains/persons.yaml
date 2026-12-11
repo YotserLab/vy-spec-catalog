@@ -1,0 +1,87 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: persons
+prefix: PRS
+summary: Person profiles resolved from distinct_ids, identification, merging and property lifecycle.
+patterns: [outbox]
+pattern_details:
+  outbox:
+    roles:
+      writer: personhog-identity lifecycle engine
+      outbox: personhog-identity publish outbox rows (create/attach/merge_op/delete_op)
+      dispatcher: personhog-publisher binary
+      sink: Kafka topics
+    evidence: ["rust/personhog-identity/src/publish/", "rust/personhog-identity/src/lifecycle/", "posthog/models/person/person.py"]
+    note: "person create/attach/merge/delete ops enqueue outbox rows in the same tx; publisher drains to Kafka"
+entities:
+  Person:
+  - id
+  - uuid
+  - team
+  - properties
+  - is_identified
+  - version
+  - last_seen_at
+  - is_deleted
+  DistinctId:
+  - distinct_id
+  - person_id
+  - team
+  PersonOverride:
+  - person_id
+  - properties
+states:
+  Person: created -> identified -> merged | deleted
+permissions:
+  member:
+  - view_persons
+  - edit_person_properties
+  admin:
+  - delete_persons
+  - merge_persons
+rules:
+  PRS-R01: A Person belongs to exactly one team (environment) and aggregates one or more distinct_ids.
+  PRS-R02: Each distinct_id maps to at most one person within a team at a time.
+  PRS-R03: Sending $identify with an identified distinct_id links anonymous distinct_ids to the same person.
+  PRS-R04: Person creation via REST API is forbidden; persons are created only through $identify events.
+  PRS-R05: $set updates person properties while $set_once only fills properties not already present.
+  PRS-R06: Person properties support initial-value variants ($initial_*) captured on first sight.
+  PRS-R07: Persons carry a version counter so ClickHouse sync can collapse updates deterministically.
+  PRS-R08: "Deleted persons are soft-deleted: the row remains with cleared properties and bumped version."
+  PRS-R09: Re-created distinct_ids after deletion revive above the ClickHouse tombstone.
+  PRS-R10: "Persons can be split when over-merged: selected distinct_ids move to new person records."
+  PRS-R11: Manual person overrides let admins pin properties that ingestion must not overwrite.
+  PRS-R12: Person last_seen_at is updated by the ingestion pipeline from the latest event timestamp.
+  PRS-R13: Persons cannot be created directly via API; all creation flows through event ingestion.
+  PRS-R14: Property deletion removes the key from the profile and propagates to the event store.
+  PRS-R15: Person queries resolve through the personhog identity service with cached lookups.
+use_cases:
+  PRS-UC01:
+    priority: P1
+    story: Anonymous visitor identifies and history merges
+    rules: [PRS-R03, PRS-R05, PRS-R02]
+    acceptance:
+    - Given anonymous distinct_id A with events, when $identify links it to user U, then both distinct_ids map to one person
+    - Given $set_once email, when the person already has email, then the property is not overwritten
+  PRS-UC02:
+    priority: P1
+    story: Member edits a person profile in the UI
+    rules: [PRS-R05, PRS-R11]
+    acceptance:
+    - Given a person with properties, when a member sets a property, then the profile updates and ingestion respects overrides
+  PRS-UC03:
+    priority: P2
+    story: Admin deletes a person for privacy
+    rules: [PRS-R08, PRS-R09]
+    acceptance:
+    - Given a person to delete, when deletion runs, then properties are cleared and the tombstone blocks resurrection
+  PRS-UC04:
+    priority: P2
+    story: Over-merged person is split back apart
+    rules: [PRS-R10]
+    acceptance:
+    - Given a mega-person, when specific distinct_ids are split, then they move to new person records
+edge_cases:
+- distinct_id reuse across persons is prevented by reassignment on identify -> PRS-R02
+- $set_once on missing property behaves like $set -> PRS-R05
+- Person deleted then re-identified creates fresh profile above tombstone -> PRS-R09

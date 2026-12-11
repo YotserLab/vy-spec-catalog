@@ -1,0 +1,146 @@
+domain: topics
+prefix: TOP
+summary: Topic creation, replies, validation, tags, scheduling, pinning, locking, moving and soft-delete lifecycle.
+patterns: [state-machine, soft-delete, observer]
+pattern_details:
+  state-machine:
+    roles:
+      context: topics\scheduled + topic flags
+      states: [scheduled, published, locked, pinned, deleted]
+    evidence: ["src/topics/scheduled.js", "src/topics/create.js", "src/topics/delete.js"]
+    note: "scheduled topics published by cron when timestamp passes; lock/pin/delete are flag transitions"
+  soft-delete:
+    roles:
+      records: [topics.deleted, posts.deleted]
+      purge: topics.delete Topics.purge / purgePostsAndTopic
+    evidence: ["src/topics/delete.js"]
+    note: "topic deletion cascades soft-delete then purge of posts"
+  observer:
+    roles:
+      subject: plugins.hooks filter:/action:topic.*
+      listeners: [plugin hooks, scheduled publisher]
+    evidence: ["src/topics/create.js", "src/topics/events.js"]
+    note: "topic lifecycle events fired for plugins and federation"
+entities:
+  Topic:
+  - tid
+  - uid
+  - cid
+  - mainPid
+  - title
+  - slug
+  - timestamp
+  - lastposttime
+  - postcount
+  - viewcount
+  - upvotes
+  - downvotes
+  - locked
+  - pinned
+  - pinExpiry
+  - deleted
+  - scheduled
+  - tags
+  - thumbs
+  TopicEvent:
+  - tid
+  - type
+  - uid
+  - timestamp
+  - fromCid
+  Tag:
+  - name
+  - topic_count
+states:
+  Topic: active -> locked | scheduled | deleted -> restored -> purged
+  Tag: active -> orphaned -> removed
+permissions:
+  guest:
+  - read_public_topics
+  member:
+  - create_topic
+  - reply
+  - edit_own_main_post
+  - follow_topic
+  moderator:
+  - lock_unlock
+  - pin_unpin
+  - move_topic
+  - delete_restore_topic
+  - schedule_topic
+  administrator:
+  - all_moderator_powers
+  - bypass_validations
+rules:
+  TOP-R01: Creating a topic requires the topics:create privilege in an existing local category, plus topics:tag when tags are supplied; guests post only when guest privileges allow.
+  TOP-R02: A missing title is generated from the first sentence of the post content and marked as generated.
+  TOP-R03: Title and content length are validated against configured minimum and maximum lengths after stripping HTML tags, and the check is skipped for administrators.
+  TOP-R04: Tags are deduplicated, cleaned to the configured maximum tag length, must each be at least the minimum tag length (default 3) and must satisfy the category minTags and maxTags bounds.
+  TOP-R05: A topic whose timestamp is in the future is stored as scheduled, auto-pinned, excluded from normal category listings and published by a per-minute job that restores, notifies followers and unpins it.
+  TOP-R06: Scheduled topics cannot be pinned or unpinned manually, cannot be soft-deleted (only purged) and are readable only by users holding topics:schedule.
+  TOP-R07: Locking or unlocking a topic requires admin-or-mod of its category; a locked topic rejects replies and edits or deletes by non-moderators while admins and moderators retain access.
+  TOP-R08: Deleting a topic is a soft delete that hides it from listings; restore reverses it; deleting an already deleted topic or restoring a live one is rejected, and scheduled topics reject delete entirely.
+  TOP-R09: Replies to a deleted topic are rejected for non-admin/moderators, and replies to a scheduled topic are timestamped one millisecond after the topic lastposttime.
+  TOP-R10: Pinning a topic also pins it in every crosspost category and removes it from that category's normal listing sets; unpinning restores entries scored by lastposttime, postcount, votes and viewcount.
+  TOP-R11: A pin expiry must be a numeric timestamp in the future; expired pins are automatically unpinned when pinned topic lists are read.
+  TOP-R12: Moving a topic to a different category rewrites every category index including tag sets, updates tag counts, logs a move event with the origin category and is rejected when source and target are equal.
+  TOP-R13: A topic owner who is not admin or moderator may move their own topic only while it is unlocked, not deleted and has at most movingTopicsMaxPosts posts, which defaults to 5 when the setting is not numeric.
+  TOP-R14: Editing the main post can rename the topic title and regenerate its slug as tid/slug, update tags (requiring topics:tag) and replace thumbnails; editing a non-main post cannot rename the topic.
+  TOP-R15: Scheduled-topic rescheduling is only allowed on the main post by a user holding topics:schedule, and the new timestamp must be numeric.
+use_cases:
+  TOP-UC01:
+    priority: P1
+    story: Member creates a topic with title, content and tags in a category
+    rules:
+    - TOP-R01
+    - TOP-R03
+    - TOP-R04
+    acceptance:
+    - Given a member with topics:create and topics:tag privileges, when they post a valid title, content and in-range tags, then a topic and main post are created and the member follows it when followTopicsOnCreate is set
+    - Given a title shorter than the configured minimum, when a non-admin submits it, then creation fails with title-too-short
+    - Given more tags than the category maxTags, when the member submits, then creation fails with too-many-tags
+  TOP-UC02:
+    priority: P1
+    story: Member replies to an open topic
+    rules:
+    - TOP-R07
+    - TOP-R09
+    acceptance:
+    - Given an unlocked, non-deleted topic, when a privileged member replies, then a post is appended, topic lastposttime advances and followers are notified
+    - Given a locked topic, when a non-moderator replies, then the reply is rejected with topic-locked
+    - Given a deleted topic, when a non-moderator replies, then the reply is rejected with topic-deleted
+  TOP-UC03:
+    priority: P2
+    story: Moderator schedules a topic for future publication
+    rules:
+    - TOP-R05
+    - TOP-R06
+    - TOP-R15
+    acceptance:
+    - Given a future timestamp and topics:schedule privilege, when a topic is created, then it is pinned, hidden from category listings and published automatically when the time arrives
+    - Given a scheduled topic, when a moderator tries to pin or delete it, then the operation is rejected
+  TOP-UC04:
+    priority: P2
+    story: Moderator pins, locks and later moves a topic
+    rules:
+    - TOP-R07
+    - TOP-R10
+    - TOP-R11
+    - TOP-R12
+    acceptance:
+    - Given an admin-or-mod, when they pin a topic, then it leaves the normal category sets and appears in the pinned set of its own and crosspost categories
+    - Given a pin expiry in the past, when the expiry check runs, then the topic is automatically unpinned
+    - Given a move to another category, when it completes, then the topic appears in the target category indexes and a move event records fromCid
+  TOP-UC05:
+    priority: P3
+    story: Member edits the main post to retitle the topic
+    rules:
+    - TOP-R14
+    acceptance:
+    - Given the author edits the main post with a new title, when the edit succeeds, then the topic title and slug are regenerated and a history diff is stored when post history is enabled
+    - Given a non-main post edit with a title, when submitted, then the topic title remains unchanged
+edge_cases:
+- Scheduled topic replies are forced to lastposttime + 1 so ordering stays monotonic -> TOP-R09
+- Pinning propagates to crosspost categories so a topic pinned once is pinned everywhere it appears -> TOP-R10
+- Moving a topic to the same category or involving a remote category is rejected rather than corrupting indexes -> TOP-R12
+- A topic owner cannot move a topic that grew beyond the configured post limit -> TOP-R13

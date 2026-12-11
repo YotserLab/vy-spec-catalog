@@ -1,0 +1,113 @@
+domain: bookings
+prefix: BKG
+summary: Lifecycle of a booking from slot selection through confirmation, rescheduling and cancellation.
+patterns: [repository, strategy, factory, observer, command]
+pattern_details:
+  repository:
+    roles:
+      booking: BookingRepository
+      attendee: AttendeeRepository
+      seat: BookingSeatRepository
+      payment: PrismaBookingPaymentRepository
+      interface: IBookingRepository
+    evidence: ["packages/features/bookings/repositories/", "packages/features/selectedSlots/repositories/"]
+    note: "per-aggregate repositories over Prisma with interface + Prisma impl"
+  strategy:
+    roles:
+      context: IBookingService
+      strategy: IBookingService
+      impls: [RegularBookingService, RecurringBookingService]
+    evidence: ["packages/features/bookings/lib/service/RegularBookingService.ts", "packages/features/bookings/lib/service/RecurringBookingService.ts", "packages/features/bookings/lib/interfaces/"]
+    note: "single vs recurring booking creation behind one interface"
+  factory:
+    roles:
+      factory: PayloadBuilderFactory
+      products: [BookingPayloadBuilder, OOOPayloadBuilder, MeetingPayloadBuilder, RecordingPayloadBuilder]
+    evidence: ["packages/features/webhooks/lib/factory/versioned/PayloadBuilderFactory.ts", "packages/features/webhooks/lib/factory/versioned/v2021-10-20/"]
+    note: "webhook payload builders selected by trigger event and API version"
+  observer:
+    roles:
+      subject: BookingWebhookEventDTO
+      listeners: [WebhookNotifier, BookingWebhookService, BookingEmailSmsHandler, BookingEventHandlerService]
+    evidence: ["packages/features/webhooks/lib/service/", "packages/features/bookings/lib/BookingEmailSmsHandler.ts", "packages/features/bookings/lib/onBookingEvents/"]
+    note: "booking lifecycle events fan out to webhook and email/SMS subscribers"
+  command:
+    roles:
+      invoker: BookingEmailAndSmsTasker
+      command: BookingEmailAndSmsTaskService
+      receiver: packages/lib/tasker/Tasker
+    evidence: ["packages/features/bookings/lib/tasker/", "packages/lib/tasker/"]
+    note: "booking side-effects dispatched as named async tasks (confirm, reschedule, rrReschedule)"
+entities:
+  Booking: [id, uid, idempotencyKey, userId, eventTypeId, title, startTime, endTime, status, paid, cancellationReason, rejectionReason, rescheduled, fromReschedule, recurringEventId, rescheduledBy, cancelledBy, iCalUID, iCalSequence, rating, noShowHost, createdAt, updatedAt]
+  Attendee: [id, email, name, timeZone, locale, bookingId, phoneNumber]
+  BookingReference: [id, type, uid, meetingId, meetingPassword, meetingUrl, bookingId, externalCalendarId]
+  BookingSeat: [id, bookingId, referenceUid, data, metadata]
+states:
+  Booking: "pending -> accepted | rejected ; accepted -> cancelled ; accepted -> rescheduled (reschedule creates a new booking and cancels the original with rescheduled flag)"
+permissions:
+  host: [confirm, reject, cancel, reschedule, mark_no_show, reassign]
+  booker: [create, cancel, reschedule, rate]
+  team_admin: [confirm, reject, cancel, reschedule, reassign]
+rules:
+  BKG-R01: Booking status is one of cancelled, accepted, rejected, pending or awaiting_host; new bookings default to accepted unless the event type requires confirmation, in which case they are created as pending.
+  BKG-R02: When the event type metadata defines requiresConfirmationThreshold, a booking whose start time is further in the future than the threshold does not require confirmation and is accepted immediately.
+  BKG-R03: Cancelling a booking that is already cancelled is rejected with status 400 to prevent deleting calendar events recreated by a reschedule.
+  BKG-R04: Cancelling a booking whose end time is in the past is rejected with status 400.
+  BKG-R05: When the event type disables cancellation (disableCancelling), every cancellation attempt is rejected with status 400.
+  BKG-R06: A cancellation reason is mandatory when the event type requires it for the actor cancelling — by default mandatory for hosts only; missing reason is rejected with status 400.
+  BKG-R07: Cancelling a seated-event booking without a seat reference requires the user to be a host or the event type owner, otherwise rejected with status 401.
+  BKG-R08: A unique-constraint violation when persisting the booking (including the idempotency key unique per booking) surfaces as status 409 booking conflict, preventing double booking of the same slot.
+  BKG-R09: Non-organizer users cannot reschedule a booking within the event type minimumRescheduleNotice minutes before its start; violation is rejected with status 403, while organizers are exempt.
+  BKG-R10: Rescheduling a round-robin booking to a different host deletes the original host calendar events and meetings using the original host credentials before creating the new ones.
+  BKG-R11: When the event type requires booker email verification, booking creation without a valid verification code is rejected with status 400 email_verification_required.
+  BKG-R12: When the event type sets maxActiveBookingsPerBooker, a booker email with that many active bookings cannot create a new one; the system may instead offer to reschedule the last booking when configured.
+  BKG-R13: Booker emails matching the organization blocklist are rejected with status 403 before any booking is created.
+  BKG-R14: Each booking carries a uid unique across the platform and an incrementing iCalSequence used for calendar sync updates.
+use_cases:
+  BKG-UC01:
+    priority: P1
+    story: Booker picks a slot and gets an instantly accepted booking
+    rules: [BKG-R01, BKG-R08, BKG-R13, BKG-R14]
+    acceptance:
+      - "Given an event type without confirmation requirement, when the booker submits valid booking data, then the booking is created with status accepted"
+      - "Given two concurrent requests for the same slot, when both are persisted, then the second fails with 409 conflict"
+  BKG-UC02:
+    priority: P1
+    story: Host confirms or rejects a pending booking
+    rules: [BKG-R01, BKG-R02]
+    acceptance:
+      - "Given a pending booking on an event type with requiresConfirmation, when the host confirms, then the booking becomes accepted"
+      - "Given requiresConfirmationThreshold of 48 hours and a booking 7 days ahead, when it is created, then it skips confirmation and is accepted"
+  BKG-UC03:
+    priority: P1
+    story: Booker cancels an upcoming booking giving a reason
+    rules: [BKG-R03, BKG-R04, BKG-R05, BKG-R06]
+    acceptance:
+      - "Given an accepted future booking, when the booker cancels with a reason, then the booking becomes cancelled"
+      - "Given a booking that already ended, when the booker tries to cancel, then the request is rejected with status 400"
+      - "Given an already cancelled booking, when cancellation is attempted again, then it is rejected with status 400"
+  BKG-UC04:
+    priority: P1
+    story: Booker reschedules a booking to a new slot
+    rules: [BKG-R09, BKG-R10]
+    acceptance:
+      - "Given a booking starting in 30 minutes and minimumRescheduleNotice of 60 minutes, when the booker reschedules, then it is rejected with 403"
+      - "Given the organizer reschedules within the notice window, when the request is made, then it is allowed"
+  BKG-UC05:
+    priority: P2
+    story: Booker with verification-required event type confirms their email before booking
+    rules: [BKG-R11]
+    acceptance:
+      - "Given an event type with requiresBookerEmailVerification, when the booker submits without a code, then creation is rejected with email_verification_required"
+  BKG-UC06:
+    priority: P2
+    story: Booker hits the active bookings limit for the event type
+    rules: [BKG-R12]
+    acceptance:
+      - "Given maxActiveBookingsPerBooker of 2 and two active bookings, when the booker tries a third, then creation is rejected"
+edge_cases:
+  - "Cancellation race after a reschedule already cancelled the original booking -> BKG-R03"
+  - "Booker reschedules a round-robin booking that lands on a different host -> BKG-R10"
+  - "Seated event attendee cancels without host rights and without seat reference -> BKG-R07"
+  - "Organizer exempt from minimum reschedule notice but booker is not -> BKG-R09"

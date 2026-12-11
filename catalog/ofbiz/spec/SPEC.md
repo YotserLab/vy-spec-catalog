@@ -1,0 +1,578 @@
+# Spec (generated; do not edit)
+
+**Apache OFBiz is a Java ERP framework covering order management, invoicing and payments, product catalog and party master data for organizations running their own commerce and back-office.**  (size L)
+
+**Users:** admin: OFBiz security administrator holding all permissions across components; order_manager: Staff with order management permissions to approve, reject, complete and cancel orders and process returns; order_clerk: Staff with limited order and shipment permissions for order entry and fulfillment; accountant: Staff with accounting permissions to manage invoices, payments, payment applications and ledger entries; catalog_manager: Staff with product permissions to manage products, categories, prices, features and store catalogs; party_manager: Staff with party permissions to manage parties, roles, contact mechanisms and relationships; store_customer: Storefront shopper placing orders and requesting returns without staff permissions; system: Internal service invocations running with system privileges for automated flows
+
+**Scope:** order header and item lifecycle with status machines, ship groups, roles, payment preferences and adjustments; checkout payment authorization flow with online gateways and offline payment types; invoice lifecycle with items, statuses, payment coverage checks and accounting transaction reversal on cancel; payments with methods, applications to invoices, financial accounts and status transitions; product catalog with types, category trees, store visibility, date-ranged prices, features and associations; party master data with hierarchical party types, roles, contact mechanisms and party relationships; shipments with route segments, packages, statuses and inbound/outbound purchase flows; returns with returnable quantity rules, response dispositions, credits, refunds and replacement orders
+
+**Out of scope:** user authentication, login sessions, password handling and security group administration internals; full general ledger reporting, budgets, fixed assets, tax engine internals and reconciliation details; manufacturing MRP, work efforts, content management, marketing campaigns and human resources; web screens, widgets, themes and storefront UI behavior; payment gateway provider integrations beyond the generic auth/capture/refund contract
+
+## orders (ORD) - Sales, purchase and rental orders with items, ship groups, party roles, payment preferences and status-driven lifecycle from creation to completion, rejection or cancellation.
+- **OrderHeader**: orderId, orderTypeId, orderName, externalId, orderDate, statusId, currencyUom, productStoreId, grandTotal, remainingSubTotal, needsInventoryIssuance
+- **OrderItem**: orderId, orderItemSeqId, orderItemTypeId, productId, quantity, cancelQuantity, unitPrice, unitListPrice, discountRate, statusId
+- **OrderItemShipGroup**: orderId, shipGroupSeqId, shipmentMethodTypeId, facilityId, carrierPartyId, shipAfterDate, shipByDate
+- **OrderRole**: orderId, partyId, roleTypeId
+- **OrderPaymentPreference**: orderPaymentPreferenceId, orderId, paymentMethodTypeId, paymentMethodId, maxAmount, statusId, manualRefNum, manualAuthCode
+- **OrderAdjustment**: orderAdjustmentId, orderAdjustmentTypeId, orderId, orderItemSeqId, amount, recurringAmount
+- States OrderHeader: ORDER_CREATED -> ORDER_PROCESSING | ORDER_HOLD | ORDER_SENT -> ORDER_COMPLETED | ORDER_REJECTED | ORDER_CANCELLED
+- States OrderItem: ITEM_CREATED -> ITEM_APPROVED -> ITEM_COMPLETED | ITEM_CANCELLED | ITEM_REJECTED
+- States OrderPaymentPreference: PAYMENT_NOT_AUTH -> PAYMENT_AUTHORIZED -> PAYMENT_RECEIVED -> PAYMENT_SETTLED | PAYMENT_DECLINED | PAYMENT_CANCELLED
+- `ORD-R01` Order types form a hierarchy through orderTypeId and parentTypeId; examples include SALES_ORDER, PURCHASE_ORDER and per-item types like PRODUCT_ORDER_ITEM or RENTAL_ORDER_ITEM.
+- `ORD-R02` Creating an order stores the OrderHeader with statusId ORDER_CREATED and each OrderItem starts in ITEM_CREATED with quantity, unitPrice, unitListPrice and discountRate.
+- `ORD-R03` Parties involved in an order attach through OrderRole rows keyed by orderId, partyId and roleTypeId.
+- `ORD-R04` Items can be grouped into OrderItemShipGroup rows carrying shipment method, facility, carrier and ship date constraints per shipGroupSeqId.
+- `ORD-R05` Order totals are derived from items, quantities and OrderAdjustment rows (taxes, shipping, promotions); grandTotal and remainingSubTotal are stored results, not trusted input.
+- `ORD-R06` Status changes on header and items are validated against the StatusValidChange transition table; invalid transitions are rejected.
+- `ORD-R07` Approving an order sets the header to the store-configured approved status and items to the approved item status, with a separate status for digital items; held orders keep an internal processing status.
+- `ORD-R08` Rejecting or cancelling an order sets ORDER_REJECTED or ORDER_CANCELLED plus ITEM_REJECTED or ITEM_CANCELLED, cancels inventory reservations and releases payment authorizations.
+- `ORD-R09` Completing an order creates received payments, generates the order invoice and marks the header ORDER_COMPLETED and items ITEM_COMPLETED.
+- `ORD-R10` At checkout, payment preferences still in PAYMENT_NOT_AUTH go through gateway authorization; a FAILED result rejects the order, APPROVED auto-approves it when the store setting allows, and ERROR retries or cancels.
+- `ORD-R11` Offline payment types such as CASH, COD, billing account and face-to-face check approve the order without gateway authorization.
+- `ORD-R12` A face-to-face sale records any overpayment as an extra CASH preference in PAYMENT_RECEIVED and completes the order immediately.
+- `ORD-R13` Payment preferences carry method, maxAmount and auth fields with statuses PAYMENT_NOT_AUTH, PAYMENT_AUTHORIZED, PAYMENT_NOT_RECEIVED, PAYMENT_RECEIVED, PAYMENT_SETTLED and PAYMENT_CANCELLED.
+- `ORD-R14` Order payment can be split across multiple preferences per order, item or ship group through orderItemSeqId and shipGroupSeqId.
+- `ORD-R15` Receipts against purchase orders update purchase order and item statuses so a purchase order completes when all expected quantities arrive.
+
+**Stories:**
+- `ORD-UC01` [P1] Shopper checks out a cart with a card and the order is authorized and approved (ORD-R02, ORD-R05, ORD-R10, ORD-R13)
+  - Given a cart with items and a credit card preference, when checkout runs, then the order is created as ORDER_CREATED and the preference enters PAYMENT_NOT_AUTH
+  - Given the gateway approves the authorization and the store auto-approves, when checkout finishes, then the order header and items move to their approved statuses
+  - Given the gateway declines, when checkout finishes, then the order is rejected and inventory reservations are cancelled
+- `ORD-UC02` [P1] Customer pays cash at the counter and the order completes immediately (ORD-R11, ORD-R12, ORD-R09)
+  - Given a face-to-face cart paid fully in cash, when checkout finishes, then the order is approved without gateway authorization and then completed
+  - Given cash received exceeds the order total, when checkout finishes, then a PAYMENT_RECEIVED cash preference records the change
+- `ORD-UC03` [P1] Order manager approves or cancels a pending order (ORD-R06, ORD-R07, ORD-R08)
+  - Given an ORDER_CREATED order, when a manager approves it, then the header and items move to the configured approved statuses
+  - Given an approved order, when a manager cancels it, then header and items become cancelled and reservations and authorizations are released
+  - Given an invalid transition, when a status change is requested, then it is rejected by the transition table
+- `ORD-UC04` [P2] Clerk splits an order into two shipments with different carriers (ORD-R04, ORD-R14)
+  - Given an approved order, when two ship groups are defined with different shipment methods, then each group carries its own facility, carrier and dates
+- `ORD-UC05` [P2] Receiving a purchase order shipment completes its items (ORD-R15)
+  - Given a purchase order awaiting receipt, when all expected items are received, then the purchase order and item statuses reflect completion
+
+## invoices (INV) - Invoice lifecycle for sales, purchase, return and commission invoices with items, party roles, statuses, payment coverage checks and accounting transaction reversal.
+- **Invoice**: invoiceId, invoiceTypeId, partyIdFrom, partyId, roleTypeId, statusId, invoiceDate, dueDate, paidDate, currencyUomId, recurrenceInfoId, billingAccountId
+- **InvoiceItem**: invoiceId, invoiceItemSeqId, invoiceItemTypeId, productId, quantity, amount, taxableFlag, uomId
+- **InvoiceStatus**: statusId, invoiceId, statusDate, changeByUserLoginId
+- **InvoiceRole**: invoiceId, partyId, roleTypeId, percentage
+- **AcctgTrans**: acctgTransId, acctgTransTypeId, description, transactionDate, isPosted, postedDate, invoiceId, paymentId
+- **AcctgTransEntry**: acctgTransId, acctgTransEntrySeqId, glAccountId, amount, debitCreditFlag, currencyUomId, reconcileStatusId
+- States Invoice: INVOICE_IN_PROCESS -> INVOICE_READY -> INVOICE_APPROVED -> INVOICE_PAID | INVOICE_CANCELLED | INVOICE_WRITEOFF
+- `INV-R01` Invoice types include SALES_INVOICE, PURCHASE_INVOICE, CUST_RTN_INVOICE, PURC_RTN_INVOICE and COMMISSION_INVOICE, which route receivable versus payable handling.
+- `INV-R02` Every invoice is created with status INVOICE_IN_PROCESS and content cannot be changed once it leaves that status.
+- `INV-R03` Invoice item sequence ids are 5-digit padded numbers unique within the invoice.
+- `INV-R04` The billed party attaches via partyId and roleTypeId, additional parties via InvoiceRole rows with a participation percentage.
+- `INV-R05` Invoice dates, currencyUomId, description, referenceNumber and optional recurrenceInfoId are stored on the header; amounts derive from items.
+- `INV-R06` When creation completes, the invoice moves to INVOICE_READY, except purchase invoices which stay INVOICE_IN_PROCESS unless the store auto-approve setting applies.
+- `INV-R07` Setting an invoice to INVOICE_READY triggers matching payment applications and payment capture by invoice through post-commit handlers.
+- `INV-R08` An invoice becomes INVOICE_PAID only when applied receipts and disbursements cover it; voiding or removing payments reverts it to INVOICE_READY.
+- `INV-R09` Invoice status transitions are validated against StatusValidChange and recorded in InvoiceStatus history rows.
+- `INV-R10` Cancelling an invoice sets INVOICE_CANCELLED, reverses its accounting transactions by copying entries with inverted amounts, and resets order billing links.
+- `INV-R11` Return invoices (CUST_RTN_INVOICE, PURC_RTN_INVOICE) are generated from return items and adjustments with mapped invoice item types.
+- `INV-R12` Accounting transactions post AcctgTransEntry rows per GL account with debitCreditFlag, currency, due date and reconcile status, and are marked posted with isPosted and postedDate.
+- `INV-R13` Invoice item types resolve per invoice type through the InvoiceItemTypeMap so the same return reason maps to the right item type.
+
+**Stories:**
+- `INV-UC01` [P1] Completing an order produces a sales invoice ready for payment (ORD-R09, INV-R02, INV-R03, INV-R06)
+  - Given a completed order, when the order invoice is created, then the invoice starts INVOICE_IN_PROCESS with padded item sequence ids
+  - Given all invoice content is in place, when creation finishes, then the status becomes INVOICE_READY
+- `INV-UC02` [P1] Customer payment covers the invoice and it is marked paid (INV-R07, INV-R08, PMT-R06)
+  - Given an INVOICE_READY sales invoice, when a receipt payment application covers the full amount, then checkPaymentInvoices sets the status to INVOICE_PAID
+  - Given a partially paid invoice, when more applications arrive, then it stays unpaid until fully covered
+- `INV-UC03` [P1] Accountant cancels an unpaid invoice (INV-R09, INV-R10)
+  - Given an unpaid invoice, when it is cancelled, then its status becomes INVOICE_CANCELLED and its accounting transactions are reversed
+  - Given a cancelled commission invoice, when the cancel commits, then its invoice item associations are removed
+- `INV-UC04` [P2] System generates a customer return invoice from an approved return (INV-R11, INV-R13, RTN-R07)
+  - Given a completed return with items and adjustments, when the return invoice is generated, then it uses CUST_RTN_INVOICE with mapped item types
+- `INV-UC05` [P2] Accountant posts an accounting transaction to the ledger (INV-R12)
+  - Given an invoice or payment event, when its accounting transaction posts, then balanced debit and credit entries per GL account are created and marked posted
+
+## payments (PMT) - Payments between parties with methods, gateway responses, applications to invoices, financial account transactions and a validated status lifecycle.
+- **Payment**: paymentId, paymentTypeId, paymentMethodTypeId, paymentMethodId, paymentGatewayResponseId, partyIdFrom, partyIdTo, roleTypeIdTo, statusId, effectiveDate, paymentRefNum, amount, currencyUomId, actualCurrencyAmount
+- **PaymentApplication**: paymentApplicationId, paymentId, invoiceId, invoiceItemSeqId, billingAccountId, toPaymentId, amountApplied
+- **PaymentMethod**: paymentMethodId, paymentMethodTypeId, partyId, glAccountId, finAccountId, fromDate, thruDate
+- **PaymentMethodType**: paymentMethodTypeId, description, defaultGlAccountId
+- **FinAccount**: finAccountId, finAccountTypeId, statusId, ownerPartyId, currencyUomId, actualBalance, availableBalance
+- **FinAccountTrans**: finAccountTransId, finAccountId, partyId, amount, paymentId, statusId
+- States Payment: PMNT_NOT_PAID -> PMNT_RECEIVED | PMNT_SENT -> PMNT_CONFIRMED -> PMNT_VOID | PMNT_CANCELLED
+- States FinAccountTrans: FINACT_TRNS_CREATED -> FINACT_TRNS_APPROVED -> FINACT_TRNS_CANCELED
+- `PMT-R01` Creating a payment requires paymentTypeId, partyIdFrom, partyIdTo, amount and currencyUomId; paymentTypeId distinguishes CUSTOMER_PAYMENT receipts from VENDOR_PAYMENT disbursements.
+- `PMT-R02` When paymentMethodId is supplied, the payment method type is taken from the PaymentMethod record and overrides any passed value.
+- `PMT-R03` A payment starts in status PMNT_NOT_PAID unless a status is explicitly provided.
+- `PMT-R04` Status changes are validated against StatusValidChange and recorded with old and new status.
+- `PMT-R05` Moving a payment to PMNT_RECEIVED or PMNT_SENT requires a paymentMethodId.
+- `PMT-R06` Moving a payment to PMNT_CONFIRMED requires the payment to be fully applied to invoices or other targets.
+- `PMT-R07` Cancelling a payment removes all its PaymentApplications and flips the linked order payment preference to PAYMENT_CANCELLED.
+- `PMT-R08` Voiding a payment sets PMNT_VOID, removes all PaymentApplications, reverts INVOICE_PAID invoices to INVOICE_READY and copies accounting entries reversed.
+- `PMT-R09` Removing a payment application can revert a fully paid invoice back to INVOICE_READY.
+- `PMT-R10` Payment applications distribute amountApplied across invoices, invoice items, billing accounts, tax authorities or another payment via toPaymentId.
+- `PMT-R11` Payment method types include CREDIT_CARD, GIFT_CARD, EFT_ACCOUNT, COMPANY_CHECK, PERSONAL_CHECK, CERTIFIED_CHECK, BILLING_ACCOUNT and external offline types; each links to GL or financial accounts.
+- `PMT-R12` A stored PaymentMethod may only be used by its owning party; ids that are not stored methods pass the ownership check for backward compatibility.
+- `PMT-R13` Financial accounts track actualBalance and availableBalance in a currency and post FinAccountTrans rows linked to payments with their own status lifecycle.
+- `PMT-R14` A payment and its full application can be created atomically through createPaymentAndApplication.
+- `PMT-R15` Creating a payment is allowed for holders of ACCOUNTING_CREATE or PAY_INFO_CREATE permissions, or for the payment's own from/to parties.
+
+**Stories:**
+- `PMT-UC01` [P1] Accountant records a customer receipt and applies it to an invoice (PMT-R01, PMT-R03, PMT-R10, INV-R08)
+  - Given an unpaid invoice, when a CUSTOMER_PAYMENT receipt is created and applied for the full amount, then the invoice becomes INVOICE_PAID
+  - Given a receipt larger than the invoice, when applications are created, then only the invoice amount is applied and the remainder stays unapplied
+- `PMT-UC02` [P1] Accountant voids a mistaken payment (PMT-R07, PMT-R08, PMT-R09)
+  - Given a confirmed payment applied to a paid invoice, when it is voided, then its applications are removed, the invoice returns to INVOICE_READY and accounting entries are reversed
+  - Given the payment is linked to an order preference, when it is cancelled, then that preference becomes PAYMENT_CANCELLED
+- `PMT-UC03` [P1] System confirms a fully applied payment (PMT-R04, PMT-R06)
+  - Given a payment with applications covering its full amount, when status moves to PMNT_CONFIRMED, then the transition succeeds
+  - Given a payment with unapplied remainder, when PMNT_CONFIRMED is requested, then it is rejected
+- `PMT-UC04` [P2] Vendor payment disburses funds to a supplier invoice (PMT-R01, PMT-R05, INV-R08)
+  - Given an approved purchase invoice, when a VENDOR_PAYMENT is sent with a payment method, then it can be applied and the invoice marked paid
+- `PMT-UC05` [P2] Party uses its stored payment method for a new payment (PMT-R02, PMT-R12)
+  - Given a party-owned credit card payment method, when a payment references it, then the method type is taken from the stored method
+  - Given a payment method owned by another party, when it is used, then the ownership check fails
+
+## catalog (PRD) - Product master data with hierarchical types, category trees, store visibility, date-ranged prices, configurable features and product associations.
+- **Product**: productId, productTypeId, primaryProductCategoryId, productName, description, requireInventory, inventoryItemTypeId, taxable, chargeShipping, returnable, isVirtual, isVariant
+- **ProductType**: productTypeId, parentTypeId, isPhysical, isDigital
+- **ProductCategory**: productCategoryId, productCategoryTypeId, primaryParentCategoryId, categoryName
+- **ProductCategoryRollup**: productCategoryId, parentProductCategoryId, fromDate, thruDate, sequenceNum
+- **ProductStoreCatalog**: productStoreId, prodCatalogId, fromDate, thruDate, sequenceNum
+- **ProductStoreGroup**: productStoreGroupId, primaryParentGroupId, productStoreGroupName
+- **ProductPrice**: productId, productPriceTypeId, productPricePurposeId, currencyUomId, productStoreGroupId, price, fromDate, thruDate, taxInPrice
+- **ProductAssoc**: productId, productIdTo, productAssocTypeId, fromDate, thruDate, sequenceNum, quantity, scrapFactor
+- **ProductFeature**: productFeatureId, productFeatureTypeId, description, uomId
+- **ProductFeatureAppl**: productId, productFeatureId, fromDate, thruDate, amount
+- **QuantityBreak**: quantityBreakId, quantityBreakTypeId, fromQuantity, thruQuantity
+- `PRD-R01` Product types form a hierarchy through productTypeId and parentTypeId with isPhysical and isDigital flags.
+- `PRD-R02` A product carries inventory flags requireInventory and inventoryItemTypeId, commercial flags taxable and chargeShipping, and a returnable flag consumed by returns.
+- `PRD-R03` Category membership is tree-based via ProductCategoryRollup rows with fromDate, thruDate and sequenceNum; primaryProductCategoryId marks the default category.
+- `PRD-R04` Store visibility is controlled by date-ranged ProductStoreCatalog and ProductStoreCategory associations between stores and catalogs.
+- `PRD-R05` Prices live in ProductPrice keyed by product, price type, price purpose, currency and product store group, each valid inside a fromDate/thruDate window.
+- `PRD-R06` Price calculation resolves the store group from the store primary group or membership, defaults the currency to the store or USD, and defaults the price purpose to PURCHASE.
+- `PRD-R07` A variant product resolves prices through its virtual parent product and falls back to the minimum default price among candidates when no rule applies.
+- `PRD-R08` Price rules and promotions evaluated by conditions can adjust the computed price on top of list and default prices.
+- `PRD-R09` Quantity breaks define fromQuantity/thruQuantity ranges per break type so unit pricing can vary by ordered quantity.
+- `PRD-R10` ProductAssoc links two products with an association type, date range, sequence, quantity and scrap factor for components, substitutes and related items.
+- `PRD-R11` ProductFeature and ProductFeatureAppl attach configurable features such as size or warranty to a product with an optional amount.
+- `PRD-R12` Products flagged isVariant or isVirtual participate in configurable and virtual product pricing instead of direct price lookup.
+- `PRD-R13` Product dates for introduction, release and discontinuation plus salesDiscWhenNotAvail control sellability windows.
+- `PRD-R14` Product weight, dimensions and shipping measurements in configurable UOMs feed shipping cost estimates.
+
+**Stories:**
+- `PRD-UC01` [P1] Shopper views a product price in a store currency (PRD-R05, PRD-R06, PRD-R07)
+  - Given a product with a default price in the store group and currency, when the price is calculated, then the matching ProductPrice inside its date window is returned
+  - Given a variant product, when priced, then prices are resolved through its virtual product
+- `PRD-UC02` [P1] Catalog manager organizes products into categories and stores (PRD-R03, PRD-R04)
+  - Given a category tree, when a product is assigned under a parent category, then a ProductCategoryRollup row with dates and sequence keeps the hierarchy
+  - Given a product in a catalog, when the catalog is linked to a store inside its window, then the product is visible in that store
+- `PRD-UC03` [P2] Manager defines quantity-break pricing for bulk orders (PRD-R05, PRD-R09)
+  - Given a product price and a quantity break from 10 units, when an order of 15 units is priced, then the break price applies
+- `PRD-UC04` [P2] Manager links component products to a finished good (PRD-R10)
+  - Given a finished good, when component associations are added with quantities and scrap factors, then each ProductAssoc row carries type, dates and sequence
+- `PRD-UC05` [P2] Manager attaches a configurable feature to a product (PRD-R11)
+  - Given a product and a feature type, when the application is created with an amount, then the feature applies inside its date window
+
+## party (PTY) - Party master data with hierarchical party types, person and group profiles, business roles, contact mechanisms, addresses and party-to-party relationships.
+- **Party**: partyId, partyTypeId, externalId, preferredCurrencyUomId, statusId
+- **PartyType**: partyTypeId, parentTypeId, hasTable
+- **Person**: partyId, firstName, middleName, lastName, birthDate, gender
+- **PartyGroup**: partyId, groupName, officeSiteName, numEmployees, annualRevenue
+- **PartyRole**: partyId, roleTypeId
+- **RoleType**: roleTypeId, parentTypeId, hasTable
+- **ContactMech**: contactMechId, contactMechTypeId, infoString
+- **PostalAddress**: contactMechId, toName, address1, city, postalCode, countryGeoId
+- **PartyRelationship**: partyIdFrom, partyIdTo, roleTypeIdFrom, roleTypeIdTo, partyRelationshipTypeId, fromDate, thruDate, statusId
+- **CommunicationEvent**: communicationEventId, communicationEventTypeId, partyIdFrom, partyIdTo, contactMechIdTo, statusId
+- `PTY-R01` Every party has a partyTypeId drawn from a hierarchy rooted at PARTY_GROUP with children such as PERSON, CORPORATION, LEGAL_ORGANIZATION, GOVERNMENT_AGENCY, FAMILY, TEAM and AUTOMATED_AGENT.
+- `PTY-R02` Person-type parties store personal details in the Person extension; group-type parties store organization details in the PartyGroup extension.
+- `PTY-R03` Business functions attach through PartyRole rows pairing partyId with a hierarchical roleTypeId such as CUSTOMER, VENDOR or INTERNAL_ORGANIZATION.
+- `PTY-R04` Contact mechanisms are typed ContactMech records (postal address, phone, email, telecom) carrying an infoString and optional purpose links.
+- `PTY-R05` Postal addresses live in the PostalAddress extension of a contact mechanism with structured fields for recipient, street, city, postal code and geo references.
+- `PTY-R06` Parties relate to each other through PartyRelationship rows with from/to parties, role types on each side, a relationship type, date window and status.
+- `PTY-R07` PartyRelationshipType defines which role combinations are valid for a relationship type through roleTypeIdValidFrom and roleTypeIdValidTo.
+- `PTY-R08` Communication events record messages between parties with sender and recipient contact mechanisms, parties, roles, content and status.
+- `PTY-R09` Contact mechanism purposes distinguish primary locations, payment locations, order email and shipping locations so flows pick the right address or account.
+- `PTY-R10` Party records support externalId, preferredCurrencyUomId, statusId and audit fields for integration and lifecycle tracking.
+- `PTY-R11` Role types form a hierarchy through parentTypeId with hasTable marking roles backed by extension tables.
+
+**Stories:**
+- `PTY-UC01` [P1] Manager registers a corporate customer with roles and addresses (PTY-R01, PTY-R03, PTY-R04, PTY-R05)
+  - Given a new organization, when it is created as a CORPORATION party, then PartyGroup details and CUSTOMER role are attached
+  - Given a postal address contact mechanism, when address fields are filled, then the PostalAddress extension stores structured address data
+- `PTY-UC02` [P1] Manager links an employee to their employer (PTY-R02, PTY-R06, PTY-R07)
+  - Given a person party and a company party, when an employment relationship is created, then PartyRelationship stores both role types and the date window
+  - Given a role combination invalid for the relationship type, when the relationship is saved, then validation rejects it
+- `PTY-UC03` [P2] System resolves a party's payment location for billing (PTY-R04, PTY-R09)
+  - Given a party with multiple contact mechanisms, when the payment location purpose is queried, then only mechanisms marked for that purpose are returned
+- `PTY-UC04` [P2] Manager logs a communication event between two parties (PTY-R08)
+  - Given two parties with contact mechanisms, when an email is sent, then a CommunicationEvent records sender, recipient, content and status
+
+## shipments (SHP) - Shipments with route segments, packages, carrier methods, status history and inbound purchase receipt flows tied to orders and returns.
+- **Shipment**: shipmentId, shipmentTypeId, statusId, primaryOrderId, primaryReturnId, primaryShipGroupSeqId, originFacilityId, destinationFacilityId, partyIdTo, partyIdFrom, estimatedShipDate, estimatedArrivalDate
+- **ShipmentItem**: shipmentId, shipmentItemSeqId, productId, quantity, shipmentContentDescription
+- **ShipmentRouteSegment**: shipmentId, shipmentRouteSegmentId, originFacilityId, destFacilityId, carrierPartyId, shipmentMethodTypeId, trackingIdNumber, estimatedStartDate, estimatedArrivalDate, actualStartDate, actualArrivalDate, actualCost
+- **ShipmentPackage**: shipmentId, shipmentPackageSeqId, shipmentBoxTypeId, dimensionUomId, weight, weightUomId, insuredValue
+- **ShipmentPackageContent**: shipmentId, shipmentPackageSeqId, shipmentItemSeqId, quantity
+- **ShipmentReceipt**: receiptId, shipmentId, productId, quantityAccepted, quantityRejected
+- **ShipmentStatus**: statusId, shipmentId, statusDate, changeByUserLoginId
+- **ShipmentMethodType**: shipmentMethodTypeId, description
+- States Shipment: SHIP_CREATED -> SHIP_SHIPPED -> SHIP_RECEIVED -> SHIP_COMPLT | PURCH_SHIP_CREATED -> PURCH_SHIP_SHIPPED -> PURCH_SHIP_RECEIVED
+- `SHP-R01` A shipment links to its business document through primaryOrderId, primaryReturnId and primaryShipGroupSeqId plus origin and destination facilities and parties.
+- `SHP-R02` Outbound customer shipments progress SHIP_CREATED -> SHIP_SHIPPED -> SHIP_RECEIVED -> SHIP_COMPLT while inbound purchase shipments use PURCH_SHIP_CREATED -> PURCH_SHIP_SHIPPED -> PURCH_SHIP_RECEIVED.
+- `SHP-R03` Every status change is recorded in ShipmentStatus history with statusId, statusDate and the changing user.
+- `SHP-R04` ShipmentItem rows carry productId, quantity and content description for each item shipped.
+- `SHP-R05` Route segments model legs of a shipment with origin and destination facilities, carrier party, shipment method type, tracking number, estimated and actual dates and costs.
+- `SHP-R06` Packages group physical units through ShipmentPackage and ShipmentPackageContent rows that map shipment items and quantities into each package.
+- `SHP-R07` Shipment method types pair with carrier parties through CarrierShipmentMethod rows carrying carrier service codes.
+- `SHP-R08` ShipmentCostEstimate rows price a method by origin and destination geo, weight and quantity breaks, flat or percentage order pricing and oversize fees.
+- `SHP-R09` Shipment gateway configuration entities integrate external carriers for label and tracking data.
+- `SHP-R10` Receiving a purchase shipment records ShipmentReceipt rows with accepted and rejected quantities and updates the related purchase order and item statuses.
+- `SHP-R11` Shipments carry estimated ready, ship and arrival dates plus handling instructions and optional charges.
+
+**Stories:**
+- `SHP-UC01` [P1] Clerk ships an approved order and records tracking (SHP-R01, SHP-R02, SHP-R03, SHP-R05)
+  - Given an approved order with a ship group, when a shipment is created and marked shipped, then its status becomes SHIP_SHIPPED with a ShipmentStatus history row and route segment tracking
+  - Given the shipment arrives, when it is received, then status becomes SHIP_RECEIVED and finally SHIP_COMPLT
+- `SHP-UC02` [P1] Receiver confirms a purchase shipment against the order (SHP-R10, SHP-R02)
+  - Given an inbound purchase shipment in PURCH_SHIP_SHIPPED, when quantities are received, then the purchase order and item statuses update accordingly
+- `SHP-UC03` [P2] Clerk packs items into labeled packages (SHP-R06)
+  - Given a shipment with items, when packages are defined with contents, then each ShipmentPackageContent maps a shipment item and quantity into the package
+- `SHP-UC04` [P2] Manager compares shipping methods for a destination (SHP-R07, SHP-R08)
+  - Given a destination and product weight, when methods are listed, then carrier methods return cost estimates used for order shipping charges
+
+## returns (RTN) - Customer and supplier returns with returnable quantity rules, request-to-completion item lifecycle, response dispositions, credits, refunds and replacement orders.
+- **ReturnHeader**: returnId, returnHeaderTypeId, statusId, fromPartyId, toPartyId, paymentMethodId, finAccountId, needsInventoryReceive, currencyUomId
+- **ReturnItem**: returnId, returnItemSeqId, returnReasonId, returnTypeId, returnItemTypeId, productId, orderId, orderItemSeqId, returnQuantity, receivedQuantity, returnPrice, statusId
+- **ReturnStatus**: returnStatusId, statusId, returnId, returnItemSeqId, statusDatetime
+- **ReturnItemResponse**: returnItemResponseId, orderPaymentPreferenceId, replacementOrderId, paymentId, billingAccountId, responseAmount, responseDate
+- **ReturnItemBilling**: returnId, returnItemSeqId, invoiceId
+- **ReturnAdjustment**: returnAdjustmentId, returnId, returnItemSeqId, returnAdjustmentTypeId, amount
+- States ReturnItem: RETURN_REQUESTED -> RETURN_ACCEPTED -> RETURN_SHIPPED -> RETURN_RECEIVED -> RETURN_COMPLETED | RETURN_CANCELLED
+- `RTN-R01` Return headers are typed by returnHeaderTypeId such as CUSTOMER_RETURN or supplier returns, with from/to parties, payment and financial account references.
+- `RTN-R02` A return item is created in RETURN_REQUESTED with returnQuantity and returnPrice linked to its originating order and order item.
+- `RTN-R03` A customer-requested return forces returnPrice to the order item's returnablePrice, which equals the unit price since adjustments are billed separately.
+- `RTN-R04` Returnable quantity is ordered quantity minus already returned quantity, and only for products whose returnable flag is not N and items in ITEM_APPROVED or ITEM_COMPLETED status.
+- `RTN-R05` Return items progress RETURN_REQUESTED -> RETURN_ACCEPTED -> RETURN_SHIPPED -> RETURN_RECEIVED -> RETURN_COMPLETED, or to RETURN_CANCELLED.
+- `RTN-R06` Supplier returns use a parallel SUP_RETURN_* status chain for items sent back to vendors.
+- `RTN-R07` Processing a return chooses a disposition type such as credit, refund, replacement, cross-ship, repair or wait-for-replacement.
+- `RTN-R08` A ReturnItemResponse records the disposition amount and generates payment applications up to the response amount for credits or refunds.
+- `RTN-R09` Completing a return generates return invoices of type CUST_RTN_INVOICE or PURC_RTN_INVOICE and posts reversing accounting entries.
+- `RTN-R10` Replacement returns can spawn replacement orders that are auto-cancelled when the return completes.
+- `RTN-R11` Return adjustments model extra charges or credits applied to the return and flow into the return invoice.
+- `RTN-R12` checkReturnComplete gates return completion until expected items and quantities are accounted for.
+
+**Stories:**
+- `RTN-UC01` [P1] Customer requests a return for a delivered item (RTN-R02, RTN-R03, RTN-R04, RTN-R05)
+  - Given a completed order item for a returnable product, when the customer requests a return, then a ReturnItem is created in RETURN_REQUESTED with returnable quantity and the order unit price
+  - Given half the quantity already returned, when a new return is requested, then only the remaining returnable quantity is allowed
+- `RTN-UC02` [P1] Manager approves and receives a return then issues a credit (RTN-R05, RTN-R07, RTN-R08, RTN-R09)
+  - Given a RETURN_REQUESTED item, when the manager accepts and receives it, then statuses advance through RETURN_ACCEPTED, RETURN_SHIPPED and RETURN_RECEIVED
+  - Given a credit disposition, when the return completes, then payment applications up to the response amount are created and a CUST_RTN_INVOICE is issued
+- `RTN-UC03` [P2] Manager processes a replacement return (RTN-R07, RTN-R10, RTN-R12)
+  - Given an accepted return with replacement disposition, when processing runs, then a replacement order is created and completed returns trigger its cancellation rules
+- `RTN-UC04` [P2] Vendor return is sent back and received (RTN-R01, RTN-R06)
+  - Given a supplier return header, when items are shipped back, then they follow the SUP_RETURN_* status chain
+- `RTN-UC05` [P3] System applies return adjustments to the credit invoice (RTN-R11, RTN-R09)
+  - Given a return with a restocking adjustment, when the return invoice is generated, then the adjustment amount appears as an invoice item
+
+## Non-functional
+- `NF01` Monetary amounts and quantities are BigDecimal values rounded by configurable invoice decimals and rounding mode.
+- `NF02` Entity status changes are validated against the StatusValidChange transition table; unknown transitions are rejected.
+- `NF03` Many records carry fromDate/thruDate windows and are filtered by date so expired entries stop applying automatically.
+- `NF04` Service operations run inside database transactions and multi-step flows use service event handlers (ecAs) for post-commit actions.
+- `NF05` Permission checks are entity-permission based, evaluating PRIMARY_ACTION style permissions such as ACCOUNTING_CREATE or ORDERMGR_UPDATE.
+
+## Assumptions (assumed, not confirmed)
+- `A01` Spec describes upstream apache/ofbiz-framework at commit 71067f24d15fb567b00af4dedba5b6a626d2051b on tag release24.09.09, the last release line containing the applications components.
+- `A02` Coverage is partial and targets the order, accounting, product, party and shipment components; manufacturing, marketing, content and human resources are out of scope.
+- `A03` Status identifiers are data-driven through StatusItem and StatusValidChange seed data; documented chains reflect the default seed values.
+
+## Constraints
+- **team**: Apache OFBiz community (Apache-2.0); spec at release24.09.09
+- **deadline**: na: ongoing open-source ERP framework
+- **budget_monthly**: na: self-hosted framework, no mandated cloud spend
+- **infra_allowed**: ['relational database via entity engine (PostgreSQL, MySQL, Oracle, HSQLDB)', 'single JVM deployment with embedded or external servlet container', 'external payment gateways and carrier services over HTTP', 'SMTP server for order and invoice notifications']
+- **infra_forbidden**: ['mandatory message broker for core domain flows', 'mandatory cloud-managed storage']
+
+## Technical plan
+- **language**: Java 17
+- **framework**: Apache OFBiz framework (Gradle build, entity engine, MiniLang services, Freemarker/JSP UI)
+- **backend**: component-based monolith: applications/* components over framework services invoked through the service dispatcher
+- **database**: relational database through the entity engine (PostgreSQL, MySQL, Oracle, HSQLDB) with XML entity models
+- **web**: servlet container (embedded Tomcat) exposing storefront and backend web apps plus webtools
+- **jobs**: Quartz-scheduled and service-event (ECA) handlers for async post-commit work
+- `D01` Domain entities are declared as XML entity models and persisted by the entity engine onto relational tables
+  - because: NF03 date windows, flexible per-store attributes and multi-database support (constraints infra_allowed) come from a single metadata-driven layer
+  - rejected: JPA-annotated classes per entity
+  - accepted_loss: runtime metadata indirection instead of compile-time typing
+  - revisit_when: schema evolution tooling cannot keep up with entity model changes
+- `D02` Business operations run as dispatcher services implemented in Java or MiniLang and invoked inside DB transactions
+  - because: NF04 requires transactional multi-step flows plus post-commit service event handlers (ecAs)
+  - rejected: thin controllers calling repositories directly
+  - accepted_loss: XML service definitions add configuration overhead
+  - revisit_when: service indirection measurably slows checkout-critical paths
+- `D03` Monetary amounts and quantities use BigDecimal with configurable invoice decimals and rounding mode
+  - because: NF01 forbids floating-point drift across prices, taxes, payments and ledger entries
+  - rejected: double/float or minor-unit integers
+  - accepted_loss: every gateway and display boundary needs conversion
+  - revisit_when: a currency with non-decimal precision breaks the rounding assumption
+- `D04` Entity lifecycles are enforced by StatusValidChange transition tables validated on every status write
+  - because: NF02 requires rejecting unknown transitions such as ORDER_CREATED -> ORDER_COMPLETED
+  - rejected: free-form status strings checked ad hoc
+  - accepted_loss: each new status needs transition rows and seed data
+  - revisit_when: workflows outgrow a flat (status, statusId) transition table
+
+## Data model
+- **OrderHeader**: orderId, orderTypeId, orderName, externalId, orderDate, statusId, currencyUom, productStoreId, grandTotal, remainingSubTotal, needsInventoryIssuance
+  - orderId -> OrderItem (one-to-many)
+  - orderId -> OrderItemShipGroup (one-to-many)
+  - orderId -> OrderRole (one-to-many)
+  - orderId -> OrderPaymentPreference (one-to-many)
+  - orderId -> OrderAdjustment (one-to-many)
+  - primaryOrderId -> Shipment (one-to-many)
+  - orderId -> ReturnItem (one-to-many)
+  - replacementOrderId -> ReturnItemResponse (one-to-many)
+- **OrderItem**: orderId, orderItemSeqId, orderItemTypeId, productId, quantity, cancelQuantity, unitPrice, unitListPrice, discountRate, statusId
+  - orderId -> OrderHeader (many-to-one)
+  - productId -> Product (many-to-one)
+- **OrderItemShipGroup**: orderId, shipGroupSeqId, shipmentMethodTypeId, facilityId, carrierPartyId, shipAfterDate, shipByDate
+  - orderId -> OrderHeader (many-to-one)
+  - shipmentMethodTypeId -> ShipmentMethodType (many-to-one)
+  - carrierPartyId -> Party (many-to-one)
+- **OrderRole**: orderId, partyId, roleTypeId
+  - orderId -> OrderHeader (many-to-one)
+  - partyId -> Party (many-to-one)
+  - roleTypeId -> RoleType (many-to-one)
+- **OrderPaymentPreference**: orderPaymentPreferenceId, orderId, paymentMethodTypeId, paymentMethodId, maxAmount, statusId, manualRefNum, manualAuthCode
+  - orderId -> OrderHeader (many-to-one)
+  - paymentMethodTypeId -> PaymentMethodType (many-to-one)
+  - paymentMethodId -> PaymentMethod (many-to-one)
+  - orderPaymentPreferenceId -> ReturnItemResponse (one-to-many)
+- **OrderAdjustment**: orderAdjustmentId, orderAdjustmentTypeId, orderId, orderItemSeqId, amount, recurringAmount
+  - orderId -> OrderHeader (many-to-one)
+- **Invoice**: invoiceId, invoiceTypeId, partyIdFrom, partyId, roleTypeId, statusId, invoiceDate, dueDate, paidDate, currencyUomId, recurrenceInfoId, billingAccountId
+  - partyIdFrom -> Party (many-to-one)
+  - partyId -> Party (many-to-one)
+  - roleTypeId -> RoleType (many-to-one)
+  - invoiceId -> InvoiceItem (one-to-many)
+  - invoiceId -> InvoiceStatus (one-to-many)
+  - invoiceId -> InvoiceRole (one-to-many)
+  - invoiceId -> AcctgTrans (one-to-many)
+  - invoiceId -> PaymentApplication (one-to-many)
+  - invoiceId -> ReturnItemBilling (one-to-many)
+- **InvoiceItem**: invoiceId, invoiceItemSeqId, invoiceItemTypeId, productId, quantity, amount, taxableFlag, uomId
+  - invoiceId -> Invoice (many-to-one)
+  - productId -> Product (many-to-one)
+- **InvoiceStatus**: statusId, invoiceId, statusDate, changeByUserLoginId
+  - invoiceId -> Invoice (many-to-one)
+- **InvoiceRole**: invoiceId, partyId, roleTypeId, percentage
+  - invoiceId -> Invoice (many-to-one)
+  - partyId -> Party (many-to-one)
+  - roleTypeId -> RoleType (many-to-one)
+- **AcctgTrans**: acctgTransId, acctgTransTypeId, description, transactionDate, isPosted, postedDate, invoiceId, paymentId
+  - invoiceId -> Invoice (many-to-one)
+  - paymentId -> Payment (many-to-one)
+  - acctgTransId -> AcctgTransEntry (one-to-many)
+- **AcctgTransEntry**: acctgTransId, acctgTransEntrySeqId, glAccountId, amount, debitCreditFlag, currencyUomId, reconcileStatusId
+  - acctgTransId -> AcctgTrans (many-to-one)
+- **Payment**: paymentId, paymentTypeId, paymentMethodTypeId, paymentMethodId, paymentGatewayResponseId, partyIdFrom, partyIdTo, roleTypeIdTo, statusId, effectiveDate, paymentRefNum, amount, currencyUomId, actualCurrencyAmount
+  - paymentMethodTypeId -> PaymentMethodType (many-to-one)
+  - paymentMethodId -> PaymentMethod (many-to-one)
+  - partyIdFrom -> Party (many-to-one)
+  - partyIdTo -> Party (many-to-one)
+  - paymentId -> AcctgTrans (one-to-many)
+  - paymentId -> PaymentApplication (one-to-many)
+  - toPaymentId -> PaymentApplication (one-to-many)
+  - paymentId -> FinAccountTrans (one-to-many)
+  - paymentId -> ReturnItemResponse (one-to-many)
+- **PaymentApplication**: paymentApplicationId, paymentId, invoiceId, invoiceItemSeqId, billingAccountId, toPaymentId, amountApplied
+  - paymentId -> Payment (many-to-one)
+  - invoiceId -> Invoice (many-to-one)
+  - toPaymentId -> Payment (many-to-one)
+- **PaymentMethod**: paymentMethodId, paymentMethodTypeId, partyId, glAccountId, finAccountId, fromDate, thruDate
+  - paymentMethodTypeId -> PaymentMethodType (many-to-one)
+  - partyId -> Party (many-to-one)
+  - finAccountId -> FinAccount (many-to-one)
+  - paymentMethodId -> OrderPaymentPreference (one-to-many)
+  - paymentMethodId -> Payment (one-to-many)
+  - paymentMethodId -> ReturnHeader (one-to-many)
+- **PaymentMethodType**: paymentMethodTypeId, description, defaultGlAccountId
+  - paymentMethodTypeId -> OrderPaymentPreference (one-to-many)
+  - paymentMethodTypeId -> Payment (one-to-many)
+  - paymentMethodTypeId -> PaymentMethod (one-to-many)
+- **FinAccount**: finAccountId, finAccountTypeId, statusId, ownerPartyId, currencyUomId, actualBalance, availableBalance
+  - ownerPartyId -> Party (many-to-one)
+  - finAccountId -> PaymentMethod (one-to-many)
+  - finAccountId -> FinAccountTrans (one-to-many)
+  - finAccountId -> ReturnHeader (one-to-many)
+- **FinAccountTrans**: finAccountTransId, finAccountId, partyId, amount, paymentId, statusId
+  - finAccountId -> FinAccount (many-to-one)
+  - partyId -> Party (many-to-one)
+  - paymentId -> Payment (many-to-one)
+- **Product**: productId, productTypeId, primaryProductCategoryId, productName, description, requireInventory, inventoryItemTypeId, taxable, chargeShipping, returnable, isVirtual, isVariant
+  - productTypeId -> ProductType (many-to-one)
+  - primaryProductCategoryId -> ProductCategory (many-to-one)
+  - productId -> OrderItem (one-to-many)
+  - productId -> InvoiceItem (one-to-many)
+  - productId -> ProductPrice (one-to-many)
+  - productId -> ProductAssoc (one-to-many)
+  - productIdTo -> ProductAssoc (one-to-many)
+  - productId -> ProductFeatureAppl (one-to-many)
+  - productId -> ShipmentItem (one-to-many)
+  - productId -> ShipmentReceipt (one-to-many)
+  - productId -> ReturnItem (one-to-many)
+- **ProductType**: productTypeId, parentTypeId, isPhysical, isDigital
+  - parentTypeId -> ProductType (many-to-one)
+  - productTypeId -> Product (one-to-many)
+  - parentTypeId -> ProductType (one-to-many)
+- **ProductCategory**: productCategoryId, productCategoryTypeId, primaryParentCategoryId, categoryName
+  - primaryProductCategoryId -> Product (one-to-many)
+  - productCategoryId -> ProductCategoryRollup (one-to-many)
+  - parentProductCategoryId -> ProductCategoryRollup (one-to-many)
+- **ProductCategoryRollup**: productCategoryId, parentProductCategoryId, fromDate, thruDate, sequenceNum
+  - productCategoryId -> ProductCategory (many-to-one)
+  - parentProductCategoryId -> ProductCategory (many-to-one)
+- **ProductStoreCatalog**: productStoreId, prodCatalogId, fromDate, thruDate, sequenceNum
+- **ProductStoreGroup**: productStoreGroupId, primaryParentGroupId, productStoreGroupName
+  - primaryParentGroupId -> ProductStoreGroup (many-to-one)
+  - primaryParentGroupId -> ProductStoreGroup (one-to-many)
+  - productStoreGroupId -> ProductPrice (one-to-many)
+- **ProductPrice**: productId, productPriceTypeId, productPricePurposeId, currencyUomId, productStoreGroupId, price, fromDate, thruDate, taxInPrice
+  - productId -> Product (many-to-one)
+  - productStoreGroupId -> ProductStoreGroup (many-to-one)
+- **ProductAssoc**: productId, productIdTo, productAssocTypeId, fromDate, thruDate, sequenceNum, quantity, scrapFactor
+  - productId -> Product (many-to-one)
+  - productIdTo -> Product (many-to-one)
+- **ProductFeature**: productFeatureId, productFeatureTypeId, description, uomId
+  - productFeatureId -> ProductFeatureAppl (one-to-many)
+- **ProductFeatureAppl**: productId, productFeatureId, fromDate, thruDate, amount
+  - productId -> Product (many-to-one)
+  - productFeatureId -> ProductFeature (many-to-one)
+- **QuantityBreak**: quantityBreakId, quantityBreakTypeId, fromQuantity, thruQuantity
+- **Party**: partyId, partyTypeId, externalId, preferredCurrencyUomId, statusId
+  - partyTypeId -> PartyType (many-to-one)
+  - carrierPartyId -> OrderItemShipGroup (one-to-many)
+  - partyId -> OrderRole (one-to-many)
+  - partyIdFrom -> Invoice (one-to-many)
+  - partyId -> Invoice (one-to-many)
+  - partyId -> InvoiceRole (one-to-many)
+  - partyIdFrom -> Payment (one-to-many)
+  - partyIdTo -> Payment (one-to-many)
+  - partyId -> PaymentMethod (one-to-many)
+  - ownerPartyId -> FinAccount (one-to-many)
+  - partyId -> FinAccountTrans (one-to-many)
+  - partyId -> Person (one-to-many)
+  - partyId -> PartyGroup (one-to-many)
+  - partyId -> PartyRole (one-to-many)
+  - partyIdFrom -> PartyRelationship (one-to-many)
+  - partyIdTo -> PartyRelationship (one-to-many)
+  - partyIdFrom -> CommunicationEvent (one-to-many)
+  - partyIdTo -> CommunicationEvent (one-to-many)
+  - partyIdTo -> Shipment (one-to-many)
+  - partyIdFrom -> Shipment (one-to-many)
+  - carrierPartyId -> ShipmentRouteSegment (one-to-many)
+  - fromPartyId -> ReturnHeader (one-to-many)
+  - toPartyId -> ReturnHeader (one-to-many)
+- **PartyType**: partyTypeId, parentTypeId, hasTable
+  - parentTypeId -> PartyType (many-to-one)
+  - partyTypeId -> Party (one-to-many)
+  - parentTypeId -> PartyType (one-to-many)
+- **Person**: partyId, firstName, middleName, lastName, birthDate, gender
+  - partyId -> Party (many-to-one)
+- **PartyGroup**: partyId, groupName, officeSiteName, numEmployees, annualRevenue
+  - partyId -> Party (many-to-one)
+- **PartyRole**: partyId, roleTypeId
+  - partyId -> Party (many-to-one)
+  - roleTypeId -> RoleType (many-to-one)
+- **RoleType**: roleTypeId, parentTypeId, hasTable
+  - parentTypeId -> RoleType (many-to-one)
+  - roleTypeId -> OrderRole (one-to-many)
+  - roleTypeId -> Invoice (one-to-many)
+  - roleTypeId -> InvoiceRole (one-to-many)
+  - roleTypeId -> PartyRole (one-to-many)
+  - parentTypeId -> RoleType (one-to-many)
+- **ContactMech**: contactMechId, contactMechTypeId, infoString
+  - contactMechId -> PostalAddress (one-to-many)
+  - contactMechIdTo -> CommunicationEvent (one-to-many)
+- **PostalAddress**: contactMechId, toName, address1, city, postalCode, countryGeoId
+  - contactMechId -> ContactMech (many-to-one)
+- **PartyRelationship**: partyIdFrom, partyIdTo, roleTypeIdFrom, roleTypeIdTo, partyRelationshipTypeId, fromDate, thruDate, statusId
+  - partyIdFrom -> Party (many-to-one)
+  - partyIdTo -> Party (many-to-one)
+- **CommunicationEvent**: communicationEventId, communicationEventTypeId, partyIdFrom, partyIdTo, contactMechIdTo, statusId
+  - partyIdFrom -> Party (many-to-one)
+  - partyIdTo -> Party (many-to-one)
+  - contactMechIdTo -> ContactMech (many-to-one)
+- **Shipment**: shipmentId, shipmentTypeId, statusId, primaryOrderId, primaryReturnId, primaryShipGroupSeqId, originFacilityId, destinationFacilityId, partyIdTo, partyIdFrom, estimatedShipDate, estimatedArrivalDate
+  - primaryOrderId -> OrderHeader (many-to-one)
+  - primaryReturnId -> ReturnHeader (many-to-one)
+  - partyIdTo -> Party (many-to-one)
+  - partyIdFrom -> Party (many-to-one)
+  - shipmentId -> ShipmentItem (one-to-many)
+  - shipmentId -> ShipmentRouteSegment (one-to-many)
+  - shipmentId -> ShipmentPackage (one-to-many)
+  - shipmentId -> ShipmentPackageContent (one-to-many)
+  - shipmentId -> ShipmentReceipt (one-to-many)
+  - shipmentId -> ShipmentStatus (one-to-many)
+- **ShipmentItem**: shipmentId, shipmentItemSeqId, productId, quantity, shipmentContentDescription
+  - shipmentId -> Shipment (many-to-one)
+  - productId -> Product (many-to-one)
+- **ShipmentRouteSegment**: shipmentId, shipmentRouteSegmentId, originFacilityId, destFacilityId, carrierPartyId, shipmentMethodTypeId, trackingIdNumber, estimatedStartDate, estimatedArrivalDate, actualStartDate, actualArrivalDate, actualCost
+  - shipmentId -> Shipment (many-to-one)
+  - carrierPartyId -> Party (many-to-one)
+  - shipmentMethodTypeId -> ShipmentMethodType (many-to-one)
+- **ShipmentPackage**: shipmentId, shipmentPackageSeqId, shipmentBoxTypeId, dimensionUomId, weight, weightUomId, insuredValue
+  - shipmentId -> Shipment (many-to-one)
+- **ShipmentPackageContent**: shipmentId, shipmentPackageSeqId, shipmentItemSeqId, quantity
+  - shipmentId -> Shipment (many-to-one)
+- **ShipmentReceipt**: receiptId, shipmentId, productId, quantityAccepted, quantityRejected
+  - shipmentId -> Shipment (many-to-one)
+  - productId -> Product (many-to-one)
+- **ShipmentStatus**: statusId, shipmentId, statusDate, changeByUserLoginId
+  - shipmentId -> Shipment (many-to-one)
+- **ShipmentMethodType**: shipmentMethodTypeId, description
+  - shipmentMethodTypeId -> OrderItemShipGroup (one-to-many)
+  - shipmentMethodTypeId -> ShipmentRouteSegment (one-to-many)
+- **ReturnHeader**: returnId, returnHeaderTypeId, statusId, fromPartyId, toPartyId, paymentMethodId, finAccountId, needsInventoryReceive, currencyUomId
+  - fromPartyId -> Party (many-to-one)
+  - toPartyId -> Party (many-to-one)
+  - paymentMethodId -> PaymentMethod (many-to-one)
+  - finAccountId -> FinAccount (many-to-one)
+  - primaryReturnId -> Shipment (one-to-many)
+  - returnId -> ReturnItem (one-to-many)
+  - returnId -> ReturnStatus (one-to-many)
+  - returnId -> ReturnItemBilling (one-to-many)
+  - returnId -> ReturnAdjustment (one-to-many)
+- **ReturnItem**: returnId, returnItemSeqId, returnReasonId, returnTypeId, returnItemTypeId, productId, orderId, orderItemSeqId, returnQuantity, receivedQuantity, returnPrice, statusId
+  - returnId -> ReturnHeader (many-to-one)
+  - productId -> Product (many-to-one)
+  - orderId -> OrderHeader (many-to-one)
+- **ReturnStatus**: returnStatusId, statusId, returnId, returnItemSeqId, statusDatetime
+  - returnId -> ReturnHeader (many-to-one)
+- **ReturnItemResponse**: returnItemResponseId, orderPaymentPreferenceId, replacementOrderId, paymentId, billingAccountId, responseAmount, responseDate
+  - orderPaymentPreferenceId -> OrderPaymentPreference (many-to-one)
+  - replacementOrderId -> OrderHeader (many-to-one)
+  - paymentId -> Payment (many-to-one)
+- **ReturnItemBilling**: returnId, returnItemSeqId, invoiceId
+  - returnId -> ReturnHeader (many-to-one)
+  - invoiceId -> Invoice (many-to-one)
+- **ReturnAdjustment**: returnAdjustmentId, returnId, returnItemSeqId, returnAdjustmentTypeId, amount
+  - returnId -> ReturnHeader (many-to-one)
+
+## Contracts
+- Contract `storefront-checkout` [http] Storefront clients -> orders (ORD-R02, ORD-R10, ORD-R11)
+  - idempotency: externalId on the order allows safe checkout retries
+  - on_failure: na: synchronous http
+- Contract `gateway-authorization` [http] payments -> Payment gateway (ORD-R10, PMT-R03)
+  - idempotency: paymentGatewayResponseId on Payment deduplicates gateway callbacks
+  - on_failure: ERROR result retries or cancels the order per ORD-R10
+- Contract `order-completion` [event] orders -> invoices -> payments (ORD-R09, INV-R07, PMT-R14)
+  - idempotency: order completion generates the invoice and captures payments once per orderId
+  - on_failure: post-commit handlers retry; completed order keeps billing flags until settled
+- Contract `invoice-cancel-reversal` [event] invoices -> orders (INV-R10, INV-R12)
+  - idempotency: reversal copies AcctgTransEntry rows with inverted amounts keyed by acctgTransId
+  - on_failure: reversal entries post in the same transaction as the cancel
+- Contract `carrier-tracking` [http] shipments -> Carrier services (SHP-R05, SHP-R09)
+  - idempotency: tracking lookups by trackingIdNumber are read-only
+  - on_failure: na: read-only query
+
+---
+Gate status: OK

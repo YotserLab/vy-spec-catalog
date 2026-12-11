@@ -1,0 +1,104 @@
+domain: integrations
+prefix: INT
+summary: External integrations - Facebook lead sync, telephony providers, WhatsApp and ERPNext hooks.
+patterns: [adapter, plugin-architecture, value-object, embedded-queue]
+pattern_details:
+  adapter:
+    roles:
+      adapters: [Twilio, handler, FacebookSyncSource]
+      adaptees: [twilio_api, exotel_api, facebook_graph_api]
+    evidence: ["crm/integrations/twilio/twilio_handler.py", "crm/integrations/exotel/handler.py", "crm/lead_syncing/doctype/lead_sync_source/facebook.py"]
+    note: "each provider wraps its vendor API behind CRM-facing methods (tokens, call responses, lead pages) that write CRM doctypes"
+  plugin-architecture:
+    roles:
+      registry: hooks
+      hook_points: [doc_events, automation_actions, automation_events, automation_relationships, whatsapp_access_guard]
+      plugins: [crm.integrations.erpnext.item, crm.integrations.erpnext.user_permission, crm.integrations.erpnext.doc_share]
+    evidence: ["crm/hooks.py", "crm/integrations/erpnext/"]
+    note: "ERPNext documents trigger CRM callbacks through registered doc_events; automation actions and events register in hooks.py lists"
+  value-object:
+    roles:
+      objects: [VerifiedCall]
+    evidence: ["crm/integrations/sla.py"]
+    note: "frozen dataclass carrying provider-verified call facts; SLA crediting never trusts webhook bodies"
+  embedded-queue:
+    roles:
+      jobs: [sync_leads_from_sources_5_minutes, sync_leads_from_sources_hourly, sync_leads_from_sources_daily]
+      scheduler: scheduler_events
+    evidence: ["crm/hooks.py", "crm/lead_syncing/background_sync.py"]
+    note: "facebook lead sync runs on cron frequencies declared in scheduler_events"
+entities:
+  LeadSyncSource:
+  - type
+  - enabled
+  - access_token
+  - facebook_lead_form
+  - facebook_page
+  - background_sync_frequency
+  - last_synced_at
+  FailedLeadSyncLog:
+  - lead_sync_source
+  - lead_data
+  - type
+  - traceback
+  CRMBooking:
+  - reference_doctype
+  - reference_docname
+states: "na: integrations are triggered jobs and provider records; sync state is tracked by timestamps and logs"
+permissions:
+  system_manager:
+  - manage_sync_sources
+  - manage_telephony
+  - manage_whatsapp
+  sales_user:
+  - use_whatsapp
+  integration:
+  - sync_leads
+  - create_call_log
+rules:
+  INT-R01: Lead sync sources currently support Facebook only; the access token is stored as a
+    Password field and pages are fetched on insert.
+  INT-R02: Only one enabled sync source may exist per Facebook lead form.
+  INT-R03: Sync runs on a configured frequency - Every 5, 10 or 15 Minutes, Hourly, Daily or Monthly -
+    via scheduled jobs, plus a manual sync that enqueues a background job outside developer mode.
+  INT-R04: Facebook form questions are mapped to lead fields through a question mapping; synced
+    leads get source "Facebook" plus facebook_lead_id and facebook_form_id.
+  INT-R05: A lead is skipped when its facebook_lead_id already exists or when mapped field values
+    match another lead from the same form; failures are written to Failed Lead Sync Log with the
+    lead payload and traceback.
+  INT-R06: Telephony providers Twilio and Exotel create call logs; only calls verified through the
+    provider API - never webhook payloads - feed SLA response recording.
+  INT-R07: WhatsApp features are restricted to System Manager, Sales Manager and Sales User roles,
+    and messages on CRM Lead and CRM Deal are managed doctypes whose recipient changes require
+    confirmation.
+  INT-R08: Lead and deal updates emit automation events, deal updates may create an ERPNext Customer
+    when configured, and automation flows enforce author limits.
+  INT-R09: Domain enrichment runs as a best-effort background job on organization and deal creation
+    and never blocks the save.
+use_cases:
+  INT-UC01:
+    priority: P1
+    story: Facebook leads flow into CRM automatically on schedule
+    rules: [INT-R02, INT-R03, INT-R04, INT-R05]
+    acceptance:
+      - "Given an enabled daily source, when the scheduler runs, then new form leads become CRM Leads"
+      - "Given a duplicate facebook_lead_id, when syncing, then the lead is skipped and logged"
+      - "Given a second enabled source for the same form, when saved, then validation fails"
+  INT-UC02:
+    priority: P1
+    story: Verified Twilio call updates lead SLA status
+    rules: [INT-R06]
+    acceptance:
+      - "Given a provider-verified completed outgoing call, when processed, then matching records are credited"
+      - "Given a webhook-only call claim, when processed, then it is not trusted"
+  INT-UC03:
+    priority: P2
+    story: Sales user messages a lead over WhatsApp
+    rules: [INT-R07]
+    acceptance:
+      - "Given a non-sales role, when calling WhatsApp endpoints, then access is denied"
+      - "Given a recipient phone change, when saving the message, then confirmation is required"
+edge_cases:
+  - "Duplicate Facebook form enabled -> INT-R02"
+  - "Sync source failure mid-run -> INT-R05"
+  - "Forged webhook call -> INT-R06"

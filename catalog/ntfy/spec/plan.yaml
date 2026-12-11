@@ -1,0 +1,84 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  server: "Go HTTP server (ntfy server) exposing REST endpoints for publish, subscribe, user, token, tier and reservation management"
+  cache: "SQLite or PostgreSQL backing the message cache, scheduled-delivery rows and persisted visitor rate-limit counters (NF02)"
+  auth: "bcrypt password hashing and SHA-256 access-token hashes with topic-pattern ACL grants evaluated per request (ACC rules)"
+  delivery: "upstream integrations: Firebase/APNs push, Twilio calls, SMTP email and UnifiedPush relay dispatch"
+  attachments: "filesystem attachment store with per-file expiry, size caps and visitor bandwidth accounting"
+decisions:
+  D01:
+    decision: "Back the message cache with SQLite or PostgreSQL instead of an in-process map only"
+    because: "NF02 requires delayed delivery to claim due rows safely across cluster failover and visitor counters to survive restarts (NF01)"
+    rejected: "pure in-memory cache with per-node state"
+    accepted_loss: "the cache becomes a hard dependency for scheduling and rate limiting"
+    revisit_when: "a deployment needs sub-millisecond cache reads that SQLite cannot provide"
+  D02:
+    decision: "Rate-limit each visitor with token buckets plus persisted daily counters keyed by IP or user"
+    because: "NF01 and ACC-R11 require quotas that survive restarts and reset daily"
+    rejected: "per-request in-memory counters that reset on restart"
+    accepted_loss: "counter writes add storage traffic on hot publish paths"
+    revisit_when: "visitor volume makes daily counters the bottleneck"
+  D03:
+    decision: "Evaluate topic access with ordered ACL grant matching (everyone vs user, longest pattern, write over read)"
+    because: "ACC-R02/R03 define a deterministic precedence that admins rely on to lock topics down"
+    rejected: "first-match or role-only authorization"
+    accepted_loss: "every publish/subscribe pays a grant lookup plus pattern match"
+    revisit_when: "grant tables grow large enough to need caching or indexing beyond the pattern match"
+  D04:
+    decision: "Sanitize all publisher-controlled strings to valid UTF-8 at the publish boundary"
+    because: "NF03 requires downstream consumers (stream, poll, email, push) to receive clean input"
+    rejected: "passing raw bytes through to subscribers and integrations"
+    accepted_loss: "invalid publisher input is silently replaced rather than rejected"
+    revisit_when: "a consumer needs the original byte payload"
+data_model:
+  User: {fields: [id, name, hash, role, tier_id, sync_topic, provisioned], relations: [{to: Tier, kind: many-to-one, via: tier_id}]}
+  Grant: {fields: [id, username, topic_pattern, read, write, provisioned], relations: [{to: User, kind: many-to-one, via: username}]}
+  Token: {fields: [token, token_hash, user_id, label, last_access, last_origin, expires, provisioned], relations: [{to: User, kind: many-to-one, via: user_id}]}
+  Tier: {fields: [id, code, name, messages_limit, messages_expiry_duration, emails_limit, calls_limit, reservations_limit, attachment_file_size_limit, attachment_total_size_limit, attachment_expiry_duration, attachment_bandwidth_limit]}
+  Reservation: {fields: [username, topic, everyone_permission], relations: [{to: User, kind: many-to-one, via: username}, {to: Topic, kind: many-to-one, via: topic}]}
+  Visitor: {fields: [key, ip, user_id, subscription_count], relations: [{to: User, kind: many-to-one, via: user_id}]}
+  Topic: {fields: [id, subscribers, last_access, stale], relations: [{to: Subscriber, kind: one-to-many, via: topic_id}]}
+  Message: {fields: [id, sequence_id, time, expires, event, topic, title, message, priority, tags, click, icon, actions, attachment, poll_id, content_type, encoding], relations: [{to: Topic, kind: many-to-one, via: topic}]}
+  Attachment: {fields: [name, type, size, expires, url]}
+  Subscriber: {fields: [id, user_id, topic_id], relations: [{to: User, kind: many-to-one, via: user_id}, {to: Topic, kind: many-to-one, via: topic_id}]}
+  CachedMessage: {fields: [id, mid, topic, time, expires, published], relations: [{to: Topic, kind: many-to-one, via: topic}]}
+contracts:
+  publish_http:
+    kind: http
+    producer: publisher clients
+    consumers: [pubsub, access]
+    rules: [PUB-R01, PUB-R02, PUB-R03, PUB-R04, PUB-R05, ACC-R01, ACC-R02, ACC-R03]
+  subscribe_http:
+    kind: http
+    producer: subscriber clients
+    consumers: [pubsub, access]
+    rules: [PUB-R09, PUB-R10, PUB-R11, PUB-R14, ACC-R01, ACC-R03]
+  delayed_delivery:
+    kind: job
+    producer: pubsub
+    consumers: [pubsub]
+    idempotency: "claiming a due scheduled row removes it from the pending set, so a retried sweep never publishes twice"
+    on_failure: "a row that cannot be claimed stays pending until its expiry and is pruned by the periodic manager"
+    rules: [PUB-R06, PUB-R07, PUB-R13, PUB-R15]
+  external_dispatch:
+    kind: event
+    producer: pubsub
+    consumers: ["Firebase/APNs push", "Twilio calls", "SMTP email"]
+    idempotency: "each integration dispatch is keyed by message ID so retries do not double-send the same notification"
+    on_failure: "a failed upstream send is retried by the integration with backoff and eventually logged; the cached message remains available for poll"
+    rules: [PUB-R06, PUB-R12]
+  rate_limit:
+    kind: job
+    producer: access
+    consumers: [pubsub]
+    idempotency: "token-bucket and daily counters are keyed by visitor, so repeated checks are idempotent reads"
+    on_failure: "if the counter store is unavailable the visitor falls back to per-process in-memory limits"
+    rules: [ACC-R11, ACC-R12, ACC-R15]
+external:
+  - "publisher clients"
+  - "subscriber clients"
+  - "Firebase/APNs push"
+  - "Twilio calls"
+  - "SMTP email"
+  - "UnifiedPush app servers"
+  - "Matrix clients"

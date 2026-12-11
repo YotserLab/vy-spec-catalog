@@ -1,0 +1,185 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go monolith (internal/) with command/query layers, connectRPC primary transport plus gRPC and HTTP/JSON gateways"
+  api: "Protocol Buffers definitions in proto/ compiled to connectRPC/gRPC/HTTP services (management, auth, SAML, OIDC, actions)"
+  database: "PostgreSQL as the relational system of record; events persisted in a separate table for history and audit"
+  frontend: "Angular console for administration; Next.js login app for end-user authentication"
+  tenancy: "Hierarchical scoping: installation -> instance -> organization -> project, enforced by resource_owner on every query"
+decisions:
+  D01:
+    decision: "Relational tables as the system of record; domain events kept in a separate table for history and audit, not replayed to rebuild state"
+    because: "NF03 requires resource-owner-scoped relational queries; upstream is transitioning to relational design while keeping event writes for audit"
+    rejected: "Pure replay-from-events state reconstruction; read latency and query flexibility would suffer for IAM lookups"
+    accepted_loss: "Event log is not a rebuildable source of truth; projections must stay consistent with relational writes"
+    revisit_when: "Audit/history queries require replay capabilities the relational store cannot serve"
+  D02:
+    decision: "connectRPC as primary V2 transport with gRPC and HTTP/JSON kept for compatibility"
+    because: "Browser and mobile clients need HTTP-friendly transports; existing gRPC clients must keep working (A02)"
+    rejected: "gRPC-only API; browsers cannot call it without a proxy and older clients would break"
+    accepted_loss: "Three transports to secure and version consistently"
+    revisit_when: "All supported clients speak connectRPC natively"
+  D03:
+    decision: "Permissions computed per request by mapping membership roles through instance/project role mappings"
+    because: "ATH-R01..R07 require dynamic effective permissions including scoped permission:contextId grants; precomputed permission sets would go stale"
+    rejected: "Materialized permission tables per user; revocation and scoped grants would need expensive rebuilds"
+    accepted_loss: "Every authorized request pays a membership lookup and mapping evaluation"
+    revisit_when: "Permission check latency dominates API response times at scale"
+data_model:
+  Instance:
+    fields: [id, state, domains]
+    relations:
+      - {to: Organization, kind: one-to-many, via: id}
+      - {to: LoginPolicy, kind: one-to-one, via: id}
+  Organization:
+    fields: [id, name, state, primary_domain, domains]
+    relations:
+      - {to: Instance, kind: many-to-one, via: id}
+      - {to: OrgDomain, kind: one-to-many, via: id}
+      - {to: User, kind: one-to-many, via: id}
+      - {to: Project, kind: one-to-many, via: id}
+  OrgDomain:
+    fields: [domain, verified, primary]
+    relations:
+      - {to: Organization, kind: many-to-one, via: domain}
+  User:
+    fields: [id, type, state, username, login_name, resource_owner]
+    relations:
+      - {to: HumanProfile, kind: one-to-one, via: id}
+      - {to: Password, kind: one-to-one, via: id}
+      - {to: MachineKey, kind: one-to-many, via: id}
+      - {to: PersonalAccessToken, kind: one-to-many, via: id}
+      - {to: Session, kind: one-to-many, via: user_id}
+      - {to: Membership, kind: one-to-many, via: user_id}
+  HumanProfile:
+    fields: [first_name, last_name, display_name, gender]
+    relations:
+      - {to: User, kind: one-to-one, via: id}
+  Password:
+    fields: [hash, change_required]
+    relations:
+      - {to: User, kind: one-to-one, via: id}
+  MachineKey:
+    fields: [key_id, type, expiration_date]
+    relations:
+      - {to: User, kind: many-to-one, via: id}
+  PersonalAccessToken:
+    fields: [id, state, expiration]
+    relations:
+      - {to: User, kind: many-to-one, via: id}
+  LoginPolicy:
+    fields: [allow_username_password, allow_register, allow_external_idp, force_mfa, force_mfa_local_only, second_factors, multi_factors, passwordless_type, hide_password_reset, ignore_unknown_usernames, allow_domain_discovery, default_redirect_uri]
+    relations:
+      - {to: Instance, kind: one-to-one, via: id}
+      - {to: Organization, kind: one-to-one, via: id}
+  PasswordComplexityPolicy:
+    fields: [min_length, has_lowercase, has_uppercase, has_number, has_symbol]
+    relations:
+      - {to: Instance, kind: one-to-one, via: id}
+  LockoutPolicy:
+    fields: [max_password_attempts, max_otp_attempts, show_lockout_failures]
+    relations:
+      - {to: Instance, kind: one-to-one, via: id}
+  PasswordAgePolicy:
+    fields: [max_age_days, expire_warn_days]
+    relations:
+      - {to: Instance, kind: one-to-one, via: id}
+  DomainPolicy:
+    fields: [user_login_must_be_domain, validate_org_domains, smtp_sender_matches_instance_domain]
+    relations:
+      - {to: Instance, kind: one-to-one, via: id}
+  PrivacyPolicy:
+    fields: [state, tos_link, privacy_link, help_link, support_email, docs_link, custom_link, custom_link_text]
+    relations:
+      - {to: Instance, kind: one-to-one, via: id}
+  LabelPolicy:
+    fields: [state, primary_color, background_color, warn_color, font_color, theme_mode]
+    relations:
+      - {to: Instance, kind: one-to-one, via: id}
+  Project:
+    fields: [id, name, state, project_role_assertion, project_role_check, has_project_check, private_labeling_setting]
+    relations:
+      - {to: Organization, kind: many-to-one, via: id}
+      - {to: App, kind: one-to-many, via: id}
+      - {to: Role, kind: one-to-many, via: id}
+      - {to: ProjectGrant, kind: one-to-many, via: project_id}
+  App:
+    fields: [id, project_id, type, state, redirect_uris, response_types, grant_types, auth_method, access_token_type, pkce_method]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: OIDCSession, kind: one-to-many, via: id}
+  Role:
+    fields: [project_id, name]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: Membership, kind: many-to-many, via: name}
+      - {to: RoleMapping, kind: one-to-many, via: name}
+  ProjectGrant:
+    fields: [project_id, granted_org_id, roles]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: Organization, kind: many-to-one, via: granted_org_id}
+  Membership:
+    fields: [id, user_id, member_type, roles, object_id]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Organization, kind: many-to-one, via: object_id}
+      - {to: Role, kind: many-to-many, via: roles}
+  RoleMapping:
+    fields: [role, permissions]
+    relations:
+      - {to: Role, kind: many-to-one, via: role}
+  Session:
+    fields: [id, user_id, state, factors, creation_date, change_date, expiration]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: OIDCSession, kind: one-to-one, via: id}
+  OIDCSession:
+    fields: [id, user_id, client_id, scopes, access_token_id, refresh_token_id, access_token_expiry, refresh_token_expiry, refresh_token_idle_expiry]
+    relations:
+      - {to: Session, kind: one-to-one, via: id}
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: App, kind: many-to-one, via: client_id}
+contracts:
+  management_api:
+    kind: http
+    producer: "API client"
+    consumers: [tenancy, users, policies, projects, authz]
+    idempotency: "Commands validate state transitions (USR-R06, USR-R07, TEN-R06); repeating an identical command is rejected or no-ops"
+    on_failure: "na: synchronous connectRPC/gRPC/HTTP response; errors return status codes to the caller"
+    rules: [TEN-R05, USR-R02, PRJ-R01, ATH-R10]
+  oidc_protocol:
+    kind: http
+    producer: "OIDC client"
+    consumers: [sessions, users, projects]
+    idempotency: "Refresh token rotation issues a new access token and invalidates the used refresh token (SES-R04, SES-R05)"
+    on_failure: "na: synchronous OAuth2/OIDC error responses; failed exchanges return standard error codes"
+    rules: [SES-R03, SES-R04, SES-R05, PRJ-R03, PRJ-R10]
+  login_screen:
+    kind: screen
+    producer: "Login app"
+    consumers: [users, sessions, policies]
+    idempotency: "Login attempts are state-checked per attempt; failed attempts count toward lockout without side effects (USR-R10, POL-R05)"
+    on_failure: "na: user-facing flow; failures render errors or lockout notices in the login UI"
+    rules: [POL-R01, POL-R02, USR-R05, USR-R13]
+  authz_check:
+    kind: http
+    producer: authz
+    consumers: [tenancy, users, projects]
+    idempotency: "Permission evaluation is read-only and deterministic per request (ATH-R01)"
+    on_failure: "Missing membership yields permission denied with no implicit access (ATH-R07)"
+    rules: [ATH-R01, ATH-R02, ATH-R03, ATH-R04, ATH-R07]
+  credential_notification:
+    kind: job
+    producer: users
+    consumers: ["SMTP server", "SMS gateway"]
+    idempotency: "Init codes and OTP messages are single-use secrets; resending issues a new code rather than repeating delivery (USR-R05)"
+    on_failure: "Delivery failure leaves the credential unset; the user can request a new code or OTP"
+    rules: [USR-R05, USR-R11, POL-R03]
+external:
+  - "API client"
+  - "OIDC client"
+  - "SAML identity provider"
+  - "Login app"
+  - "SMTP server"
+  - "SMS gateway"
+structure: "internal/ (command, query, api, eventstore, authz), proto/ (API definitions), apps/login (Next.js), console/ (Angular), deploy/compose"

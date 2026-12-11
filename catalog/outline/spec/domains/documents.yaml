@@ -1,0 +1,111 @@
+domain: documents
+prefix: DOC
+summary: Collaborative documents with draft and published states, tree nesting inside collections, revisions and archival.
+patterns: [state-machine, soft-delete, category-tree, command, observer, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      context: Document
+      states: [draft, published, archived, deleted]
+    evidence: ["server/models/Document.ts", "server/models/base/ArchivableModel.ts"]
+    note: "publishedAt marks draft vs published; archive and trash are guarded lifecycle transitions"
+  soft-delete:
+    roles:
+      model: Document
+      deletedAt: deletedAt
+    evidence: ["server/models/base/ParanoidModel.ts", "server/models/Document.ts"]
+    note: "paranoid Sequelize models keep deletedAt rows restorable via restoreWithCtx"
+  category-tree:
+    roles:
+      composite: Document
+      leaf: Document
+      component: Document
+    evidence: ["server/models/Document.ts"]
+    note: "documents nest via parentDocumentId inside collections and other documents"
+  command:
+    roles:
+      invoker: routes
+      command: [DocumentCreator, DocumentUpdater, DocumentMover, DocumentDuplicator, DocumentPermanentDeleter, DocumentRestorer]
+      receiver: Document
+    evidence: ["server/commands/documentCreator.ts", "server/commands/documentUpdater.ts", "server/commands/documentMover.ts"]
+    note: "mutations are encapsulated as command classes so routes stay thin"
+  observer:
+    roles:
+      subject: Document
+      listeners: [Event, queue processors]
+    evidence: ["server/models/base/Model.ts", "server/models/Event.ts", "server/queues/"]
+    note: "Sequelize lifecycle hooks insert Event rows and publish to the job queue on every mutation"
+  embedded-queue:
+    roles:
+      queue: server/queues
+      jobs: [CleanupDeletedDocumentsTask, DocumentPermanentDeleter]
+    evidence: ["server/queues/tasks/CleanupDeletedDocumentsTask.ts", "server/queues/queue.ts"]
+    note: "background tasks run inside the app via the internal queue"
+entities:
+  Document: [id, urlId, title, content, text, revisionCount, publishedAt, archivedAt, deletedAt, parentDocumentId, collectionId, template, templateId, fullWidth, collaboratorIds, previousTitles, lastModifiedById, createdById, teamId, createdAt, updatedAt]
+  Revision: [id, documentId, title, text, createdAt, userId]
+states:
+  Document: "draft -> published -> archived | deleted (draft means publishedAt is null; restoring from archive or trash returns to published)"
+permissions:
+  admin: [create, read, update, publish, archive, delete, restore, share]
+  member: [create, read, update, publish, archive, delete, share]
+  viewer: [read]
+  guest: [read_invited, update_invited]
+rules:
+  DOC-R01: A document is a draft exactly when publishedAt is null; drafts are visible only to their creator and are not shared through the collection.
+  DOC-R02: Only users who are neither guests nor viewers may create documents; viewers are read-only across the whole team.
+  DOC-R03: A document cannot be nested inside itself or inside any of its own descendants; violations are rejected as infinite loop validation errors.
+  DOC-R04: Every update increments revisionCount by one and adds the last modifying user to collaboratorIds without duplicates.
+  DOC-R05: Previous titles are accumulated in a previousTitles list so old links and searches keep resolving after renames.
+  DOC-R06: Documents without a collection or in archived state never appear in the collection navigation structure; templates, drafts and archived documents are excluded from it.
+  DOC-R07: Updating requires read access plus write-level permission - either document membership with read_write or admin, collection write permission, or being the creator of a draft.
+  DOC-R08: Reading a non-draft document is allowed when the user can read the parent collection or has explicit document membership; reading a draft requires being its creator.
+  DOC-R09: Guests may list revisions and views of a document only when they have update permission on it, while non-guests only need read access.
+  DOC-R10: Downloading or exporting a document requires read access and is forbidden for guests and viewers unless the team enables the viewers-can-export preference.
+  DOC-R11: Documents are soft deleted with deletedAt and archived with archivedAt; active means neither archived nor deleted.
+  DOC-R12: The untitled document display title falls back to the literal string Untitled when title is empty.
+use_cases:
+  DOC-UC01:
+    priority: P1
+    story: Member drafts a document and publishes it into a collection
+    rules: [DOC-R01, DOC-R02, DOC-R08]
+    acceptance:
+      - "Given a new document never published, when listed in the collection, then only the creator sees it"
+      - "Given the member publishes, when others read the collection, then the document appears to anyone with collection read access"
+  DOC-UC02:
+    priority: P1
+    story: Member nests documents in a hierarchy
+    rules: [DOC-R03, DOC-R06]
+    acceptance:
+      - "Given documents A and child B, when the member tries to move A under B, then it is rejected as an infinite loop"
+      - "Given a published nested document, when the collection structure loads, then it appears under its parent"
+  DOC-UC03:
+    priority: P1
+    story: Collaborators edit and revisions accumulate
+    rules: [DOC-R04, DOC-R07]
+    acceptance:
+      - "Given two sequential edits, when saved, then revisionCount increases by two and both editors are collaborators"
+      - "Given a user with only read membership, when updating, then the write is denied"
+  DOC-UC04:
+    priority: P2
+    story: Member renames a document and old links still work
+    rules: [DOC-R05]
+    acceptance:
+      - "Given a renamed document, when resolving the old title, then previousTitles contains it"
+  DOC-UC05:
+    priority: P2
+    story: Viewer tries to export a document
+    rules: [DOC-R10]
+    acceptance:
+      - "Given a viewer without the export preference, when downloading, then it is forbidden"
+      - "Given the team enables viewer export, when the viewer downloads, then it succeeds"
+  DOC-UC06:
+    priority: P3
+    story: Member archives and restores a document
+    rules: [DOC-R06, DOC-R11]
+    acceptance:
+      - "Given an archived document, when the collection structure loads, then the document is absent"
+edge_cases:
+  - "Moving a document under its own grandchild -> DOC-R03"
+  - "Guest invited with read_write listing revision history -> DOC-R09"
+  - "Draft documents invisible to collection admins who are not the creator -> DOC-R01, DOC-R08"

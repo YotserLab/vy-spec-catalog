@@ -1,0 +1,129 @@
+# Technical plan for owncast (upstream owncast/owncast).
+stack:
+  server: "single Go binary (Fiber HTTP) embedding admin and viewer web assets"
+  database: "SQLite for config, chat history, stats and federation state"
+  ingest: "built-in RTMP server accepting exactly one authenticated broadcaster (NF05)"
+  transcode: "ffmpeg-based transcoder producing HLS output variants and latency levels"
+  realtime: "websocket chat channel; HLS.js playback on viewer clients"
+  federation: "in-process ActivityPub server/client for fediverse follow, like, announce"
+  delivery: "docker image or bare binary behind a TLS reverse proxy"
+decisions:
+  D01:
+    decision: "Single Go binary with embedded SQLite"
+    because: "self-hosted appliance simplicity: one process, one file, no external services"
+    rejected: "external database or clustered deployment"
+    accepted_loss: "vertical scale ceiling and no HA failover"
+    revisit_when: "constraints change to require clustered streaming"
+  D02:
+    decision: "Built-in RTMP ingest plus ffmpeg transcode to HLS variants"
+    because: "NF05 enforces a single authenticated broadcaster; HLS variants cover bandwidth tiers and latency levels"
+    rejected: "SRT/Zixi ingest, managed CDN packaging or per-viewer transcoding"
+    accepted_loss: "one ingest protocol and ffmpeg CPU cost per variant"
+    revisit_when: "broadcasters require lower-latency or redundant ingest"
+  D03:
+    decision: "Chat over websocket with 2048-byte payload cap and roughly 2-hour retention"
+    because: "NF01 caps message size and NF04 bounds retained personal data"
+    rejected: "unbounded chat history or third-party chat service"
+    accepted_loss: "long-form chat context is unavailable"
+    revisit_when: "retention or moderation requirements change"
+  D04:
+    decision: "ActivityPub federation implemented in-process"
+    because: "follow, like, announce and remote chat actions need signed delivery without an external bridge"
+    rejected: "external federation sidecar or ActivityPub-as-a-service"
+    accepted_loss: "federation code lives inside the server binary"
+    revisit_when: "federation scope outgrows the embedded implementation"
+  D05:
+    decision: "Webhooks delivered over HTTP with HMAC-SHA256 signatures and 30s timeout"
+    because: "NF03 defines signature and timeout behavior for external integrations"
+    rejected: "unsigned callbacks or websocket-only notifications"
+    accepted_loss: "endpoints must verify signatures to trust payloads"
+    revisit_when: "delivery guarantees beyond at-least-once are required"
+data_model:
+  StreamKey: ["key", "comment"]
+  CurrentBroadcast: ["output_settings", "latency_level"]
+  StreamStatus: ["online", "last_connect_time", "last_disconnect_time", "stream_title", "viewer_count", "session_max_viewer_count", "overall_max_viewer_count"]
+  StreamOutputVariant: ["name", "video_passthrough", "audio_passthrough", "video_bitrate", "audio_bitrate", "scaled_width", "scaled_height", "framerate", "cpu_usage_level"]
+  LatencyLevel: ["level", "seconds_per_segment", "segment_count"]
+  TranscoderJob:
+    fields: ["codec", "input", "variants", "status"]
+    relations:
+      - {to: StreamOutputVariant, kind: many-to-many, via: variants}
+  ChatUser: ["id", "display_name", "previous_names", "display_color", "scopes", "is_bot", "disabled_at", "created_at"]
+  ChatMessage:
+    fields: ["id", "body", "user", "timestamp", "visible"]
+    relations:
+      - {to: ChatUser, kind: many-to-one, via: user}
+  ChatClient:
+    fields: ["id", "user", "ip_address", "access_token", "connected_at"]
+    relations:
+      - {to: ChatUser, kind: many-to-one, via: user}
+  Viewer: ["client_id", "ip_address", "user_agent", "first_seen", "last_seen", "geo"]
+  PlaybackClient:
+    fields: ["client_id", "viewer_id", "ip_address", "playback_health", "source"]
+    relations:
+      - {to: Viewer, kind: many-to-one, via: viewer_id}
+  PlaybackClientHealth: ["bandwidth_kbps", "latency_seconds", "download_seconds", "bitrate_kbps", "error_count", "quality_variant_changes", "player_state", "source"]
+  Stats: ["stream_connected", "last_connect_time", "last_disconnect_time", "viewers", "session_max_viewer_count", "overall_max_viewer_count"]
+  AdminCredential: ["password"]
+  ExternalAPIUser: ["id", "display_name", "access_token", "scopes", "last_used_at", "is_bot"]
+  IPBan: ["address", "note"]
+  Webhook: ["id", "url", "events", "secret", "last_used"]
+  NotificationConfig: ["discord_webhook", "discord_enabled", "browser_push_enabled", "go_live_message"]
+  Follower: ["actor_iri", "inbox", "shared_inbox", "name", "username", "image", "timestamp", "disabled_at", "first_validation_failure_at"]
+  FederatedServer: ["host", "priority", "disabled_at"]
+  APActivity: ["type", "actor", "object", "signature", "delivery_status"]
+contracts:
+  rtmp_ingest:
+    kind: http
+    producer: "RTMP encoder"
+    consumers: [ingest]
+    idempotency: "single broadcaster enforced; reconnect with same stream key resumes the session"
+    rules: [ING-R01, ING-R04, ING-R07]
+  hls_playback:
+    kind: http
+    producer: transcode
+    consumers: ["HLS player clients", "Reverse proxy"]
+    idempotency: "segment files are immutable per stream session; playlist refresh is read-only"
+    rules: [TRN-R03, TRN-R07, VWV-R03]
+  chat_websocket:
+    kind: http
+    producer: chat
+    consumers: ["Viewer web client"]
+    idempotency: "messages appended once per send; reconnect replays retained window"
+    rules: [CHT-R02, CHT-R05, CHT-R09]
+  webhook_delivery:
+    kind: event
+    producer: integrations
+    consumers: ["Webhook endpoints"]
+    idempotency: "each event carries a unique id; receivers dedupe on it"
+    on_failure: "failed deliveries retried with backoff until 30s timeout budget is exhausted, then logged"
+    rules: [INT-R05, INT-R07]
+  ap_federation:
+    kind: event
+    producer: federation
+    consumers: ["ActivityPub servers"]
+    idempotency: "activities signed once and deduplicated by activity id on both sides"
+    on_failure: "delivery retried per follower inbox state; repeated validation failures disable the follower"
+    rules: [FED-R03, FED-R06, FED-R09]
+  stats_rollup:
+    kind: job
+    producer: viewers
+    consumers: ["Admin dashboard"]
+    idempotency: "stats persisted at most once per minute per NF02; re-runs merge counters"
+    on_failure: "persistence failure logged; live counters keep working in memory"
+    rules: [VWV-R05, VWV-R08]
+external:
+  - "RTMP encoder"
+  - "HLS player clients"
+  - "Viewer web client"
+  - "Reverse proxy"
+  - "Webhook endpoints"
+  - "ActivityPub servers"
+  - "Admin dashboard"
+  - "Discord webhook"
+  - "S3-compatible storage"
+structure:
+  - "core/ Go server packages (rtmp, transcoder, chat, ap, webhooks)"
+  - "web/ admin and viewer frontends"
+  - "data/ SQLite database"
+  - "Dockerfile and docker-compose deployment"

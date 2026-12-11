@@ -1,0 +1,72 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: accounts
+prefix: ACC
+summary: Person accounts as directory entries with a validity window, anonymous pre-auth accounts, sync accounts and password management.
+patterns: [repository]
+pattern_details:
+  repository:
+    roles:
+      repository: "be layer (DbEntry, idl_sqlite/idl_arc_sqlite kv document store with indexes)"
+      records: ["accounts", "person", "sync account entries"]
+    evidence: ["server/lib/src/be/mod.rs", "server/lib/src/be/dbentry.rs", "server/lib/src/be/idl_sqlite.rs", "server/lib/src/be/idl_arc_sqlite.rs"]
+    note: "entries persist through the backend kv store; validity windows are attribute-driven, not a status enum"
+entities:
+  Person: [uuid, name, spn, displayname, mail, accountvalidfrom, accountexpire, recycled_ts]
+  Credential: [uuid, type, password, totp, webauthn, backup_codes, primary]
+  SessionToken: [uuid, target, issued, expires, purpose]
+  AppPassword: [uuid, name, secret, expiry]
+states:
+  Person: "active -> expired | recycled -> purged"
+  Credential: "active -> locked | deleted -> recycled -> purged"
+  SessionToken: "issued -> expired | revoked -> recycled -> purged"
+permissions:
+  person: [change_password, enroll_totp, enroll_passkey, create_backup_codes, list_sessions, destroy_session, create_app_password]
+  service_account: [authenticate_via_credential]
+rules:
+  ACC-R01: Every account is a directory entry addressed by UUID and a unique name enforced by server plugins during write transactions.
+  ACC-R02: An account is usable only inside its valid window defined by accountValidFrom and accountExpire; authentication outside the window is denied.
+  ACC-R03: Disabling an account clears accountValidFrom and sets accountExpire to the current time, ending validity immediately.
+  ACC-R04: Anonymous accounts are a protected object type that cannot be converted into real accounts through write operations.
+  ACC-R05: Anonymous sessions are not persisted as session records; only their expiry time bounds their validity.
+  ACC-R06: New cleartext passwords must respect the configured minimum and maximum length bounds plus a badlist check.
+  ACC-R07: New cleartext passwords must additionally pass an entropy score threshold evaluated with the account's related identity inputs as context.
+  ACC-R08: Password changes generate a fresh hashed credential and update the primary credential pointer atomically inside one write transaction.
+  ACC-R09: Admin-initiated account password regeneration returns the new cleartext password once to the operator.
+  ACC-R10: Accounts synced from external sources currently cannot receive credential updates through normal flows.
+  ACC-R11: Deleting an entry moves it to tombstone then to recycle-bin state; recycled entries retain attributes but are excluded from live membership resolution.
+  ACC-R12: Every account may hold at most one primary credential used as the default for authentication until another is promoted.
+use_cases:
+  ACC-UC01:
+    priority: P1
+    story: Person sets and rotates their password
+    rules: [ACC-R06, ACC-R07, ACC-R08, ACC-R12]
+    acceptance:
+      - "Given a valid account, when a password longer than the maximum is submitted, then the change is rejected with a quality error"
+      - "Given a weak password failing the entropy threshold, when it is submitted, then the change is rejected"
+      - "Given a new password passes all checks, when it is applied, then the primary credential points to the new credential"
+  ACC-UC02:
+    priority: P1
+    story: Operator disables a compromised account
+    rules: [ACC-R03, ACC-R02]
+    acceptance:
+      - "Given an active account, when disable is invoked, then accountExpire becomes now and authentication is denied"
+      - "Given a disabled account, when the user tries to authenticate, then the attempt fails on the validity window check"
+  ACC-UC03:
+    priority: P2
+    story: Admin resets a forgotten password and receives cleartext once
+    rules: [ACC-R09]
+    acceptance:
+      - "Given an admin session with sufficient privilege, when a password regeneration is requested, then a new cleartext password is returned once"
+  ACC-UC04:
+    priority: P2
+    story: Account deletion moves the entry through tombstone to recycle bin
+    rules: [ACC-R11]
+    acceptance:
+      - "Given a live account, when it is deleted, then it first becomes a tombstone and later a recycled entry"
+      - "Given a recycled account, when it is revived inside the recycle window, then it becomes live again"
+edge_cases:
+  - "Password shorter than minimum but passing entropy check -> ACC-R06"
+  - "Anonymous account attempted to be converted by a write -> ACC-R04"
+  - "Password change for a synced account -> ACC-R10"
+  - "Authentication exactly at accountExpire boundary -> ACC-R02"

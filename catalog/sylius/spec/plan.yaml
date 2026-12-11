@@ -1,0 +1,201 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "PHP 8 with the Symfony framework and Sylius bundles"
+  orm: "Doctrine ORM over the Sylius resource model"
+  db: "MySQL or PostgreSQL"
+  state: "winzou state machine graphs guarding order, payment, shipping and shipment transitions (NF02)"
+  payments: "Payum bridge delegating capture, authorize, cancel and refund to gateway extensions"
+  api: "API Platform shop API coexisting with legacy Twig shop and admin bundles"
+  processing: "synchronous order processor recomputing adjustments on every cart change (NF01, NF03)"
+  jobs: "Symfony Messenger and Scheduler for asynchronous tasks such as notifications"
+decisions:
+  D01:
+    decision: "Every money-relevant entity moves through a declared state machine graph"
+    because: "illegal order, payment, shipping or shipment transitions must be rejected before callbacks run (NF02)"
+    rejected: "ad-hoc status updates spread across controllers and forms"
+    accepted_loss: "each new state requires graph configuration and transition tests"
+    revisit_when: "checkout flows outgrow the four named state machines"
+  D02:
+    decision: "Order totals are recomputed by an order processor that reverts then re-applies adjustments"
+    because: "promotions and shipping charges must never accumulate stale discounts (NF01, NF03)"
+    rejected: "incremental delta updates of adjustment totals"
+    accepted_loss: "every cart change pays a full reprocessing pass over items, shipments and addresses"
+    revisit_when: "catalog size makes reprocessing a measurable latency problem"
+  D03:
+    decision: "Payments delegate gateway operations to Payum extensions configured per channel and environment"
+    because: "gateway diversity is absorbed by extensions while core keeps one payment contract (PAY-R03, PAY-R10)"
+    rejected: "bespoke per-gateway implementations inside core"
+    accepted_loss: "core cannot express gateway-specific behavior outside the Payum contract"
+    revisit_when: "a gateway needs semantics the Payum action model cannot express"
+  D04:
+    decision: "Channels scope currency, locale, countries, tax zone and checkout flags rather than full tenancy"
+    because: "one deployment serves multiple storefronts without separate databases (A04)"
+    rejected: "database-per-channel multi-tenant architecture"
+    accepted_loss: "channel isolation is configuration-level, not infrastructure-level"
+    revisit_when: "channels need independent scaling, teams or data residency"
+data_model:
+  Order:
+    fields: [id, token, channel, customer, state, checkout_state, payment_state, shipping_state, items_total, adjustment_total, total, promotion_coupon, promotions, completed_at]
+    relations:
+    - {to: Channel, kind: many-to-one, via: channel}
+    - {to: OrderItem, kind: one-to-many, via: order}
+    - {to: Shipment, kind: one-to-many, via: order}
+    - {to: Payment, kind: one-to-many, via: order}
+    - {to: PromotionCoupon, kind: many-to-one, via: promotion_coupon}
+    - {to: Promotion, kind: many-to-many, via: promotions}
+    - {to: OrderCheckout, kind: one-to-one, via: checkout_state}
+    - {to: OrderPayment, kind: one-to-one, via: payment_state}
+    - {to: OrderShipping, kind: one-to-one, via: shipping_state}
+  OrderCheckout:
+    fields: [state]
+    relations:
+    - {to: Order, kind: many-to-one, via: order}
+  OrderPayment:
+    fields: [state]
+    relations:
+    - {to: Order, kind: many-to-one, via: order}
+    - {to: Payment, kind: one-to-many, via: payments}
+  OrderShipping:
+    fields: [state]
+    relations:
+    - {to: Order, kind: many-to-one, via: order}
+    - {to: Shipment, kind: one-to-many, via: shipments}
+  OrderItem:
+    fields: [variant, quantity, unit_price, total, adjustments]
+    relations:
+    - {to: Order, kind: many-to-one, via: order}
+    - {to: ProductVariant, kind: many-to-one, via: variant}
+  Shipment:
+    fields: [id, order, method, state, adjustments, shipping_units]
+    relations:
+    - {to: Order, kind: many-to-one, via: order}
+    - {to: ShippingMethod, kind: many-to-one, via: method}
+  Payment:
+    fields: [id, order, method, amount, currency_code, state, details]
+    relations:
+    - {to: Order, kind: many-to-one, via: order}
+    - {to: PaymentMethod, kind: many-to-one, via: method}
+  PaymentMethod:
+    fields: [id, code, environment, position, gateway_config, channels, enabled]
+    relations:
+    - {to: PaymentGatewayConfig, kind: many-to-one, via: gateway_config}
+    - {to: Channel, kind: many-to-many, via: channels}
+  PaymentGatewayConfig:
+    fields: [factory_name, environment, config]
+  Product:
+    fields: [id, code, enabled, options, variants, taxons, channels, attributes, associations]
+    relations:
+    - {to: ProductVariant, kind: one-to-many, via: variants}
+    - {to: Taxon, kind: many-to-many, via: taxons}
+    - {to: Channel, kind: many-to-many, via: channels}
+    - {to: OrderItem, kind: one-to-many, via: product}
+  ProductVariant:
+    fields: [id, code, product, option_values, channel_pricings, on_hand, on_hold, tracked, shipping_required, enabled, position]
+    relations:
+    - {to: Product, kind: many-to-one, via: product}
+    - {to: ProductOptionValue, kind: many-to-many, via: option_values}
+    - {to: ChannelPricing, kind: one-to-many, via: channel_pricings}
+    - {to: OrderItem, kind: one-to-many, via: variant}
+  ProductOption:
+    fields: [code, values, position]
+    relations:
+    - {to: ProductOptionValue, kind: one-to-many, via: values}
+  ProductOptionValue:
+    fields: [code, option]
+    relations:
+    - {to: ProductOption, kind: many-to-one, via: option}
+    - {to: ProductVariant, kind: many-to-many, via: option_values}
+  Taxon:
+    fields: [code, parent, children, products]
+    relations:
+    - {to: Taxon, kind: many-to-one, via: parent}
+    - {to: Product, kind: many-to-many, via: products}
+  Channel:
+    fields: [code, name, base_currency, default_locale, currencies, locales, countries, default_tax_zone, tax_calculation_strategy, menu_taxon, skipping_shipping_step_allowed, skipping_payment_step_allowed]
+    relations:
+    - {to: Order, kind: one-to-many, via: channel}
+    - {to: ChannelPricing, kind: one-to-many, via: channel}
+    - {to: PaymentMethod, kind: many-to-many, via: channels}
+    - {to: Promotion, kind: many-to-many, via: channels}
+    - {to: ShippingMethod, kind: many-to-many, via: channels}
+  ChannelPricing:
+    fields: [channel, price, original_price]
+    relations:
+    - {to: Channel, kind: many-to-one, via: channel}
+    - {to: ProductVariant, kind: many-to-one, via: variant}
+  Promotion:
+    fields: [id, code, name, priority, exclusive, usage_limit, used, starts_at, ends_at, coupon_based, applies_to_discounted, channels, rules, actions, archived_at]
+    relations:
+    - {to: PromotionCoupon, kind: one-to-one, via: coupon}
+    - {to: PromotionRule, kind: one-to-many, via: rules}
+    - {to: PromotionAction, kind: one-to-many, via: actions}
+    - {to: Order, kind: many-to-many, via: promotions}
+    - {to: OrderPromotionUsage, kind: one-to-many, via: promotion}
+  PromotionCoupon:
+    fields: [id, code, usage_limit, per_customer_usage_limit, used, expires_at, reusable_from_cancelled_orders, track_usage_since]
+    relations:
+    - {to: Promotion, kind: one-to-one, via: promotion}
+    - {to: Order, kind: many-to-one, via: promotion_coupon}
+    - {to: OrderPromotionUsage, kind: one-to-many, via: coupon}
+  PromotionRule:
+    fields: [type, configuration]
+    relations:
+    - {to: Promotion, kind: many-to-one, via: promotion}
+  PromotionAction:
+    fields: [type, configuration]
+    relations:
+    - {to: Promotion, kind: many-to-one, via: promotion}
+  OrderPromotionUsage:
+    fields: [promotion, coupon, used]
+    relations:
+    - {to: Promotion, kind: many-to-one, via: promotion}
+    - {to: PromotionCoupon, kind: many-to-one, via: coupon}
+  ShippingMethod:
+    fields: [id, code, position, category, category_requirement, calculator, configuration, rules, zones, min_delivery_time_days, max_delivery_time_days]
+    relations:
+    - {to: ShippingCategory, kind: many-to-one, via: category}
+    - {to: ShippingMethodRule, kind: one-to-many, via: rules}
+    - {to: Zone, kind: many-to-many, via: zones}
+    - {to: Shipment, kind: one-to-many, via: method}
+  ShippingCategory:
+    fields: [code, name]
+    relations:
+    - {to: ShippingMethod, kind: one-to-many, via: category}
+  Zone:
+    fields: [code, members, zones]
+    relations:
+    - {to: ShippingMethod, kind: many-to-many, via: zones}
+    - {to: Zone, kind: many-to-one, via: parent}
+  ShippingMethodRule:
+    fields: [type, configuration]
+    relations:
+    - {to: ShippingMethod, kind: many-to-one, via: method}
+contracts:
+  shop-api:
+    kind: http
+    producer: checkout
+    consumers: [shopper storefront, headless API clients]
+    idempotency: "checkout transitions are guarded by the state machine graph so retried requests cannot skip or repeat steps (CHK-R01, CHK-R05)"
+    rules: [CHK-R01, CHK-R02, CHK-R06, CAT-R04, CAT-R10]
+  gateway-callbacks:
+    kind: http
+    producer: Payum payment gateways
+    consumers: [payments]
+    idempotency: "gateway actions are idempotent per payment and action; state transitions follow the payment graph and completed payments can only be refunded (PAY-R02, PAY-R03)"
+    rules: [PAY-R02, PAY-R03, PAY-R05, PAY-R07, PAY-R09]
+  order-processing:
+    kind: job
+    producer: checkout
+    consumers: [promotions, shipping]
+    idempotency: "the processor reverts applied adjustments then re-applies them, so repeated runs converge to the same totals (CHK-R13, PRM-R06, SHP-R11)"
+    on_failure: "a processor failure aborts the transition and the order keeps its previous state; completion re-validates stock first (CHK-R15, NF02)"
+    rules: [CHK-R13, CHK-R14, CHK-R15, PRM-R06, SHP-R11]
+external:
+- Payum payment gateways
+- shopper storefront
+- headless API clients
+structure:
+- src/Sylius/Bundle: core bundles for checkout, catalog, shipping, payments and promotions
+- src/Sylius/Api: API Platform shop API resources and providers
+- config/: Symfony services, state machine graphs and routing per bundle
+- tests/: PHPUnit integration specs per domain

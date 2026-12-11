@@ -1,0 +1,112 @@
+domain: remote
+prefix: REM
+summary: Remote write queueing with WAL durability and retries, remote read proxying, metadata shipping and the federation endpoint that exposes the most recent samples of selected series.
+patterns: [embedded-queue]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: storage/remote QueueManager shards
+      source: WAL watcher over the remote-write WAL
+      sink: remote write endpoints
+    evidence: ["storage/remote/queue_manager.go", "storage/remote/write_handler.go"]
+    note: "samples are appended to a WAL and sharded queues retry sending to remote endpoints in-process"
+entities:
+  RemoteWriteConfig:
+  - url
+  - remote_timeout
+  - write_relabel_configs
+  - queue_config
+  - protobuf_message
+  - mode
+  - send_exemplars
+  - send_native_histograms
+  - headers
+  - name
+  RemoteReadConfig:
+  - url
+  - required_matchers
+  - read_recent
+  - remote_timeout
+  WriteQueue:
+  - shards
+  - capacity
+  - pending_samples
+  - highest_timestamp
+  - retry_state
+  RemoteWriteRequest:
+  - timeseries
+  - exemplars
+  - metadata
+states:
+  WriteQueue: running -> backing_off -> drained | stopped
+  RemoteWriteRequest: queued -> batched -> sent | retried | dropped
+permissions:
+  operator:
+  - configure_remote_endpoints
+  - query_federation
+  - receive_remote_read
+rules:
+  REM-R01: Every remote_write config requires a non-empty url, and every remote_read config likewise requires at least one url.
+  REM-R02: Samples pass through write_relabel_configs before enqueue; samples dropped by relabeling are never sent to the remote endpoint.
+  REM-R03: Global external_labels are merged into every series sent through remote write, and a series label already present on the series takes precedence over the external label of the same name.
+  REM-R04: Enqueued samples are persisted to a local WAL so a restart can resume sending instead of losing the backlog.
+  REM-R05: The send queue splits samples into batches of at most 2000 samples by default and spreads them across up to 50 shards sized by observed send rate.
+  REM-R06: Failed sends retry with exponential backoff starting near 5 milliseconds and capped at the configured max backoff, defaulting to 5 seconds.
+  REM-R07: A sample older than the configured sample_age_limit is dropped before sending instead of being retried forever.
+  REM-R08: Metric metadata is shipped to the remote endpoint on a send interval defaulting to 1 minute, capped at 2000 metadata entries per send.
+  REM-R09: Remote write 2.0 modes such as stateless require native histograms to be enabled and forbid the NHCB-to-classic conversion flag.
+  REM-R10: A remote_read config forwards queries to its configured endpoints and can restrict them with required_matchers that are ANDed into every query.
+  REM-R11: The federation endpoint requires at least one match[] selector and returns only the most recent sample of each matching series within the lookback delta.
+  REM-R12: In agent mode remote_read and rule_files are rejected at config load while remote_write remains permitted.
+use_cases:
+  REM-UC01:
+    priority: P1
+    story: Operator forwards all samples to a remote TSDB reliably
+    rules:
+    - REM-R01
+    - REM-R02
+    - REM-R04
+    - REM-R05
+    - REM-R06
+    acceptance:
+    - Given a remote_write url, when samples are appended locally, then relabeled samples are batched and sent to the endpoint
+    - Given the endpoint is down, when sends fail, then samples stay queued in the WAL and retry with capped backoff
+    - Given the process restarts with a backlog, when the queue initializes, then pending WAL samples resume sending
+  REM-UC02:
+    priority: P2
+    story: Remote endpoint receives consistent external labels
+    rules:
+    - REM-R03
+    acceptance:
+    - Given external_labels region=us-east, when a sample is sent, then the series carries region=us-east unless the series already defines it
+  REM-UC03:
+    priority: P2
+    story: Downstream Prometheus queries this server's data through federation or remote read
+    rules:
+    - REM-R10
+    - REM-R11
+    acceptance:
+    - Given a federation request with match[]={job="api"}, when the handler runs, then only the newest sample per matching series is returned
+    - Given a federation request without match[], when it is parsed, then the request fails as bad data
+    - Given a remote_read endpoint with required_matchers, when a query arrives, then the matchers are injected into the query sent upstream
+  REM-UC04:
+    priority: P3
+    story: Operator runs Prometheus in agent mode forwarding only
+    rules:
+    - REM-R12
+    acceptance:
+    - Given agent mode with a remote_write config, when the config loads, then startup succeeds
+    - Given agent mode with remote_read or rule_files configured, when the config loads, then loading fails naming the forbidden field
+  REM-UC05:
+    priority: P3
+    story: Stale backlog is shed instead of flooding a recovered endpoint
+    rules:
+    - REM-R07
+    - REM-R08
+    acceptance:
+    - Given sample_age_limit configured, when queued samples exceed the age, then they are dropped and counted before sending
+    - Given metadata enabled, when the send interval elapses, then up to 2000 metadata entries are shipped
+discarded_packs: {}
+edge_cases:
+- Remote write 2.0 stateless mode silently forces send_native_histograms on, so explicitly disabling it is a config error -> REM-R09
+- Queue shards resize dynamically: capacity per shard is fixed but shard count follows the rate of samples in versus samples out -> REM-R05

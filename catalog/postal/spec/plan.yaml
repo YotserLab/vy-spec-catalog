@@ -1,0 +1,208 @@
+stack:
+  backend: "Ruby on Rails 8"
+  database: "MySQL via mysql2"
+  queue: "database-backed worker queue with row locking, no external broker (NF01)"
+  frontend: "server-rendered Rails views with JS assets"
+  inbound: "SMTP receiver plus HTTP endpoints on routes"
+  outbound: "SMTP delivery with per-message IP allocation from IP pools (NF02)"
+  spam: "SpamAssassin, Rspamd or ClamAV checkers (MSG-R03)"
+decisions:
+  D01:
+    decision: "Use a database-backed queue with worker row locking instead of Redis or a dedicated broker"
+    because: "multiple workers must never double-process a queued message without adding infrastructure (NF01, constraints.infra_allowed)"
+    rejected: "Redis-backed Sidekiq or a RabbitMQ broker"
+    accepted_loss: "queue throughput is bounded by database polling"
+    revisit_when: "message volume saturates database-backed polling"
+  D02:
+    decision: "Keep the app stateless apart from MySQL so web and worker roles scale independently"
+    because: "horizontal scaling without sticky sessions fits the small-cluster infra in constraints.infra_allowed"
+    rejected: "a session-affine monolith holding in-memory job state"
+    accepted_loss: "all worker coordination goes through the database, adding latency"
+    revisit_when: "latency requirements demand in-memory coordination"
+  D03:
+    decision: "Route inbound mail to pluggable endpoint types (SMTP, HTTP, address) instead of hosting mailboxes"
+    because: "Postal is a delivery router, not a mailbox provider (out_of_scope: no IMAP/JMAP/webmail)"
+    rejected: "built-in mailbox storage and IMAP access"
+    accepted_loss: "users must run separate mail storage for mailboxes"
+    revisit_when: "mailbox hosting becomes a product requirement"
+data_model:
+  Credential:
+    fields: [id, uuid, serverId, key, type, name, options, hold, lastUsedAt, createdAt, updatedAt]
+    relations:
+      - {to: Server, kind: many-to-one, via: serverId}
+  QueuedMessage:
+    fields: [id, serverId, messageId, domain, routeId, lockedBy, lockedAt, retryAfter, attempts, ipAddressId, manual, batchKey, priority, createdAt, updatedAt]
+    relations:
+      - {to: Server, kind: many-to-one, via: serverId}
+      - {to: Message, kind: many-to-one, via: messageId}
+      - {to: Route, kind: many-to-one, via: routeId}
+  Message:
+    fields: [id, uuid, serverId, scope, endpointType, endpointId, rcptTo, sender, subject, status, held, holdExpiry, spam, spamScore, threat, inspected, tag, bounce, bounceForId, timestamp, createdAt]
+    relations:
+      - {to: Server, kind: many-to-one, via: serverId}
+      - {to: Message, kind: many-to-one, via: bounceForId}
+      - {to: Delivery, kind: one-to-many, via: messageId}
+  Delivery:
+    fields: [id, messageId, status, details, output, timestamp]
+    relations:
+      - {to: Message, kind: many-to-one, via: messageId}
+  Suppression:
+    fields: [id, type, address, reason, timestamp, keepUntil]
+    relations: []
+  Domain:
+    fields: [id, uuid, name, ownerType, ownerId, serverId, verificationMethod, verificationToken, verifiedAt, mxStatus, mxError, spfStatus, spfError, dkimStatus, dkimError, returnPathStatus, returnPathError, dkimPrivateKey, dkimIdentifierString, pendingDkimPrivateKey, pendingDkimIdentifierString, incoming, outgoing, useForAny, createdAt, updatedAt]
+    relations:
+      - {to: Server, kind: many-to-one, via: serverId}
+      - {to: Organization, kind: many-to-one, via: ownerId}
+      - {to: Route, kind: one-to-many, via: domainId}
+  User:
+    fields: [id, uuid, emailAddress, firstName, lastName, passwordDigest, admin, emailVerifiedAt, emailVerificationToken, passwordResetToken, passwordResetTokenValidUntil, oidcIssuer, oidcUid, timeZone, createdAt, updatedAt]
+    relations:
+      - {to: OrganizationUser, kind: one-to-many, via: userId}
+  Organization:
+    fields: [id, uuid, name, permalink, timeZone, ownerId, ipPoolId, suspendedAt, suspensionReason, deletedAt, createdAt, updatedAt]
+    relations:
+      - {to: User, kind: many-to-one, via: ownerId}
+      - {to: IPPool, kind: many-to-one, via: ipPoolId}
+      - {to: Server, kind: one-to-many, via: organizationId}
+      - {to: OrganizationUser, kind: one-to-many, via: organizationId}
+      - {to: OrganizationIPPool, kind: one-to-many, via: organizationId}
+  OrganizationUser:
+    fields: [id, organizationId, userId, admin, allServers]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organizationId}
+      - {to: User, kind: many-to-one, via: userId}
+  Server:
+    fields: [id, uuid, organizationId, name, permalink, mode, priority, sendLimit, sendLimitApproachingAt, sendLimitExceededAt, spamThreshold, spamFailureThreshold, outboundSpamThreshold, postmasterAddress, privacyMode, allowSender, rawMessageRetentionDays, rawMessageRetentionSize, messageRetentionDays, ipPoolId, suspendedAt, suspensionReason, deletedAt, createdAt, updatedAt]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organizationId}
+      - {to: IPPool, kind: many-to-one, via: ipPoolId}
+      - {to: Domain, kind: one-to-many, via: serverId}
+      - {to: Route, kind: one-to-many, via: serverId}
+      - {to: Credential, kind: one-to-many, via: serverId}
+      - {to: QueuedMessage, kind: one-to-many, via: serverId}
+      - {to: SMTPEndpoint, kind: one-to-many, via: serverId}
+      - {to: HTTPEndpoint, kind: one-to-many, via: serverId}
+      - {to: AddressEndpoint, kind: one-to-many, via: serverId}
+      - {to: Webhook, kind: one-to-many, via: serverId}
+  IPPool:
+    fields: [id, uuid, name, default, createdAt, updatedAt]
+    relations:
+      - {to: IPPoolRule, kind: one-to-many, via: ipPoolId}
+      - {to: OrganizationIPPool, kind: one-to-many, via: ipPoolId}
+  IPPoolRule:
+    fields: [id, uuid, ownerType, ownerId, ipPoolId, fromText, toText]
+    relations:
+      - {to: IPPool, kind: many-to-one, via: ipPoolId}
+      - {to: Organization, kind: many-to-one, via: ownerId}
+  OrganizationIPPool:
+    fields: [id, organizationId, ipPoolId]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organizationId}
+      - {to: IPPool, kind: many-to-one, via: ipPoolId}
+  Route:
+    fields: [id, uuid, serverId, domainId, endpointId, endpointType, name, spamMode, mode, token, createdAt, updatedAt]
+    relations:
+      - {to: Server, kind: many-to-one, via: serverId}
+      - {to: Domain, kind: many-to-one, via: domainId}
+      - {to: SMTPEndpoint, kind: many-to-one, via: endpointId}
+      - {to: HTTPEndpoint, kind: many-to-one, via: endpointId}
+      - {to: AddressEndpoint, kind: many-to-one, via: endpointId}
+      - {to: QueuedMessage, kind: one-to-many, via: routeId}
+      - {to: AdditionalRouteEndpoint, kind: one-to-many, via: routeId}
+  SMTPEndpoint:
+    fields: [id, uuid, serverId, name, hostname, sslMode, port, error, disabledUntil, lastUsedAt, createdAt, updatedAt]
+    relations:
+      - {to: Server, kind: many-to-one, via: serverId}
+  HTTPEndpoint:
+    fields: [id, uuid, serverId, name, url, encoding, format, stripReplies, includeAttachments, timeout, error, disabledUntil, lastUsedAt, createdAt, updatedAt]
+    relations:
+      - {to: Server, kind: many-to-one, via: serverId}
+  AddressEndpoint:
+    fields: [id, uuid, serverId, address, lastUsedAt, createdAt, updatedAt]
+    relations:
+      - {to: Server, kind: many-to-one, via: serverId}
+  AdditionalRouteEndpoint:
+    fields: [id, routeId, endpointId, endpointType]
+    relations:
+      - {to: Route, kind: many-to-one, via: routeId}
+      - {to: SMTPEndpoint, kind: many-to-one, via: endpointId}
+      - {to: HTTPEndpoint, kind: many-to-one, via: endpointId}
+      - {to: AddressEndpoint, kind: many-to-one, via: endpointId}
+  Webhook:
+    fields: [id, uuid, serverId, name, url, enabled, sign, allEvents, lastUsedAt, createdAt, updatedAt]
+    relations:
+      - {to: Server, kind: many-to-one, via: serverId}
+      - {to: WebhookEvent, kind: one-to-many, via: webhookId}
+      - {to: WebhookRequest, kind: one-to-many, via: webhookId}
+  WebhookEvent:
+    fields: [id, webhookId, event, createdAt]
+    relations:
+      - {to: Webhook, kind: many-to-one, via: webhookId}
+  WebhookRequest:
+    fields: [id, uuid, serverId, webhookId, event, url, payload, attempts, error, retryAfter, lockedBy, lockedAt, createdAt]
+    relations:
+      - {to: Server, kind: many-to-one, via: serverId}
+      - {to: Webhook, kind: many-to-one, via: webhookId}
+contracts:
+  smtp_inbound:
+    kind: queue
+    producer: SMTP clients and mail servers
+    consumers: [routes, delivery]
+    idempotency: "each accepted message is enqueued once; the SMTP transaction rejects on failure so the sender retries"
+    on_failure: "connection errors reject the SMTP transaction before enqueue; already-queued messages are unaffected"
+    rules: [RT-R03, MSG-R01, MSG-R02]
+  endpoint_delivery:
+    kind: job
+    producer: delivery
+    consumers: [routes]
+    idempotency: "delivery attempts are recorded per message; retries resume from the stored status"
+    on_failure: "SoftFail requeues with retry_after backoff and reallocates the outbound IP (MSG-R10); HardFail records the delivery and may suppress the recipient (MSG-R08, MSG-R09)"
+    rules: [MSG-R09, MSG-R10, MSG-R15, RT-R14]
+  http_api:
+    kind: http
+    producer: HTTP API clients
+    consumers: [credentials, delivery]
+    idempotency: "API sends are keyed by server credential; repeated identical sends create distinct messages by design"
+    rules: [CRD-R08, MSG-R01, MSG-R02]
+  spam_inspection:
+    kind: job
+    producer: delivery
+    consumers: [SpamAssassin, Rspamd, ClamAV]
+    idempotency: "inspection runs once per message before delivery; the score and threat flag are stored on the message"
+    on_failure: "checker failures are evaluated against the server spam thresholds; flagged mail follows the route spam mode (MSG-R04, MSG-R05)"
+    rules: [MSG-R03, MSG-R04, MSG-R05]
+  message_events:
+    kind: event
+    producer: delivery
+    consumers: [webhooks]
+    idempotency: "each message event produces at most one WebhookEvent row per subscribed webhook"
+    on_failure: "the message lifecycle continues regardless; webhook delivery is retried independently (WHK-R05, WHK-R06)"
+    rules: [WHK-R01, WHK-R07, MSG-R09]
+  webhook_post:
+    kind: http
+    producer: webhooks
+    consumers: [Webhook subscriber endpoints]
+    idempotency: "each request carries a uuid and optional signature; only 2xx counts as success (WHK-R04)"
+    rules: [WHK-R03, WHK-R04, WHK-R05, WHK-R09]
+  domain_verification:
+    kind: job
+    producer: domains
+    consumers: [public DNS]
+    idempotency: "DNS checks are re-runnable and overwrite mx/spf/dkim/return-path status each run (DOM-R07)"
+    on_failure: "failed checks store an error status that is retried on the next check cycle"
+    rules: [DOM-R02, DOM-R04, DOM-R07, DOM-R10]
+external:
+  - SMTP clients and mail servers
+  - HTTP API clients
+  - Webhook subscriber endpoints
+  - SpamAssassin
+  - Rspamd
+  - ClamAV
+  - public DNS
+  - endpoint mail servers
+structure:
+  app: app/controllers, app/models, app/services, app/lib/worker (DB-backed jobs)
+  config: config/ (database, postal.yml, environments)
+  db: db/migrate (MySQL schema)
+  frontend: app/assets, app/views (Rails UI)

@@ -1,0 +1,220 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go modules; servers and controllers share one binary"
+  api: "Kubernetes CRDs plus norman/steve aggregated API for compatibility"
+  frontend: "React dashboard (separate app) over the aggregated API; UIPlugin extension points"
+  data: "Kubernetes API objects (CRDs, Secrets, ConfigMaps); no dedicated database"
+  jobs: "long-running work as Operation CRDs executed by pods in the downstream cluster"
+decisions:
+  D01:
+    decision: "Model every Rancher resource as a Kubernetes CRD reconciled on the management cluster"
+    because: "One reconciliation model gives status conditions and observedGeneration for free; NF03 and NF04 rely on it and constraints require a Kubernetes management cluster (infra_allowed)."
+    rejected: "Custom datastore plus bespoke REST-only API"
+    accepted_loss: "Rancher itself must run on a Kubernetes cluster"
+    revisit_when: "A Kubernetes-free control plane becomes a requirement"
+  D02:
+    decision: "Propagate RBAC downstream via role-template bindings on each target cluster"
+    because: "Permissions must follow workloads; NF03 requires independent local and downstream status conditions."
+    rejected: "Permissions enforced only in the management plane"
+    accepted_loss: "Bindings are reconciled once per downstream cluster"
+    revisit_when: "Downstream clusters become read-only views"
+  D03:
+    decision: "Run Helm releases and cluster operations as Kubernetes pods inside the downstream cluster"
+    because: "Work executes with cluster credentials close to the workload; NF04 bounds status conditions at 32 and constraints allow downstream Kubernetes clusters."
+    rejected: "Executing all mutations centrally in the management plane"
+    accepted_loss: "Requires agent connectivity to every managed cluster"
+    revisit_when: "Air-gapped downstream clusters without agent access"
+  D04:
+    decision: "Store token secrets hashed in cattle-system namespace Secrets"
+    because: "AUT-R03/AUT-R04 require single-display secrets and hashed storage on the Kubernetes API."
+    rejected: "Plaintext tokens in etcd or a separate secret store"
+    accepted_loss: "Secret rotation follows Kubernetes RBAC on cattle-system"
+    revisit_when: "External secret managers become a hard requirement"
+  D05:
+    decision: "Keep the legacy norman API as an aggregation layer over the same CRD resources"
+    because: "Existing clients keep working while controllers converge on the CRD model (A02)."
+    rejected: "Removing the norman surface in one release"
+    accepted_loss: "Two API surfaces to maintain during migration"
+    revisit_when: "Norman usage drops to zero in telemetry"
+data_model:
+  App:
+    fields: ["name: string", "releaseName: string", "chart: string", "values: map", "version: int", "namespace: string", "helmVersion: string", "resources: list"]
+    relations:
+      - {to: ClusterRepo, kind: many-to-one, via: chart}
+      - {to: HelmOperation, kind: one-to-many, via: releaseName}
+  ClusterRepo:
+    fields: ["url: string", "gitRepo: string", "gitBranch: string", "refreshInterval: duration", "clientSecret: secret-ref", "caBundle: string", "enabled: bool", "forceUpdate: bool"]
+  HelmOperation:
+    fields: ["action: string", "chart: string", "version: string", "releaseName: string", "namespace: string", "command: string", "podName: string"]
+    relations:
+      - {to: App, kind: many-to-one, via: releaseName}
+      - {to: Cluster, kind: many-to-one, via: namespace}
+  UIPlugin:
+    fields: ["entries: list", "tabs: list"]
+  User:
+    fields: ["username: string", "displayName: string", "principalIds: list", "enabled: bool", "mustChangePassword: bool", "password: write-only"]
+    relations:
+      - {to: Principal, kind: many-to-many, via: principalIds}
+      - {to: Token, kind: one-to-many, via: userId}
+      - {to: ClusterUserAttribute, kind: one-to-many, via: username}
+  Principal:
+    fields: ["provider: string", "externalId: string", "displayName: string"]
+    relations:
+      - {to: User, kind: many-to-many, via: principalIds}
+      - {to: Token, kind: one-to-many, via: userPrincipal}
+  Token:
+    fields: ["name: string", "userPrincipal: string", "groupPrincipals: list", "userId: string", "ttl: duration", "expiresAt: timestamp", "expired: bool", "enabled: bool", "isDerived: bool", "lastUsedAt: timestamp"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: Principal, kind: many-to-one, via: userPrincipal}
+  ClusterUserAttribute:
+    fields: ["groups: list", "lastRefresh: timestamp", "needsRefresh: bool", "enabled: bool"]
+    relations:
+      - {to: User, kind: many-to-one, via: username}
+  Cluster:
+    fields: ["name: string", "namespace: string", "spec: provisioning spec", "status: observed status"]
+    relations:
+      - {to: MachinePool, kind: one-to-many, via: spec.machinePools}
+      - {to: KontainerDriver, kind: many-to-one, via: spec.driver}
+      - {to: ManagementCluster, kind: one-to-one, via: status.clusterName}
+      - {to: Project, kind: one-to-many, via: clusterName}
+      - {to: Operation, kind: one-to-many, via: clusterRef}
+  MachinePool:
+    fields: ["name: string", "etcdRole: bool", "controlPlaneRole: bool", "workerRole: bool", "autoscaling: map"]
+    relations:
+      - {to: Cluster, kind: many-to-one, via: machinePools}
+  KontainerDriver:
+    fields: ["name: string", "url: string", "whitelistDomains: list"]
+  ManagementCluster:
+    fields: ["displayName: string", "kubeConfig: write-only", "driver: string", "apiEndpoint: string", "serviceAccountToken: string"]
+    relations:
+      - {to: KontainerDriver, kind: many-to-one, via: driver}
+      - {to: Cluster, kind: one-to-one, via: clusterName}
+  Operation:
+    fields: ["clusterRef: string", "paused: bool", "cancel: bool", "ttl: duration", "phase: enum", "conditions: list"]
+    relations:
+      - {to: Cluster, kind: many-to-one, via: clusterRef}
+  ETCDSnapshotSave:
+    fields: ["s3Config: map", "schedule: cron"]
+    relations:
+      - {to: Cluster, kind: many-to-one, via: clusterRef}
+  ETCDSnapshotRestore:
+    fields: ["snapshotName: string"]
+    relations:
+      - {to: Cluster, kind: many-to-one, via: clusterRef}
+  CertificateRotation:
+    fields: ["regenerationDeadline: timestamp"]
+    relations:
+      - {to: Cluster, kind: many-to-one, via: clusterRef}
+  EncryptionKeyRotation:
+    fields: ["rotateSecrets: bool"]
+    relations:
+      - {to: Cluster, kind: many-to-one, via: clusterRef}
+  Project:
+    fields: ["displayName: string", "description: string", "clusterName: string", "resourceQuota: map", "namespaceDefaultResourceQuota: map", "containerDefaultResourceLimit: map", "status: conditions"]
+    relations:
+      - {to: Cluster, kind: many-to-one, via: clusterName}
+      - {to: ProjectMember, kind: one-to-many, via: members}
+      - {to: Namespace, kind: one-to-many, via: projectId}
+  ProjectMember:
+    fields: ["userPrincipalName: string", "roleTemplateName: string"]
+    relations:
+      - {to: RoleTemplate, kind: many-to-one, via: roleTemplateName}
+      - {to: ProjectRoleTemplateBinding, kind: one-to-one, via: userPrincipalName}
+  Namespace:
+    fields: ["projectId annotation: string"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+  GlobalRole:
+    fields: ["rules: list", "fleetWorkspacePermission: string"]
+    relations:
+      - {to: GlobalRoleBinding, kind: one-to-many, via: globalRoleName}
+  GlobalRoleBinding:
+    fields: ["userName: string", "groupPrincipalName: string", "userPrincipalName: string", "globalRoleName: string"]
+    relations:
+      - {to: GlobalRole, kind: many-to-one, via: globalRoleName}
+      - {to: User, kind: many-to-one, via: userName}
+      - {to: Principal, kind: many-to-one, via: userPrincipalName}
+  RoleTemplate:
+    fields: ["displayName: string", "rules: list", "clusterScopedRules: list", "context: enum", "builtin: bool", "external: bool", "hidden: bool", "locked: bool", "roleTemplateNames: list", "creator defaults: map"]
+    relations:
+      - {to: RoleTemplate, kind: many-to-many, via: roleTemplateNames}
+      - {to: ProjectRoleTemplateBinding, kind: one-to-many, via: roleTemplateName}
+      - {to: ClusterRoleTemplateBinding, kind: one-to-many, via: roleTemplateName}
+      - {to: ProjectMember, kind: one-to-many, via: roleTemplateName}
+  ProjectRoleTemplateBinding:
+    fields: ["projectName: string", "userPrincipalName: string", "roleTemplateName: string"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectName}
+      - {to: RoleTemplate, kind: many-to-one, via: roleTemplateName}
+      - {to: Principal, kind: many-to-one, via: userPrincipalName}
+  ClusterRoleTemplateBinding:
+    fields: ["clusterName: string", "userPrincipalName: string", "roleTemplateName: string"]
+    relations:
+      - {to: Cluster, kind: many-to-one, via: clusterName}
+      - {to: RoleTemplate, kind: many-to-one, via: roleTemplateName}
+      - {to: Principal, kind: many-to-one, via: userPrincipalName}
+contracts:
+  management-crud:
+    kind: http
+    producer: clusters
+    consumers: [apps, operations, projects, rbac, auth]
+    idempotency: "Kubernetes API semantics: create/update are generation-tracked (observedGeneration)"
+    rules: [RCH-R01, PRJ-R01, RBA-R10, OPS-R01]
+  helm-release:
+    kind: job
+    producer: apps
+    consumers: [cluster-agent]
+    idempotency: "helm upgrade is release-scoped; the Operation carries action, chart, version and namespace"
+    on_failure: "Operation status.phase records Failed; App status.summary shows the error (APP-R03)"
+    rules: [APP-R11, APP-R03]
+  cluster-operations:
+    kind: job
+    producer: operations
+    consumers: [cluster-agent]
+    idempotency: "Operation CRDs embed OperationSpec; paused/cancel/ttl make retries safe (OPS-R02)"
+    on_failure: "phase Failed or Canceled is persisted; cancel is terminal and requires recreating the operation"
+    rules: [OPS-R01, OPS-R04, OPS-R09]
+  rbac-propagation:
+    kind: event
+    producer: rbac
+    consumers: [clusters]
+    idempotency: "Binding status tracks local and downstream conditions independently (RBA-R11)"
+    on_failure: "Downstream condition set to Error; binding remains until corrected"
+    rules: [RBA-R10, RBA-R11, RBA-R12]
+  sso-login:
+    kind: http
+    producer: "OIDC identity providers"
+    consumers: [auth]
+    idempotency: "na: interactive login; tokens carry expiresAt and are rejected once expired"
+    rules: [AUT-R02, AUT-R08]
+  repo-index-refresh:
+    kind: http
+    producer: "Helm chart repositories"
+    consumers: [apps]
+    idempotency: "Index cached in a ConfigMap; refreshInterval and forceUpdate control refresh (APP-R06)"
+    rules: [APP-R05, APP-R06, APP-R08]
+  group-membership-sync:
+    kind: job
+    producer: "OIDC identity providers"
+    consumers: [auth]
+    idempotency: "ClusterUserAttribute.needsRefresh dedupes repeated syncs (AUT-R09)"
+    on_failure: "needsRefresh stays true and the attribute is retried on the next refresh cycle"
+    rules: [AUT-R09, AUT-R02]
+external:
+  - "OIDC identity providers"
+  - "LDAP and Active Directory"
+  - "SAML identity providers"
+  - "cloud providers"
+  - "Helm chart repositories"
+  - "cluster-agent"
+  - "S3-compatible object storage"
+  - "Git providers"
+structure:
+  - "pkg/apis (CRD types: provisioning, management, project, catalog, operation, ui)"
+  - "pkg/wrangler (generic CRD controllers)"
+  - "pkg/controllers (per-resource reconcilers)"
+  - "pkg/auth and pkg/auth/providers (tokens, providers, sessions)"
+  - "pkg/project, pkg/rbac, pkg/helm, pkg/operations, pkg/kontainerdriver"
+  - "pkg/rancher (norman/steve aggregation and schemas)"
+  - "chart (Helm chart deploying Rancher itself)"

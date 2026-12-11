@@ -1,0 +1,163 @@
+# Technical plan for openwebui (upstream open-webui/open-webui).
+stack:
+  backend: "Python FastAPI app serving REST + websocket + static SvelteKit frontend in one process"
+  database: "SQLite by default; PostgreSQL for multi-worker deployments"
+  cache: "Redis (optional, required for multi-worker)"
+  llm_access: "OpenAI-compatible HTTP API to providers (Ollama, OpenAI, Anthropic, etc.)"
+  storage: "local filesystem uploads; S3-compatible storage supported"
+  realtime: "websocket channel for chat streaming events"
+decisions:
+  D01:
+    decision: "Single-process FastAPI backend serving API, websocket and frontend assets"
+    because: "Self-hosted single-container deployment is the primary target; keeps operations simple for home and lab users"
+    rejected: "microservices split or kubernetes orchestration"
+    accepted_loss: "horizontal scaling needs Redis and PostgreSQL instead of being free"
+    revisit_when: "constraints change or multi-node deployments become a requirement"
+  D02:
+    decision: "Per-request permission checks against AccessGrant rows"
+    because: "NF02 requires grant evaluation on every request without leaking unreadable resources"
+    rejected: "role-only checks or cached ACL snapshots"
+    accepted_loss: "one extra lookup per protected resource"
+    revisit_when: "grant evaluation becomes a measured bottleneck"
+  D03:
+    decision: "History tables snapshot models, tools and functions on each write"
+    because: "NF03 requires every write to be reversible through history"
+    rejected: "full event-sourcing audit log"
+    accepted_loss: "duplicated snapshot storage"
+    revisit_when: "history retention policy changes"
+  D04:
+    decision: "Tools, functions and pipelines stored as admin-managed code rows with valves"
+    because: "Upstream treats them as first-class configurable resources editable from the UI"
+    rejected: "external plugin binaries only"
+    accepted_loss: "code stored in the database; mitigated by admin-only writes"
+    revisit_when: "sandboxing requirements tighten"
+data_model:
+  User:
+    fields: ["id", "name", "email", "role", "profileImageUrl", "oauth", "status", "lastActiveAt", "updatedAt"]
+    relations:
+      - {to: Group, kind: many-to-many, via: userIds}
+  Group:
+    fields: ["id", "name", "description", "permissions", "userIds", "createdAt"]
+    relations:
+      - {to: User, kind: many-to-many, via: userIds}
+  AccessGrant:
+    fields: ["id", "resourceType", "resourceId", "principalType", "principalId", "permission"]
+    relations:
+      - {to: User, kind: many-to-one, via: principalId}
+  Chat:
+    fields: ["id", "userId", "title", "chat", "shareId", "shareMode", "archived", "pinned", "folderId", "tags", "createdAt", "updatedAt"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: Folder, kind: many-to-one, via: folderId}
+      - {to: ChatMessage, kind: one-to-many, via: chatId}
+      - {to: SharedChat, kind: one-to-one, via: shareId}
+  ChatMessage:
+    fields: ["id", "chatId", "parentId", "role", "content", "status", "timestamp"]
+    relations:
+      - {to: Chat, kind: many-to-one, via: chatId}
+      - {to: ChatMessage, kind: many-to-one, via: parentId}
+  SharedChat:
+    fields: ["id", "chatId", "userId", "shareMode", "createdAt"]
+    relations:
+      - {to: Chat, kind: many-to-one, via: chatId}
+      - {to: User, kind: many-to-one, via: userId}
+  Folder:
+    fields: ["id", "userId", "name", "parentId"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: Folder, kind: many-to-one, via: parentId}
+  File:
+    fields: ["id", "userId", "name", "filename", "path", "data", "meta", "collectionName", "createdAt", "updatedAt"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  FileAccessGrant:
+    fields: ["resourceType", "resourceId", "principalType", "principalId", "permission"]
+    relations:
+      - {to: User, kind: many-to-one, via: principalId}
+  Knowledge:
+    fields: ["id", "userId", "name", "description", "data", "fileIds", "accessGrants", "createdAt", "updatedAt"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: File, kind: many-to-many, via: fileIds}
+      - {to: KnowledgeFile, kind: one-to-many, via: fileIds}
+      - {to: KnowledgeDirectory, kind: one-to-many, via: parentId}
+  KnowledgeFile:
+    fields: ["id", "knowledgeId", "fileId", "name", "status", "createdAt"]
+    relations:
+      - {to: Knowledge, kind: many-to-one, via: knowledgeId}
+      - {to: File, kind: many-to-one, via: fileId}
+  KnowledgeDirectory:
+    fields: ["id", "knowledgeId", "parentId", "name"]
+    relations:
+      - {to: Knowledge, kind: many-to-one, via: knowledgeId}
+      - {to: KnowledgeDirectory, kind: many-to-one, via: parentId}
+  Model:
+    fields: ["id", "userId", "name", "baseModelId", "params", "meta", "accessGrants", "isActive", "versionId", "createdAt", "updatedAt"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: Model, kind: many-to-one, via: baseModelId}
+      - {to: ModelHistory, kind: many-to-one, via: versionId}
+      - {to: ModelTag, kind: many-to-many, via: models}
+  ModelHistory:
+    fields: ["id", "modelId", "snapshot", "userId", "commitMessage", "createdAt"]
+    relations:
+      - {to: Model, kind: many-to-one, via: modelId}
+      - {to: User, kind: many-to-one, via: userId}
+  ModelTag:
+    fields: ["id", "name", "models"]
+    relations:
+      - {to: Model, kind: many-to-many, via: models}
+  Tool:
+    fields: ["id", "userId", "name", "type", "content", "meta", "accessGrants", "isActive", "isGlobal", "valves", "createdAt", "updatedAt"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  Function:
+    fields: ["id", "userId", "name", "type", "content", "meta", "isActive", "isGlobal", "valves", "createdAt"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  Pipeline:
+    fields: ["id", "userId", "name", "content", "isActive", "valves", "createdAt"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  ToolHistory:
+    fields: ["id", "toolId", "snapshot", "userId", "commitMessage", "createdAt"]
+    relations:
+      - {to: Tool, kind: many-to-one, via: toolId}
+      - {to: User, kind: many-to-one, via: userId}
+contracts:
+  llm_completion:
+    kind: http
+    producer: "OpenAI-compatible LLM provider"
+    consumers: [models, chats]
+    idempotency: "provider-side request id; retries may duplicate completions"
+    rules: [MDL-R01, CHT-R01]
+  rag_retrieval:
+    kind: http
+    producer: knowledge
+    consumers: [chats, models]
+    idempotency: "read-only retrieval; same query returns same chunks while knowledge is unchanged"
+    rules: [KNW-R01, CHT-R02]
+  file_access:
+    kind: http
+    producer: files
+    consumers: [knowledge, chats]
+    idempotency: "file content addressed by id; re-reads are side-effect free"
+    rules: [FIL-R01, KNW-R05]
+  chat_stream:
+    kind: http
+    producer: chats
+    consumers: ["Web client"]
+    idempotency: "websocket stream; reconnect resumes from last message id"
+    rules: [CHT-R04, CHT-R05]
+external:
+  - "OpenAI-compatible LLM provider"
+  - "Ollama"
+  - "OpenAI"
+  - "Anthropic"
+  - "LDAP/Active Directory"
+  - "S3-compatible storage"
+  - "Web client"
+structure:
+  - "backend FastAPI app (routers, models, utils)"
+  - "SvelteKit frontend"
+  - "Dockerfile + docker-compose deployment"

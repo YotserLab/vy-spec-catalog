@@ -1,0 +1,121 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:                      # layer: choice (only what is decided)
+  language: "Ruby on Rails"
+  backend: "Rails monolith with ActiveRecord models and service objects"
+  database: "PostgreSQL as the single system of record (NF01)"
+  jobs: "Sidekiq workers on Redis for outbound email and scheduled checks"
+  search: "Xapian full-text index for requests and authorities"
+  email: "inbound provider transport into RawEmail plus SMTP outbound with per-request reply addresses"
+decisions:                  # D01: "decision (why)" string, or dict (spec_version 2):
+  D01:
+    decision: "Email is the transport: requests and responses travel as messages to per-request reply addresses"
+    because: "public bodies are reachable only by email, so the whole correspondence model is built on routed addresses"
+    rejected: "per-authority web forms or API integrations"
+    accepted_loss: "inbound parsing, gatekeepers and spam handling become core complexity"
+    revisit_when: "authorities adopt structured APIs that can replace email delivery"
+  D02:
+    decision: "Request status is derived from described_state plus dates and never stored redundantly"
+    because: "NF02 keeps display status always consistent with the underlying fields"
+    rejected: "a persisted computed-status column updated by hand"
+    accepted_loss: "status must be recomputed on every read"
+    revisit_when: "status computation cost shows up in profiling on large request sets"
+  D03:
+    decision: "Every meaningful request action appends an InfoRequestEvent row"
+    because: "NF03 gives an ordered, auditable timeline of sent, response, follow-up, edit and status events"
+    rejected: "keeping only the latest state on the request"
+    accepted_loss: "extra rows per action and event-table growth"
+    revisit_when: "event volume needs archival or partitioning"
+  D04:
+    decision: "Outbound mail and scheduled work run on Sidekiq backed by Redis"
+    because: "mail sending must not block web requests and scheduled checks need retries"
+    rejected: "synchronous SMTP sends inside the request cycle"
+    accepted_loss: "a Redis/Sidekiq dependency for all outbound communication"
+    revisit_when: "delivery guarantees require a different queue backend"
+data_model:                 # Entity (from domains): {fields: [...], relations: [{to, kind, via}]}
+  InfoRequest:
+    fields: [id, title, user_id, public_body_id, described_state, awaiting_description, prominence, external_url, allow_new_responses_from, handle_rejected_responses, rejected_incoming_count, comments_allowed, idhash, date_response_required_by, date_very_overdue_after, public_token]
+    relations:
+    - {to: PublicBody, kind: many-to-one, via: public_body_id}
+    - {to: User, kind: many-to-one, via: user_id}
+    - {to: InfoRequestEvent, kind: one-to-many, via: info_request_id}
+    - {to: IncomingMessage, kind: one-to-many, via: info_request_id}
+    - {to: OutgoingMessage, kind: one-to-many, via: info_request_id}
+    - {to: Comment, kind: one-to-many, via: info_request_id}
+  InfoRequestEvent:
+    fields: [id, info_request_id, event_type, created_at, described_state, calculated_state]
+    relations:
+    - {to: InfoRequest, kind: many-to-one, via: info_request_id}
+  IncomingMessage:
+    fields: [id, info_request_id, subject, from_email, body, created_at]
+    relations:
+    - {to: InfoRequest, kind: many-to-one, via: info_request_id}
+  RawEmail:
+    fields: [id, body, headers]
+  PublicBody:
+    fields: [id, name, short_name, url_name, request_email, home_page, publication_scheme, disclosure_log, version, last_edit_editor, last_edit_comment]
+    relations:
+    - {to: PublicBodyChangeRequest, kind: one-to-many, via: public_body_id}
+    - {to: InfoRequest, kind: one-to-many, via: public_body_id}
+  PublicBodyChangeRequest:
+    fields: [id, public_body_id, proposed_changes]
+    relations:
+    - {to: PublicBody, kind: many-to-one, via: public_body_id}
+  OutgoingMessage:
+    fields: [id, info_request_id, message_type, what_doing, body, last_sent_at, from_name]
+    relations:
+    - {to: InfoRequest, kind: many-to-one, via: info_request_id}
+  InfoRequestBatch:
+    fields: [id, user_id, body, sent_at, embargo_duration]
+    relations:
+    - {to: User, kind: many-to-one, via: user_id}
+  User:
+    fields: [id, email, name, email_confirmed, receive_email_alerts, banned, closed, suspended, otp_counter, prominence]
+    relations:
+    - {to: InfoRequest, kind: one-to-many, via: user_id}
+    - {to: InfoRequestBatch, kind: one-to-many, via: user_id}
+    - {to: Comment, kind: one-to-many, via: user_id}
+  Role:
+    fields: [id, name, resource_type, resource_id]
+  Comment:
+    fields: [id, info_request_id, user_id, body, embargo_duration, prominence]
+    relations:
+    - {to: InfoRequest, kind: many-to-one, via: info_request_id}
+    - {to: User, kind: many-to-one, via: user_id}
+contracts:                  # "name": "text -> RULE" or dict {kind, producer, consumers, ...}
+  inbound_email_processing:
+    kind: queue
+    producer: responses
+    consumers: [requests]
+    idempotency: "each RawEmail is processed once; an accepted response creates one IncomingMessage and appends one event"
+    on_failure: "unroutable or spam-flagged mail goes to the holding pen request for admin review instead of being lost"
+    rules: [RSP-R01, RSP-R02, RSP-R06, RSP-R09, RSP-R10, FRQ-R12]
+  followup_send:
+    kind: job
+    producer: followups
+    consumers: [requests, smtp_outbound]
+    idempotency: "an identical body for the same request is rejected, and last_sent_at updates only after a successful send"
+    on_failure: "a failed send leaves the follow-up unsent and the Sidekiq job retries; the request timeline is only appended on success"
+    rules: [FOL-R01, FOL-R03, FOL-R04, FOL-R07, FOL-R09, FOL-R10]
+  batch_request_dispatch:
+    kind: job
+    producer: followups
+    consumers: [requests]
+    idempotency: "each authority in the batch gets exactly one request email per batch send"
+    on_failure: "authorities that fail validation are skipped while the rest of the batch still sends; the batch records what was sent"
+    rules: [FOL-R08, FOL-R09, FOL-R11, AUT-R03, AUT-R04]
+  comment_posting:
+    kind: http
+    producer: comments
+    consumers: [requests]
+    idempotency: "duplicate comment bodies on the same request are rejected, keeping comments idempotent under retries"
+    rules: [COM-R01, COM-R02, COM-R03, COM-R04, COM-R07, FRQ-R15]
+external:
+- "postgresql"
+- "redis_sidekiq"
+- "xapian"
+- "inbound_email_provider"
+- "smtp_outbound"
+structure:                   # main folders/files (optional)
+- "app/models: InfoRequest, InfoRequestEvent, IncomingMessage, OutgoingMessage, PublicBody, User"
+- "app/jobs: Sidekiq workers for mail delivery and scheduled sweeps"
+- "lib/mail_handling: inbound gatekeepers and spam checks (external: PostgreSQL, Redis/Sidekiq, Xapian, inbound email provider, SMTP outbound)"

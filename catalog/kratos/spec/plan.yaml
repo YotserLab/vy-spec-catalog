@@ -1,0 +1,154 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go service built on ory/x; self-service strategies (password, code, oidc, totp, lookup, webauthn) plug into a shared flow engine"
+  api: "public self-service HTTP API (browser and native flow types) plus privileged admin API; UI rendered as JSON node trees"
+  persistence: "sqlx over PostgreSQL, MySQL, CockroachDB/YugabyteDB or SQLite; identities, credentials, flows and sessions as relational rows"
+  sessions: "cookie or bearer-token sessions with AAL1/AAL2 assurance tracking and token exchange"
+  messaging: "courier subsystem dispatches templated emails/SMS through configured providers (SMTP default)"
+decisions:
+  D01:
+    decision: "Model every self-service interaction as an expiring flow object with a UI node tree and explicit state machine"
+    because: "NF01 and flow rules require browser/API parity, CSRF handling and resumable multi-step authentication"
+    rejected: "stateless per-request authentication endpoints without persisted flow state"
+    accepted_loss: "flow rows accumulate until expiry cleanup; abandoned flows cost storage"
+    revisit_when: "flow volume requires partitioning or archival strategy"
+  D02:
+    decision: "Store credentials as typed credential records with normalized unique identifiers per network and type"
+    because: "NF02 requires identifier uniqueness after credential-type-specific normalization across password, code and WebAuthn"
+    rejected: "a single free-form credentials JSON blob on the identity"
+    accepted_loss: "each credential type needs its own persister and validation strategy"
+    revisit_when: "a new credential type cannot be expressed by the typed record model"
+  D03:
+    decision: "Keep Hydra integration limited to login-challenge storage and OIDC acr/amr hints rather than full SSO orchestration"
+    because: "spec scope treats the OIDC provider handoff as an upstream ACR/AMR signal (MFA-R13) while Kratos remains the identity source"
+    rejected: "embedding consent/session logic owned by the OIDC provider inside Kratos"
+    accepted_loss: "full SSO session semantics live in the external provider"
+    revisit_when: "Kratos absorbs provider responsibilities upstream"
+  D04:
+    decision: "Version credential config and re-authenticate privileged operations through settings flows instead of in-place edits"
+    because: "MFA rules require adding, validating or removing TOTP/WebAuthn only under a privileged session"
+    rejected: "direct admin-style credential mutation on the identity record"
+    accepted_loss: "credential changes are multi-step flows with more round trips"
+    revisit_when: "a trusted internal API needs synchronous credential updates"
+data_model:
+  Identity:
+    fields: [id, externalId, schemaId, schemaUrl, state, stateChangedAt, traits, credentials, verifiableAddresses, recoveryAddresses, metadataPublic, metadataAdmin, availableAal, organizationId, createdAt, updatedAt]
+    relations:
+      - {to: IdentitySchema, kind: many-to-one, via: schemaId}
+      - {to: Credentials, kind: one-to-many, via: id}
+      - {to: VerifiableAddress, kind: one-to-many, via: verifiableAddresses}
+      - {to: RecoveryAddress, kind: one-to-many, via: recoveryAddresses}
+      - {to: Session, kind: one-to-many, via: id}
+      - {to: TOTPCredential, kind: one-to-many, via: id}
+      - {to: LookupCredential, kind: one-to-many, via: id}
+      - {to: WebAuthnCredential, kind: one-to-many, via: id}
+      - {to: SettingsFlow, kind: one-to-many, via: id}
+      - {to: RecoveryToken, kind: one-to-many, via: id}
+      - {to: RecoveryCode, kind: one-to-many, via: id}
+  Credentials:
+    fields: [id, type, identifiers, config, version, identityId, createdAt, updatedAt]
+    relations:
+      - {to: Identity, kind: many-to-one, via: identityId}
+  VerifiableAddress:
+    fields: [id, value, via, verified, verifiedAt, identityId]
+    relations:
+      - {to: Identity, kind: many-to-one, via: identityId}
+  RecoveryAddress:
+    fields: [id, value, via, identityId, createdAt, updatedAt]
+    relations:
+      - {to: Identity, kind: many-to-one, via: identityId}
+  IdentitySchema:
+    fields: [id, url, schema]
+  LoginFlow:
+    fields: [id, type, expiresAt, issuedAt, requestUrl, returnTo, activeMethod, ui, csrfToken, refresh, requestedAal, state, organizationId, internalContext]
+    relations:
+      - {to: AuthenticationMethod, kind: one-to-many, via: id}
+  Session:
+    fields: [id, active, expiresAt, authenticatedAt, authenticatorAssuranceLevel, authenticationMethods, issuedAt, logoutToken, identityId, devices, token]
+    relations:
+      - {to: Identity, kind: many-to-one, via: identityId}
+      - {to: AuthenticationMethod, kind: one-to-many, via: authenticationMethods}
+  AuthenticationMethod:
+    fields: [method, aal, completedAt, provider, organization, upstreamAcr, upstreamAmr]
+  TOTPCredential:
+    fields: [identityId, totpUrl, validated, config, identifiers, version]
+    relations:
+      - {to: Identity, kind: many-to-one, via: identityId}
+  LookupCredential:
+    fields: [identityId, codes, config, identifiers, version]
+    relations:
+      - {to: Identity, kind: many-to-one, via: identityId}
+      - {to: LookupCode, kind: one-to-many, via: id}
+  LookupCode:
+    fields: [code, expiresAt, usedAt]
+  WebAuthnCredential:
+    fields: [identityId, credentialId, publicKey, userHandle, attestationType, transports, backupEligible, backupState]
+    relations:
+      - {to: Identity, kind: many-to-one, via: identityId}
+  SettingsFlow:
+    fields: [id, type, expiresAt, state, activeMethod, ui, identityId, internalContext]
+    relations:
+      - {to: Identity, kind: many-to-one, via: identityId}
+  RecoveryFlow:
+    fields: [id, type, expiresAt, issuedAt, requestUrl, activeMethod, ui, csrfToken, state, continueWith, recoveredIdentity, internalContext]
+    relations:
+      - {to: Identity, kind: many-to-one, via: recoveredIdentity}
+      - {to: RecoveryToken, kind: one-to-many, via: id}
+      - {to: RecoveryCode, kind: one-to-many, via: id}
+  RecoveryToken:
+    fields: [id, token, identityId, flowId, used, usedAt, expiresAt]
+    relations:
+      - {to: Identity, kind: many-to-one, via: identityId}
+      - {to: RecoveryFlow, kind: many-to-one, via: flowId}
+  RecoveryCode:
+    fields: [id, code, identityId, flowId, used, usedAt, expiresAt]
+    relations:
+      - {to: Identity, kind: many-to-one, via: identityId}
+      - {to: RecoveryFlow, kind: many-to-one, via: flowId}
+  RegistrationFlow:
+    fields: [id, type, expiresAt, issuedAt, requestUrl, returnTo, activeMethod, ui, csrfToken, state, identitySchema, oauth2LoginChallenge, internalContext, transientPayload]
+    relations:
+      - {to: IdentitySchema, kind: many-to-one, via: identitySchema}
+      - {to: RegistrationSubmission, kind: one-to-many, via: id}
+      - {to: RegistrationResult, kind: one-to-many, via: id}
+  RegistrationSubmission:
+    fields: [method, traits, csrfToken, transientPayload]
+  RegistrationResult:
+    fields: [identity, session, sessionToken, continueWith]
+    relations:
+      - {to: Identity, kind: many-to-one, via: identity}
+      - {to: Session, kind: many-to-one, via: session}
+contracts:
+  self-service-flows:
+    kind: http
+    producer: login
+    consumers: ["browser clients", "native apps"]
+    idempotency: "na: flows are stateful and resumable; each submission advances the flow once"
+    rules: "LOG-R01 LOG-R04 LOG-R06 REG-R01 REG-R07 REC-R01 REC-R02"
+  admin-identity-api:
+    kind: http
+    producer: identities
+    consumers: ["admin clients"]
+    idempotency: "na: admin CRUD is caller-driven; identity state transitions are guarded by stateChangedAt"
+    rules: "IDN-R01 IDN-R05 IDN-R10 IDN-R11 IDN-R12"
+  session-token-exchange:
+    kind: http
+    producer: login
+    consumers: ["browser clients", "native apps"]
+    idempotency: "token exchange is single-use; replayed exchange tokens are rejected"
+    rules: "LOG-R05 LOG-R07 LOG-R08 LOG-R11 LOG-R12"
+  courier-email-dispatch:
+    kind: job
+    producer: recovery
+    consumers: ["SMTP courier"]
+    idempotency: "recovery/verification messages carry single-use tokens or codes"
+    on_failure: "failed dispatch is retried by the courier queue; the flow remains in its sent state until expiry"
+    rules: "REC-R03 REC-R05 REC-R10 REG-R10 IDN-R02"
+  oidc-provider-handoff:
+    kind: http
+    producer: login
+    consumers: ["OIDC provider"]
+    idempotency: "login challenge is bound to one flow; completing it once issues the session"
+    rules: "LOG-R09 MFA-R13 REG-R08"
+external: ["browser clients", "native apps", "admin clients", "SMTP courier", "OIDC provider"]
+structure: "selfservice/{flow,strategy,hook,sessiontokenexchange}, identity/, session/, courier/, persistence/sql, cmd/ for serve/migrate binaries"

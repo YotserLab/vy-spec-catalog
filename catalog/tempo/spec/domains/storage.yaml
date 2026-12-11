@@ -1,0 +1,105 @@
+domain: storage
+prefix: STB
+summary: Block-builder WAL and block lifecycle, Parquet encoding, object-storage layout, compaction and retention.
+patterns: [ports-and-adapters, cache, strategy]
+pattern_details:
+  ports-and-adapters:
+    roles:
+      port: backend.Reader/Writer
+      adapters: [s3, gcs, azure, local]
+    evidence: ["tempodb/backend/backend.go", "tempodb/backend/s3/", "tempodb/backend/gcs/", "tempodb/backend/azure/"]
+    note: "object storage abstracted behind Reader/Writer interfaces; backend selected by config"
+  cache:
+    roles:
+      cache: "cache provider"
+      source: backend.Reader
+      key: "bloom and column cache keys"
+    evidence: ["tempodb/backend/cache/cache.go"]
+    note: "bloom filters and column data memoized through a cache layer in front of object storage"
+  strategy:
+    roles:
+      context: tempodb
+      strategy: encoding.VersionedEncoding
+      impls: [vparquet4]
+    evidence: ["tempodb/encoding/versioned.go", "tempodb/encoding/vparquet4/"]
+    note: "block encoding versions implement one interface so blocks of different encodings coexist"
+entities:
+  WriteableBlock:
+  - tenant_id
+  - trace_count
+  - wal_position
+  - encoding
+  CompleteBlock:
+  - block_id
+  - tenant_id
+  - start_time
+  - end_time
+  - size_bytes
+  - parquet_objects
+  - meta
+  BlockBackend:
+  - backend_type
+  - tenant_index
+  - layout_version
+  CompactionJob:
+  - tenant_id
+  - block_ids
+  - window
+  RetentionPolicy:
+  - tenant_id
+  - block_retention
+  - compaction_window
+states:
+  WriteableBlock: open -> flushing -> complete | discarded
+  CompleteBlock: written -> indexed -> compacted | deleted
+permissions:
+  operator:
+  - configure_compaction
+  - configure_retention
+  - configure_backend
+  - view_storage_metrics
+rules:
+  STB-R01: Block-builders keep per-tenant writeable blocks buffered in a WAL so restarts replay unflushed traces.
+  STB-R02: A writeable block is sealed into a complete block when it reaches size or time bounds and uploaded to the configured backend.
+  STB-R03: Complete blocks store traces as Parquet objects with dedicated columns for searchable attributes plus a block meta index.
+  STB-R04: Supported parquet encoding versions coexist; new writes use the configured version while reads handle older versions.
+  STB-R05: Block metadata is registered in a per-tenant index so queries can locate blocks by time range without listing the backend.
+  STB-R06: The compactor merges small blocks within a compaction window to reduce object count and improves query fan-out.
+  STB-R07: Block retention deletes complete blocks older than the tenant's configured retention period.
+  STB-R08: Compaction can be disabled per tenant via overrides while retention still applies.
+  STB-R09: Backend backends include local filesystem, S3, GCS, Azure and S3 Express with the same block layout contract.
+  STB-R10: A tenant index maps tenant IDs to block locations so multi-tenant deployments isolate storage namespaces.
+use_cases:
+  STB-UC01:
+    priority: P1
+    story: Ingested traces accumulate in WAL-backed blocks and flush to durable storage
+    rules:
+    - STB-R01
+    - STB-R02
+    - STB-R03
+    - STB-R05
+    acceptance:
+    - Given traces written to a tenant block, when the block seals, then it uploads Parquet objects plus meta and registers in the tenant index
+    - Given a block-builder restart, when it recovers, then the WAL replays traces that were not yet sealed
+  STB-UC02:
+    priority: P1
+    story: Compactor merges small blocks and retention expires old ones
+    rules:
+    - STB-R06
+    - STB-R07
+    - STB-R08
+    acceptance:
+    - Given several small complete blocks for a tenant, when the compaction window elapses, then they merge into fewer larger blocks
+    - Given block_retention of 7 days, when a block ages past it, then it is deleted from the backend
+  STB-UC03:
+    priority: P2
+    story: Multi-tenant storage keeps block namespaces separate
+    rules:
+    - STB-R09
+    - STB-R10
+    acceptance:
+    - Given two tenants writing blocks, when a query targets tenant A, then only tenant A's indexed blocks are read
+edge_cases:
+  - "Compaction job fails mid-merge: the source blocks remain and the job retries on the next cycle (STB-R06)."
+  - "Block uploaded but index write fails: the orphaned block is reclaimed by compactor cleanup or overwritten on retry (STB-R05)."
+  - "Tenant deletes all blocks via retention: the tenant index entry is removed so queries return empty rather than error (STB-R07, STB-R10)."

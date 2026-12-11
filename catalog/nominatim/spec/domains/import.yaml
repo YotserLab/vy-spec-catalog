@@ -1,0 +1,86 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: import
+prefix: IMP
+summary: Initial database build - an OSM extract is loaded through osm2pgsql into staging tables, data is copied into the placex search tables in parallel, postcodes and indices are computed, and the database may be frozen for read-only serving.
+patterns: [command, template-method]
+pattern_details:
+  command:
+    roles:
+      invoker: CommandlineParser
+      command: [clicmd.setup, clicmd.index, clicmd.add_data]
+      receiver: NominatimArgs
+    evidence: ["src/nominatim_db/cli.py", "src/nominatim_db/clicmd/"]
+    note: "each CLI subcommand is a class exposing add_args() and run(args) dispatched by the parser"
+  template-method:
+    roles:
+      abstract: Runner
+      concrete: [RankRunner, BoundaryRunner, InterpolationRunner, PostcodeRunner]
+    evidence: ["src/nominatim_db/indexer/runners.py"]
+    note: "indexing runners share the Runner protocol (sql_count_objects/sql_get_objects/index_places_query) specialized per rank class"
+entities:
+  ImportRun:
+    - osm_files
+    - threads
+    - reverse_only
+    - no_partitions
+    - no_updates
+    - stage
+  ImportStatus:
+    - lastimportdate
+    - sequence_id
+    - indexed
+states:
+  ImportRun: prepared -> osm_loaded -> data_loaded -> indexed -> frozen
+permissions:
+  administrator: [run_import, freeze, continue_interrupted]
+rules:
+  IMP-R01: Import requires at least one OSM input file unless continuing an interrupted import or only preparing the database skeleton.
+  IMP-R02: --continue resumes at one of the stages import-from-file, load-data, indexing or db-postprocess and cannot be combined with --osm-file or --prepare-database.
+  IMP-R03: Database skeleton creation builds the PostGIS-backed schema and grants for the configured web user.
+  IMP-R04: osm2pgsql loads the OSM file(s) into planet_osm staging tables with a cache size guessed from file size and available memory unless overridden.
+  IMP-R05: After loading, data tables are truncated, then placex and location_property_osmline are populated from staging in parallel chunks keyed by osm_id modulo thread count.
+  IMP-R06: A reverse-only import skips creating search tables and indexes so only reverse geocoding is possible.
+  IMP-R07: Postcodes are computed and search indices created unless disabled; invalid leftover indices from a failed run are dropped first.
+  IMP-R08: An import that produces no placex rows fails unless ignore-errors is set.
+  IMP-R09: --no-updates omits tables only needed for later replication updates; freeze drops remaining update-only tables and the flatnode file.
+  IMP-R10: A frozen database is detected by the absence of the place table and cannot accept replication updates.
+use_cases:
+  IMP-UC01:
+    priority: P1
+    story: Operator builds a Nominatim database from a planet extract
+    rules:
+      - IMP-R01
+      - IMP-R04
+      - IMP-R05
+      - IMP-R07
+    acceptance:
+      - "Given an .osm.pbf file, when import runs, then osm2pgsql loads staging tables and placex is populated in parallel chunks before indices are built"
+      - "Given an import producing zero placex rows, when the check runs, then the import fails unless ignore-errors was given"
+  IMP-UC02:
+    priority: P2
+    story: Operator builds a reverse-only database
+    rules:
+      - IMP-R06
+    acceptance:
+      - "Given --reverse-only, when import runs, then search tables and indices are skipped and the /search endpoint reports unavailable"
+  IMP-UC03:
+    priority: P2
+    story: Operator resumes an interrupted import
+    rules:
+      - IMP-R02
+    acceptance:
+      - "Given --continue load-data, when run, then only the data-loading stage and later stages execute"
+      - "Given --continue with --osm-file, when run, then the arguments are rejected"
+  IMP-UC04:
+    priority: P3
+    story: Operator freezes a finished database
+    rules:
+      - IMP-R09
+      - IMP-R10
+    acceptance:
+      - "Given a completed database, when frozen, then update-only tables and the flatnode file are dropped and is_frozen reports true"
+edge_cases:
+  - "osm2pgsql cache size is auto-estimated as min(75% of available memory, 2x file size) in MB -> IMP-R04"
+  - "Partition tables are skipped with --no-partitions for single-country extracts -> IMP-R05"
+  - "Multiple OSM files can be appended via repeated --osm-file arguments -> IMP-R01"

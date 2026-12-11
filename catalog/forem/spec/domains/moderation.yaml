@@ -1,0 +1,115 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: moderation
+prefix: MOD
+summary: Role-based moderation - rolify roles, trusted-user powers, spam escalation pipeline, banished users, flag appeals and audit logging.
+patterns: [rbac-matrix, embedded-queue, chain-of-responsibility]
+pattern_details:
+  rbac-matrix:
+    roles:
+      actors: [admin, super_admin, trusted, tag_moderator, suspended]
+      resolver: Authorizer::RoleBasedQueries + Pundit policies
+      matrix: rolify roles x resources
+    evidence: ["app/policies/authorizer.rb", "app/policies/", "app/models/user.rb"]
+    note: "rolify assigns roles globally or per resource; Authorizer wraps has_role? checks and trusted-role cache lasts 200h"
+  embedded-queue:
+    roles:
+      queue: Sidekiq workers
+      workers: [Articles::HandleSpamWorker, Comments::HandleSpamWorker, Moderator::BanishUserWorker, Moderator::SinkArticlesWorker]
+    evidence: ["app/workers/articles/handle_spam_worker.rb", "app/workers/comments/handle_spam_worker.rb", "app/workers/moderator/"]
+    note: "spam handling, article sinking and user banning run as in-app background jobs"
+  chain-of-responsibility:
+    roles:
+      handler: Spam::Handler escalation steps
+      chain: [spam reaction, domain detector, reaction ring detector, repeat offender escalation, suspend]
+    evidence: ["app/services/spam/handler.rb", "app/services/spam/domain_detector.rb", "app/services/spam/reaction_ring_detector.rb"]
+    note: "confirmed vomit/flag signals flow through detectors that escalate to spam or suspended roles"
+entities:
+  Role:
+  - id
+  - name
+  - resource_type
+  - resource_id
+  UserRole:
+  - user_id
+  - role_id
+  AuditLog:
+  - id
+  - category
+  - user_id
+  - data
+  FlagAppeal:
+  - id
+  - user_id
+  - appealable_type
+  - appealable_id
+  - status
+  - ai_recommendation
+  - resolved_by_id
+  ModeratorAction:
+  - action_name
+  - role
+  - target_user_id
+  - status
+states:
+  FlagAppeal: open -> ai_reviewed -> approved | open -> ai_reviewed -> rejected
+permissions:
+  member: [appeal_flags]
+  trusted: [privileged_reactions, moderate_comments, access_mod_tools]
+  tag_moderator: [adjust_tags_on_moderated_tags]
+  moderator: [admin_update_reactions, manage_roles, audit_logs]
+  administrator: [all_moderation_actions, suspend_unsuspend_users]
+rules:
+  MOD-R01: Roles are managed via rolify with a fixed name list including admin, super_admin, trusted, tag_moderator, super_moderator, subforem_moderator, comment_suspended, suspended, spam, warned, limited, tech_admin, support_admin, single_resource_admin, creator and community_leader levels.
+  MOD-R02: tag_moderator and subforem_moderator roles can be scoped to a specific Tag or Subforem resource; community_leader implies tag moderation on any tag.
+  MOD-R03: The trusted role check is cached for up to 200 hours; trusted users gain privileged reactions, comment moderation and moderation response templates.
+  MOD-R04: spam_or_suspended users are blocked from creating articles (good-standing requirement) and from creating or editing comments.
+  MOD-R05: The spam handler assigns an automod_label to articles; clear-violation labels trigger an immediate spam reaction and author escalation while high-quality labels bypass spam checks entirely.
+  MOD-R06: Spam escalation adds spam or suspended roles to users, writes an audit entry via audit_automatic_block and can unpublish all of the user's posts when the feature flag is enabled.
+  MOD-R07: New accounts flooding comments (threshold count) or posting from extensively spammy domains are auto-marked as spam with an explanatory moderator note.
+  MOD-R08: Banished users are identified by a username starting with "spam_" and are excluded from normal participation.
+  MOD-R09: Users can appeal flags through FlagAppeal with status open -> ai_reviewed -> approved or rejected; resolution removes only the automated mascot vomit reactions.
+  MOD-R10: Confirmed vomit reactions on a user feed spam signals that can trigger automatic suspension; too many spammy comment reactions suspend the author.
+  MOD-R11: Automated role grants for suspended and spam emit dedicated moderation events and every automated block is recorded in the audit log.
+  MOD-R12: Admins and super moderators can mark articles as spam or unmark them; the action is audited and reversible only while not already flagged.
+  MOD-R13: comment_suspended role blocks comment creation and editing without affecting article publishing.
+  MOD-R14: Reaction status changes stay admin-only; support admins may additionally invalidate flags on comments to restore downvoted scores.
+use_cases:
+  MOD-UC01:
+    priority: P1
+    story: Spam article triggers automated escalation
+    rules: [MOD-R05, MOD-R06, MOD-R11]
+    acceptance:
+    - "Given an article receives a clear_and_obvious_spam automod label, when the spam handler runs, then a spam reaction is issued and the author is escalated"
+    - "Given escalation adds the spam role, when audited, then an audit_automatic_block entry records the reason"
+  MOD-UC02:
+    priority: P1
+    story: Trusted user moderates a comment
+    rules: [MOD-R03, MOD-R04]
+    acceptance:
+    - "Given a trusted user moderates another's comment, when allowed, then the action succeeds"
+    - "Given a suspended user tries to comment, when attempted, then creation is denied by good-standing checks"
+  MOD-UC03:
+    priority: P2
+    story: User appeals a spam flag
+    rules: [MOD-R09]
+    acceptance:
+    - "Given a flagged user submits an appeal with a reason, when created, then a FlagAppeal enters open status pending AI or human review"
+    - "Given the appeal is approved, when resolved, then only the mascot's automated vomit reactions are removed"
+  MOD-UC04:
+    priority: P2
+    story: Tag moderator adjusts tags on an article
+    rules: [MOD-R02, MOD-R12]
+    acceptance:
+    - "Given a user moderates tag X, when they adjust tags on an article carrying X, then allowed while articles without their tags are denied"
+  MOD-UC05:
+    priority: P3
+    story: Admin suspends a spammer
+    rules: [MOD-R01, MOD-R08, MOD-R11]
+    acceptance:
+    - "Given an admin adds the suspended role, when saved, then the user loses participation rights and banished username handling applies where relevant"
+edge_cases:
+  - "High-quality article bypassing spam checks -> MOD-R05"
+  - "New account comment flood -> MOD-R07"
+  - "Duplicate pending appeal -> MOD-R09"
+  - "Vomit ring on user profile -> MOD-R10"

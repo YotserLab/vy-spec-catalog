@@ -1,0 +1,123 @@
+domain: access
+prefix: ACC
+summary: User accounts, password rules, authentication methods (basic, client token, application token), elevation for sensitive endpoints, sessions and OIDC login.
+patterns: [chain-of-responsibility]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      middleware: Auth
+      handlers: [handleUser, handleClient, handleApplication]
+      outcome: authState
+    evidence: ["auth/authentication.go"]
+    note: "Require* middlewares compose auth handlers; evaluate tries each in order until one authenticates, forbids or 401s"
+entities:
+  User:
+  - id
+  - name
+  - pass
+  - admin
+  - createdAt
+  - oidc_id
+  Client:
+  - id
+  - name
+  - token
+  - user_id
+  - elevated_until
+  - expires_at
+states:
+  User: registered -> active -> deleted
+  Client: created -> elevated -> expired | deleted
+permissions:
+  anonymous:
+  - register
+  - get_info
+  user:
+  - create_application
+  - create_client
+  - read_messages
+  - open_stream
+  admin:
+  - manage_users
+  - delete_any_application
+  - delete_any_client
+  application:
+  - create_message
+  client:
+  - read_messages
+  - open_stream
+rules:
+  ACC-R01: A username is required and unique; a new password must be non-empty and at most 72 bytes and is stored as a bcrypt hash at the configured strength (10 by default).
+  ACC-R02: Self-registration is only allowed when registration is enabled and never permits creating an admin user; creating an admin account requires an already elevated admin session.
+  ACC-R03: Listing, reading, updating and deleting users requires an elevated admin; deleting the last remaining admin user or demoting the last admin is rejected.
+  ACC-R04: Changing the current user's password requires elevated authentication and validates the new password before rehashing.
+  ACC-R05: Tokens are accepted via the token query parameter, the X-Gotify-Key header, a Bearer Authorization header or the session cookie; requests authenticated by cookie from a foreign origin are rejected.
+  ACC-R06: Basic auth authenticates the user directly and is rejected when local authentication is disabled; a client token authenticates as its owning user; an application token authenticates only as the application itself.
+  ACC-R07: Sensitive endpoints (user management, application deletion and token rotation, client deletion, password change, elevation) require an elevated client or basic auth, returning 403 when the session is not elevated.
+  ACC-R08: Local login via basic auth creates a client named by the caller with elevation set to the default duration (1 h) and a private-form token stored in a cookie valid for 7 days.
+  ACC-R09: Logout clears the cookie and deletes the client record, closing its websocket connections.
+  ACC-R10: OIDC login resolves the user by the issuer-subject pair; auto-registration creates a non-admin user unless disabled, and configured admin groups map the admin flag on login and link.
+  ACC-R11: OIDC linking to an existing local user by username only happens when explicitly enabled, otherwise a conflicting username rejects the login.
+  ACC-R12: At least one of local authentication or OIDC must be enabled, and self-registration requires local authentication to be enabled.
+  ACC-R13: Enhanced tokens prefixed gtfy carry an ed25519 key and optional timestamp plus signature; a signed token older or newer than 15 minutes is rejected.
+  ACC-R14: The private form of generated tokens is returned exactly once at creation; subsequent reads expose only the public form or sanitize the token field.
+  ACC-R15: Deleting a user deletes all their applications (with messages), clients and plugin configurations, and closes their websocket connections.
+use_cases:
+  ACC-UC01:
+    priority: P1
+    story: User logs in locally and receives an elevated session cookie
+    rules:
+    - ACC-R01
+    - ACC-R08
+    - ACC-R12
+    acceptance:
+    - Given valid basic auth credentials and local auth enabled, when the user posts to local login, then a client is created elevated for the default duration and the private token is set as a cookie
+    - Given local auth disabled and OIDC enabled, when a basic-auth login is attempted, then it is rejected with 403
+    - Given neither local auth nor OIDC enabled, when the server starts, then startup fails
+  ACC-UC02:
+    priority: P1
+    story: Anonymous visitor registers a normal account
+    rules:
+    - ACC-R01
+    - ACC-R02
+    acceptance:
+    - Given registration enabled, when an anonymous request creates a user without admin flag, then the user is created
+    - Given registration enabled, when an anonymous request creates a user with admin true, then it is rejected
+    - Given registration disabled, when an unauthenticated create-user request arrives, then it is rejected with 401
+  ACC-UC03:
+    priority: P1
+    story: Admin manages users without locking out the last admin
+    rules:
+    - ACC-R03
+    - ACC-R04
+    acceptance:
+    - Given a single admin user, when an admin tries to delete or demote that user, then the request is rejected
+    - Given two admins, when one is deleted, then the remaining admin count is preserved
+    - Given a non-elevated client session, when it calls the user list endpoint, then it receives 403
+  ACC-UC04:
+    priority: P2
+    story: User elevates a client session for sensitive operations
+    rules:
+    - ACC-R07
+    - ACC-R13
+    acceptance:
+    - Given an authenticated non-elevated client, when it calls application deletion, then it receives 403 with an elevation hint
+    - Given an elevated client, when it posts an elevate request with a duration for its own client id, then elevated_until is extended and the operation returns 204
+    - Given a signed enhanced token with a stale timestamp, when it is presented, then authentication fails
+  ACC-UC05:
+    priority: P2
+    story: User signs in through OIDC
+    rules:
+    - ACC-R10
+    - ACC-R11
+    - ACC-R12
+    acceptance:
+    - Given OIDC auto-register enabled and no matching user, when the callback succeeds, then a new non-admin user is created and bound to the issuer-subject pair
+    - Given the username claim belongs to an existing local user and link-by-username disabled, when login completes, then it is rejected
+    - Given the user belongs to a configured admin group, when the token is validated, then the admin flag is set on the user
+edge_cases:
+- "A cookie-authenticated request from a foreign origin is rejected before any handler runs -> ACC-R05"
+- "A client token whose owning user was deleted resolves to forbidden rather than anonymous -> ACC-R15"
+- "An application token presented to a user-management endpoint authenticates but is denied -> ACC-R06"
+- "Elevated_until in the past is treated as not elevated on every check -> ACC-R07"
+- "Registration with admin flag is rejected even though the endpoint is public -> ACC-R02"

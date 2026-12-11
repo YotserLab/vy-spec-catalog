@@ -1,0 +1,271 @@
+stack:
+  backend: 'Go server (Mattermost focalboard fork): REST API plus websocket server over sqlstore'
+  database: MySQL, PostgreSQL or SQLite via sqlstore
+  realtime: websocket broadcast on every block mutation (NF02)
+  frontend: React webapp plus desktop and mobile clients (out of scope)
+  integrations: optional Mattermost auth layer; webhooks and in-app notifications
+decisions:
+  D01:
+    decision: Store every entity type (card, view, comment, text block) in one blocks table with schema/fields JSON
+    because: views and content blocks share one lifecycle, ordering and permission model (CRD-R01, VW-R01)
+    rejected: normalized tables per entity type
+    accepted_loss: field validation moves to the application layer
+    revisit_when: block query performance degrades
+  D02:
+    decision: Soft-delete via deleteAt with history tables enabling undelete
+    because: NF03 requires compliance-grade history and BRD-R05/BRD-R06 implement undelete
+    rejected: hard deletes
+    accepted_loss: storage growth until retention purges run
+    revisit_when: retention policy requires physical deletion
+  D03:
+    decision: Fan out every block mutation to websocket, webhook and in-app notifications unless disabled
+    because: NF02 requires real-time collaboration across clients
+    rejected: polling-only clients
+    accepted_loss: notification fan-out cost on every write
+    revisit_when: write throughput makes fan-out dominant
+  D04:
+    decision: Resolve member role as the strongest scheme flag and recompute synthetic members for open boards
+    because: MBR-R01/MBR-R09 keep implicit access cheap without storing it permanently
+    rejected: persisting implicit memberships as rows
+    accepted_loss: recompute cost on every open-board access
+    revisit_when: open-board recompute latency grows
+data_model:
+  Board:
+    fields:
+    - id
+    - team_id
+    - channel_id
+    - created_by
+    - modified_by
+    - type
+    - minimum_role
+    - title
+    - description
+    - icon
+    - show_description
+    - is_template
+    - template_version
+    - properties
+    - card_properties
+    - create_at
+    - update_at
+    - delete_at
+  Category:
+    fields:
+    - id
+    - name
+    - team_id
+    - user_id
+  CategoryBoard:
+    fields:
+    - category_id
+    - board_id
+    - hidden
+    relations:
+    - to: Category
+      kind: many-to-one
+      via: category_id
+    - to: Board
+      kind: many-to-one
+      via: board_id
+  Card:
+    fields:
+    - id
+    - board_id
+    - created_by
+    - modified_by
+    - title
+    - content_order
+    - icon
+    - is_template
+    - properties
+    - create_at
+    - update_at
+    - delete_at
+    relations:
+    - to: Board
+      kind: many-to-one
+      via: board_id
+  Block:
+    fields:
+    - id
+    - parent_id
+    - created_by
+    - modified_by
+    - schema
+    - type
+    - title
+    - fields
+    - create_at
+    - update_at
+    - delete_at
+    - board_id
+    relations:
+    - to: Board
+      kind: many-to-one
+      via: board_id
+    - to: Block
+      kind: many-to-one
+      via: parent_id
+  BoardMember:
+    fields:
+    - board_id
+    - user_id
+    - scheme_admin
+    - scheme_editor
+    - scheme_commenter
+    - scheme_viewer
+    - synthetic
+    relations:
+    - to: Board
+      kind: many-to-one
+      via: board_id
+  PropDef:
+    fields:
+    - id
+    - index
+    - name
+    - type
+    - options
+  PropDefOption:
+    fields:
+    - id
+    - index
+    - color
+    - value
+  BlockProp:
+    fields:
+    - id
+    - index
+    - name
+    - value
+  TemplateBoard:
+    fields:
+    - id
+    - team_id
+    - is_template
+    - template_version
+    - type
+    - title
+  CardTemplate:
+    fields:
+    - id
+    - board_id
+    - is_template
+    - fields
+    relations:
+    - to: Board
+      kind: many-to-one
+      via: board_id
+  View:
+    fields:
+    - id
+    - board_id
+    - title
+    - fields
+    relations:
+    - to: Board
+      kind: many-to-one
+      via: board_id
+  ViewFields:
+    fields:
+    - view_type
+    - group_by_id
+    - date_display_property_id
+    - sort_options
+    - visible_property_ids
+    - visible_option_ids
+    - hidden_option_ids
+    - collapsed_option_ids
+    - filter
+    - card_order
+    - column_widths
+    - column_calculations
+    - kanban_calculations
+    - default_template_id
+contracts:
+  board_api:
+    kind: http
+    producer: boards
+    consumers:
+    - cards
+    - views
+    - members
+    - templates
+    - properties
+    idempotency: board create/delete are idempotent; deletes are soft and repeat-safe (BRD-R05)
+    rules:
+    - BRD-R01
+    - BRD-R02
+    - BRD-R04
+    - BRD-R05
+    - BRD-R10
+  block_mutation_api:
+    kind: http
+    producer: cards
+    consumers:
+    - views
+    - properties
+    idempotency: block patch merges updated fields; delete of a missing block succeeds (CRD-R11)
+    rules:
+    - CRD-R01
+    - CRD-R04
+    - CRD-R07
+    - CRD-R08
+    - CRD-R11
+    - CRD-R12
+  realtime_broadcast:
+    kind: event
+    producer: cards
+    consumers:
+    - WebSocket clients
+    idempotency: each mutation emits one broadcast per subscribed client session
+    on_failure: broadcast failure does not roll back the committed mutation; clients reconcile on next load (CRD-R12)
+    rules:
+    - CRD-R12
+    - VW-R10
+  webhook_notify:
+    kind: event
+    producer: cards
+    consumers:
+    - Webhook endpoints
+    - In-app notification service
+    idempotency: one notification per mutation unless the caller disables notifications
+    on_failure: notification delivery failure is logged and does not fail the mutation; callers may disable notifications
+      (CRD-R12)
+    rules:
+    - CRD-R12
+    - MBR-R10
+  membership_enforcement:
+    kind: http
+    producer: members
+    consumers:
+    - boards
+    - cards
+    - views
+    idempotency: role checks are pure reads over stored plus synthetic membership
+    rules:
+    - MBR-R01
+    - MBR-R05
+    - MBR-R07
+    - MBR-R09
+    - MBR-R10
+  template_initialization:
+    kind: job
+    producer: templates
+    consumers:
+    - boards
+    idempotency: startup import removes outdated built-in templates and re-imports the archive once per version bump
+    on_failure: a failed import leaves previous built-in templates in place; the next boot retries (TPL-R03)
+    rules:
+    - TPL-R01
+    - TPL-R03
+    - TPL-R04
+    - TPL-R07
+external:
+- WebSocket clients
+- Webhook endpoints
+- In-app notification service
+- Mattermost (auth/channel integration)
+- SQL database (MySQL/PostgreSQL/SQLite)
+structure: 'na: upstream repository layout is out of scope; the spec describes the product surface only'

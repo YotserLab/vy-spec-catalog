@@ -1,0 +1,246 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Python 3.12 with Django 5.x"
+  datastore: "PostgreSQL as the required event store with row-level locking"
+  cache: "Redis for quota availability with bounded staleness"
+  async: "Celery workers for order expiry, emails and background tasks"
+  extensibility: "plugin system for payment providers, ticket outputs and check-in hardware"
+  web: "Django presale shop and organizer backend plus a REST API"
+decisions:
+  D01:
+    decision: "Serialize order placement, payment confirmation and check-in with SELECT FOR UPDATE row locks on quota, voucher and seat rows"
+    because: "NF04 prevents overselling when concurrent buyers race for the last ticket"
+    rejected: "optimistic availability checks without row locks"
+    accepted_loss: "contended sales serialize on hot quota rows"
+    revisit_when: "sales volume per event outgrows row-lock throughput"
+  D02:
+    decision: "Store money as Decimal(13,2) and snapshot tax rate, tax value and tax rule on each position and fee"
+    because: "NF01 keeps totals correct in the event currency even after later tax rule changes"
+    rejected: "float amounts or recomputing tax at read time"
+    accepted_loss: "every order row carries duplicated tax metadata"
+    revisit_when: "multi-currency events become a first-class requirement"
+  D03:
+    decision: "Serve quota availability from a Redis cache up to 120 seconds stale but always recompute authoritatively inside order placement"
+    because: "NF03 keeps the presale shop fast while the locked recheck guarantees correctness"
+    rejected: "always computing availability synchronously or trusting the cache for purchases"
+    accepted_loss: "shoppers may briefly see availability that is already sold out"
+    revisit_when: "cache staleness causes measurable support load"
+  D04:
+    decision: "Require both the random order code and the order secret for order-level access"
+    because: "NF05 keeps order lookup unguessable while staying shareable by link"
+    rejected: "sequential order ids or code-only access"
+    accepted_loss: "losing the secret locks the buyer out of self-service order changes"
+    revisit_when: "account-based order ownership replaces secret links"
+  D05:
+    decision: "Enforce uniqueness of order codes, position secrets and voucher codes per organizer or per event, never globally"
+    because: "NF02 keeps multi-tenant event data isolated inside one installation"
+    rejected: "globally unique codes across all organizers"
+    accepted_loss: "code collisions are possible across organizers and must be resolved per scope"
+    revisit_when: "a global code namespace is required by an integration"
+data_model:
+  Event:
+    fields: [id, organizer_id, slug, name, currency, timezone, date_from, date_to, presale_start, presale_end, has_subevents, live, seating_plan_id]
+    relations:
+      - {to: SeatingPlan, kind: many-to-one, via: seating_plan_id}
+      - {to: SubEvent, kind: one-to-many, via: event_id}
+      - {to: Item, kind: one-to-many, via: event_id}
+      - {to: Quota, kind: one-to-many, via: event_id}
+      - {to: Voucher, kind: one-to-many, via: event_id}
+      - {to: Order, kind: one-to-many, via: event_id}
+      - {to: Seat, kind: one-to-many, via: event_id}
+  SubEvent:
+    fields: [id, event_id, name, date_from, date_to, presale_start, presale_end, active, seating_plan_id]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: SeatingPlan, kind: many-to-one, via: seating_plan_id}
+      - {to: SubEventItem, kind: one-to-many, via: subevent_id}
+      - {to: CheckinList, kind: one-to-many, via: subevent_id}
+      - {to: Quota, kind: one-to-many, via: subevent_id}
+      - {to: Voucher, kind: one-to-many, via: subevent_id}
+      - {to: OrderPosition, kind: one-to-many, via: subevent_id}
+      - {to: CartPosition, kind: one-to-many, via: subevent_id}
+      - {to: WaitingListEntry, kind: one-to-many, via: subevent_id}
+  Item:
+    fields: [id, event_id, category_id, name, active, default_price, free_price, free_price_suggestion, tax_rule_id, admission, available_from, available_until, require_voucher, require_approval, hide_without_voucher, require_bundling, allow_cancel, min_per_order, max_per_order, all_sales_channels]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: ItemVariation, kind: one-to-many, via: item_id}
+      - {to: ItemAddOn, kind: one-to-many, via: base_item_id}
+      - {to: ItemBundle, kind: one-to-many, via: base_item_id}
+      - {to: SubEventItem, kind: one-to-many, via: item_id}
+      - {to: OrderPosition, kind: one-to-many, via: item_id}
+      - {to: CartPosition, kind: one-to-many, via: item_id}
+      - {to: WaitingListEntry, kind: one-to-many, via: item_id}
+      - {to: Voucher, kind: one-to-many, via: item_id}
+      - {to: Seat, kind: one-to-many, via: product_id}
+      - {to: SeatCategoryMapping, kind: one-to-many, via: product_id}
+  ItemVariation:
+    fields: [id, item_id, value, active, default_price, available_from, available_until, require_approval]
+    relations:
+      - {to: Item, kind: many-to-one, via: item_id}
+      - {to: OrderPosition, kind: one-to-many, via: variation_id}
+      - {to: CartPosition, kind: one-to-many, via: variation_id}
+      - {to: WaitingListEntry, kind: one-to-many, via: variation_id}
+      - {to: Voucher, kind: one-to-many, via: variation_id}
+  ItemAddOn:
+    fields: [id, base_item_id, addon_category_id, min_count, max_count, price_included, multi_allowed]
+    relations:
+      - {to: Item, kind: many-to-one, via: base_item_id}
+  ItemBundle:
+    fields: [id, base_item_id, bundled_item_id, bundled_variation_id, count, designated_price]
+    relations:
+      - {to: Item, kind: many-to-one, via: base_item_id}
+      - {to: Item, kind: many-to-one, via: bundled_item_id}
+      - {to: ItemVariation, kind: many-to-one, via: bundled_variation_id}
+  SubEventItem:
+    fields: [subevent_id, item_id, price, disabled, available_from, available_until]
+    relations:
+      - {to: SubEvent, kind: many-to-one, via: subevent_id}
+      - {to: Item, kind: many-to-one, via: item_id}
+  Quota:
+    fields: [id, event_id, subevent_id, name, size, items, variations, ignore_for_event_availability, close_when_sold_out, closed, release_after_exit, cached_availability_paid_orders]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: SubEvent, kind: many-to-one, via: subevent_id}
+      - {to: Voucher, kind: one-to-many, via: quota_id}
+  AvailabilityResult:
+    fields: [code, number_left]
+  WaitingListEntry:
+    fields: [id, event_id, subevent_id, email, name_parts, item_id, variation_id, voucher_id, priority, created, locale]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: SubEvent, kind: many-to-one, via: subevent_id}
+      - {to: Item, kind: many-to-one, via: item_id}
+      - {to: ItemVariation, kind: many-to-one, via: variation_id}
+      - {to: Voucher, kind: many-to-one, via: voucher_id}
+  Voucher:
+    fields: [id, event_id, subevent_id, code, max_usages, redeemed, min_usages, budget, valid_until, block_quota, allow_ignore_quota, price_mode, value, item_id, variation_id, quota_id, seat_id, tag, show_hidden_items, all_addons_included, all_bundles_included]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: SubEvent, kind: many-to-one, via: subevent_id}
+      - {to: Item, kind: many-to-one, via: item_id}
+      - {to: ItemVariation, kind: many-to-one, via: variation_id}
+      - {to: Quota, kind: many-to-one, via: quota_id}
+      - {to: Seat, kind: many-to-one, via: seat_id}
+      - {to: OrderPosition, kind: one-to-many, via: voucher_id}
+      - {to: CartPosition, kind: one-to-many, via: voucher_id}
+      - {to: WaitingListEntry, kind: one-to-many, via: voucher_id}
+  Order:
+    fields: [id, code, status, organizer_id, event_id, customer_id, email, secret, datetime, expires, total, testmode, require_approval, valid_if_pending, cancellation_date, sales_channel_id]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: OrderPosition, kind: one-to-many, via: order_id}
+      - {to: OrderFee, kind: one-to-many, via: order_id}
+      - {to: OrderPayment, kind: one-to-many, via: order_id}
+      - {to: OrderRefund, kind: one-to-many, via: order_id}
+  OrderPosition:
+    fields: [id, order_id, positionid, item_id, variation_id, subevent_id, seat_id, price, secret, canceled, blocked, addon_to_id, voucher_id, valid_from, valid_until]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Item, kind: many-to-one, via: item_id}
+      - {to: ItemVariation, kind: many-to-one, via: variation_id}
+      - {to: SubEvent, kind: many-to-one, via: subevent_id}
+      - {to: Seat, kind: many-to-one, via: seat_id}
+      - {to: OrderPosition, kind: many-to-one, via: addon_to_id}
+      - {to: Voucher, kind: many-to-one, via: voucher_id}
+  CartPosition:
+    fields: [id, cart_id, event_id, item_id, variation_id, subevent_id, seat_id, price, expires, voucher_id]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: Item, kind: many-to-one, via: item_id}
+      - {to: ItemVariation, kind: many-to-one, via: variation_id}
+      - {to: SubEvent, kind: many-to-one, via: subevent_id}
+      - {to: Seat, kind: many-to-one, via: seat_id}
+      - {to: Voucher, kind: many-to-one, via: voucher_id}
+  OrderFee:
+    fields: [id, order_id, fee_type, value, tax_rate, tax_value, canceled]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: OrderPayment, kind: one-to-many, via: fee_id}
+  OrderPayment:
+    fields: [id, order_id, local_id, state, amount, provider, fee_id, info, created, payment_date]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: OrderFee, kind: many-to-one, via: fee_id}
+  OrderRefund:
+    fields: [id, order_id, payment_id, local_id, state, source, amount, provider, comment, created, execution_date]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: OrderPayment, kind: many-to-one, via: payment_id}
+  CheckinList:
+    fields: [id, event_id, subevent_id, name, all_products, limit_products, include_pending, addon_match, allow_entry_after_exit, allow_multiple_entries, consider_tickets_used, ignore_in_statistics, exit_all_at, rules]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: SubEvent, kind: many-to-one, via: subevent_id}
+      - {to: Checkin, kind: one-to-many, via: list_id}
+  Checkin:
+    fields: [id, position_id, list_id, type, successful, error_reason, datetime, created, device_id, gate_id, nonce, forced, force_sent, auto_checked_in]
+    relations:
+      - {to: CheckinList, kind: many-to-one, via: list_id}
+      - {to: OrderPosition, kind: many-to-one, via: position_id}
+  Seat:
+    fields: [id, event_id, subevent_id, seat_guid, zone_name, row_name, seat_label, product_id, blocked]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: SubEvent, kind: many-to-one, via: subevent_id}
+      - {to: Item, kind: many-to-one, via: product_id}
+  SeatingPlan:
+    fields: [id, organizer_id, name, layout]
+    relations:
+      - {to: Event, kind: one-to-many, via: seating_plan_id}
+      - {to: SubEvent, kind: one-to-many, via: seating_plan_id}
+  SeatCategoryMapping:
+    fields: [id, event_id, subevent_id, layout_category, product_id]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: SubEvent, kind: many-to-one, via: subevent_id}
+      - {to: Item, kind: many-to-one, via: product_id}
+contracts:
+  presale_order_placement:
+    kind: http
+    producer: orders
+    consumers: [catalog, quotas, vouchers]
+    idempotency: "cart positions expire and order placement is atomic; retries create a new order unless the cart secret is reused"
+    rules: [ORD-R01, ORD-R05, ORD-R08, QUA-R01, QUA-R05, VCH-R05]
+  payment_confirmation:
+    kind: http
+    producer: payments
+    consumers: [orders, quotas]
+    idempotency: "payment state transitions are guarded so duplicate provider callbacks are no-ops"
+    rules: [PAY-R01, PAY-R04, PAY-R08, PAY-R12]
+  order_expiry:
+    kind: job
+    producer: orders
+    consumers: [orders, quotas, vouchers]
+    idempotency: "expiry only applies to unpaid pending orders past their deadline"
+    on_failure: "a failed expiry run is retried by the scheduler; orders stay pending until the next successful run"
+    rules: [ORD-R10, ORD-R12, QUA-R08]
+  checkin_scan:
+    kind: http
+    producer: admission
+    consumers: [admission, orders]
+    idempotency: "scans carry device nonce and list rules; duplicate or out-of-order scans are rejected or recorded per ADM rules"
+    rules: [ADM-R01, ADM-R04, ADM-R07, ADM-R11]
+  quota_availability:
+    kind: http
+    producer: quotas
+    consumers: [orders, catalog]
+    rules: [QUA-R01, QUA-R03, QUA-R06, QUA-R13]
+  waiting_list_promotion:
+    kind: job
+    producer: quotas
+    consumers: [vouchers, orders]
+    idempotency: "promotion assigns a single-use voucher to the highest-priority waiting entry when capacity frees"
+    on_failure: "failed promotion leaves the waiting entry queued for the next availability change"
+    rules: [QUA-R09, QUA-R11, VCH-R09]
+external:
+  - "payment providers (Stripe, PayPal, bank transfer and plugin payment backends)"
+  - "pretix plugin ecosystem (ticket outputs, additional payment backends, check-in hardware)"
+  - "check-in scanner devices and pretix check-in applications"
+  - "api_client integrations over the organizer REST API"
+structure:
+  - "pretix/base/models: event, item, quota, voucher, order, payment and checkin models"
+  - "pretix/base/services: order placement, quota availability, vouchers and check-in logic"
+  - "pretix/presale: cart, checkout and order flow views"
+  - "pretix/api: organizer REST API"
+  - "pretix/plugins: payment, output and check-in provider contracts"

@@ -1,0 +1,114 @@
+domain: detection
+prefix: DET
+summary: "Rule evaluation pipeline covering keyword prefiltering, regex matching, entropy thresholds, secret groups, required rules, decoding passes, inline and configured suppression."
+patterns: [strategy, chain-of-responsibility]
+pattern_details:
+  strategy:
+    roles:
+      context: Decoder
+      strategy: encoding
+      impls: [percentKind, unicodeKind, hexKind, base64Kind]
+    evidence: ["detect/codec/decoder.go", "detect/codec/encodings.go", "detect/codec/base64.go", "detect/codec/hex.go", "detect/codec/percent.go"]
+    note: "each encoding registers a pattern plus a decode func(string) string with a precedence used to resolve overlapping segments"
+  chain-of-responsibility:
+    roles:
+      chain: Detector
+      handler: [checkCommitOrPathAllowed, checkFindingAllowed, gitleaksAllowSignature, gitleaksIgnore, IsNew]
+    evidence: ["detect/detect.go", "config/allowlist.go", "detect/baseline.go"]
+    note: "a finding passes through global allowlists, per-rule allowlists, the inline signature, .gitleaksignore fingerprints and the baseline; any handler can suppress it"
+entities:
+  Rule:
+  - rule_id
+  - description
+  - regex
+  - path
+  - keywords
+  - entropy
+  - secret_group
+  - required_rules
+  - allowlists
+  - skip_report
+  Finding:
+  - rule_id
+  - file
+  - commit
+  - start_line
+  - end_line
+  - match
+  - secret
+  - entropy
+  - fingerprint
+  - tags
+states:
+  Finding: candidate -> suppressed | reported
+permissions:
+  operator:
+  - enable_rules
+  - set_decode_depth
+  - toggle_inline_allow
+  ci_pipeline:
+  - run_scans
+  - gate_on_findings
+rules:
+  DET-R01: Each rule pairs an optional path regex with a content regex, and keywords act as a prefilter so regexes only evaluate candidate fragments.
+  DET-R02: A rule with no keywords always runs on every fragment, while a rule with keywords runs only when at least one keyword appears in the content.
+  DET-R03: Content goes through repeated decoding passes up to max-decode-depth, defaulting to 5, so encoded secrets are unwrapped before matching.
+  DET-R04: Findings record rule ID, description, file, line and column range, match, secret, tags, commit metadata and Shannon entropy.
+  DET-R05: When the regex has capture groups, the reported secret comes from secretGroup or the first non-empty capture group.
+  DET-R06: A rule-level entropy threshold skips findings whose secret entropy is at or below the configured value.
+  DET-R07: The gitleaks:allow signature on the finding's line suppresses it unless ignore-gitleaks-allow is set.
+  DET-R08: Findings are checked against global and per-rule allowlists covering commits, paths, regexes and stopwords, with OR or AND match conditions.
+  DET-R09: Required rules turn a rule into a composite that depends on auxiliary matches within configurable line or column distance.
+  DET-R10: Every finding gets a fingerprint built from commit, file, rule ID and start line, or file, rule ID and start line without a commit.
+  DET-R11: A baseline suppresses findings identical on all compared fields, and enabling redact relaxes the match and secret comparison.
+  DET-R12: Generic rules are deduplicated in favor of more specific rules matching the same secret at the same location.
+  DET-R13: Fragment-level errors are logged and skipped so one bad fragment does not abort the source scan.
+  DET-R14: enable-rule restricts scanning to the listed rule IDs only.
+  DET-R15: A path-only rule with no content regex emits a finding when the file path itself matches.
+use_cases:
+  DET-UC01:
+    priority: P1
+    story: Operator detects secrets with the default rule set
+    rules:
+    - DET-R01
+    - DET-R02
+    - DET-R04
+    - DET-R14
+    acceptance:
+    - Given a fragment containing an API key pattern, when scanning runs, then a finding with location, match and entropy is produced
+    - Given enable-rule set to one ID, when scanning runs, then only that rule evaluates fragments
+  DET-UC02:
+    priority: P1
+    story: Encoded and high-entropy secrets are still caught
+    rules:
+    - DET-R03
+    - DET-R05
+    - DET-R06
+    acceptance:
+    - Given a base64-encoded secret, when decoding passes run, then the decoded content is matched and decoding metadata is attached to the finding
+    - Given a low-entropy match under an entropy threshold, when the rule evaluates, then the finding is skipped
+  DET-UC03:
+    priority: P1
+    story: Known false positives are suppressed inline and via allowlists
+    rules:
+    - DET-R07
+    - DET-R08
+    - DET-R12
+    acceptance:
+    - Given a line containing gitleaks:allow, when the finding is produced, then it is skipped unless the flag disables the signature
+    - Given a generic and a specific rule hitting the same secret, when results finalize, then only the specific finding remains
+  DET-UC04:
+    priority: P2
+    story: Baseline and multi-part rules manage recurring and composite findings
+    rules:
+    - DET-R09
+    - DET-R10
+    - DET-R11
+    - DET-R15
+    acceptance:
+    - Given a baseline file, when an identical finding appears, then it is suppressed while new findings are reported
+    - Given a composite rule, when the primary match lacks its required companion nearby, then no finding is emitted
+edge_cases:
+- Decoding passes repeat until nothing new decodes or max-decode-depth is reached -> DET-R03
+- The secret field prefers secretGroup, then the first non-empty capture group -> DET-R05
+- Path-only rules produce findings whose match text is the detected file path -> DET-R15

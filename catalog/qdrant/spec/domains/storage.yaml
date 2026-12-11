@@ -1,0 +1,108 @@
+domain: storage
+prefix: STO
+summary: Shard and segment storage covering WAL durability, optimizer pipelines, proxy segments, deferred points, snapshots and shard transfers.
+patterns: [strategy, proxy]
+pattern_details:
+  strategy:
+    roles:
+      strategy: SegmentOptimizer
+      impls: [MergeOptimizer, IndexingOptimizer, VacuumOptimizer, ConfigMismatchOptimizer]
+    evidence: ["lib/shard/src/optimizers/segment_optimizer.rs", "lib/shard/src/optimizers/merge_optimizer.rs", "lib/shard/src/optimizers/indexing_optimizer.rs", "lib/shard/src/optimizers/vacuum_optimizer.rs", "lib/shard/src/optimizers/config_mismatch_optimizer.rs"]
+    note: "optimizer variants share the rebuild pipeline; each picks its own candidates and config"
+  proxy:
+    roles:
+      proxy: ProxySegment
+      real: wrapped LockedSegment
+    evidence: ["lib/shard/src/proxy_segment/mod.rs", "lib/shard/src/segment_holder/proxy.rs"]
+    note: "writes buffer in a proxy segment while the wrapped segment is being optimized"
+entities:
+  Segment:
+  - id
+  - vector_count
+  - payload_count
+  - deleted_ratio
+  WalEntry:
+  - shard_id
+  - operation
+  - index
+  OptimizerConfig:
+  - deleted_threshold
+  - indexing_threshold
+  - flush_interval_sec
+  - max_optimization_threads
+  Snapshot:
+  - name
+  - size
+  - checksum
+  ShardReplica:
+  - shard_id
+  - peer_id
+  - state
+states:
+  Segment: active -> optimizing -> merged | vacuumed | deleted
+  Snapshot: creating -> ready | failed
+  ShardReplica: active -> partial -> dead | recovering
+permissions:
+  vector_client:
+  - create_snapshot
+  - list_snapshots
+  - recover_snapshot
+  operator:
+  - configure_optimizers
+  - manage_shard_transfers
+  - view_storage_status
+rules:
+  STO-R01: Each shard persists every applied update in its WAL before exposing it to reads.
+  STO-R02: Optimizer workers merge small segments, build vector indexes and vacuum deleted vectors driven by deleted_threshold and indexing_threshold settings.
+  STO-R03: While a segment is being optimized, new writes go to a proxy segment so reads remain available.
+  STO-R04: With prevent_unoptimized enabled, points in unindexed segments are excluded from read results until optimization finishes.
+  STO-R05: flush_interval_sec controls how often in-memory state is flushed to segments and max_optimization_threads bounds optimizer parallelism per shard.
+  STO-R06: Collection and shard snapshots capture a consistent point-in-time state for backup, recovery and transfer.
+  STO-R07: Shard transfers move snapshot data between peers and drive resharding, replica changes and load rebalancing.
+  STO-R08: On restart a shard replays its WAL tail and loads snapshots to restore its state.
+  STO-R09: on_disk storage places vectors, payloads and the HNSW graph on disk with configurable memory placement instead of RAM.
+  STO-R10: Strict mode configuration can make the shard reject writes or queries that violate declared constraints.
+use_cases:
+  STO-UC01:
+    priority: P1
+    story: Cluster survives restart without data loss
+    rules:
+    - STO-R01
+    - STO-R08
+    acceptance:
+    - Given acknowledged writes, when a node restarts, then WAL replay and snapshots restore all points
+  STO-UC02:
+    priority: P1
+    story: Optimizers keep search fast under write load
+    rules:
+    - STO-R02
+    - STO-R03
+    acceptance:
+    - Given many small segments, when merge optimization runs, then segments consolidate while queries keep serving via proxy writes
+  STO-UC03:
+    priority: P2
+    story: Operator takes a collection snapshot for backup
+    rules:
+    - STO-R06
+    acceptance:
+    - Given a collection, when a snapshot is created, then a restorable point-in-time copy is listed and downloadable
+  STO-UC04:
+    priority: P2
+    story: Cluster rebalances shards across peers
+    rules:
+    - STO-R07
+    acceptance:
+    - Given uneven shard distribution, when a transfer is requested, then shard data moves to the target peer via snapshot transfer
+  STO-UC05:
+    priority: P3
+    story: Operator reduces memory footprint with on-disk storage
+    rules:
+    - STO-R09
+    acceptance:
+    - Given a large collection, when vectors and payload are placed on disk, then RAM usage drops while search remains functional
+edge_cases:
+- Crash between WAL append and segment flush -> STO-R01, STO-R08
+- Optimization running while writes continue -> STO-R03
+- Snapshot created during heavy writes -> STO-R06
+- Transfer interrupted mid-copy -> STO-R07
+- Segment exceeding indexing threshold -> STO-R02

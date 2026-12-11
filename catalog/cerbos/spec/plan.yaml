@@ -1,0 +1,103 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go 1.27 server (cmd/cerbos) hosting engine, admin and playground APIs in one process"
+  policy_language: "Cerbos YAML policy schemas compiled to CEL expressions with derived roles"
+  evaluation: "in-process deterministic evaluator returning allow/deny effects and query plans"
+  protocols: "gRPC engine API plus HTTP/JSON gateway and AuthZEN endpoint"
+  datastore: "SQLite, PostgreSQL or MySQL via goqu for audit and decision log storage"
+  policy_sources: "disk, git, database, blob storage or overlay directories with watch/reload"
+decisions:
+  D01:
+    decision: "Run the engine, admin and playground APIs from a single Go binary"
+    because: "Upstream cmd/cerbos starts one server process; docker images ship a single executable"
+    rejected: "Separate deployables per API surface"
+    accepted_loss: "All endpoints share one process and one configuration file"
+    revisit_when: "Upstream splits server components into independently deployed binaries"
+  D02:
+    decision: "Evaluate policies written in Cerbos YAML with CEL conditions and derived roles"
+    because: "Upstream policy kinds (resource, principal, derived roles) compile CEL expressions; this is the documented authoring format"
+    rejected: "Adopting a third-party policy language such as Rego"
+    accepted_loss: "Policy authors must learn the Cerbos schema and CEL condition subset"
+    revisit_when: "Upstream introduces a new policy kind or condition language"
+  D03:
+    decision: "Activate policy sets atomically per store revision"
+    because: "NF02: policy updates activate atomically per store revision and readers never observe a partially updated policy set"
+    rejected: "Mutating loaded policies in place"
+    accepted_loss: "Old revisions are retained until the configured purge runs"
+    revisit_when: "Upstream changes the store revision model"
+  D04:
+    decision: "Support pluggable policy store backends (disk, git, database, blob, overlay)"
+    because: "Upstream documents all five sources behind one revision contract so operators choose where policies live"
+    rejected: "A single built-in policy source"
+    accepted_loss: "Each backend reimplements watch, reload and purge semantics"
+    revisit_when: "Upstream drops or replaces a store backend"
+data_model:
+  Request:
+    fields: [method, path, body, metadata, call_id]
+  Response:
+    fields: [result, cerbos_call_id]
+    relations:
+      - {to: Request, kind: one-to-one, via: cerbos_call_id}
+  AuditEntry:
+    fields: [kind, timestamp, request, decision, call_id]
+    relations:
+      - {to: Request, kind: many-to-one, via: call_id}
+  DecisionLogEntry:
+    fields: [principal, resource, actions, effects]
+  CheckRequest:
+    fields: [principal, resource, actions, aux_data]
+  Decision:
+    fields: [action, effect, policy]
+    relations:
+      - {to: Policy, kind: many-to-one, via: policy}
+  Policy:
+    fields: [api_version, kind, version, scope, disabled, rules]
+    relations:
+      - {to: Rule, kind: one-to-many, via: rules}
+  Rule:
+    fields: [actions, effect, roles, condition]
+  DerivedRoles:
+    fields: [name, definitions]
+  StoreRevision:
+    fields: [index, created_at, policies]
+    relations:
+      - {to: Policy, kind: one-to-many, via: policies}
+  Backend:
+    fields: [type, config]
+contracts:
+  check-plan-api:
+    kind: http
+    producer: api-server
+    consumers: ["client applications"]
+    idempotency: "Check and Plan are read-only evaluations; identical requests return identical effects (NF01)"
+    rules: [SRV-R01, SRV-R02, SRV-R03, EVA-R01, EVA-R02]
+  admin-api:
+    kind: http
+    producer: api-server
+    consumers: ["admin clients"]
+    idempotency: "Admin writes are guarded by caller credentials; list endpoints are read-only"
+    rules: [SRV-R08, SRV-R09, POL-R01, POL-R02, STR-R01]
+  store-revision-activation:
+    kind: event
+    producer: policy-store
+    consumers: [evaluation]
+    idempotency: "Each store revision index activates at most once; duplicate reloads are no-ops"
+    on_failure: "Keep serving the last activated revision and retry the store reload"
+    rules: [STR-R02, STR-R03, STR-R04, NF02]
+  audit-decision-emit:
+    kind: event
+    producer: audit
+    consumers: ["audit sinks"]
+    idempotency: "Entries are keyed by cerbosCallId so duplicate emission is detectable (NF03)"
+    on_failure: "Drop the audit entry after configured retries; never fail the decision request"
+    rules: [AUD-R01, AUD-R02, AUD-R03, AUD-R05]
+external:
+  - "client applications"
+  - "admin clients"
+  - "policy repository"
+  - "audit sinks"
+structure:
+  - "internal/engine evaluation core"
+  - "internal/storage policy store backends"
+  - "api/ gRPC, HTTP and admin service definitions"
+  - "schema/ JSON schemas for policies"

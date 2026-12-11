@@ -1,0 +1,407 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: TypeScript (Node.js backend) + React frontend
+  framework: Express + GraphQL (graphql-js) API server; React SPA frontend
+  backend: opencti-graphql platform exposing schema-first GraphQL mutations/queries
+  database: Elasticsearch for entity and relationship indexing and full-text search
+  cache_queue: Redis for cache and queues; RabbitMQ message bus for workers and connectors
+  storage: MinIO/S3-compatible object storage for files and attachments
+  workers: connector and worker processes consuming stream events (ING-R01/R09)
+  auth: local accounts plus OIDC/SAML providers; API tokens and capability-based RBAC
+decisions:
+  D01:
+    decision: All entity queries and mutations are filtered by markings access and per-entity access rights
+    because: NF01 forbids leaking restricted entities; MRK-R03/R07 and ACC-R03 define the checks
+    rejected: filtering only at the UI layer
+    accepted_loss: every query carries member+marking evaluation
+    revisit_when: marking checks become the dominant query cost
+  D02:
+    decision: Entities and relationships live in Elasticsearch with STIX payload validation before persistence
+    because: NF02 requires server-side filtered, sorted and paginated lists over large graphs; STX-R02 validates
+      types
+    rejected: relational-only storage for the entity graph
+    accepted_loss: dual-write consistency between index and source of truth
+    revisit_when: index corruption risk outweighs query flexibility
+  D03:
+    decision: Connectors are external worker processes registered through a stream contract; the platform never
+      embeds connector logic
+    because: ING-R01/R02 isolate third-party ingestion; constraints allow separate worker processes without a mandated
+      broker vendor
+    rejected: in-process connector plugins
+    accepted_loss: connector lifecycle and retries are the worker's responsibility
+    revisit_when: stream contract overhead blocks simple one-off imports
+  D04:
+    decision: Entity mutations publish stream events consumed by workers, audit and playbooks
+    because: NF04 requires async reactions; STX-R10/REL-R11/ING-R09 define the event flow over RabbitMQ
+    rejected: synchronous post-write hooks
+    accepted_loss: consumers must be idempotent and tolerate replays
+    revisit_when: event volume makes RabbitMQ a bottleneck
+  D05:
+    decision: Collaborative curation uses draft workspaces buffering proposed operations until validated
+    because: WRK-R03/R04 let members propose changes without touching live entities
+    rejected: direct edits with per-field locking
+    accepted_loss: draft apply can conflict with concurrent live edits
+    revisit_when: draft conflict rate makes review workflow unusable
+data_model:
+  StixDomainObject:
+    fields:
+    - id
+    - internal_id
+    - standard_id
+    - entity_type
+    - name
+    - description
+    - created_at
+    - updated_at
+    - revoked
+    - confidence
+  StixCyberObservable:
+    fields:
+    - id
+    - internal_id
+    - standard_id
+    - entity_type
+    - observable_value
+    - first_seen
+    - last_seen
+  StixMetaObject:
+    fields:
+    - id
+    - entity_type
+    - name
+    - definition
+  Indicator:
+    fields:
+    - id
+    - pattern
+    - valid_from
+    - x_opencti_score
+    - kill_chain_phases
+  StixCoreRelationship:
+    fields:
+    - id
+    - relationship_type
+    - source_id
+    - target_id
+    - description
+    - confidence
+    - first_seen
+    - last_seen
+  StixEmbeddedRelationship:
+    fields:
+    - id
+    - relationship_type
+    - source_id
+    - target_id
+    - embedded_data
+  StixRefRelationship:
+    fields:
+    - id
+    - relationship_type
+    - source_id
+    - target_id
+  StixSightingRelationship:
+    fields:
+    - id
+    - relationship_type
+    - source_id
+    - target_id
+    - sighting_data
+  MarkingDefinition:
+    fields:
+    - id
+    - entity_type
+    - definition_type
+    - definition
+    - x_opencti_order
+    - statement
+    relations:
+    - to: GroupMarkingAccess
+      kind: one-to-many
+      via: marking_id
+    - to: GroupMaxShareableMarking
+      kind: one-to-many
+      via: marking_id
+  GroupMarkingAccess:
+    fields:
+    - group_id
+    - marking_id
+    relations:
+    - to: Group
+      kind: many-to-one
+      via: group_id
+    - to: MarkingDefinition
+      kind: many-to-one
+      via: marking_id
+  GroupMaxShareableMarking:
+    fields:
+    - group_id
+    - marking_id
+    - order
+    relations:
+    - to: Group
+      kind: many-to-one
+      via: group_id
+    - to: MarkingDefinition
+      kind: many-to-one
+      via: marking_id
+  User:
+    fields:
+    - id
+    - email
+    - name
+    - is_instance_admin
+    - default_language
+    - settings
+    relations:
+    - to: DraftWorkspace
+      kind: one-to-many
+      via: created_by
+    - to: Log
+      kind: one-to-many
+      via: user_id
+  Group:
+    fields:
+    - id
+    - name
+    - max_shareable_marking
+    - auto_new_marking
+    relations:
+    - to: GroupMarkingAccess
+      kind: one-to-many
+      via: group_id
+    - to: GroupMaxShareableMarking
+      kind: one-to-many
+      via: group_id
+  Role:
+    fields:
+    - id
+    - name
+    - capabilities
+  IdentityOrganization:
+    fields:
+    - id
+    - name
+    - sectors
+    - roles
+  EntityAccess:
+    fields:
+    - entity_id
+    - member_id
+    - member_type
+    - access_right
+  Connector:
+    fields:
+    - id
+    - name
+    - connector_type
+    - config
+    - validation_schema
+    relations:
+    - to: Stream
+      kind: one-to-many
+      via: connector_id
+  Stream:
+    fields:
+    - id
+    - connector_id
+    - stream_type
+    - state
+    - last_run
+    - last_error
+    relations:
+    - to: Connector
+      kind: many-to-one
+      via: connector_id
+    - to: Ingestion
+      kind: one-to-many
+      via: stream_id
+  Playbook:
+    fields:
+    - id
+    - name
+    - definition
+    - status
+  Ingestion:
+    fields:
+    - id
+    - stream_id
+    - entities_pushed
+    - state
+    relations:
+    - to: Stream
+      kind: many-to-one
+      via: stream_id
+  Workspace:
+    fields:
+    - id
+    - name
+    - description
+    - template_id
+    relations:
+    - to: WorkspaceMember
+      kind: one-to-many
+      via: workspace_id
+    - to: DraftWorkspace
+      kind: one-to-many
+      via: workspace_id
+  WorkspaceMember:
+    fields:
+    - workspace_id
+    - member_id
+    - member_type
+    - access_right
+    relations:
+    - to: Workspace
+      kind: many-to-one
+      via: workspace_id
+  DraftWorkspace:
+    fields:
+    - id
+    - workspace_id
+    - name
+    - status
+    - created_by
+    relations:
+    - to: Workspace
+      kind: many-to-one
+      via: workspace_id
+    - to: User
+      kind: many-to-one
+      via: created_by
+    - to: DraftOperation
+      kind: one-to-many
+      via: draft_id
+  DraftOperation:
+    fields:
+    - id
+    - draft_id
+    - operation_type
+    - entity_type
+    - data
+    - status
+    relations:
+    - to: DraftWorkspace
+      kind: many-to-one
+      via: draft_id
+  Label:
+    fields:
+    - id
+    - value
+    - color
+  StatusTemplate:
+    fields:
+    - id
+    - entity_type
+    - statuses
+  CustomField:
+    fields:
+    - id
+    - name
+    - type
+    - entity_types
+  RetentionRule:
+    fields:
+    - id
+    - entity_type
+    - criteria
+    - delay
+  DecayRule:
+    fields:
+    - id
+    - entity_type
+    - criteria
+    - delay
+    - multi
+  Log:
+    fields:
+    - id
+    - user_id
+    - action
+    - entity_type
+    - entity_id
+    - timestamp
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+contracts:
+  graphql-api:
+    kind: http
+    producer: Web UI and API clients
+    consumers:
+    - stix-objects
+    - relationships
+    - markings
+    - access-control
+    - workspaces
+    - governance
+    idempotency: mutations are capability-checked and entity ids make retries safe
+    on_failure: 'na: synchronous http'
+    rules:
+    - ACC-R01
+    - ACC-R07
+    - STX-R11
+    - REL-R10
+  connector-ingestion:
+    kind: queue
+    producer: Connectors (external workers)
+    consumers:
+    - ingestion
+    idempotency: entities deduplicated by standard_id; stream state tracks last run
+    on_failure: stream failures logged with retry/backoff handled by the connector runtime
+    rules:
+    - ING-R01
+    - ING-R02
+    - ING-R03
+    - ING-R04
+    - ING-R10
+  entity-stream:
+    kind: event
+    producer: stix-objects
+    consumers:
+    - ingestion
+    - governance
+    idempotency: events keyed by entity id; consumers dedupe replays
+    on_failure: workers retry; missed events recoverable via stream replay
+    rules:
+    - STX-R10
+    - REL-R11
+    - ING-R09
+    - GOV-R07
+  marking-enforcement:
+    kind: http
+    producer: access-control
+    consumers:
+    - markings
+    - stix-objects
+    idempotency: access evaluation is read-only per request
+    on_failure: 'na: synchronous check'
+    rules:
+    - MRK-R03
+    - MRK-R04
+    - MRK-R07
+    - ACC-R03
+  draft-apply:
+    kind: event
+    producer: workspaces
+    consumers:
+    - stix-objects
+    - governance
+    idempotency: validated drafts apply their buffered operations once; applied status prevents replays
+    on_failure: failed applies keep the draft validated for retry
+    rules:
+    - WRK-R04
+    - WRK-R06
+    - WRK-R07
+external:
+- Web UI and API clients
+- Connectors (external workers)
+- Identity providers (OIDC/SAML)
+- Message bus consumers
+- Public dashboard viewers
+structure:
+- opencti-graphql/ Node.js GraphQL API
+- opencti-front/ React SPA
+- connectors/ external Python workers (client-python/pycti)
+- docker-compose and helm deployment

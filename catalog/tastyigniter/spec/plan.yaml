@@ -1,0 +1,158 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "PHP 7.4+ with Laravel 8"
+  db: "MySQL via Eloquent (SQLite for tests)"
+  storefront: "server-rendered storefront pages with cart and checkout forms"
+  admin: "ti-ext-admin extension modules under app/admin for staff and managers"
+  jobs: "Laravel queues on the database or Redis driver for mail and deferred work"
+  extensions: "ti-ext-* composer extensions provide ordering, payments and API extras"
+decisions:
+  D01:
+    decision: "Order and reservation scheduling uses location-local wall-clock times"
+    because: "opening hours, lead times, timeslot intervals and ASAP windows are per-location business schedules (NF01, LOC-R01, LOC-R04)"
+    rejected: "UTC-normalized scheduling across locations"
+    accepted_loss: "daylight-saving edge cases must be handled per location"
+    revisit_when: "locations span multiple timezones as first-class configuration"
+  D02:
+    decision: "Order and reservation statuses are configurable catalogs flagged per type"
+    because: "each restaurant customizes its lifecycles without code changes; completed, canceled and default ids come from settings (NF02)"
+    rejected: "hardcoded status enums in the domain model"
+    accepted_loss: "every flow must resolve status ids from settings rather than constants"
+    revisit_when: "statuses need per-status behavior beyond enabled flags"
+  D03:
+    decision: "Public order and reservation records carry a unique random hash for unauthenticated lookup"
+    because: "guests order and book without accounts, so lookup needs a bearer-style secret (NF03)"
+    rejected: "session-bound or account-required record access"
+    accepted_loss: "the hash is a bearer secret; leaking it exposes the record"
+    revisit_when: "guest lookup needs finer-grained authorization"
+  D04:
+    decision: "Stock is tracked per menu per location with explicit movement states"
+    because: "inventory differs across branches and movements need audit (CAT-R07, CAT-R08)"
+    rejected: "a single global stock counter per menu"
+    accepted_loss: "stock arithmetic is duplicated and reconciled per location"
+    revisit_when: "shared central-kitchen stock must be modeled"
+data_model:
+  Location:
+    fields: [location_id, location_name, location_status, options, address fields]
+    relations:
+    - {to: WorkingHour, kind: one-to-many, via: location_id}
+    - {to: DeliveryArea, kind: one-to-many, via: location_id}
+    - {to: Order, kind: one-to-many, via: location_id}
+    - {to: Reservation, kind: one-to-many, via: location_id}
+    - {to: Table, kind: one-to-many, via: location_id}
+    - {to: Stock, kind: one-to-many, via: location_id}
+  OrderType:
+    fields: [code, schedule type, minimum order total, interval, lead time, future days window, schedule restriction]
+    relations:
+    - {to: Location, kind: many-to-one, via: location_id}
+    - {to: WorkingHour, kind: one-to-many, via: schedule type}
+  WorkingHour:
+    fields: [location_id, weekday, type, opening_time, closing_time, status, open_all_day]
+    relations:
+    - {to: Location, kind: many-to-one, via: location_id}
+  DeliveryArea:
+    fields: [location_id, area polygon/conditions, priority]
+    relations:
+    - {to: Location, kind: many-to-one, via: location_id}
+  Menu:
+    fields: [menu_id, menu_name, menu_description, menu_price, minimum_qty, menu_status, order_restriction]
+    relations:
+    - {to: MenuOption, kind: many-to-many, via: menu_options}
+    - {to: MenuSpecial, kind: one-to-many, via: menu_id}
+    - {to: Stock, kind: one-to-many, via: stockable_id}
+  Category:
+    fields: [category_id, category_name, priority, category_status, locationable]
+  Mealtime:
+    fields: [mealtime_id, mealtime_name, start_time, end_time, mealtime_status, locationable]
+  MenuOption:
+    fields: [menu_option_id, option_name, required, display_type, min_selected, max_selected]
+    relations:
+    - {to: Menu, kind: many-to-many, via: menu_options}
+  MenuSpecial:
+    fields: [special_id, type, validity, start/end dates, price]
+    relations:
+    - {to: Menu, kind: many-to-one, via: menu_id}
+  Stock:
+    fields: [stock_id, stockable_id, location_id, quantity, is_tracked, low_stock_threshold, low_stock_alert_sent]
+    relations:
+    - {to: Location, kind: many-to-one, via: location_id}
+    - {to: Menu, kind: many-to-one, via: stockable_id}
+  Order:
+    fields: [order_id, customer_id, location_id, order_type, order_date, order_time, order_time_is_asap, payment, processed, status_id, total_items, order_total, hash, address_id]
+    relations:
+    - {to: Location, kind: many-to-one, via: location_id}
+    - {to: OrderStatus, kind: many-to-one, via: status_id}
+    - {to: OrderTotal, kind: one-to-many, via: order_id}
+    - {to: PaymentLog, kind: one-to-many, via: order_id}
+  OrderStatus:
+    fields: [status_id, status_name, status_for, status_color]
+    relations:
+    - {to: Order, kind: one-to-many, via: status_id}
+    - {to: Reservation, kind: one-to-many, via: status_id}
+  OrderTotal:
+    fields: [order_id, code, title, value, is_summable]
+    relations:
+    - {to: Order, kind: many-to-one, via: order_id}
+  PaymentLog:
+    fields: [order_id, message, is_success, is_refundable, request, response]
+    relations:
+    - {to: Order, kind: many-to-one, via: order_id}
+  Reservation:
+    fields: [reservation_id, customer_id, location_id, table_id, guest_num, occasion_id, reserve_date, reserve_time, duration, status_id, notify, hash]
+    relations:
+    - {to: Location, kind: many-to-one, via: location_id}
+    - {to: ReservationStatus, kind: many-to-one, via: status_id}
+    - {to: Table, kind: many-to-one, via: table_id}
+    - {to: ReservationTable, kind: one-to-many, via: reservation_id}
+  ReservationTable:
+    fields: [reservation_id, table_id]
+    relations:
+    - {to: Reservation, kind: many-to-one, via: reservation_id}
+    - {to: Table, kind: many-to-one, via: table_id}
+  Table:
+    fields: [table_id, table_name, min_capacity, max_capacity, extra_capacity, is_joinable, table_status, priority]
+    relations:
+    - {to: Location, kind: many-to-one, via: location_id}
+    - {to: Reservation, kind: one-to-many, via: table_id}
+    - {to: ReservationTable, kind: one-to-many, via: table_id}
+  ReservationStatus:
+    fields: [status_id, status_name, status_for, status_color]
+    relations:
+    - {to: Reservation, kind: one-to-many, via: status_id}
+contracts:
+  order-checkout:
+    kind: http
+    producer: orders
+    consumers: [customer storefront]
+    idempotency: "checkout validation is deterministic per cart snapshot; order lines and totals are frozen at save time (ORD-R01, ORD-R06)"
+    rules: [ORD-R01, ORD-R02, ORD-R03, ORD-R04, ORD-R05, ORD-R06, ORD-R09, ORD-R11]
+  payment-callbacks:
+    kind: http
+    producer: payment gateways
+    consumers: [orders]
+    idempotency: "payment attempts are logged with request/response payloads so retries reconcile against the same payment record (ORD-R10)"
+    rules: [ORD-R04, ORD-R08, ORD-R10]
+  reservation-booking:
+    kind: http
+    producer: reservations
+    consumers: [customer storefront]
+    idempotency: "timeslot capacity is enforced by summing non-canceled reservations in a window, so repeated bookings cannot oversell a slot (RSV-R02, RSV-R05)"
+    rules: [RSV-R01, RSV-R02, RSV-R03, RSV-R04, RSV-R05, RSV-R06, RSV-R07, RSV-R08]
+  stock-alert-mail:
+    kind: job
+    producer: catalog
+    consumers: [location managers]
+    idempotency: "the low_stock_alert_sent flag makes the alert one-time per stock record until quantity recovers (CAT-R09)"
+    on_failure: "a failed send retries through the Laravel queue; the flag prevents duplicate alerts on retry"
+    rules: [CAT-R07, CAT-R08, CAT-R09]
+external:
+- customer storefront
+- staff admin panel
+- payment gateways
+- location managers
+- SMTP mail server
+structure:
+- app/admin/: admin modules for catalog, locations, orders and reservations
+- app/main/: storefront controllers, models and views
+- extensions/: ti-ext-* composer extensions (payments, api, automation)
+- config/: Laravel configuration including queue and database drivers

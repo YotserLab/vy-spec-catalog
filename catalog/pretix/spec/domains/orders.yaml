@@ -1,0 +1,193 @@
+domain: orders
+prefix: ORD
+summary: Cart reservation and order lifecycle from placement through payment deadline, expiry, approval, cancellation
+  and reactivation.
+patterns: [state-machine]
+pattern_details:
+  state-machine:
+    roles:
+      context: Order
+      states: [Order.STATUS_PENDING, Order.STATUS_PAID, Order.STATUS_EXPIRED, Order.STATUS_CANCELED]
+    evidence: ["src/pretix/base/models/orders.py"]
+    note: "status field drives paid/expired/canceled transitions including expires deadline and approval flag"
+entities:
+  Order:
+  - id
+  - code
+  - status
+  - organizer_id
+  - event_id
+  - customer_id
+  - email
+  - secret
+  - datetime
+  - expires
+  - total
+  - testmode
+  - require_approval
+  - valid_if_pending
+  - cancellation_date
+  - sales_channel_id
+  OrderPosition:
+  - id
+  - order_id
+  - positionid
+  - item_id
+  - variation_id
+  - subevent_id
+  - seat_id
+  - price
+  - secret
+  - canceled
+  - blocked
+  - addon_to_id
+  - voucher_id
+  - valid_from
+  - valid_until
+  CartPosition:
+  - id
+  - cart_id
+  - event_id
+  - item_id
+  - variation_id
+  - subevent_id
+  - seat_id
+  - price
+  - expires
+  - voucher_id
+  OrderFee:
+  - id
+  - order_id
+  - fee_type
+  - value
+  - tax_rate
+  - tax_value
+  - canceled
+states:
+  Order: pending -> paid | expired | canceled; expired -> pending (extend); canceled -> pending|paid (reactivate)
+  OrderPosition: active -> canceled (soft delete; hidden from default manager)
+  CartPosition: reserved(expires in future) -> expired | converted to OrderPosition
+permissions:
+  organizer:
+  - cancel
+  - approve
+  - deny
+  - extend
+  - reactivate
+  - delete_testmode
+  - mark_expired
+  buyer:
+  - place
+  - pay
+  - cancel_own
+  - change_own
+  api_client:
+  - place
+  - cancel
+  - extend
+rules:
+  ORD-R01: Order status is one of pending, paid, expired or canceled.
+  ORD-R02: The order code is unique per organizer and generated from an alphabet without ambiguous characters;
+    testmode orders carry a 0 at the second position, a character otherwise unused.
+  ORD-R03: Accessing or changing an order as a buyer requires the order code plus its secret.
+  ORD-R04: expires is the earlier of the configured payment term and payment_term_last; term mode days adds whole
+    days ending 23:59:59 in the event timezone shifted off weekends when payment_term_weekdays is set, while mode
+    minutes adds minutes directly.
+  ORD-R05: A cart position reserves its products for reservation_time minutes (default 30); after expiry it releases
+    quota and seat holds.
+  ORD-R06: Checkout re-validates quotas, voucher usages and budgets, and always rechecks seats since seats may never
+    be overbooked, even inside the reservation window.
+  ORD-R07: A pending order whose expires passed is marked expired by the periodic task only when
+    payment_term_expire_automatically is set, the grace period payment_term_expire_delay_days (weekend-shifted, capped
+    at payment_term_last) elapsed, and the order has no cancellation fee, is not valid_if_pending and is not awaiting
+    approval; valid_if_pending also makes a pending order behave as paid for check-in and downloads.
+  ORD-R08: Cancellation is allowed only while the order is pending, paid or expired and has positions; cancelling
+    without a fee sets status canceled, cancels all positions, decrements redeemed on used vouchers, cancels granted
+    memberships and generates a cancellation invoice when an uncanceled invoice exists.
+  ORD-R09: Cancelling with a cancellation fee cancels all positions but keeps the order at total equal to the fee with
+    status paid if payments already cover it or pending otherwise; the fee may never exceed the order total.
+  ORD-R10: Cancellation fails when a gift card issued by the order was already partially redeemed; otherwise the card
+    value is rolled back by a negative transaction.
+  ORD-R11: A buyer may self-cancel only while enabled by event settings, all items allow cancellation, no position is
+    checked in or blocked, issued gift cards are unredeemed, granted memberships unused and the change deadline has not
+    passed.
+  ORD-R12: An order flagged require_approval can only be approved or denied while pending; approving clears the flag,
+    recomputes the expiry and confirms a zero-amount free payment for zero totals, while denying cancels the order,
+    generates a cancellation invoice and decrements voucher usages.
+  ORD-R13: Extending moves expires to a future date and reactivating restores a canceled order; both re-check quota,
+    vouchers and memberships unless forced, and a reactivated order becomes paid when payments minus refunds already
+    cover the total, else pending.
+  ORD-R14: Only testmode orders may be hard-deleted; deletion decrements voucher usages, detaches gift-card
+    transactions and memberships, and removes positions, fees, payments and refunds.
+  ORD-R15: pending_sum equals total minus confirmed payments plus active refunds, computed against a zero total for
+    canceled orders; a paid order with positive pending_sum is underpaid, a negative remainder is overpaid.
+use_cases:
+  ORD-UC01:
+    priority: P1
+    story: Buyer places an order from a reserved cart
+    rules:
+    - ORD-R01
+    - ORD-R02
+    - ORD-R04
+    - ORD-R05
+    - ORD-R06
+    acceptance:
+    - Given a cart inside its reservation window with quota left, when the buyer confirms checkout, then an order in
+      status pending is created with a unique code and a payment deadline
+    - Given a cart whose seat was taken meanwhile, when the buyer confirms checkout, then the seat position is
+      rejected even though the reservation was still valid
+  ORD-UC02:
+    priority: P1
+    story: Unpaid order expires automatically after its grace period
+    rules:
+    - ORD-R07
+    acceptance:
+    - Given payment_term_expire_automatically and a pending order past expires plus delay, when the periodic task
+      runs, then the order is marked expired and its quota is released
+    - Given a valid_if_pending order past expires, when the task runs, then the order stays pending
+  ORD-UC03:
+    priority: P1
+    story: Buyer cancels their own order
+    rules:
+    - ORD-R08
+    - ORD-R11
+    acceptance:
+    - Given a paid order with cancellable items and no check-ins, when the buyer cancels before the deadline, then
+      the order is canceled and voucher usages released
+    - Given a position already checked in, when the buyer tries to cancel, then self-cancel is refused
+  ORD-UC04:
+    priority: P1
+    story: Organizer cancels an order keeping a cancellation fee
+    rules:
+    - ORD-R09
+    - ORD-R10
+    acceptance:
+    - Given a paid order and a fee below the total, when the organizer cancels with fee, then all positions are
+      canceled, the total becomes the fee and the order stays paid
+    - Given a fee above the total, when the organizer cancels, then the request is rejected
+  ORD-UC05:
+    priority: P2
+    story: Organizer approves or denies an order requiring approval
+    rules:
+    - ORD-R12
+    acceptance:
+    - Given a pending order with require_approval, when the organizer approves, then the flag clears and the payment
+      deadline is recomputed
+    - Given a pending order with require_approval, when the organizer denies, then the order is canceled and the
+      invoice canceled
+  ORD-UC06:
+    priority: P2
+    story: Organizer revives an expired or canceled order
+    rules:
+    - ORD-R13
+    acceptance:
+    - Given an expired order whose quota is gone, when the organizer extends the deadline without force, then the
+      extension is rejected
+    - Given a canceled order with sufficient payments, when it is reactivated, then it returns to status paid
+edge_cases:
+- Order reaches expires but a cancellation fee exists, so auto-expiry skips it -> ORD-R07
+- Cancellation fee exceeds payments so order flips back to pending -> ORD-R09
+- Order contains a gift card that was already partially spent -> ORD-R10
+- Two positions in one order claim the same seat -> ORD-R06
+- Reactivated order whose vouchers were used elsewhere in the meantime -> ORD-R13
+- Deleting a non-testmode order is refused -> ORD-R14

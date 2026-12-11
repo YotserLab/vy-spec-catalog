@@ -1,0 +1,81 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: documents
+prefix: DOC
+summary: "Document indexing, versioning and deletion: index/create/update op types, optimistic concurrency with seq_no and primary_term, realtime get and refresh semantics, and bulk execution."
+entities:
+  Document:
+    - index
+    - id
+    - seq_no
+    - primary_term
+    - version
+    - source
+  IndexRequest:
+    - index
+    - id
+    - op_type
+    - if_seq_no
+    - if_primary_term
+    - version_type
+  BulkRequest:
+    - actions
+    - refresh
+  TranslogOperation:
+    - operation
+    - seq_no
+states:
+  Document: indexed -> searchable_after_refresh | deleted
+  IndexRequest: received -> validated -> indexed | version_conflict | rejected
+permissions:
+  operator:
+    - index_document
+    - get_document
+    - delete_document
+    - bulk_index
+rules:
+  DOC-R01: The index API upserts a document by id; op_type=index replaces an existing document while op_type=create fails with document_already_exists if the id already exists.
+  DOC-R02: An index request without an explicit id auto-generates one; when _id is omitted the engine assigns a UUID.
+  DOC-R03: Each successful write assigns a monotonically increasing seq_no and primary_term; optimistic concurrency is enforced by sending if_seq_no and if_primary_term, and mismatches return version_conflict_engine_exception.
+  DOC-R04: "version_type controls version semantics: internal derives versions from seq_no, external accepts caller-supplied versions that must be greater than the current one, and external_gte also accepts equal versions."
+  DOC-R05: Documents become searchable only after a refresh; index.refresh_interval (default 1s) refreshes automatically, and the explicit _refresh API forces a refresh synchronously.
+  DOC-R06: The realtime get API reads the translog and returns the latest version of a document by id even before it has been refreshed into searchable segments.
+  DOC-R07: Update requests merge the partial document with the stored source or run a scripted upsert; update by query applies the same operation across documents matching a query.
+  DOC-R08: Delete operations can target a single id, a list of ids, or all documents matching a query; deletes write a tombstone that is resolved at refresh time.
+  DOC-R09: The bulk API accepts newline-delimited action/source pairs, executes each action independently, and returns per-item status codes plus a top-level errors flag.
+  DOC-R10: Bulk and index requests support a refresh parameter (true, false, or wait_for) controlling whether the call refreshes affected shards before returning.
+  DOC-R11: A write to an index whose write block, read_only block or frozen state rejects the operation returns index_request_blocked_exception before any shard is touched.
+  DOC-R12: Document source is stored as the _source field and can be disabled per index via index.mapping._source settings to save storage at the cost of retrieval.
+use_cases:
+  DOC-UC01:
+    priority: P1
+    story: Client indexes and retrieves documents idempotently
+    rules: [DOC-R01, DOC-R02, DOC-R05, DOC-R06]
+    acceptance:
+      - "Given a new document id, when POST /products/_doc is called, then the document is indexed and becomes searchable within the refresh interval"
+      - "Given an existing id, when op_type=create is used, then the request fails with document_already_exists"
+      - "Given a just-indexed unrefreshed document, when GET /products/_doc/<id> is called, then the latest version is returned from the translog"
+  DOC-UC02:
+    priority: P1
+    story: Client uses optimistic concurrency to avoid lost updates
+    rules: [DOC-R03, DOC-R04]
+    acceptance:
+      - "Given a document at seq_no 5, when an index request carries if_seq_no 5 and the current seq_no is 7, then the request fails with version_conflict_engine_exception"
+      - "Given version_type external, when a supplied version is not greater than the stored version, then the write is rejected"
+  DOC-UC03:
+    priority: P2
+    story: Client bulk-loads a dataset and checks per-item results
+    rules: [DOC-R09, DOC-R10]
+    acceptance:
+      - "Given a bulk payload with 1000 actions, when it is submitted, then the response lists per-item status codes and errors=true when any item failed"
+      - "Given refresh=wait_for, when the bulk request returns, then all affected shards have been refreshed"
+  DOC-UC04:
+    priority: P2
+    story: Operator deletes documents matching a query
+    rules: [DOC-R08, DOC-R11]
+    acceptance:
+      - "Given a delete_by_query on a filtered set, when it completes, then matching documents stop appearing in searches after refresh"
+      - "Given a read_only index, when a delete by query is issued, then the request is rejected by the index block"
+edge_cases:
+  - "Concurrent writes to the same id resolve by primary_term; a stale primary_term fails even when seq_no matches -> DOC-R03"
+  - "A document indexed while the write block is set is rejected before ingestion, so no partial state is left -> DOC-R11"

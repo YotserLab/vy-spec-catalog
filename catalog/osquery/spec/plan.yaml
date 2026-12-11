@@ -1,0 +1,122 @@
+# Technical plan for osquery (upstream osquery/osquery).
+stack:
+  agent: "C++ daemon osqueryd plus osqueryi shell; queries run in isolated worker processes"
+  storage: "local SQLite database for query results, scheduled queries, packs and event state"
+  config: "Thrift-serialized osquery.conf flags, packs paths and TLS certificates"
+  extensions: "Thrift .osquery_extension binaries registered at runtime"
+  transport: "TLS endpoints for distributed read/write; logger plugins ship results"
+  events: "platform subscribers (auditd, ETW, FSEvents, BSM) feeding event-backed tables"
+decisions:
+  D01:
+    decision: "Virtual-table SQL abstraction over platform plugins"
+    because: "one uniform query interface across heterogeneous OS telemetry sources"
+    rejected: "per-subsystem bespoke APIs"
+    accepted_loss: "tables constrained to what plugins can expose; schema is fixed at registration"
+    revisit_when: "a data source cannot be expressed as a virtual table"
+  D02:
+    decision: "Queries execute in forked worker processes isolated from the daemon"
+    because: "NF01 isolates crashes and resource use of arbitrary SQL from the agent core"
+    rejected: "in-process query execution"
+    accepted_loss: "IPC overhead per query and higher memory footprint"
+    revisit_when: "worker startup cost dominates short query latency"
+  D03:
+    decision: "Distributed channel over TLS with node_key enrollment, size caps and retries"
+    because: "NF03/NF04 define retry, byte caps and certificate requirements for the fleet channel"
+    rejected: "plaintext HTTP polling or unsigned requests"
+    accepted_loss: "fleet operators must provision certificates per endpoint"
+    revisit_when: "mTLS certificate management becomes operationally burdensome"
+  D04:
+    decision: "Logger plugin architecture for result shipping (filesystem, tls, kafka, kinesis, syslog)"
+    because: "operators choose destinations without changing the agent core; constraints.infra_allowed lists these logger plugins as permitted transports"
+    rejected: "hardcoded kafka-only or filesystem-only shipping"
+    accepted_loss: "each destination needs a plugin implementing the logger contract"
+    revisit_when: "a destination cannot be expressed as a logger plugin"
+  D05:
+    decision: "Packs as declarative YAML/JSON query sets with shard and discovery-query gating"
+    because: "fleet-wide rollout is controlled by version, platform and shard fields"
+    rejected: "imperative per-endpoint query installation"
+    accepted_loss: "limited expressiveness for conditional logic inside a pack"
+    revisit_when: "pack expressiveness blocks a real use case"
+data_model:
+  VirtualTable: ["name", "columns", "plugin", "platform", "indexes", "requires", "cache_interval"]
+  QueryResult: ["columns", "rows", "status", "message"]
+  ScheduledQuery:
+    fields: ["name", "query", "interval", "splayed_interval", "snapshot", "logger", "startup_priority"]
+    relations:
+      - {to: QueryRun, kind: one-to-many, via: name}
+  QueryRun: ["request_id", "name", "rows", "columns", "status", "message"]
+  Pack:
+    fields: ["name", "source", "platform", "version", "shard", "discovery_queries", "schedule"]
+    relations:
+      - {to: PackQuery, kind: one-to-many, via: name}
+  PackQuery: ["name", "query", "interval", "snapshot", "value", "description", "version", "logger"]
+  DistributedRequest:
+    fields: ["id", "query", "node_key"]
+    relations:
+      - {to: DistributedResult, kind: one-to-many, via: request_id}
+      - {to: Enrollment, kind: many-to-one, via: node_key}
+      - {to: Carve, kind: one-to-many, via: id}
+  DistributedResult: ["request_id", "columns", "rows", "status", "message"]
+  Enrollment: ["node_key", "certificates"]
+  EventSubscription:
+    fields: ["subscriber", "event_type", "window", "max", "expiry"]
+    relations:
+      - {to: ObservedEvent, kind: one-to-many, via: event_type}
+  ObservedEvent: ["event_type", "time", "publisher", "data"]
+  Carve: ["request_id", "path", "size", "session_id"]
+  Configuration: ["flags", "config_file", "packs_paths", "logger_plugin", "distributed_plugin"]
+  LoggerDestination: ["kind", "path_or_endpoint", "status"]
+  Extension: ["name", "uuid", "version", "tables", "status"]
+contracts:
+  distributed_read:
+    kind: http
+    producer: "Fleet management server"
+    consumers: [distributed]
+    idempotency: "read-only request stream; re-reads deliver the same pending requests"
+    rules: [DIS-R01, DIS-R03]
+  distributed_write:
+    kind: http
+    producer: distributed
+    consumers: ["Fleet management server"]
+    idempotency: "results retried up to distributed_tls_max_attempts and capped by distributed_results_max_bytes"
+    rules: [DIS-R05, DIS-R07]
+  scheduled_query_runs:
+    kind: job
+    producer: queries
+    consumers: [operations]
+    idempotency: "splayed intervals cached per query name and interval; snapshot vs differential mode fixed per query"
+    on_failure: "failed runs logged with status and message; next interval retries"
+    rules: [QUE-R02, QUE-R05, OPS-R04]
+  event_pipeline:
+    kind: event
+    producer: events
+    consumers: [catalog]
+    idempotency: "subscription windows and max bounds deduplicate observed events"
+    on_failure: "subscriber expiry drops the subscription; events remain available to other subscribers"
+    rules: [EVT-R02, EVT-R05, CAT-R04]
+  log_shipping:
+    kind: queue
+    producer: operations
+    consumers: ["Kafka cluster", "AWS Kinesis", "Syslog server"]
+    idempotency: "logger plugins buffer and retry; at-least-once delivery per plugin contract"
+    on_failure: "destination failure retried by plugin; results also kept in local SQLite"
+    rules: [OPS-R05, OPS-R07, QUE-R08]
+  extension_loading:
+    kind: job
+    producer: "Thrift extension binaries"
+    consumers: [operations]
+    idempotency: "extensions registered once per uuid; version checked before tables are exposed"
+    on_failure: "failed extension init leaves agent running without its tables"
+    rules: [OPS-R08, OPS-R09, CAT-R02]
+external:
+  - "Fleet management server"
+  - "Kafka cluster"
+  - "AWS Kinesis"
+  - "Syslog server"
+  - "TLS certificate authority"
+  - "Thrift extension binaries"
+structure:
+  - "C++ core (osqueryd, osqueryi, worker, plugins)"
+  - "thrift IDL definitions"
+  - "packs YAML/JSON definitions"
+  - "logger and distributed TLS endpoint plugins"

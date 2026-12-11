@@ -1,0 +1,90 @@
+domain: querying
+prefix: QRY
+summary: LogQL query execution over index and chunks, result limits, tailing, metadata endpoints and querier fan-out.
+patterns: [iterator]
+pattern_details:
+  iterator:
+    roles:
+      context: LogQL engine
+      iterator: StreamIterator
+      impls: [EntryIterator, SampleIterator, CategorizedLabelsIterator, HintIterator]
+    evidence: ["pkg/iter/iterator.go", "pkg/iter/entry_iterator.go", "pkg/iter/sample_iterator.go", "pkg/iter/categorized_labels_iterator.go", "pkg/logql/"]
+    note: "LogQL pipelines iterate log entries/samples lazily through StreamIterator adapters"
+entities:
+  LogQLQuery:
+  - expression
+  - start
+  - end
+  - step
+  - direction
+  QueryRange:
+  - start_time
+  - end_time
+  - limit
+  Querier:
+  - query_scheduler
+  - ingester_clients
+  - store_clients
+  IndexGateway:
+  - ring_members
+  - period_cache
+  TailSession:
+  - since
+  - filters
+  - live_entries
+states:
+  LogQLQuery: received -> parsed -> index_resolved -> chunks_fetched -> evaluated -> returned | failed
+  TailSession: open -> catching_up -> live | closed
+permissions:
+  log_consumer:
+  - query_logs
+  - tail_logs
+  - read_labels_and_series
+  operator:
+  - configure_query_limits
+  - view_query_metrics
+rules:
+  QRY-R01: Instant and range queries carry a LogQL expression plus a time window bounded by max_query_length (default 721h).
+  QRY-R02: Before fetching data the querier resolves the stream selector against the index for each bounded period intersecting the range.
+  QRY-R03: At most max_entries_limit_per_query log entries (default 5000) are returned per query regardless of matches found.
+  QRY-R04: Range queries evaluate the expression at each step across the window; instant queries evaluate once at the given time.
+  QRY-R05: Labels, series and cardinality endpoints return stream metadata derived from the index without downloading chunk contents.
+  QRY-R06: Tail queries first replay recent stored entries then stream new entries live from ingesters until the session closes.
+  QRY-R07: Pipeline stages such as label parsing, filtering and line formatting run per entry after fetch and before the result limit applies.
+  QRY-R08: Metric queries evaluate range-vector aggregations over fetched log streams and respect per-query timeouts.
+  QRY-R09: The query frontend splits large ranges across queriers by time and merges results ordered by stream and timestamp.
+  QRY-R10: Chunk and index lookups are cached per tenant; cache misses fall through to the store and ingesters.
+  QRY-R11: Structured metadata attached to entries is returned with each entry and is usable inside LogQL expressions.
+use_cases:
+  QRY-UC01:
+    priority: P1
+    story: Consumer runs a LogQL range query and receives bounded log entries
+    rules:
+    - QRY-R01
+    - QRY-R02
+    - QRY-R03
+    - QRY-R09
+    acceptance:
+    - Given a valid selector and 24h range, when the query executes, then index periods are resolved, chunks fetched and at most max_entries_limit_per_query entries returned
+    - Given a range longer than max_query_length, when the request arrives, then it is rejected before any data is fetched
+  QRY-UC02:
+    priority: P1
+    story: Consumer tails live logs for a stream selector
+    rules:
+    - QRY-R06
+    - QRY-R07
+    - QRY-R11
+    acceptance:
+    - Given an open tail session, when new entries are appended to matching streams, then they stream back in near real time with structured metadata
+    - Given pipeline filters in the tail expression, when an entry does not match, then it is dropped before reaching the consumer
+  QRY-UC03:
+    priority: P2
+    story: Consumer inspects stream cardinality without fetching logs
+    rules:
+    - QRY-R05
+    acceptance:
+    - Given a labels endpoint call for a tenant, when it executes, then it returns label names and values derived from the index only
+edge_cases:
+  - "Query matches more entries than the limit: the result is truncated to max_entries_limit_per_query rather than streaming unbounded (QRY-R03)."
+  - "Querier restart mid-query: the frontend scheduler retries the query shard on another querier (QRY-R09)."
+  - "Selector matching no streams: index resolution returns empty and the query returns an empty result set without touching chunk storage (QRY-R02)."

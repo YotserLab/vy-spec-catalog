@@ -1,0 +1,159 @@
+domain: alerting
+prefix: ALT
+summary: Unified alerting rules with evaluation states and optimistic locking, file provisioning provenance, notification policies routing to contact points, mute timings and silences.
+patterns: [state-machine, embedded-queue, composite]
+pattern_details:
+  state-machine:
+    roles:
+      states: "InstanceStateType {Alerting, Normal, Pending, NoData, Error, Recovering}"
+      manager: state.Manager
+      state: state.State
+    evidence: ["pkg/services/ngalert/models/instance.go", "pkg/services/ngalert/state/manager.go", "pkg/services/ngalert/state/state.go"]
+    note: "each alert instance carries a CurrentState transitioned by the state manager on every evaluation"
+  embedded-queue:
+    roles:
+      scheduler: schedule.schedule
+      jobs: "alertRule routines dispatched per tick"
+      loop: schedule.schedulePeriodic
+    evidence: ["pkg/services/ngalert/schedule/schedule.go", "pkg/services/ngalert/schedule/alert_rule.go"]
+    note: "in-process ticker fans out ready-to-run alert rules to per-rule goroutines each interval"
+  composite:
+    roles:
+      tree: "Route.Routes []*Route"
+      leaves: contact-point receivers on matched routes
+    evidence: ["pkg/services/ngalert/notifier/legacy_storage/v1/model.go"]
+    note: "notification policies form a recursive route tree evaluated uniformly at each level"
+entities:
+  AlertRule:
+  - uid
+  - org_id
+  - title
+  - condition
+  - data
+  - folder_uid
+  - rule_group
+  - rule_group_index
+  - interval_seconds
+  - version
+  - record
+  - for_duration
+  - keep_firing_for
+  - no_data_state
+  - exec_err_state
+  - missing_series_evals_to_resolve
+  - labels
+  - annotations
+  - is_paused
+  - provenance
+  AlertState:
+  - cache_id
+  - state
+  - state_reason
+  - active_at
+  - resolved_at
+  - last_evaluation_time
+  - value
+  NotificationPolicy:
+  - routes
+  - group_by
+  - group_wait
+  - group_interval
+  - repeat_interval
+  ContactPoint:
+  - name
+  - type
+  - settings
+  - secure_settings
+  MuteTiming:
+  - name
+  - time_intervals
+  Silence:
+  - matchers
+  - starts_at
+  - ends_at
+  - created_by
+states:
+  AlertState: normal -> pending -> alerting -> recovering -> normal | error | nodata
+  AlertRule: active -> paused -> active
+permissions:
+  editor:
+  - create_alert_rules
+  - write_alert_rules
+  - delete_alert_rules
+  - manage_contact_points
+  - manage_notification_policies
+  - manage_silences
+  viewer:
+  - read_alert_rules
+  - read_alert_states
+rules:
+  ALT-R01: An alert rule requires a non-empty title, at least one query or expression, a valid org and a condition that references the rule data.
+  ALT-R02: A rule interval must be positive and an exact multiple of the scheduler base interval.
+  ALT-R03: The for and keep_firing_for durations cannot be negative.
+  ALT-R04: missing_series_evals_to_resolve must be greater than zero when set; states missing from evaluations resolve after the configured count, defaulting to two intervals.
+  ALT-R05: User-supplied alert labels cannot use system-reserved label names.
+  ALT-R06: A recording rule requires a record metric name that is a valid Prometheus metric name; alert rules require valid no_data_state and exec_err_state values.
+  ALT-R07: A panel ID cannot be set on a rule without a dashboard UID.
+  ALT-R08: Rule updates use optimistic locking on the version field; a version mismatch fails the update.
+  ALT-R09: Rules cannot be stored in folders managed by an external repository sync.
+  ALT-R10: "Query outcomes map to states per rule configuration: no data maps to Alerting, NoData, OK or KeepLast and evaluation errors map to Alerting or Error."
+  ALT-R11: An alerting state absent from an evaluation resolves only after its missing-eval count; Error and NoData states resolve after a single missing evaluation.
+  ALT-R12: File-provisioned rules cannot be modified through the API, and every rule tracks provenance as api, file or converted_prometheus.
+  ALT-R13: Notification policies form a route tree whose matchers select alerts and whose routes carry group_by, group_wait, group_interval and repeat_interval before reaching a contact point.
+  ALT-R14: Silences suppress alerts whose labels match the silence matchers inside the silence time window; mute timings provide reusable named time intervals.
+  ALT-R15: Contact point settings are split into plain settings and encrypted secure settings that are never returned by read APIs.
+use_cases:
+  ALT-UC01:
+    priority: P1
+    story: Editor creates a Grafana-managed alert rule on a datasource query
+    rules:
+    - ALT-R01
+    - ALT-R02
+    - ALT-R03
+    - ALT-R05
+    - ALT-R06
+    - ALT-R07
+    acceptance:
+    - Given a valid query and condition, when the editor saves the rule, then it is stored under the folder with a rule group assignment
+    - Given a negative for duration, when saving, then validation fails
+    - Given a panel ID without dashboard UID, when saving, then validation fails
+  ALT-UC02:
+    priority: P1
+    story: Alert fires, resolves and notifies through a policy route
+    rules:
+    - ALT-R10
+    - ALT-R11
+    - ALT-R13
+    acceptance:
+    - Given a rule whose query returns firing data, when evaluation runs, then alert instances enter alerting state and notify via the matching route
+    - Given the series disappears, when evaluations continue, then the state resolves after the configured missing-eval count
+    - Given a route with group_interval, when multiple alerts match, then notifications are grouped accordingly
+  ALT-UC03:
+    priority: P2
+    story: Operator silences a noisy alert during maintenance
+    rules:
+    - ALT-R14
+    acceptance:
+    - Given an active alert, when a silence matching its labels is created for a window, then notifications for it are suppressed during the window
+    - Given a silence outside its time window or with non-matching labels, when evaluated, then the alert notifies normally
+  ALT-UC04:
+    priority: P2
+    story: File provisioning owns alert rules read-only
+    rules:
+    - ALT-R12
+    - ALT-R09
+    acceptance:
+    - Given a rule provisioned from a file, when an editor tries to update it via API, then the update is rejected
+    - Given a rule in a Git-Sync-managed folder, when creating a rule there, then storage is rejected
+  ALT-UC05:
+    priority: P3
+    story: Contact point credentials stay secret
+    rules:
+    - ALT-R15
+    acceptance:
+    - Given a webhook contact point with an auth token, when it is read back, then the token is absent or masked in secure settings
+    - Given an update omitting secure settings, when saved, then stored secrets are preserved
+edge_cases:
+- A rule paused via is_paused keeps state but stops evaluation-driven transitions -> ALT-R10
+- Two concurrent updates to the same rule version conflict through optimistic locking -> ALT-R08
+- Error and NoData pending states clean up after one missing evaluation instead of the configured count -> ALT-R11

@@ -1,0 +1,130 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: grades
+prefix: GRD
+summary: Grading policy (grader configuration and letter-grade cutoffs), weighted subsection aggregation,
+  per-assignment scoring and pass/fail determination.
+patterns: [strategy, factory, observer, embedded-queue]
+pattern_details:
+  strategy:
+    roles:
+      context: GRADER
+      strategy: CourseGrader
+      impls: [WeightedSubsectionsGrader, AssignmentFormatGrader]
+    evidence: ["xmodule/graders.py"]
+    note: "grader type selected from the course GRADER config; each computes subsection and total percent differently"
+  factory:
+    roles:
+      factory: CourseGradeFactory
+      products: [CourseGrade, ZeroCourseGrade]
+    evidence: ["lms/djangoapps/grades/course_grade_factory.py"]
+    note: "read() returns the stored grade or computes one; update() recomputes and persists"
+  observer:
+    roles:
+      subject: [ProblemScore, SubsectionGrade, CourseGrade]
+      listeners: [PROBLEM_RAW_SCORE_CHANGED, PROBLEM_WEIGHTED_SCORE_CHANGED, SUBSECTION_SCORE_CHANGED, COURSE_GRADE_PASSED_FIRST_TIME, recalculate_course_and_subsection_grades_for_user]
+    evidence: ["lms/djangoapps/grades/signals/signals.py", "lms/djangoapps/grades/signals/handlers.py"]
+    note: "score changes send django signals that enqueue grade recomputation"
+  embedded-queue:
+    roles:
+      broker: celery
+      jobs: [compute_all_grades_for_course, compute_grades_for_course, recalculate_course_and_subsection_grades_for_user, recalculate_subsection_grade_v3]
+    evidence: ["lms/djangoapps/grades/tasks.py"]
+    note: "@shared_task jobs recompute and persist grades asynchronously, batching per course"
+entities:                   # Entity: [fields]
+  CourseGrade:
+  - id
+  - user_id
+  - course_id
+  - percent
+  - letter_grade
+  - passed
+  - passed_timestamp
+  - grading_policy_hash
+  - last_updated
+  SubsectionGrade:
+  - id
+  - user_id
+  - course_id
+  - usage_key
+  - percent
+  - attempts
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  CourseGrade: "not_attempted -> attempted -> passed | failed"
+  SubsectionGrade: "not_attempted -> attempted -> passed | failed"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  learner: [view_own_grades]
+  course_staff: [view_all_grades, override_grade, export_grades]
+  staff: [view_all_grades, override_grade, export_grades]
+rules:
+  GRD-R01: The grading policy has a GRADER configuration and a GRADE_CUTOFFS map; missing keys fall back to
+    platform defaults.
+  GRD-R02: The course percent equals the weighted sum of subsection percents, rounded to two decimals after
+    scaling by one hundred.
+  GRD-R03: The letter grade is the highest cutoff grade whose threshold is less than or equal to the percent;
+    it is empty when the percent is below every cutoff.
+  GRD-R04: A course grade counts as passed when the percent reaches the smallest nonzero cutoff value.
+  GRD-R05: The weighted-subsections grader multiplies each subsection percent by its configured weight; weights
+    may sum above one to model extra credit.
+  GRD-R06: The assignment-format grader drops the lowest configured number of marks per subsection before
+    computing its percent.
+  GRD-R07: The first time a learner reaches a passing grade, passed_timestamp is recorded and kept on later
+    recomputations.
+  GRD-R08: Every stored grade records the grading_policy_hash so later policy edits can be detected.
+  GRD-R09: Subsection grades aggregate the scores of their blocks; learners see only visible grades while staff
+    see the full breakdown.
+  GRD-R10: A course grade counts as attempted when at least one of its subsections was attempted; a subsection
+    counts as attempted when any of its graded problems was attempted.
+  GRD-R11: Problem scores track raw earned and possible points plus weighted contributions, and the first
+    attempt timestamp is preserved per score.
+  GRD-R12: Grades are recomputed on demand and persisted; changes emit grade-updated events for downstream
+    consumers.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  GRD-UC01:
+    priority: P1
+    story: Learner views their course grade
+    rules:
+    - GRD-R02
+    - GRD-R03
+    - GRD-R04
+    acceptance:
+    - Given completed assignments, when the learner views grades, then percent, letter grade and pass status
+      are shown
+    - Given a percent below every cutoff, when the learner views grades, then no letter grade is shown
+  GRD-UC02:
+    priority: P1
+    story: Course applies weighted sections with dropped lowest scores
+    rules:
+    - GRD-R05
+    - GRD-R06
+    acceptance:
+    - Given homework and exam subsections with weights, when grades are computed, then each contributes its
+      percent times weight
+    - Given an assignment-format subsection configured to drop one mark, when the lowest mark is excluded, then
+      the subsection percent rises
+  GRD-UC03:
+    priority: P2
+    story: Learner passes the course and earns timestamp
+    rules:
+    - GRD-R04
+    - GRD-R07
+    acceptance:
+    - Given a percent crossing the passing cutoff, when grades are recomputed, then passed becomes true and
+      passed_timestamp is set once
+    - Given a later grade drop below the cutoff, when recomputed, then the original passed_timestamp is kept
+  GRD-UC04:
+    priority: P2
+    story: Instructor reviews full grade breakdown
+    rules:
+    - GRD-R09
+    - GRD-R12
+    acceptance:
+    - Given a learner's grade, when the instructor opens the report, then all subsection grades are visible
+    - Given a learner viewing their own grades, when a subsection is hidden, then it is excluded from the
+      visible computation
+edge_cases:
+- Grading policy edited mid-course, stored hash differs from current -> GRD-R08
+- Weights summing above 100 percent produce percent above 100 -> GRD-R05
+- All subsection marks dropped leaves zero denominator -> GRD-R06
+- Learner with no attempted problems requests grade -> GRD-R10
+- Passed_timestamp must not move on recompute -> GRD-R07

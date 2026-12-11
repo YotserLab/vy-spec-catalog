@@ -1,0 +1,139 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go"
+  framework: "OpenTelemetry Collector components composed via the Collector Builder (OCB)"
+  protocols: "OTLP gRPC/HTTP, Jaeger thrift/agent, Zipkin, gRPC remote storage, HTTP query and sampling APIs"
+  storage: "Pluggable trace backends: memory ring buffer, badger embedded LSM, cassandra, elasticsearch, opensearch, clickhouse, grpc remote"
+  frontend: "Bundled Jaeger UI (React SPA) served by the query extension"
+  deployment: "Single all-in-one binary by default; receivers, processors and exporters wired declaratively in collector YAML"
+decisions:
+  D01:
+    decision: "Make WriteTraces synchronous: return nil only after the batch is durably persisted"
+    because: "Spans acknowledged to receivers must not be silently lost; elasticsearch/opensearch async writing is an explicit RFC deviation (STR-R02, ING-R05)"
+    rejected: "Fire-and-forget writes that ack before persistence"
+    accepted_loss: "Write latency is added to the export path; backpressure must be absorbed by the queue (NF02)"
+    revisit_when: "Storage backends offer durable async semantics that preserve the contract"
+  D02:
+    decision: "Compose the binary from collector components with Jaeger-specific receivers, processors and extensions instead of a monolith"
+    because: "OCB lets operators include only needed components and share the collector pipeline model (ING-R09, ING-R10)"
+    rejected: "A single hand-written ingestion/storage/query binary"
+    accepted_loss: "Operators must understand collector YAML pipelines to customize"
+    revisit_when: "Component composition becomes a support burden for typical deployments"
+  D03:
+    decision: "Bound the storage exporter queue at 8192 requests and block producers on overflow rather than dropping"
+    because: "Burst traffic must not silently lose spans; backpressure propagates to receivers (ING-R07, NF02)"
+    rejected: "Unbounded queues or drop-on-overflow policies"
+    accepted_loss: "Producers stall under sustained storage outages instead of shedding load"
+    revisit_when: "Sustained storage outages show queue-blocking harms availability more than data loss"
+  D04:
+    decision: "Keep all storage backends behind one reader/writer contract (GetTraces, FindTraces, FindTraceIDs, FindTraceSummaries, FindSpans)"
+    because: "Query, sampling and UI code stay backend-agnostic; capabilities are reported instead of assumed (STR-R04..STR-R09, QRY-R06)"
+    rejected: "Per-backend query implementations exposed to callers"
+    accepted_loss: "Some backends cannot compute summaries or span search natively and fall back to client-side work (NF03)"
+    revisit_when: "A new backend cannot satisfy the contract without unacceptable cost"
+  D05:
+    decision: "Propagate tenant identity through a configurable header with an optional allow-list, enforced inside storage"
+    because: "Multi-tenant deployments need isolation on both write and read paths without per-backend auth code (ACT-R01..ACT-R03, ACT-R07)"
+    rejected: "API-key auth on every endpoint or per-backend tenant tables"
+    accepted_loss: "Tenancy is header-trust based; deployments must protect the header at the edge"
+    revisit_when: "A deployment needs cryptographic tenant authentication"
+data_model:
+  SpanBatch:
+    fields: ["trace_id: string", "span_id: string", "service_name: string", "operation: string", "start_time: timestamp", "duration: duration", "tags: map"]
+    relations:
+      - {to: Trace, kind: many-to-one, via: trace_id}
+  ReceiverEndpoint:
+    fields: ["protocol: enum otlp|jaeger|zipkin", "port: int", "encoding: enum"]
+    relations: []
+  ExportQueue:
+    fields: ["size: int default 8192", "consumers: int default 1", "batch_min: int default 8192", "flush_timeout: duration default 200ms"]
+    relations:
+      - {to: TraceStore, kind: many-to-one, via: backend}
+  ProcessorConfig:
+    fields: ["type: string", "settings: map"]
+    relations: []
+  Span:
+    fields: ["trace_id: string", "span_id: string", "attributes: map", "sampling_decision: enum"]
+    relations:
+      - {to: Trace, kind: many-to-one, via: trace_id}
+  TailSamplingPolicy:
+    fields: ["type: enum probabilistic|latency|attribute|rate", "rate: float", "latency: duration", "key: string"]
+    relations: []
+  TraceQuery:
+    fields: ["service: string", "operation: string", "tags: map", "min_duration: duration", "max_duration: duration", "start_time: timestamp", "end_time: timestamp", "limit: int"]
+    relations: []
+  TraceSummary:
+    fields: ["trace_id: string", "root_service: string", "start_time: timestamp", "span_count: int", "errors: int"]
+    relations:
+      - {to: Trace, kind: many-to-one, via: trace_id}
+  SamplingStrategy:
+    fields: ["service: string", "operation: string", "type: enum", "probability: float", "rate: float"]
+    relations: []
+  SamplingConfig:
+    fields: ["strategy_type: enum file|adaptive", "default_probability: float", "reload_interval: duration"]
+    relations: []
+  OperationStats:
+    fields: ["service: string", "operation: string", "qps: float", "traces_seen: int"]
+    relations: []
+  TraceStore:
+    fields: ["backend_type: enum memory|badger|cassandra|elasticsearch|opensearch|clickhouse|grpc", "traces: collection", "dependencies: collection"]
+    relations:
+      - {to: Trace, kind: one-to-many, via: traces}
+  Trace:
+    fields: ["trace_id: string", "spans: collection", "start_time: timestamp", "duration: duration", "service_names: list"]
+    relations:
+      - {to: Span, kind: one-to-many, via: trace_id}
+      - {to: TraceStore, kind: many-to-one, via: backend_type}
+  DependencyLink:
+    fields: ["parent: service name", "child: service name", "call_count: int"]
+    relations: []
+  Tenant:
+    fields: ["id: string", "header_value: string"]
+    relations: []
+  Authenticator:
+    fields: ["extension_id: string", "request_params: map"]
+    relations: []
+contracts:
+  otlp_ingestion:
+    kind: http
+    producer: ["instrumented services"]
+    consumers: [ingestion]
+    idempotency: "na: receivers accept span batches without deduplication; retries may duplicate spans"
+    rules: "OTLP, Jaeger and Zipkin receivers convert spans into the collector pipeline -> ING-R01, ING-R03, ING-R09"
+  span_pipeline:
+    kind: event
+    producer: [ingestion]
+    consumers: [processing, storage]
+    idempotency: "na: each span flows the pipeline once; filtering and sampling decide keep/drop per PRC-R09"
+    on_failure: "Rejected or terminally failed spans are re-routable via dead-letter while the rest of the batch is acknowledged (ING-R08, STR-R08)"
+    rules: "Processors execute in declared order; filtered spans never reach later stages -> PRC-R09, ING-R08"
+  storage_write_queue:
+    kind: queue
+    producer: [ingestion]
+    consumers: [storage]
+    idempotency: "WriteTraces is synchronous per batch; a retried write may duplicate spans in non-idempotent backends (STR-R02)"
+    on_failure: "Terminally rejected spans return RejectedSpansError identifying each span for re-routing; transient failures retry the batch (STR-R08, ING-R08)"
+    rules: "Exporter sanitizes spans and writes batches through the bounded queue -> ING-R06, ING-R07, STR-R02"
+  trace_query_api:
+    kind: http
+    producer: [query]
+    consumers: ["trace search clients"]
+    idempotency: "na: read-only endpoints; pagination uses opaque page tokens (QRY-R04, STR-R07)"
+    rules: "v3 REST API serves traces, summaries, services, operations, dependencies and archive -> QRY-R01..QRY-R09"
+  sampling_strategy_service:
+    kind: http
+    producer: [sampling]
+    consumers: ["jaeger agents"]
+    idempotency: "na: agents poll strategies and cache locally; stale reads are tolerated (SMP-R09)"
+    rules: "Remote sampling serves file or adaptive strategies over HTTP and gRPC -> SMP-R01, SMP-R02, SMP-R10"
+  remote_storage_grpc:
+    kind: http
+    producer: [storage]
+    consumers: ["remote storage endpoints"]
+    idempotency: "na: storage operations are forwarded as calls; retries follow the remote backend contract (STR-R11)"
+    rules: "Grpc backend forwards storage operations to a centralized remote endpoint -> STR-R11, ACT-R07"
+external: ["instrumented services", "jaeger agents", "remote storage endpoints", "trace search clients"]
+structure:
+  cmd: "jaeger binary entrypoint composing OCB components"
+  internal: "storage/, processors/, extensions/ per domain"
+  ui: "bundled Jaeger UI assets served by the query extension"

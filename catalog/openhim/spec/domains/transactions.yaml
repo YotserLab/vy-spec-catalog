@@ -1,0 +1,102 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+domain: transactions
+prefix: TXN
+summary: Transaction lifecycle - creation, status computation, orchestrations, rerun capability and
+  visibility ACLs.
+patterns: [adapter]
+pattern_details:
+  adapter:
+    roles:
+      adapter: [parseAuditRecordFromXML, syslog UDP/TCP/TLS listeners]
+      adaptee: [DICOM AuditMessage syslog events]
+      target: AuditModel
+    evidence: ["src/auditing.js", "src/model/audits.js", "src/server.js"]
+    note: "ATNA/DICOM audit events arriving over syslog are parsed into persisted audit records"
+entities:
+  Transaction:
+  - id
+  - client_id
+  - client_ip
+  - parent_id
+  - child_ids
+  - channel_id
+  - request
+  - response
+  - routes
+  - orchestrations
+  - properties
+  - can_rerun
+  - auto_retry
+  - auto_retry_attempt
+  - was_rerun
+  - error
+  - status
+  Task:
+  - id
+  - status
+  - transactions
+  - created
+  - completed_date
+  - user
+  - remaining_transactions
+  - total_transactions
+states:
+  Transaction: "Processing -> Pending Async | Successful | Completed | Completed with error(s) | Failed"
+  Task: "Queued -> Processing -> Completed | Paused | Cancelled"
+permissions:
+  admin: [view_all_transactions, rerun_transactions]
+  operator: [view_transactions, rerun_transactions]
+  client_app: [submit_transactions]
+rules:
+  TXN-R01: Every inbound request that matches a channel creates a transaction recording client id, IP,
+    channel, full request and a Processing (or Pending Async for async channels) status.
+  TXN-R02: The final status is Successful when the primary response is 2xx and all routes succeed;
+    Completed when the primary is 4xx with successful routes; Failed on 5xx; Completed with error(s)
+    when secondary routes fail.
+  TXN-R03: A mediator-supplied status in an application/json+openhim response overrides all computed
+    status logic.
+  TXN-R04: Transactions stuck in Processing at startup are resolved to Failed with an error noting the
+    crash, since no response was ever recorded.
+  TXN-R05: Orchestrations record per-route request/response (or error) for the primary route only;
+    non-primary route results are stored under routes on the transaction.
+  TXN-R06: Transactions are rerunnable only when can_rerun is true; it is cleared when the channel does
+    not store request bodies for POST/PUT/PATCH or when bodies exceed the size limit.
+  TXN-R07: Rerunning a transaction creates a child transaction linked by parent_id/child_ids and marks
+    the original as was_rerun.
+  TXN-R08: Viewing transaction bodies requires channel tx_view_full_acl membership; listing metadata
+    requires tx_view_acl; users see only channels their roles permit.
+  TXN-R09: Bulk rerun creates a Task grouping transaction ids; the task tracks per-transaction status
+    (Queued, Processing, Completed, Failed) and progress counters.
+  TXN-R10: Transactions on async channels return 202 to the caller and remain Pending Async until the
+    async process completes.
+  TXN-R11: Transaction queries are indexed on request timestamp, channel+timestamp, status+timestamp and
+    child ids for dashboard performance.
+  TXN-R12: Task statuses are Queued, Processing, Paused, Cancelled, Completed or Pending Async; a task
+    completes when all its transactions finish.
+use_cases:
+  TXN-UC01:
+    priority: P1
+    story: Client submits a request and the exchange is fully recorded
+    rules: [TXN-R01, TXN-R02]
+    acceptance:
+      - "Given an authorized channel match, when the request completes, then a transaction exists with
+        request, response, routes and a computed final status"
+  TXN-UC02:
+    priority: P1
+    story: Operator investigates a failed transaction and reruns it
+    rules: [TXN-R06, TXN-R07, TXN-R08]
+    acceptance:
+      - "Given a failed transaction with can_rerun true and rerun ACL, when the operator reruns it, then
+        a child transaction is created linked to the parent"
+  TXN-UC03:
+    priority: P2
+    story: Operator bulk-reruns many failed transactions as a task
+    rules: [TXN-R09, TXN-R12]
+    acceptance:
+      - "Given a list of transaction ids, when bulk rerun is requested, then a task is created tracking
+        each transaction's rerun status until completion"
+edge_cases:
+  - "Server crash mid-transaction -> TXN-R04"
+  - "Request body not stored for POST -> TXN-R06"
+  - "User lacks tx_view_full_acl -> TXN-R08"
+  - "Async channel success -> TXN-R10"

@@ -1,0 +1,166 @@
+domain: runs
+prefix: RUN
+summary: Task run lifecycle, trigger options, idempotency, retries, TTL expiry, delays and debounce.
+patterns: [state-machine, embedded-queue, observer]
+pattern_details:
+  state-machine:
+    roles:
+      context: TaskRun
+      states: [PENDING, QUEUED_EXECUTING, PENDING_EXECUTING, EXECUTING, COMPLETED_SUCCESSFULLY, COMPLETED_WITH_ERRORS, CANCELED, CRASHED]
+    evidence: ["internal-packages/database/prisma/schema.prisma"]
+    note: "task run lifecycle modeled as an explicit status enum transitioned by the run engine"
+  embedded-queue:
+    roles:
+      queue: RunQueue
+      worker: "run engine"
+      job: TaskRun
+    evidence: ["internal-packages/run-engine/src/engine/index.ts", "internal-packages/run-engine/src/engine/locking.ts"]
+    note: "runs are queued, dequeued and checkpointed inside the platform run engine"
+  observer:
+    roles:
+      subject: RunEngine
+      listeners: ["eventBus subscribers"]
+    evidence: ["internal-packages/run-engine/src/engine/eventBus.ts"]
+    note: "run lifecycle events published on an internal event bus"
+entities:
+  TaskRun:
+  - id
+  - friendly_id
+  - number
+  - status
+  - status_reason
+  - task_identifier
+  - payload
+  - queue
+  - worker_queue
+  - concurrency_key
+  - gates
+  - delay_until
+  - queued_at
+  - ttl
+  - expired_at
+  - max_attempts
+  - locked_retry_config
+  - idempotency_key
+  - idempotency_key_expires_at
+  - debounce
+  - run_tags
+  - priority_ms
+  - attempt_number
+  - parent_task_run_id
+  - batch_id
+  - runtime_environment_id
+  - project_id
+  - created_at
+  - started_at
+  - executed_at
+  - completed_at
+  - is_test
+  TaskRunAttempt:
+  - id
+  - task_run_id
+  - attempt_number
+  - status
+  - error
+  BatchTaskRun:
+  - id
+  - friendly_id
+  - status
+  - sealed
+  - expected_count
+  - completed_count
+  - run_ids
+states:
+  TaskRun: delayed -> pending -> dequeued -> executing -> completed_successfully | completed_with_errors | system_failure | crashed | timed_out | canceled | expired | interrupted
+  TaskRun: pending -> pending_version -> pending
+  TaskRun: executing -> retrying_after_failure -> pending
+  TaskRun: pending -> paused -> pending
+  BatchTaskRun: pending -> processing -> completed | partial_failed | aborted
+permissions:
+  developer:
+  - trigger_run
+  - cancel_run
+  - reschedule_run
+  - replay_run
+  - list_runs
+  - batch_trigger
+rules:
+  RUN-R01: A run starts in DELAYED when a delay option is given, otherwise PENDING, and only a PENDING run that is not locked can expire via TTL.
+  RUN-R02: An idempotency key is unique per runtime environment, task identifier and key, and may be at most 2048 characters.
+  RUN-R03: A repeated trigger with the same live idempotency key returns the existing run instead of creating a new one, unless the stored run's status requires the key to be cleared.
+  RUN-R04: An idempotency key expires at idempotency_key_expires_at, defaulting to 30 days after trigger unless idempotencyKeyTTL says otherwise.
+  RUN-R05: A run whose previous idempotent run is in a key-clearing status such as EXPIRED or FAILED gets a fresh run with the key cleared from the old run.
+  RUN-R06: Idempotency key scopes are run, attempt and global, where run and attempt scopes embed parent context in the hashed key.
+  RUN-R07: A run may carry at most 10 tags, each at most 128 characters.
+  RUN-R08: A run's max_attempts, when unset, is resolved from the task's retry config at dequeue time, and attempts beyond a global ceiling of 250 always fail the run.
+  RUN-R09: Retriable failures retry with exponential backoff defaulting to factor 2, min timeout 1s, max timeout 60s and jitter, until maxAttempts is exhausted.
+  RUN-R10: Errors classified as non-retriable, including cancellation, configuration errors, heartbeat timeouts, OOM kills without a configured retry machine, disk exhaustion and payload-too-large, fail the run immediately.
+  RUN-R11: An out-of-memory failure retries on the machine named in the retry config's outOfMemory.machine when one is configured and different from the current machine.
+  RUN-R12: A run whose TTL duration elapses while still PENDING transitions to EXPIRED with an error naming the TTL, completes any associated waitpoint as an error and removes the run from its queue.
+  RUN-R13: A debounce key maps to at most one delayed run per environment and task; a new trigger with the same key pushes the existing run's delay_until later instead of creating a run.
+  RUN-R14: Debounce accepts leading or trailing mode, supports an optional maxDelay ceiling, and trailing mode can update the existing run's payload, metadata, tags and retry settings.
+  RUN-R15: Trigger options accept a delay as a duration string or date, a priority as a millisecond offset into the queue, up to 3 concurrency gates and up to 2 named concurrency limits.
+use_cases:
+  RUN-UC01:
+    priority: P1
+    story: Developer triggers a task run with a payload and idempotency key
+    rules:
+    - RUN-R02
+    - RUN-R03
+    - RUN-R07
+    acceptance:
+    - Given a task and a unique idempotency key, when the developer triggers it, then a new run is created and queued
+    - Given a live run already holding the same idempotency key, when the developer retries the trigger, then the existing run is returned and no duplicate is created
+    - Given 11 tags on a trigger, when the request is validated, then it is rejected
+  RUN-UC02:
+    priority: P1
+    story: Platform retries a failed run with backoff until attempts run out
+    rules:
+    - RUN-R08
+    - RUN-R09
+    - RUN-R10
+    acceptance:
+    - Given a run that failed with a retriable error and attempts remaining, when the attempt completes, then the run returns to pending with a computed retry delay
+    - Given a run at its max_attempts, when another attempt fails retriably, then the run fails permanently
+    - Given a run cancelled by the user, when the cancellation error arrives, then the run is canceled rather than retried
+  RUN-UC03:
+    priority: P1
+    story: Platform expires a queued run whose TTL elapsed
+    rules:
+    - RUN-R01
+    - RUN-R12
+    acceptance:
+    - Given a PENDING unlocked run past its TTL, when the expiry job runs, then the run becomes EXPIRED with a TTL error and leaves the queue
+    - Given an EXECUTING run past its TTL, when the expiry job runs, then the run is left untouched
+  RUN-UC04:
+    priority: P2
+    story: Developer debounces rapid triggers of the same key
+    rules:
+    - RUN-R13
+    - RUN-R14
+    acceptance:
+    - Given a debounced run still delayed, when a new trigger with the same key arrives, then the existing run's delay is pushed later and no new run is created
+    - Given a debounce with maxDelay, when continuous triggers keep arriving, then the run executes once the ceiling is reached
+  RUN-UC05:
+    priority: P2
+    story: Developer schedules a run for later with a delay
+    rules:
+    - RUN-R01
+    - RUN-R15
+    acceptance:
+    - Given a trigger with delay 1h, when the run is created, then its status is DELAYED until the delay elapses
+    - Given a trigger with 4 named concurrency limits, when the request is validated, then it is rejected for exceeding the maximum of 2
+  RUN-UC06:
+    priority: P3
+    story: Platform recovers a run after a worker OOM kill
+    rules:
+    - RUN-R10
+    - RUN-R11
+    acceptance:
+    - Given an OOM failure and a retry config naming a larger machine, when the attempt fails, then the next attempt runs on that machine
+    - Given an OOM failure with no retry machine configured, when the attempt fails, then the run fails permanently
+edge_cases:
+- An expired idempotent run frees its key so the next trigger creates a fresh run -> RUN-R05
+- A triggerAndWait retry with the same key wires the parent to the existing run's waitpoint instead of duplicating -> RUN-R03
+- Concurrent triggers with the same debounce key serialize through an atomic claim and only one run exists -> RUN-R13
+- A run locked to a queue cannot expire even if its TTL passed -> RUN-R01

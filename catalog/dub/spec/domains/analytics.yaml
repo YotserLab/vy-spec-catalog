@@ -1,0 +1,69 @@
+domain: analytics
+prefix: ANA
+summary: Recording and aggregation of click, lead and sale events per link.
+patterns: [cache, adapter]
+pattern_details:
+  cache:
+    roles:
+      cache: recordClickCache
+      key: identity_dedup
+    evidence: ["apps/web/lib/api/links/record-click-cache.ts", "apps/web/lib/middleware/link.ts"]
+    note: "per-identity dedup memoized in Redis; cache failover drops the click instead of queueing"
+  adapter:
+    roles:
+      adapter: recordClick
+      target: Tinybird
+    evidence: ["apps/web/lib/tinybird/record-click.ts"]
+    note: "click/lead/sale events are shipped to the Tinybird analytics pipeline"
+entities:
+  ClickEvent: [click_id, link_id, workspace_id, domain, key, url, timestamp, ip, identity_hash, continent, country, region, city, latitude, longitude, ua, referer, qr, trigger]
+  LinkStats: [clicks, leads, conversions, sales, saleAmount, lastClicked, lastLeadAt, lastConversionAt]
+states:
+  ClickEvent: "detected -> deduplicated -> recorded | skipped"
+permissions:
+  owner: [view_stats, export, view_public_stats]
+  member: [view_stats]
+  api_client: [view_stats]
+rules:
+  ANA-R01: Clicks are deduplicated per identity hash per domain+key pair — only one click per visitor per link is recorded per hour; API-tracked events skip this deduplication.
+  ANA-R02: No click is recorded when the request carries the dub-no-track header or query parameter.
+  ANA-R03: Requests detected as bots are never recorded as clicks, though the redirect still happens.
+  ANA-R04: Scans through the link QR code are recorded with trigger "qr" instead of "link".
+  ANA-R05: The visitor IP address is only stored when it is valid and the visitor country is not in the EU country list; otherwise the IP field is stored empty.
+  ANA-R06: Geolocation fields (country, region, city) fall back to the literal value "Unknown" when the edge platform does not provide them.
+  ANA-R07: Each click increments the link click counter; leads, conversions and sales increment their own counters and saleAmount accumulates revenue in cents.
+  ANA-R08: Link-level statistics are private to the workspace unless the link has publicStats enabled, which exposes them publicly.
+  ANA-R09: When the cache backend fails during deduplication lookup, the click is dropped rather than risking overload of the analytics pipeline.
+use_cases:
+  ANA-UC01:
+    priority: P1
+    story: Platform records a click with geo, device and referrer metadata
+    rules: [ANA-R03, ANA-R05, ANA-R06, ANA-R07]
+    acceptance:
+      - "Given a human visitor in the US, when they click a link, then a click event is recorded with IP, country and user agent and the counter increments"
+      - "Given a visitor in Germany, when they click, then the event is recorded with an empty IP field"
+      - "Given a bot user agent, when the request arrives, then no click event is recorded"
+  ANA-UC02:
+    priority: P1
+    story: Repeated clicks from the same visitor are deduplicated within one hour
+    rules: [ANA-R01]
+    acceptance:
+      - "Given a visitor who clicked a link 30 minutes ago, when they click again, then no new click event is recorded"
+      - "Given a visitor who clicked 61 minutes ago, when they click again, then a new event is recorded"
+  ANA-UC03:
+    priority: P2
+    story: Workspace owner shares public statistics for a link
+    rules: [ANA-R08]
+    acceptance:
+      - "Given a link with publicStats enabled, when an anonymous visitor queries the stats endpoint, then aggregated numbers are returned"
+      - "Given a link without publicStats, when an anonymous visitor queries stats, then access is denied"
+  ANA-UC04:
+    priority: P2
+    story: Marketing team measures QR code scans separately from direct clicks
+    rules: [ANA-R04]
+    acceptance:
+      - "Given a scan through the QR code, when the click is recorded, then the event trigger is qr"
+edge_cases:
+  - "Visitor sends dub-no-track to opt out of tracking -> ANA-R02"
+  - "Cache backend down during dedup lookup drops the click -> ANA-R09"
+  - "Edge platform without geo headers records Unknown location -> ANA-R06"

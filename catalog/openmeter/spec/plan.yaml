@@ -1,0 +1,122 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "Go (chi router) OpenAPI-generated HTTP API for meters, catalog, subscriptions, billing, entitlements"
+  events: "CloudEvents over Kafka topics per namespace (sarama/confluent-kafka-go, watermill)"
+  analytics: "ClickHouse columnar store for aggregated usage windows"
+  transactional: "PostgreSQL via ent ORM with Atlas migrations"
+  workers: "Go background workers (billing, advance, notification delivery) scheduled with gocron"
+  notifications: "signed webhook delivery to customer endpoints"
+decisions:
+  D01:
+    decision: "Usage events flow through Kafka topics between ingest and sink/aggregator"
+    because: "constraints.infra_allowed lists kafka and cloudevents; durable streaming decouples ingestion from aggregation per MET-R07 and MET-R10"
+    rejected: "synchronous in-request aggregation of usage"
+    accepted_loss: "Kafka becomes an operational dependency of the pipeline"
+    revisit_when: "event volume no longer justifies running a broker"
+  D02:
+    decision: "Aggregated usage windows stored in ClickHouse"
+    because: "time-series aggregation at meter scale needs columnar storage; constraints.infra_allowed lists clickhouse"
+    rejected: "PostgreSQL-only aggregation of usage data"
+    accepted_loss: "a second datastore to operate and keep consistent"
+    revisit_when: "ClickHouse operational cost outweighs its query performance"
+  D03:
+    decision: "Transactional catalog, subscription, entitlement and invoice state in Postgres via ent ORM with Atlas migrations"
+    because: "billing state requires ACID guarantees; constraints.infra_allowed lists postgresql"
+    rejected: "document or key-value stores for billing state"
+    accepted_loss: "schema migrations depend on the Atlas toolchain"
+    revisit_when: "sharding needs exceed a single Postgres deployment"
+  D04:
+    decision: "All usage events normalized to CloudEvents JSON and batch formats"
+    because: "MET-R05 defines cloudevents content types as the ingest contract and MET-R09 validates them in the sink"
+    rejected: "a proprietary event envelope"
+    accepted_loss: "CloudEvents validation and normalization overhead per event"
+    revisit_when: "a new event format standard supersedes CloudEvents"
+  D05:
+    decision: "Notifications delivered to customer webhook channels with signed payloads"
+    because: "downstream systems need entitlement and balance events; NTF-R02 defines webhook-only channels"
+    rejected: "email or polling as the primary notification mechanism"
+    accepted_loss: "customers must operate reachable webhook endpoints"
+    revisit_when: "a pull-based notification API is demanded"
+data_model:
+  Meter: {fields: [id, key, slug, name, event_type, event_from, aggregation, value_property, group_by]}
+  UsageEvent: {fields: [id, source, subject, type, time, data, namespace, ingested_at, stored_at]}
+  MeterQueryRow: {fields: [window_start, window_end, subject, group_values, value]}
+  Feature: {fields: [id, key, name, meter_id], relations: [{to: Meter, kind: many-to-one, via: meter_id}]}
+  Plan: {fields: [key, version, name, phases, effective_from, effective_to, settlement_mode, deleted_at], relations: [{to: Phase, kind: one-to-many, via: phases}]}
+  Phase: {fields: [key, name, duration, rate_cards], relations: [{to: RateCard, kind: one-to-many, via: rate_cards}]}
+  RateCard: {fields: [key, type, feature_reference, price, billing_cadence, entitlement_template], relations: [{to: Feature, kind: many-to-one, via: feature_reference}, {to: Price, kind: one-to-one, via: price}]}
+  Price: {fields: [type, amount, currency, payment_term, tiers]}
+  Addon: {fields: [key, plan_key, effective_from, effective_to], relations: [{to: Plan, kind: many-to-one, via: plan_key}]}
+  Subscription: {fields: [id, customer_id, plan_key, plan_version, status, billing_anchor, settlement_mode, starting_phase, deleted_at], relations: [{to: Plan, kind: many-to-one, via: plan_key}]}
+  SubscriptionAddon: {fields: [id, subscription_id, addon_key, quantity], relations: [{to: Subscription, kind: many-to-one, via: subscription_id}, {to: Addon, kind: many-to-one, via: addon_key}]}
+  SubscriptionSyncState: {fields: [subscription_id, revision], relations: [{to: Subscription, kind: one-to-one, via: subscription_id}]}
+  Entitlement: {fields: [id, customer_id, feature_id, type, start, end, measurement_start, deleted_at, subscription_id], relations: [{to: Feature, kind: many-to-one, via: feature_id}, {to: Subscription, kind: many-to-one, via: subscription_id}]}
+  CreditGrant: {fields: [id, entitlement_id, amount, priority, effective_from, effective_to, recurrence, rollover_min, rollover_max], relations: [{to: Entitlement, kind: many-to-one, via: entitlement_id}]}
+  Balance: {fields: [entitlement_id, at_time, remaining_grants, overage], relations: [{to: Entitlement, kind: one-to-one, via: entitlement_id}]}
+  UsagePeriod: {fields: [entitlement_id, start, end, anchor], relations: [{to: Entitlement, kind: many-to-one, via: entitlement_id}]}
+  Invoice: {fields: [id, customer_id, status, currency, invoice_at, period, totals]}
+  InvoiceLine: {fields: [id, invoice_id, type, name, amount, currency, service_period, tax_code, subscription_id], relations: [{to: Invoice, kind: many-to-one, via: invoice_id}, {to: Subscription, kind: many-to-one, via: subscription_id}]}
+  Charge: {fields: [id, subscription_id, rate_card_key, status], relations: [{to: Subscription, kind: many-to-one, via: subscription_id}]}
+  GatheringInvoice: {fields: [id, customer_id, lines, pending_lines]}
+  NotificationChannel: {fields: [id, namespace, name, type, url, custom_headers, signing_secret, disabled, deleted_at]}
+  NotificationRule: {fields: [id, namespace, name, event_type, conditions, channel_ids, deleted_at], relations: [{to: NotificationChannel, kind: many-to-many, via: channel_ids}]}
+  NotificationEvent: {fields: [id, rule_id, event_type, payload, created_at], relations: [{to: NotificationRule, kind: many-to-one, via: rule_id}]}
+  EventDeliveryStatus: {fields: [event_id, channel_id, state, next_attempt_at, failure_reason, provider_attempts], relations: [{to: NotificationEvent, kind: many-to-one, via: event_id}, {to: NotificationChannel, kind: many-to-one, via: channel_id}]}
+contracts:
+  event_ingest:
+    kind: http
+    producer: "usage event producers (API clients)"
+    consumers: [metering]
+    rules: [MET-R05, MET-R06, MET-R08]
+  kafka_event_stream:
+    kind: queue
+    producer: metering
+    consumers: [metering, "ClickHouse usage store"]
+    idempotency: "namespace plus event id plus source dedupe identity per MET-R08; sink dedupe optional"
+    on_failure: "the sink persists validated events to ClickHouse before storing Kafka offsets, giving at-least-once processing per MET-R10"
+    rules: [MET-R07, MET-R09, MET-R10]
+  billing_pipeline:
+    kind: job
+    producer: billing
+    consumers: [subscriptions, catalog, entitlements, metering]
+    idempotency: "invoice workflow states and sync revisions make reruns converge instead of duplicating charges"
+    on_failure: "failed substates (invalid, sync_failed, charge booking failures) are retryable via workflow triggers per BIL-R02 and BIL-R04"
+    rules: [BIL-R02, BIL-R04, BIL-R07, SUB-R11]
+  subscription_materialization:
+    kind: job
+    producer: subscriptions
+    consumers: [catalog, entitlements, billing]
+    idempotency: "SubscriptionSyncState records the last synced revision so each revision materializes once"
+    on_failure: "failed syncs stay pending in SubscriptionSyncState and are retried by the billing worker per SUB-R11"
+    rules: [SUB-R10, SUB-R11, ENT-R13]
+  entitlement_value_events:
+    kind: event
+    producer: entitlements
+    consumers: [notifications]
+    idempotency: "consumers must process value events idempotently per ENT-R12"
+    on_failure: "event consumers retry; missed threshold events are recoverable from balance recalculation per NTF-R07"
+    rules: [ENT-R12, NTF-R04, NTF-R07]
+  notification_delivery:
+    kind: event
+    producer: notifications
+    consumers: ["customer webhook endpoints"]
+    idempotency: "one delivery status per event per channel prevents duplicate sends per NTF-R04"
+    on_failure: "FAILED deliveries get next_attempt_at reschedules and track provider_attempts per NTF-R05"
+    rules: [NTF-R02, NTF-R04, NTF-R05]
+  payment_collection:
+    kind: http
+    producer: billing
+    consumers: ["Stripe"]
+    rules: [BIL-R05, BIL-R08]
+external:
+  - "usage event producers (API clients)"
+  - "ClickHouse usage store"
+  - "Kafka brokers and topic consumers"
+  - "Stripe"
+  - "customer webhook endpoints"
+  - "API client SDKs (Go, Python, TypeScript)"
+structure:
+  - "api/: OpenAPI spec and generated HTTP handlers"
+  - "pkg/: domain packages (metering, catalog, subscriptions, billing, entitlements, notifications)"
+  - "cmd/: service entrypoints (api, sink, aggregator, workers)"
+  - "collector/: benthos-based event collector config"

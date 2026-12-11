@@ -1,0 +1,77 @@
+domain: transactions
+prefix: TRX
+summary: Monetary entries on accounts with income/expense classification, kinds for transfers and payments, categories, tags, merchants and rule-based categorization.
+patterns: [composite, strategy]
+pattern_details:
+  composite:
+    roles:
+      composite: Rule::Condition
+      leaf: [ConditionFilter subclasses]
+    evidence: ["app/models/rule/condition.rb", "app/models/rule/condition_filter/", "app/models/rule/condition_filter.rb"]
+    note: "conditions nest via sub_conditions into AND/OR trees applied to scopes"
+  strategy:
+    roles:
+      context: Rule::Registry
+      strategy: [Rule::ActionExecutor, Rule::ConditionFilter]
+      impls: [auto_categorize, set_transaction_category, transaction_amount filters]
+    evidence: ["app/models/rule/registry.rb", "app/models/rule/action_executor/", "app/models/rule/condition_filter/"]
+    note: "registry resolves executor/filter implementations per rule action and condition"
+entities:
+  Entry: [id, account_id, date, name, amount, currency, entryable_type, transfer_id, import_id, plaid_id]
+  Transaction: [kind, category_id, merchant_id]
+  Transfer: [inflow_transaction_id, outflow_transaction_id, status]
+  Category: [name, classification, parent_id, color]
+  Tag: [name]
+states:
+  Transaction: "standard -> funds_movement | cc_payment | loan_payment | one_time"
+  Transfer: "pending -> confirmed | destroyed(rejected)"
+permissions:
+  family_member: [create, update, delete, categorize, tag, transfer]
+  family_admin: [create, update, delete, categorize, tag, transfer, manage_rules]
+  api_client: [read, create, update]
+rules:
+  TRX-R01: "Every transaction is wrapped in an Entry carrying date, name, amount, currency and account; entries require all of these fields."
+  TRX-R02: "Entry classification is derived from the sign of the amount: negative amounts are income and non-negative amounts are expense."
+  TRX-R03: "Transaction kinds are standard, funds_movement, cc_payment, loan_payment and one_time; only standard transactions count in budget analytics while transfer kinds are excluded except loan_payment which counts as expense."
+  TRX-R04: "A transfer links an inflow and an outflow transaction of different accounts in the same family; amounts must be exactly opposite for same currency or opposite in sign with a 5 percent tolerance after exchange-rate conversion for different currencies, and dates must be within 4 days."
+  TRX-R05: "Auto-matching scans family entries for opposite-sign, cross-account candidates within 4 days, skipping already-transferred and previously rejected pairs, ordered by closest date difference; each transaction may join at most one transfer."
+  TRX-R06: "Rejecting a transfer records a RejectedTransfer pair so the same pair is never auto-matched again; destroying a transfer resets both transactions to kind standard."
+  TRX-R07: "Creating a manual transfer generates paired inflow/outflow transactions with kind funds_movement on the inflow side and a liability-aware kind on the outflow side, converting currency via exchange rates when needed."
+  TRX-R08: "Transfer kind for an outflow account is loan_payment for loan accounts, cc_payment for other liabilities, and funds_movement otherwise."
+  TRX-R09: "Categories belong to a family, require name, color and icon, are unique per family by name, support at most two levels, and a subcategory must share its parent's classification; subcategories inherit the parent color."
+  TRX-R10: "Deleting a category nullifies its transactions' category unless a replacement is given, in which case transactions are repointed inside one transaction."
+  TRX-R11: "Bulk-updating entries applies date, notes, category, merchant and tag changes to every selected entry inside a single database transaction and respects attribute locks."
+  TRX-R12: "Categories, merchants and tags set via string names are found-or-created within the entry's family, keeping data family-scoped."
+use_cases:
+  TRX-UC01:
+    priority: P1
+    story: Member records an expense
+    rules: [TRX-R01, TRX-R02, TRX-R03]
+    acceptance:
+      - "Given account, date, name and positive amount, when the entry is saved, then the transaction is classified as expense and kind standard"
+      - "Given a negative amount, when the entry is saved, then it is classified as income"
+  TRX-UC02:
+    priority: P1
+    story: System auto-matches a bank transfer
+    rules: [TRX-R04, TRX-R05, TRX-R08]
+    acceptance:
+      - "Given an outflow of 100 and an inflow of -100 in different family accounts within 4 days, when auto-match runs, then a confirmed-kind transfer pair is created and kinds are updated"
+      - "Given a previously rejected pair, when auto-match runs, then the pair is skipped"
+  TRX-UC03:
+    priority: P2
+    story: Member creates a manual transfer between accounts
+    rules: [TRX-R07, TRX-R08]
+    acceptance:
+      - "Given source, destination, date and amount, when the transfer is created, then paired named transactions exist in both accounts and both accounts are scheduled to sync"
+      - "Given different account currencies, when the transfer is created, then the inflow amount is converted via the exchange rate"
+  TRX-UC04:
+    priority: P2
+    story: Member deletes a category in use
+    rules: [TRX-R10]
+    acceptance:
+      - "Given transactions reference the category, when it is deleted without replacement, then those transactions become uncategorized"
+      - "Given a replacement category, when delete runs, then all transactions are repointed before deletion"
+edge_cases:
+  - "Same-account or cross-family transfer candidate -> TRX-R04 rejected"
+  - "Amounts differ beyond 5 percent after conversion -> TRX-R04 rejected"
+  - "Third-level category or classification mismatch -> TRX-R09 rejected"

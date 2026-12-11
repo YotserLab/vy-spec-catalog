@@ -1,0 +1,96 @@
+domain: webhooks
+prefix: WHK
+summary: Webhook event taxonomy, config and database hooks, signed JWT payloads, delivery worker, failure disabling and expiry.
+patterns: [state-machine, strategy, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      context: DatabaseHook
+      states: [active, disabled_by_failures, expired]
+      transitions: [DisableOnFailure, DisableOnExpiryDate, Reset]
+    evidence: ["backend/webhooks/database_hook.go", "backend/persistence/models/webhook.go"]
+    note: "DB-backed hooks self-disable on repeated delivery failures or past expiry"
+  strategy:
+    roles:
+      context: manager
+      strategy: Webhook
+      impls: [DatabaseHook, ConfigHook]
+    evidence: ["backend/webhooks/webhook.go", "backend/webhooks/manager.go", "backend/webhooks/config_hook.go"]
+    note: "webhook sources are interchangeable implementations of the Webhook interface (tenant config vs database config)"
+  embedded-queue:
+    roles:
+      scheduler: Worker
+      jobs: [Job]
+    evidence: ["backend/webhooks/worker.go", "backend/webhooks/manager.go"]
+    note: "deliveries are pushed onto a channel consumed by an in-process worker"
+entities:
+  WebhookConfigHook:
+  - url
+  - events
+  - timeout
+  - enabled
+  WebhookDBHook:
+  - id
+  - url
+  - events
+  - failures
+  - expire_at
+  - tenant_id
+  WebhookEvent:
+  - name
+  - payload
+  JobData:
+  - token
+  - evt
+states:
+  WebhookDBHook: active -> disabled_by_failures | expired
+permissions:
+  admin:
+  - create_webhook
+  - update_webhook
+  - delete_webhook
+  - list_webhook_events
+rules:
+  WHK-R01: Events follow a dotted taxonomy - user.*, email.send, session.* - where session events carry subtypes for creation and deletion causes (flow, admin, explicit, logout, revoke, passive_expire, limit).
+  WHK-R02: "Hooks come from two sources merged at trigger time: static config hooks and database webhook rows scoped to the tenant; DB hooks are loaded fresh on every trigger so changes apply without restart."
+  WHK-R03: Event matching is prefix-based - a hook subscribed to "session" receives all session.* events, and "session.delete" receives all deletion subtypes.
+  WHK-R04: Each trigger generates a signed JWT containing sub "hanko webhooks", iat, 5-minute expiry, audience (session audience or WebAuthn RP ID), the event name under "evt" and the event payload under "data"; the token is signed with the tenant's JWK.
+  WHK-R05: Delivery is a POST of JSON JobData {token, evt} to the hook URL with Content-Type application/json and a default 10-second timeout.
+  WHK-R06: Delivery runs asynchronously in a worker goroutine fed by a per-trigger channel; Trigger returns without waiting for HTTP completion.
+  WHK-R07: On delivery failure a database hook's failure counter increments; exceeding 5 failures disables the hook, while a successful delivery resets the counter to zero.
+  WHK-R08: When webhook time expiration is allowed, hooks past their expire_at (default horizon 30 days) are disabled before delivery is attempted.
+  WHK-R09: Disabled or expired hooks are skipped silently; IsEnabled gates every delivery attempt.
+  WHK-R10: user.* events re-fetch the user before triggering so webhook consumers receive the post-change state; email.send events carry the rendered subject and bodies.
+use_cases:
+  WHK-UC01:
+    priority: P1
+    story: Session creation notifies subscribers
+    rules:
+    - WHK-R01
+    - WHK-R02
+    - WHK-R04
+    - WHK-R05
+    acceptance:
+    - Given a hook subscribed to session.create, when a login flow issues a session, then a POST arrives with a signed JWT whose evt is session.create.flow and data describes the session
+  WHK-UC02:
+    priority: P1
+    story: Failing endpoint gets disabled
+    rules:
+    - WHK-R05
+    - WHK-R07
+    - WHK-R09
+    acceptance:
+    - Given a DB webhook whose endpoint always errors, when 6 deliveries fail, then the hook is disabled and subsequent events are skipped
+    - Given a later successful delivery before the threshold, when it succeeds, then the failure counter resets
+  WHK-UC03:
+    priority: P2
+    story: Admin manages webhook endpoints
+    rules:
+    - WHK-R02
+    - WHK-R03
+    acceptance:
+    - Given an admin creates a DB webhook for user.*, when a user is created, then only matching hooks receive the event
+edge_cases:
+- JWT generation fails -> the trigger logs the error and no hooks fire -> WHK-R04
+- Hook URL times out -> counted as failure toward the disable threshold -> WHK-R05, WHK-R07
+- Prefix "user" also matches "user.custom_claims.*" style events -> broad subscriptions are intentional -> WHK-R03

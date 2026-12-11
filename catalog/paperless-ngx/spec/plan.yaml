@@ -1,0 +1,482 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+# Migrated to spec_version 2 (constraints, ADR-lite decisions, structured data_model/contracts).
+stack:
+  backend: Python Django application (src/paperless)
+  database: PostgreSQL via the Django ORM
+  queue: Celery workers with Redis as broker
+  scheduler: Celery beat for periodic maintenance jobs
+  ocr: Tesseract OCR plus document parser libraries
+  ingestion: consume folder watcher plus API and web upload
+  mail: IMAP fetch with Gmail and Outlook OAuth support
+  frontend: Angular SPA calling the REST API
+decisions:
+  D01:
+    decision: Ingest documents through a Celery consume pipeline that parses, OCRs, matches and stores
+      in one transaction
+    because: NF04 checksum uniqueness and ING-R12 atomic store need a single serialized write path; Celery
+      isolates long OCR work from web requests (constraints.infra_allowed)
+    rejected: synchronous parsing inside the HTTP request
+    accepted_loss: every ingest depends on Redis and Celery workers being up
+    revisit_when: upstream replaces Celery with another task runner
+  D02:
+    decision: Assign metadata by content matching plus a trained classifier instead of manual tagging
+      only
+    because: MTC rules show deterministic matchers first and a learned model (MTC-R14) for the rest
+    rejected: manual-only classification
+    accepted_loss: classifier mispredictions require retraining cycles and inbox-tag cleanup
+    revisit_when: classifier accuracy targets are not met upstream
+  D03:
+    decision: Keep original and archive files under media-locked storage roots
+    because: NF01 requires every write serialized by a media lock and paths validated inside the originals
+      or archive root (constraints.infra_allowed)
+    rejected: object storage without local path guarantees
+    accepted_loss: deployment must provide a filesystem with POSIX rename semantics
+    revisit_when: upstream adds object-storage backends
+data_model:
+  Workflow:
+    fields:
+    - name
+    - order
+    - enabled
+    relations:
+    - to: WorkflowTrigger
+      kind: one-to-many
+    - to: WorkflowAction
+      kind: one-to-many
+    - to: WorkflowRun
+      kind: one-to-many
+  WorkflowTrigger:
+    fields:
+    - type
+    - sources
+    - filter_path
+    - filter_filename
+    - filter_mailrule_id
+    - match
+    - matching_algorithm
+    - is_insensitive
+    - schedule_offset_days
+    - schedule_is_recurring
+    - schedule_recurring_interval_days
+    - schedule_date_field
+    - schedule_date_custom_field_id
+    relations:
+    - to: Workflow
+      kind: many-to-one
+    - to: MailRule
+      kind: many-to-one
+      via: filter_mailrule_id
+    - to: CustomField
+      kind: many-to-one
+      via: schedule_date_custom_field_id
+  WorkflowAction:
+    fields:
+    - type
+    - order
+    - assign_title
+    - assign_owner_id
+    - remove_all_permissions
+  WorkflowRun:
+    fields:
+    - workflow_id
+    - type
+    - document_id
+    - run_at
+    - deleted_at
+    relations:
+    - to: Workflow
+      kind: many-to-one
+      via: workflow_id
+    - to: Document
+      kind: many-to-one
+      via: document_id
+  PaperlessTask:
+    fields:
+    - task_id
+    - task_type
+    - trigger_source
+    - status
+    - date_created
+    - date_started
+    - date_done
+    - duration_seconds
+    - wait_time_seconds
+    - input_data
+    - result_data
+    - acknowledged
+    - owner_id
+  Document:
+    fields:
+    - id
+    - title
+    - content
+    - mime_type
+    - checksum
+    - archive_checksum
+    - correspondent_id
+    - document_type_id
+    - storage_path_id
+    - owner_id
+    - created
+    - added
+    - modified
+    - filename
+    - archive_filename
+    - original_filename
+    - archive_serial_number
+    - page_count
+    - root_document_id
+    - version_index
+    - version_label
+    - deleted_at
+    relations:
+    - to: Correspondent
+      kind: many-to-one
+      via: correspondent_id
+    - to: DocumentType
+      kind: many-to-one
+      via: document_type_id
+    - to: StoragePath
+      kind: many-to-one
+      via: storage_path_id
+    - to: Document
+      kind: many-to-one
+      via: root_document_id
+  Note:
+    fields:
+    - id
+    - document_id
+    - user_id
+    - note
+    - format
+    - created
+    - deleted_at
+    relations:
+    - to: Document
+      kind: many-to-one
+      via: document_id
+  CustomField:
+    fields:
+    - id
+    - name
+    - data_type
+    - extra_data
+  CustomFieldInstance:
+    fields:
+    - id
+    - document_id
+    - field_id
+    - value_text
+    - value_bool
+    - value_url
+    - value_date
+    - value_int
+    - value_float
+    - value_monetary
+    - value_document_ids
+    - value_select
+    - value_long_text
+    - deleted_at
+    relations:
+    - to: Document
+      kind: many-to-one
+      via: document_id
+    - to: CustomField
+      kind: many-to-one
+      via: field_id
+  ConsumableDocument:
+    fields:
+    - source
+    - original_file
+    - original_path
+    - mailrule_id
+    - root_document_id
+    relations:
+    - to: MailRule
+      kind: many-to-one
+      via: mailrule_id
+    - to: Document
+      kind: many-to-one
+      via: root_document_id
+  DocumentMetadataOverrides:
+    fields:
+    - title
+    - filename
+    - correspondent_id
+    - document_type_id
+    - tag_ids
+    - storage_path_id
+    - created
+    - asn
+    - owner_id
+    - view_users
+    - view_groups
+    - change_users
+    - change_groups
+    - custom_fields
+    - remote_ocr
+    - version_label
+    relations:
+    - to: Correspondent
+      kind: many-to-one
+      via: correspondent_id
+    - to: DocumentType
+      kind: many-to-one
+      via: document_type_id
+    - to: StoragePath
+      kind: many-to-one
+      via: storage_path_id
+    - to: Tag
+      kind: many-to-many
+      via: tag_ids
+  DocumentBarcode:
+    fields:
+    - document_id
+    - page
+    - value
+    - format
+    relations:
+    - to: Document
+      kind: many-to-one
+      via: document_id
+  ConsumeJob:
+    fields:
+    - task_id
+    - filename
+    - progress
+    - status_message
+    - result
+  MailAccount:
+    fields:
+    - name
+    - imap_server
+    - imap_port
+    - imap_security
+    - username
+    - password
+    - is_token
+    - account_type
+    - refresh_token
+    - expiration
+    - character_set
+    - owner_id
+  MailRule:
+    fields:
+    - name
+    - order
+    - account_id
+    - enabled
+    - folder
+    - filter_from
+    - filter_to
+    - filter_subject
+    - filter_body
+    - filter_attachment_filename_include
+    - filter_attachment_filename_exclude
+    - maximum_age
+    - attachment_type
+    - consumption_scope
+    - pdf_layout
+    - action
+    - action_parameter
+    - assign_title_from
+    - assign_correspondent_from
+    - assign_correspondent_id
+    - assign_document_type_id
+    - assign_owner_from_rule
+    - stop_processing
+    - owner_id
+    relations:
+    - to: MailAccount
+      kind: many-to-one
+      via: account_id
+    - to: Correspondent
+      kind: many-to-one
+      via: assign_correspondent_id
+    - to: DocumentType
+      kind: many-to-one
+      via: assign_document_type_id
+  ProcessedMail:
+    fields:
+    - rule_id
+    - folder
+    - uid
+    - uid_validity
+    - subject
+    - received
+    - processed
+    - status
+    - error
+    relations:
+    - to: MailRule
+      kind: many-to-one
+      via: rule_id
+  Correspondent:
+    fields:
+    - name
+    - match
+    - matching_algorithm
+    - is_insensitive
+    - owner_id
+  Tag:
+    fields:
+    - name
+    - match
+    - matching_algorithm
+    - is_insensitive
+    - color
+    - is_inbox_tag
+    - tn_parent_id
+    - owner_id
+    relations:
+    - to: Tag
+      kind: many-to-one
+      via: tn_parent_id
+  DocumentType:
+    fields:
+    - name
+    - match
+    - matching_algorithm
+    - is_insensitive
+    - owner_id
+  StoragePath:
+    fields:
+    - name
+    - match
+    - matching_algorithm
+    - is_insensitive
+    - path
+    - owner_id
+  OwnedObject:
+    fields:
+    - id
+    - owner_id
+  ShareLink:
+    fields:
+    - id
+    - slug
+    - document_id
+    - file_version
+    - expiration
+    - created
+    - owner_id
+    - deleted_at
+    relations:
+    - to: Document
+      kind: many-to-one
+      via: document_id
+  ShareLinkBundle:
+    fields:
+    - id
+    - slug
+    - document_ids
+    - file_version
+    - expiration
+    - status
+    - file_path
+    - size_bytes
+    - built_at
+    - owner_id
+    relations:
+    - to: Document
+      kind: many-to-many
+      via: document_ids
+  SavedView:
+    fields:
+    - id
+    - name
+    - icon
+    - sort_field
+    - sort_reverse
+    - page_size
+    - display_mode
+    - display_fields
+    - owner_id
+  SavedViewFilterRule:
+    fields:
+    - saved_view_id
+    - rule_type
+    - value
+    relations:
+    - to: SavedView
+      kind: many-to-one
+      via: saved_view_id
+contracts:
+  consume-task:
+    kind: job
+    producer: ingestion
+    consumers:
+    - documents
+    idempotency: checksum dedupe and archive serial uniqueness make re-consumption converge
+    on_failure: a failed consume leaves the input file in place and records ConsumeJob status for retry
+    rules:
+    - ING-R01
+    - ING-R04
+    - ING-R05
+    - ING-R12
+    - ING-R13
+    - ING-R15
+    - DOC-R04
+  mail-fetch-and-rules:
+    kind: job
+    producer: mail
+    consumers:
+    - ingestion
+    idempotency: ProcessedMail dedupes on rule, folder, message UID and UIDVALIDITY
+    on_failure: the mail action runs only after queued consumption finishes; failures are recorded per
+      rule
+    rules:
+    - MAIL-R01
+    - MAIL-R02
+    - MAIL-R05
+    - MAIL-R06
+    - MAIL-R07
+    - MAIL-R08
+    - MAIL-R12
+    - MAIL-R13
+  workflow-actions:
+    kind: job
+    producer: automation
+    consumers:
+    - documents
+    idempotency: each execution records a WorkflowRun; move-to-trash runs last so partial failures stay
+      ordered
+    on_failure: a failed action aborts the remaining actions of that run; the run is logged for inspection
+    rules:
+    - AUT-R01
+    - AUT-R02
+    - AUT-R05
+    - AUT-R08
+    - AUT-R09
+    - AUT-R11
+  scheduled-jobs:
+    kind: job
+    producer: automation
+    consumers:
+    - mail
+    - ingestion
+    idempotency: cron-configurable schedule; task delivery expires before the next run and 'disable' removes
+      the job
+    on_failure: missed runs are skipped rather than replayed in bulk
+    rules:
+    - AUT-R12
+    - AUT-R14
+    - MAIL-R13
+  share-link-bundle-build:
+    kind: job
+    producer: sharing
+    consumers:
+    - public share-link visitors
+    idempotency: a bundle is built once per slug; creating it again returns the existing bundle
+    on_failure: a failed build marks the bundle failed and the endpoint answers 503 until rebuilt
+    rules:
+    - SHR-R06
+    - SHR-R10
+    - SHR-R11
+    - SHR-R14
+external:
+- IMAP mail servers
+- Gmail API
+- Outlook API
+- public share-link visitors
+- consume folder filesystem

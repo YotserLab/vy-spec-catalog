@@ -1,0 +1,75 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: tasks
+prefix: TSK
+summary: "Asynchronous task tracking: long-running operations register tasks, results persist in the .tasks system index, callers can wait or poll, and cancellable tasks expose a cancel API."
+patterns: [command]
+pattern_details:
+  command:
+    roles:
+      invoker: Transport*Action REST handlers
+      command: [Task, CancellableTask]
+      receiver: TaskManager / TaskResultsService
+    evidence: ["server/src/main/java/org/opensearch/tasks/TaskManager.java", "server/src/main/java/org/opensearch/tasks/Task.java", "server/src/main/java/org/opensearch/tasks/CancellableTask.java", "server/src/main/java/org/opensearch/tasks/TaskListener.java"]
+    note: "long-running operations are registered as Task objects with listeners and results stored in .tasks"
+entities:
+  Task:
+    - task_id
+    - action
+    - status
+    - start_time
+    - running_time
+    - parent_task_id
+  TaskResult:
+    - task_id
+    - status
+    - error
+    - response
+  CancellableTask:
+    - task_id
+    - cancellation_requested
+states:
+  Task: created -> running -> completed | failed | cancelled
+permissions:
+  operator:
+    - list_tasks
+    - get_task
+    - cancel_task
+    - delete_task_results
+rules:
+  TSK-R01: Operations that support asynchronous execution register a task when wait_for_completion=false; the response then contains a task id instead of the final result.
+  TSK-R02: Passing wait_for_completion=true blocks the request until the task finishes and returns the task result inline, subject to a timeout parameter.
+  TSK-R03: Task results are persisted in the .tasks system index so completed and failed operations remain inspectable after the coordinating request returns.
+  TSK-R04: GET _tasks lists running and recently completed tasks and accepts filters on actions, nodes, parent_task_id and detailed flag for per-shard progress.
+  TSK-R05: A task can only be cancelled if its action implements the cancellable task contract; non-cancellable tasks reject _cancel with an error.
+  TSK-R06: Cancelling a task also cancels all of its descendant tasks spawned by batched or sliced operations.
+  TSK-R07: Task status values are created (registered, not started), running, completed, failed, killed, cancelled and timed_out; finished tasks move to the results store.
+  TSK-R08: Batched operations such as reindex with slices produce a parent task whose children run in parallel; task info exposes the parent/child hierarchy.
+  TSK-R09: Task cancellation requests go through the node tasks cancel API which routes by task id or by matching action/node/parent filters.
+  TSK-R10: A failed task stores its failure reason and partial progress in the result document; downstream operations can detect failure without re-running.
+  TSK-R11: Completed task results are cleaned by index lifecycle management of the .tasks index; they are operational data, not user documents.
+  TSK-R12: Task operations are namespaced as cluster:monitor/task/* actions, so authorization is enforced by the security layer against cluster-level privileges rather than index-level permissions.
+use_cases:
+  TSK-UC01:
+    priority: P1
+    story: Client submits a long reindex without blocking
+    rules: [TSK-R01, TSK-R02, TSK-R08]
+    acceptance:
+      - "Given a reindex request with wait_for_completion=false, when it returns, then the response carries a task id that can be polled via _tasks"
+      - "Given a sliced reindex, when the parent task is inspected, then child tasks appear with the parent_task_id linkage"
+  TSK-UC02:
+    priority: P1
+    story: Operator inspects and cancels a stuck task
+    rules: [TSK-R04, TSK-R05, TSK-R06, TSK-R09]
+    acceptance:
+      - "Given a running delete_by_query task, when POST _tasks/<id>/_cancel is issued, then the task and its descendants transition to cancelled"
+      - "Given a non-cancellable task, when _cancel is issued, then the request fails with a clear error"
+  TSK-UC03:
+    priority: P2
+    story: Operator audits a failed operation after the client disconnected
+    rules: [TSK-R03, TSK-R10]
+    acceptance:
+      - "Given a completed failed task, when GET _tasks/<id> is called, then the stored result shows the error and partial counts"
+edge_cases:
+  - "Cancelling a task whose action does not implement cancellation leaves it running; the API reports it as non-cancellable -> TSK-R05"
+  - "wait_for_completion timeout returns the task id while the task continues running in the background -> TSK-R02"

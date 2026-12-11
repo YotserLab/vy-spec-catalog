@@ -1,0 +1,128 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  runtime: "Java core service built with Gradle; recipe modules for emailpassword, passwordless, emailverification, thirdparty and MFA"
+  api: "HTTP REST core driver interface plus a JWKS endpoint for asymmetric signing keys"
+  storage: "Pluggable storage plugin interface: SQLite embedded, PostgreSQL, MySQL or MongoDB implementations"
+  sessions: "Storage-backed sessions with double SHA-256 refresh token hashes, rotation, grace window and theft detection"
+  tenancy: "Multitenancy hierarchy connectionUriDomain > app > tenant scoping every storage operation (NF03)"
+  scheduling: "In-process cron jobs for expired session, code and token cleanup"
+  deployment: "Single Java process (jar or Docker image) per tenant scope"
+decisions:
+  D01:
+    decision: "Store only double SHA-256 hashes of refresh tokens and detect theft through rotation lineage (NF01, SES-R07 to SES-R10)"
+    because: "Token theft detection requires comparing presented tokens against current and previous hashes; plaintext or reversible storage would defeat the purpose"
+    rejected: "Storing plaintext or reversibly encrypted refresh tokens; stateless-only JWT sessions"
+    accepted_loss: "A short rotation grace window (default 30s) lets a just-rotated token be re-rotated once"
+    revisit_when: "A deployment requires zero-tolerance replay with no grace window"
+  D02:
+    decision: "Abstract persistence behind a storage plugin interface supporting SQLite, PostgreSQL, MySQL and MongoDB"
+    because: "constraints.infra_allowed lists all four backends; operators pick the datastore without changing the core"
+    rejected: "Single ORM-bound datastore; database-per-recipe schemas"
+    accepted_loss: "Each plugin reimplements the same query surface and must be kept in parity"
+    revisit_when: "A new storage engine demand exceeds the plugin maintenance cost"
+  D03:
+    decision: "Scope every storage operation by the fully qualified tenant identifier across the connectionUriDomain/app/tenant hierarchy (NF03)"
+    because: "One core instance serves many tenants; composite scoping avoids schema-per-tenant provisioning"
+    rejected: "Schema or database per tenant; row-level security pushed to the database"
+    accepted_loss: "Composite keys and tenant checks on every query path"
+    revisit_when: "Tenant counts or isolation requirements outgrow key-prefix scoping"
+  D04:
+    decision: "Run token-lineage mutations inside storage transactions guarded by the user lock (NF02, SES-R05)"
+    because: "Concurrent refresh and account-link operations must not fork session lineage silently"
+    rejected: "Lock-free session updates; best-effort lineage checks"
+    accepted_loss: "Every refresh pays a transactional write and lock contention on hot users"
+    revisit_when: "Refresh throughput demands a lock-free lineage design"
+  D05:
+    decision: "Materialize first-factor enablement per tenant from firstFactors plus legacy recipe booleans (MT-R09 to MT-R11)"
+    because: "Older tenants configured recipes by booleans while newer ones use factor lists; normalization keeps one runtime model"
+    rejected: "Two parallel configuration models checked at sign-in time"
+    accepted_loss: "Config write paths must expand and validate the factor set"
+    revisit_when: "Legacy boolean inputs are fully retired"
+data_model:
+  TenantIdentifier:
+    fields: ["connectionUriDomain: string", "appId: string", "tenantId: string"]
+    relations:
+      - {to: TenantConfig, kind: one-to-one, via: tenantIdentifier}
+  TenantConfig:
+    fields: ["tenantIdentifier: TenantIdentifier ref", "emailPasswordConfig: object", "thirdPartyConfig: object", "passwordlessConfig: object", "firstFactors: list", "requiredSecondaryFactors: list", "coreConfig: map"]
+    relations: []
+  RecipeUser:
+    fields: ["recipeUserId: uuid", "primaryUserId: uuid", "email: string", "loginMethod: string"]
+    relations:
+      - {to: Session, kind: one-to-many, via: sessions}
+      - {to: EmailVerificationToken, kind: one-to-many, via: tokens}
+  PasswordlessCode:
+    fields: ["codeId: uuid", "deviceId: string", "email: string", "phoneNumber: string", "linkCode: string", "userInputCode: string", "expiry: timestamp", "attempts: int"]
+    relations: []
+  EmailVerificationToken:
+    fields: ["token: string", "userId: uuid FK", "email: string", "expiry: timestamp"]
+    relations:
+      - {to: RecipeUser, kind: many-to-one, via: userId}
+  Session:
+    fields: ["sessionHandle: uuid", "userId: uuid", "recipeUserId: uuid FK", "userDataInJWT: map", "userDataInDatabase: map", "expiry: timestamp", "refreshTokenHash2: hash", "prevRefreshTokenHash2: hash", "refreshTokenRotatedAt: timestamp", "useStaticKey: bool"]
+    relations:
+      - {to: RecipeUser, kind: many-to-one, via: recipeUserId}
+      - {to: RefreshToken, kind: one-to-many, via: refresh_tokens}
+      - {to: AccessToken, kind: one-to-many, via: access_tokens}
+  RefreshToken:
+    fields: ["token: string hash", "sessionHandle: uuid FK", "expiry: timestamp", "createdTime: timestamp", "parentRefreshTokenHash1: hash", "parentRefreshTokenHash2: hash", "antiCsrfToken: string"]
+    relations:
+      - {to: Session, kind: many-to-one, via: sessionHandle}
+      - {to: RefreshToken, kind: many-to-one, via: parentRefreshTokenHash1}
+  AccessToken:
+    fields: ["token: jwt", "sessionHandle: uuid FK", "userId: uuid", "refreshTokenHash1: hash", "expiry: timestamp", "userData: map", "antiCsrfToken: string", "version: int"]
+    relations:
+      - {to: Session, kind: many-to-one, via: sessionHandle}
+contracts:
+  session_api:
+    kind: http
+    producer: "sessions"
+    consumers: ["Application backend SDKs"]
+    idempotency: "Refresh rotates tokens atomically; re-presenting the previous hash inside the grace window re-rotates instead of forking"
+    rules: "SES-R01 SES-R06 SES-R07 SES-R08 SES-R09 SES-R10 SES-R11"
+  recipe_auth_api:
+    kind: http
+    producer: "recipes"
+    consumers: ["Application backend SDKs"]
+    idempotency: "Sign-in/up calls are validated per tenant; duplicate emails and consumed codes are rejected"
+    rules: "REC-R01 REC-R02 REC-R04 REC-R08 REC-R11 REC-R12"
+  tenant_config_api:
+    kind: http
+    producer: "multitenancy"
+    consumers: ["Application backend SDKs", "SuperTokens dashboard"]
+    idempotency: "Tenant create/update is idempotent per fully qualified identifier; protected config keys are rejected"
+    rules: "MT-R01 MT-R03 MT-R04 MT-R05 MT-R07 MT-R12"
+  jwt_signing_keys:
+    kind: http
+    producer: "sessions"
+    consumers: ["Application backend SDKs", "API gateways"]
+    idempotency: "JWKS exposure is read-only; key rotation is picked up on refresh via the persisted session key mode"
+    rules: "SES-R04 SES-R12 SES-R13"
+  token_cleanup_job:
+    kind: job
+    producer: "sessions"
+    consumers: ["recipes", "multitenancy"]
+    idempotency: "Cleanup deletes only rows past their configured expiry; reruns are harmless"
+    on_failure: "na: cleanup is best-effort scheduled work; failures retry on the next cron tick"
+    rules: "SES-R01 REC-R01 REC-R02"
+  account_linking:
+    kind: http
+    producer: "recipes"
+    consumers: ["sessions"]
+    idempotency: "Link/unlink resolve recipe users under the user lock so sessions cannot survive a concurrent unlink"
+    rules: "REC-R05 REC-R06 REC-R09 SES-R05"
+external:
+  - "Application backend SDKs"
+  - "SuperTokens dashboard"
+  - "API gateways"
+  - "Email/SMS delivery providers"
+  - "Third-party OAuth providers"
+  - "PostgreSQL"
+  - "MySQL"
+  - "MongoDB"
+  - "SQLite"
+structure:
+  - "src/main/java/io/supertokens: core services (session, recipes, multitenancy)"
+  - "src/main/java/io/supertokens/webserver: HTTP API layer"
+  - "plugin repos (supertokens-sqlite/postgresql/mysql/mongodb-plugin): storage implementations"
+  - "ee/: enterprise-licensed features (out of scope)"

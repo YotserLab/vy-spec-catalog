@@ -1,0 +1,114 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP 8.5 / CakePHP 5.2 monolith (src/Controller, src/Model/Table ORM, src/Services)"
+  database: "MySQL 8.0 via CakePHP ORM and migrations in config/Migrations"
+  frontend: "CakePHP server-rendered views and theme assets (storefront rendering out of scope)"
+  jobs: "CakePHP console commands in src/Command driven by system cron and app_queue.php"
+  payments: "Derived credit balance (payments minus orders); HelloCash HTTP API for fiscal receipts"
+  email: "CakePHP mailer over SMTP for activation, order confirmations, invoices and reminders"
+  devops: "Dockerfile + docker-compose.yml; single-server Apache deployment with shell cron access"
+decisions:
+  D01:
+    decision: "Monolithic CakePHP app with cron-driven console commands instead of a message queue"
+    because: "Co-op order volumes are small and scheduled jobs (order lists, invoices, reminders) fit daily/weekly cron intervals"
+    rejected: "Redis/RabbitMQ job queue - adds infrastructure a volunteer-run co-op cannot operate"
+    accepted_loss: "Coarser scheduling granularity and no retry semantics beyond command-level error handling"
+    revisit_when: "Order volume or notification volume outgrows cron intervals"
+  D02:
+    decision: "Credit balance derived from payment rows minus order sums instead of a stored wallet column"
+    because: "Derivation keeps the ledger auditable and cannot drift from recorded payments (see NF02)"
+    rejected: "Stored balance field updated on each order - risks silent divergence"
+    accepted_loss: "Balance computation cost grows with payment and order history"
+    revisit_when: "Balance queries become a measurable performance bottleneck"
+  D03:
+    decision: "Delivery schedule computed from weekday offsets and rhythm rules instead of stored per-order dates"
+    because: "Weekly rhythms repeat; computing pickup days from configuration keeps exceptions cheap (see NF03 for the stored snapshots on order details)"
+    rejected: "Materializing delivery dates per product per week - duplicates state that config changes would stale"
+    accepted_loss: "Complexity concentrated in order-period and pickup-day-exception resolution"
+    revisit_when: "Pickup-day exception volume makes computed schedules hard to audit"
+  D04:
+    decision: "Order details snapshot product name, prices, tax, pickup day and deposit at creation"
+    because: "Catalog edits and price changes must not rewrite placed orders (see NF03)"
+    rejected: "Referencing live catalog rows at read time - historical invoices would change retroactively"
+    accepted_loss: "Snapshot fields duplicate catalog data and need propagation rules for still-open details (see CAT-R09)"
+    revisit_when: "Snapshot drift bugs appear between open order details and catalog edits"
+data_model:
+  Configuration: {fields: ["key: string unique", "value: string"], relations: []}
+  Cronjob: {fields: ["id: int", "type: string", "active: bool", "time_interval: string", "last_run: datetime"], relations: [{to: CronjobLog, kind: one-to-many, via: cronjob_id}]}
+  CronjobLog: {fields: ["id: int", "cronjob_id: int", "run info: string"], relations: [{to: Cronjob, kind: many-to-one, via: cronjob_id}]}
+  Page: {fields: ["id: int", "title: string", "content: text", "active: bool"], relations: []}
+  BlogPost: {fields: ["id: int", "title: string", "content: text", "date: date"], relations: []}
+  Slider: {fields: ["id: int", "title: string", "image: string", "link: string", "position: int"], relations: []}
+  Block: {fields: ["id: int", "position: int", "content: text"], relations: []}
+  Feedback: {fields: ["id: int", "order_detail_id: int", "text: string", "status: string"], relations: [{to: OrderDetail, kind: many-to-one, via: order_detail_id}]}
+  Product: {fields: ["id_product: int", "name: string", "active: bool", "is_stock_product: bool", "tax: decimal", "delivery_rhythm fields", "prices: decimal"], relations: [{to: Manufacturer, kind: many-to-one, via: manufacturer_id}, {to: ProductAttribute, kind: one-to-many, via: product_id}, {to: StockAvailable, kind: one-to-one, via: product_id}, {to: DepositProduct, kind: one-to-one, via: product_id}, {to: UnitProduct, kind: one-to-one, via: product_id}, {to: BarcodeProduct, kind: one-to-one, via: product_id}, {to: PurchasePriceProduct, kind: one-to-one, via: product_id}, {to: StorageLocation, kind: many-to-one, via: storage_location_id}, {to: Category, kind: many-to-many, via: category_products}]}
+  ProductAttribute: {fields: ["id_product_attribute: int", "combination: string", "price: decimal", "stock: int", "unit: string", "deposit: decimal", "purchase_price: decimal"], relations: [{to: Product, kind: many-to-one, via: product_id}, {to: StockAvailable, kind: one-to-one, via: product_attribute_id}]}
+  Attribute: {fields: ["id_attribute: int", "name: string", "position: int"], relations: []}
+  StockAvailable: {fields: ["id: int", "product_id: int", "product_attribute_id: int", "quantity: int", "quantity_limit: int", "sold_out_limit: int", "always_available: bool"], relations: [{to: Product, kind: many-to-one, via: product_id}, {to: ProductAttribute, kind: many-to-one, via: product_attribute_id}]}
+  UnitProduct: {fields: ["id: int", "product_id: int", "unit_name: string", "quantity_in_units: int", "price_incl_per_unit: decimal", "price_per_unit_enabled: bool"], relations: [{to: Product, kind: many-to-one, via: product_id}]}
+  DepositProduct: {fields: ["id: int", "product_id: int", "deposit: decimal"], relations: [{to: Product, kind: many-to-one, via: product_id}]}
+  BarcodeProduct: {fields: ["id: int", "barcode: string", "product_id: int", "attribute_id: int"], relations: [{to: Product, kind: many-to-one, via: product_id}, {to: ProductAttribute, kind: many-to-one, via: attribute_id}]}
+  PurchasePriceProduct: {fields: ["id: int", "product_id: int", "price: decimal", "tax: decimal"], relations: [{to: Product, kind: many-to-one, via: product_id}]}
+  Manufacturer: {fields: ["id_manufacturer: int", "name: string", "active: bool", "stock_management_enabled: bool", "no_delivery_days: list", "send_instant_order_notification: bool"], relations: [{to: Customer, kind: many-to-one, via: customer_id}, {to: Product, kind: one-to-many, via: manufacturer_id}, {to: Payment, kind: one-to-many, via: manufacturer_id}]}
+  Category: {fields: ["id_category: int", "name: string", "position: int"], relations: [{to: Product, kind: many-to-many, via: category_products}]}
+  StorageLocation: {fields: ["id: int", "name: string"], relations: [{to: Product, kind: one-to-many, via: storage_location_id}]}
+  Customer: {fields: ["id_customer: int", "email: string", "passwd: string hidden", "group_id: int", "member_type: string", "active: bool", "shopping_price: string", "credit fields", "terms_of_use_accepted_date: date", "activate_email_code: string hidden", "activate_new_password_code: string hidden"], relations: [{to: Cart, kind: one-to-many, via: customer_id}, {to: OrderDetail, kind: one-to-many, via: customer_id}, {to: Invoice, kind: one-to-many, via: customer_id}, {to: Payment, kind: one-to-many, via: customer_id}, {to: PickupDay, kind: one-to-many, via: customer_id}, {to: ShoppingList, kind: one-to-many, via: customer_id}, {to: AddressCustomer, kind: one-to-one, via: customer_id}, {to: Manufacturer, kind: one-to-many, via: customer_id}]}
+  AddressCustomer: {fields: ["id: int", "customer_id: int", "billing address fields", "shipping address fields"], relations: [{to: Customer, kind: many-to-one, via: customer_id}]}
+  Payment: {fields: ["id: int", "type: string", "amount: decimal", "customer_id: int", "manufacturer_id: int", "invoice_id: int", "text: string"], relations: [{to: Customer, kind: many-to-one, via: customer_id}, {to: Invoice, kind: many-to-one, via: invoice_id}, {to: Manufacturer, kind: many-to-one, via: manufacturer_id}]}
+  ShoppingList: {fields: ["id: int", "customer_id: int", "name: string", "position: int", "is_default: bool"], relations: [{to: Customer, kind: many-to-one, via: customer_id}, {to: ShoppingListProduct, kind: one-to-many, via: shopping_list_id}]}
+  ShoppingListProduct: {fields: ["id: int", "shopping_list_id: int", "product_id: int", "amount: int"], relations: [{to: ShoppingList, kind: many-to-one, via: shopping_list_id}, {to: Product, kind: many-to-one, via: product_id}]}
+  PickupDayException: {fields: ["id: int", "original_pickup_day: date", "pickup_day: date", "order_possible_until: datetime", "product_id: int"], relations: [{to: Product, kind: many-to-one, via: product_id}]}
+  ProductRhythm: {fields: ["id: int", "product_id: int", "delivery_rhythm_type: string", "delivery_rhythm_count: int", "delivery_rhythm_send_order_list_weekday: int", "delivery_rhythm_first_delivery_day: date", "delivery_rhythm_order_possible_until: string"], relations: [{to: Product, kind: many-to-one, via: product_id}]}
+  PickupDay: {fields: ["id: int", "customer_id: int", "pickup_day: date", "comment: string"], relations: [{to: Customer, kind: many-to-one, via: customer_id}]}
+  DeliveryNote: {fields: ["id: int", "pickup_day: date", "content: text"], relations: [{to: PickupDay, kind: many-to-one, via: pickup_day_id}]}
+  Cart: {fields: ["id_cart: int", "id_customer: int", "cart_type: string", "status: string"], relations: [{to: Customer, kind: many-to-one, via: customer_id}, {to: CartProduct, kind: one-to-many, via: cart_id}]}
+  CartProduct: {fields: ["id: int", "cart_id: int", "product_id: int", "product_attribute_id: int", "amount: int", "pickup_day: date", "deposit: decimal", "price: decimal"], relations: [{to: Cart, kind: many-to-one, via: cart_id}, {to: Product, kind: many-to-one, via: product_id}, {to: ProductAttribute, kind: many-to-one, via: product_attribute_id}, {to: OrderDetail, kind: one-to-one, via: cart_product_id}]}
+  OrderDetail: {fields: ["id_order_detail: int", "customer_id: int", "product_id: int", "product_attribute_id: int", "product_name: string", "product_amount: int", "prices: decimal", "tax: decimal", "order_state: string", "pickup_day: date", "deposit: decimal"], relations: [{to: Customer, kind: many-to-one, via: customer_id}, {to: Product, kind: many-to-one, via: product_id}, {to: ProductAttribute, kind: many-to-one, via: product_attribute_id}, {to: PickupDay, kind: many-to-one, via: pickup_day_id}, {to: CartProduct, kind: one-to-one, via: cart_product_id}, {to: OrderDetailUnit, kind: one-to-one, via: order_detail_id}, {to: OrderDetailFeedback, kind: one-to-one, via: order_detail_id}, {to: Invoice, kind: many-to-one, via: invoice_id}]}
+  OrderDetailUnit: {fields: ["id: int", "order_detail_id: int", "unit_name: string", "unit_amount: decimal", "quantity_in_units: int", "product_quantity_in_units: int", "price_incl_per_unit: decimal", "mark_as_saved: bool"], relations: [{to: OrderDetail, kind: many-to-one, via: order_detail_id}]}
+  OrderDetailFeedback: {fields: ["id: int", "order_detail_id: int", "feedback: string"], relations: [{to: OrderDetail, kind: many-to-one, via: order_detail_id}]}
+  Invoice: {fields: ["id: int", "customer_id: int", "filename: string", "amounts: decimal", "pickup_day: date"], relations: [{to: Customer, kind: many-to-one, via: customer_id}, {to: InvoiceTax, kind: one-to-many, via: invoice_id}, {to: OrderDetail, kind: one-to-many, via: invoice_id}, {to: Payment, kind: one-to-many, via: invoice_id}]}
+  InvoiceTax: {fields: ["id: int", "invoice_id: int", "tax breakdown: decimal"], relations: [{to: Invoice, kind: many-to-one, via: invoice_id}]}
+  ActionLog: {fields: ["id: int", "type: string", "user_id: int", "entity: string", "message: string"], relations: [{to: Customer, kind: many-to-one, via: user_id}]}
+contracts:
+  order_lists_to_manufacturers:
+    kind: job
+    producer: delivery
+    consumers: [customers]
+    idempotency: "Order lists are regenerated per pickup day from order details; rerunning the cron command produces the same grouping"
+    on_failure: "Cronjob run is logged in CronjobLog; failed sends are retried on the next scheduled run"
+    rules: [DEL-R08, ORD-R12, OPS-R10]
+  invoices_to_customers:
+    kind: job
+    producer: order-processing
+    consumers: [customers]
+    idempotency: "Invoice generation per customer per pickup day; PDF filename deduplicates repeated runs"
+    on_failure: "Send commands log failures; customers can be re-sent manually from the admin invoices area"
+    rules: [OPS-R06, ADM-R04]
+  order_confirmation_email:
+    kind: job
+    producer: ordering
+    consumers: [customers]
+    idempotency: "Confirmation email is queued once per finished cart, grouped by pickup day"
+    on_failure: "Email failure does not roll back the order; logged for admin follow-up"
+    rules: [ORD-R12, ORD-R13]
+  hellocash_fiscal_receipt:
+    kind: http
+    producer: order-processing
+    consumers: [HelloCash]
+    idempotency: "Receipt creation is keyed to the invoice; configuration flag gates the API path vs PDF"
+    on_failure: "HelloCashApiException surfaces to the admin invoice area; PDF fallback remains available"
+    rules: [OPS-R06, ORD-R15, ADM-R08]
+  activation_and_password_reset_email:
+    kind: job
+    producer: customers
+    consumers: [SMTP mail server]
+    idempotency: "Activation and reset codes are single-use and cleared on consumption"
+    on_failure: "Codes expire by configuration; member can request a new code"
+    rules: [CUS-R02, CUS-R03]
+external:
+  - HelloCash
+  - SMTP mail server
+structure:
+  - src/Controller, src/Model/Table, src/Model/Entity, src/Services, src/Command (CakePHP layers)
+  - plugins/Admin (admin areas), plugins/Network (multi-instance federation, out of scope)
+  - config/Migrations, docker-compose.yml, Dockerfile

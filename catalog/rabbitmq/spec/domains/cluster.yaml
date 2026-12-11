@@ -1,0 +1,73 @@
+# Erlang cluster membership, quorum queue and stream replication, and failover behavior.
+domain: cluster
+prefix: CLU
+summary: RabbitMQ nodes form an Erlang cluster sharing metadata; quorum queues and streams replicate data
+  via Raft while classic queues remain node-local.
+patterns: [strategy]
+pattern_details:
+  strategy:
+    roles:
+      strategy: cluster metadata store
+      impls: [rabbit_mnesia, rabbit_khepri]
+    evidence: ["deps/rabbit/src/rabbit_mnesia.erl", "deps/rabbit/src/rabbit_khepri.erl", "deps/rabbit/src/rabbit_db_queue.erl", "deps/rabbit/src/rabbit_db_exchange.erl"]
+    note: "metadata reads/writes go through rabbit_db_* modules backed by mnesia or khepri"
+entities:
+  Node:
+  - name
+  - cluster
+  - role
+  - partitions
+  QuorumQueueReplica:
+  - queue
+  - node
+  - role
+  StreamPartition:
+  - stream
+  - node
+  - offset
+states:
+  Node: "running -> partitioned -> stopped"
+  QuorumQueueReplica: "follower -> leader | candidate"
+permissions:
+  operator: [join_cluster, manage_replicas, drain_node]
+rules:
+  CLU-R01: Nodes join a cluster via Erlang distribution; all nodes must share the same cookie and compatible
+    versions for cluster features to work.
+  CLU-R02: Queue, exchange, binding, user and policy metadata is replicated cluster-wide through the
+    metadata store so every node sees the same topology.
+  CLU-R03: A quorum queue places replicas on distinct cluster nodes; the replica count is set at declaration
+    or via policy and defaults to cluster size within limits.
+  CLU-R04: Each quorum queue elects a Raft leader; publishes and consumes go through the leader and
+    followers replicate the log.
+  CLU-R05: When a quorum queue leader fails, a new leader is elected and consumers resume from the
+    replicated log without message loss for acknowledged messages.
+  CLU-R06: Stream queues are partitioned append-only logs replicated via the stream coordinator; consumers
+    track offsets per partition.
+  CLU-R07: Classic queues are not replicated; if their node fails, the queue and its messages are unavailable
+    until the node returns.
+  CLU-R08: Network partitions cause quorum queues to lose quorum and reject or delay writes until a majority
+    is reachable; classic queues keep serving on their node.
+  CLU-R09: A node can be drained to move its quorum queue leaders and classic queue contents off before
+    shutdown; drain marks the node so the cluster stops routing new work to it.
+  CLU-R10: Mixed-version clusters are supported during upgrades with feature flags gating incompatible
+    behavior.
+use_cases:
+  CLU-UC01:
+    priority: P1
+    story: Quorum queue survives a node failure without losing acknowledged messages
+    rules: [CLU-R04, CLU-R05]
+    acceptance:
+      - "Given a 3-node quorum queue, when the leader node stops, then a follower is elected and publishing
+        and consuming resume"
+  CLU-UC02:
+    priority: P2
+    story: Operator drains a node before maintenance
+    rules: [CLU-R09]
+    acceptance:
+      - "Given a drained node, when it still runs, then the cluster routes no new quorum queue leaders or
+        classic queue clients to it"
+edge_cases:
+- Minority partition with quorum queue writes -> CLU-R08
+- Classic queue node permanently lost -> CLU-R07
+- Replica count exceeding cluster size -> CLU-R03
+- Rolling upgrade with mixed versions -> CLU-R10

@@ -1,0 +1,97 @@
+domain: payouts
+prefix: PO
+summary: Payouts that move funds to claim destinations or refund recipients, moving through approval and payment states.
+patterns: [state-machine, strategy, factory, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      entity: Payout
+      states: [AwaitingApproval, AwaitingPayment, InProgress, Completed, Cancelled]
+      transitioner: PullPaymentHostedService
+    evidence: ["BTCPayServer.Client/Models/PayoutData.cs", "BTCPayServer/HostedServices/PullPaymentHostedService.cs"]
+    note: "guarded transitions: claims start AwaitingApproval unless auto-approved, payment proofs move them to Completed"
+  strategy:
+    roles:
+      context: Payout
+      strategy: IPayoutHandler
+      impls: [BitcoinLikePayoutHandler, LightningLikePayoutHandler]
+    evidence: ["BTCPayServer/Payouts/PayoutMethodHandlerDictionary.cs", "BTCPayServer/Data/Payouts/IPayoutHandler.cs", "BTCPayServer/Data/Payouts/BitcoinLike/BitcoinLikePayoutHandler.cs", "BTCPayServer/Data/Payouts/LightningLike/LightningLikePayoutHandler.cs"]
+    note: "payout method handlers parse claims and track payment, resolved via PayoutMethodHandlerDictionary"
+  factory:
+    roles:
+      factory: IPayoutProcessorFactory
+      products: [OnChainAutomatedPayoutSenderFactory, LightningAutomatedPayoutSenderFactory]
+    evidence: ["BTCPayServer/PayoutProcessors/IPayoutProcessorFactory.cs", "BTCPayServer/PayoutProcessors/OnChain/OnChainAutomatedPayoutSenderFactory.cs", "BTCPayServer/PayoutProcessors/Lightning/LightningAutomatedPayoutSenderFactory.cs"]
+  embedded-queue:
+    roles:
+      runner: PayoutProcessorService
+      jobs: [OnChainAutomatedPayoutProcessor, LightningAutomatedPayoutProcessor]
+    evidence: ["BTCPayServer/PayoutProcessors/PayoutProcessorService.cs"]
+    note: "automated payout processors run as hosted services draining awaiting-payment payouts"
+entities:
+  Payout:
+  - id
+  - store_id
+  - pull_payment_id
+  - destination
+  - payout_method_id
+  - original_amount
+  - original_currency
+  - payout_amount
+  - payout_currency
+  - state
+  - revision
+  - payment_proof
+  - metadata
+  - date
+states:
+  Payout: awaiting_approval -> awaiting_payment -> in_progress -> completed | cancelled
+permissions:
+  store_user:
+  - view_payout
+  - manage_payout
+  api_client:
+  - view_payout
+  - manage_payout
+rules:
+  PO-R01: A payout is created for a pull payment claim or an invoice refund with destination, payout method, original and payout amounts and
+    currencies.
+  PO-R02: Payouts start awaiting-approval unless auto-approved, then move to awaiting-payment once approved or scheduled.
+  PO-R03: A payout awaiting payment can be marked in-progress when payment begins and completed only with a payment proof such as a
+    transaction id or Lightning payment hash.
+  PO-R04: A payout awaiting approval can be cancelled; cancelled payouts never reach payment.
+  PO-R05: Payout amounts and currencies are distinct from the pull payment currency when a rate conversion applies, and are rounded to the
+    payout currency digits.
+  PO-R06: Refund payouts are created by the invoice refund flow with auto-approve behavior controlled by the refund variant.
+  PO-R07: Payout state changes increment a revision counter so concurrent updates are detected.
+  PO-R08: Only payouts of the owning store can be viewed or modified by store-scoped actors.
+use_cases:
+  PO-UC01:
+    priority: P1
+    story: Merchant approves a pending payout and marks it paid
+    rules:
+    - PO-R02
+    - PO-R03
+    - PO-R07
+    acceptance:
+    - "Given an awaiting-approval payout, when the merchant approves it, then it becomes awaiting-payment"
+    - "Given an awaiting-payment payout, when payment proof is recorded, then it becomes completed"
+  PO-UC02:
+    priority: P2
+    story: Merchant cancels an unwanted payout
+    rules:
+    - PO-R04
+    acceptance:
+    - "Given an awaiting-approval payout, when cancelled, then its state is cancelled and it cannot be paid"
+  PO-UC03:
+    priority: P2
+    story: Refund payout pays the invoice payer
+    rules:
+    - PO-R01
+    - PO-R06
+    acceptance:
+    - "Given a refundable invoice, when a refund is issued, then a payout is created whose destination is provided by the claimer"
+edge_cases:
+  - "Double completion attempt -> PO-R07"
+  - "Cancel after approval -> PO-R04"
+  - "Cross-store payout access -> PO-R08"

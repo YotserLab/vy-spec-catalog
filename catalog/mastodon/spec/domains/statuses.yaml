@@ -1,0 +1,227 @@
+domain: statuses
+prefix: STS
+summary: Status creation, visibility levels, threads, media attachments, reblogs, edit history, polls and scheduling.
+patterns: [observer, command]
+pattern_details:
+  observer:
+    roles:
+      subject: Status
+      listeners: [TriggerWebhookWorker, PollExpirationNotifyWorker]
+    evidence: ["app/models/status.rb", "app/workers/trigger_webhook_worker.rb"]
+    note: "after_create_commit/after_update_commit hooks emit status.* webhooks and counter updates"
+  command:
+    roles:
+      invoker: PostStatusService
+      command: [DistributionWorker, ActivityPub::DistributionWorker]
+      receiver: Status
+    evidence: ["app/services/post_status_service.rb", "app/services/fan_out_on_write_service.rb", "app/workers/distribution_worker.rb", "app/workers/activitypub/distribution_worker.rb"]
+    note: "new statuses fan out to local timelines and remote inboxes via queued workers"
+entities:
+  Status:
+  - id
+  - account_id
+  - text
+  - spoiler_text
+  - sensitive
+  - visibility
+  - language
+  - reply
+  - in_reply_to_id
+  - in_reply_to_account_id
+  - reblog_of_id
+  - poll_id
+  - conversation_id
+  - uri
+  - local
+  - edited_at
+  - deleted_at
+  - ordered_media_attachment_ids
+  - quote_approval_policy
+  StatusEdit:
+  - id
+  - status_id
+  - account_id
+  - text
+  - spoiler_text
+  - sensitive
+  - poll_options
+  - ordered_media_attachment_ids
+  - media_descriptions
+  - created_at
+  MediaAttachment:
+  - id
+  - account_id
+  - status_id
+  - type
+  - file
+  - thumbnail
+  - remote_url
+  - description
+  - blurhash
+  Poll:
+  - id
+  - account_id
+  - status_id
+  - options
+  - cached_tallies
+  - multiple
+  - hide_totals
+  - expires_at
+  - votes_count
+  - voters_count
+  PollVote:
+  - id
+  - poll_id
+  - account_id
+  - choice
+  ScheduledStatus:
+  - id
+  - account_id
+  - scheduled_at
+  - params
+  StatusPin:
+  - id
+  - account_id
+  - status_id
+states:
+  Status: published -> deleted
+  ScheduledStatus: scheduled -> published | canceled
+  MediaAttachment: uploaded -> processed -> attached
+  Poll: open -> expired
+permissions:
+  user:
+  - create
+  - reply
+  - reblog
+  - favourite
+  - edit_own
+  - delete_own
+  - pin_own
+  - schedule
+  - vote
+  remote_actor:
+  - create_remote_status
+  - vote_remote
+  visitor:
+  - read_public
+rules:
+  STS-R01: Status visibility is one of public, unlisted, private, direct or limited, and a reblog can never be direct or
+    limited.
+  STS-R02: A local status requires text unless it carries media attachments, a quote or is a reblog.
+  STS-R03: A status carries at most 4 media attachments; images are limited to 16MB, video or audio to 99MB, and a video
+    or audio file cannot be combined with any other attachment.
+  STS-R04: Only unattached, fully processed media owned by the posting account can be attached; referencing unknown,
+    unprocessed or foreign media ids is rejected before the status is saved.
+  STS-R05: A status without explicit visibility falls back to the author's default privacy setting; a locked author
+    defaults to private and a silenced author posting public is downgraded to unlisted.
+  STS-R06: Setting a spoiler text forces the sensitive flag on, and when the text is blank and no quote is attached the
+    spoiler text is promoted into the status text.
+  STS-R07: Reblogging a reblog flattens it to the original status, an account holds at most one reblog of a given status,
+    and repeating the boost returns the existing reblog.
+  STS-R08: A reply to a reblog attaches to the original status's thread and inherits its conversation, so threads never
+    hang under a boost.
+  STS-R09: Only the author may edit or delete a status; the first edit snapshots the original version, every significant
+    change stores a status edit record and bumps edited_at, and a no-change submission is rejected without recording.
+  STS-R10: Editing a poll's options or its multiple flag resets every recorded vote and tally to zero.
+  STS-R11: A local poll has 2 to 4 unique options of at most 50 grapheme clusters each, expires between 5 minutes and 1
+    month after creation, and the poll author is counted as already voted and cannot cast a vote.
+  STS-R12: A direct or limited status is visible only to its author and mentioned accounts, a private status additionally
+    to the author's followers, and public or unlisted statuses are hidden from viewers the author blocked or
+    domain-blocked and disappear when the author becomes unavailable.
+  STS-R13: A status can be reblogged only when it is not direct or limited, not someone else's private post, and the
+    boosting account has not blocked the author.
+  STS-R14: Posting with an idempotency key returns the already-created status recorded for that key within a one-hour
+    window per account instead of creating a duplicate.
+  STS-R15: A scheduled status must be at least 5 minutes in the future, an account holds at most 300 scheduled statuses
+    and 25 per day, and a scheduled time in the past is silently cleared so the status posts immediately.
+use_cases:
+  STS-UC01:
+    priority: P1
+    story: User publishes a status with text and media
+    rules:
+    - STS-R02
+    - STS-R03
+    - STS-R04
+    - STS-R05
+    acceptance:
+    - Given a local user posting public text within the limit, when the status is created, then it is persisted and
+      distributed to followers
+    - Given 5 media ids, when the user posts, then the request is rejected for exceeding the attachment limit
+    - Given a media id owned by another account, when the user posts, then the request is rejected with a not-found
+      validation error
+  STS-UC02:
+    priority: P1
+    story: User replies inside an existing thread
+    rules:
+    - STS-R08
+    - STS-R12
+    acceptance:
+    - Given a public status, when the user replies, then the reply joins the same conversation and mentions the thread
+      author
+    - Given a reply to a reblog, when it is saved, then it threads under the original status, not the boost
+  STS-UC03:
+    priority: P1
+    story: User boosts a status to their followers
+    rules:
+    - STS-R07
+    - STS-R13
+    acceptance:
+    - Given a public status, when the user boosts it twice, then only one reblog exists and the second call returns the
+      first
+    - Given a private status of another account, when the user tries to boost, then authorization fails
+    - Given a reblog as boost target, when the user boosts it, then the resulting reblog points at the original status
+  STS-UC04:
+    priority: P1
+    story: Author edits a published status
+    rules:
+    - STS-R09
+    - STS-R10
+    acceptance:
+    - Given an unedited status, when the author changes its text, then the original version is snapshotted and a new edit
+      record is stored
+    - Given a status with a poll, when the author changes poll options, then all recorded votes are reset to zero
+    - Given identical content, when the author submits the edit, then it is rejected and no edit is recorded
+  STS-UC05:
+    priority: P2
+    story: User attaches a poll to a status
+    rules:
+    - STS-R11
+    acceptance:
+    - Given a poll with 2 options and 1 day expiry, when the status posts, then the poll is attached and voters can cast
+      votes until expiry
+    - Given a poll with 5 options, when the status is created, then validation fails
+    - Given the poll author, when they try to vote, then the vote is rejected as already voted
+  STS-UC06:
+    priority: P2
+    story: Reader opens a status respecting visibility
+    rules:
+    - STS-R12
+    acceptance:
+    - Given a direct status mentioning another account, when a non-mentioned user fetches it, then access is denied
+    - Given a private status, when a follower fetches it, then it is shown
+    - Given a public status whose author blocked the viewer, when the viewer fetches it, then access is denied
+  STS-UC07:
+    priority: P2
+    story: User schedules a status for later
+    rules:
+    - STS-R14
+    - STS-R15
+    acceptance:
+    - Given a scheduled time 1 hour ahead, when the user posts, then a scheduled status is stored instead of publishing
+    - Given a scheduled time in the past, when the user posts, then the status publishes immediately
+    - Given 300 scheduled statuses, when the user schedules one more, then the daily and total limits reject it
+  STS-UC08:
+    priority: P3
+    story: Client retries a post with the same idempotency key
+    rules:
+    - STS-R14
+    acceptance:
+    - Given an idempotency key already used within the hour, when the same account posts again, then the previous status
+      is returned without duplication
+edge_cases:
+- Mixing a video with three images is rejected because audio and video cannot share a status -> STS-R03
+- A status whose text is only a spoiler is stored with the spoiler promoted to text -> STS-R06
+- A boost of someone else's private status is forbidden even when the booster follows the author -> STS-R13
+- An expired poll keeps recorded votes while a live poll can hide totals until it ends -> STS-R11
+- Double-clicked publish protected by the idempotency key returns the first status -> STS-R14
+- Editing a poll's expiry alone does not reset votes, unlike editing its options -> STS-R10

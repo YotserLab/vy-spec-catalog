@@ -1,0 +1,241 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: Java 17+ Spring Boot (WebFlux) multi-module Gradle build (backend-server)
+  realtime: NestJS room-server for WebSocket collaboration plus databus wasm service for automation writes
+  frontend: React + TypeScript pnpm/nx monorepo under packages/
+  gateway: nginx reverse proxy (gateway/conf.d)
+  datastore: MySQL primary store
+  cache_queue: Redis for locks, counters and throttling; RabbitMQ for async jobs
+  object_storage: MinIO / S3-compatible for assets
+  templating: server-rendered email via Spring mail and Thymeleaf
+decisions:
+  D01:
+    decision: "Split the platform into a Spring Boot API server, a NestJS room-server for realtime collaboration and a wasm databus service for automation (constraints.infra_allowed)."
+    because: "Collaborative editing and automation need a dedicated realtime/CRDT path that the request/response API cannot provide (NF03)."
+    rejected: "A single monolith handling websockets and automation inline."
+    accepted_loss: "More deployables and a service boundary to keep consistent."
+    revisit_when: "Operational cost of the extra services outweighs isolation benefits."
+  D02:
+    decision: "Serialize share toggles and abuse counters with short-lived Redis locks and keys (NF01, NF04)."
+    because: "Cheap distributed coordination avoids races without a heavier lock service."
+    rejected: "Database row locks or a dedicated lock manager."
+    accepted_loss: "Redis becomes a hard dependency for correctness of those paths."
+    revisit_when: "Redis outage tolerance requirements increase."
+  D03:
+    decision: "Soft-delete nodes into a rubbish state with timed retention instead of immediate hard delete (NF05)."
+    because: "Users need recovery windows; retention bounds storage growth."
+    rejected: "Immediate physical deletion with backups only."
+    accepted_loss: "Deleted data stays queryable until retention expires."
+    revisit_when: "Compliance requires shorter or configurable-per-space retention."
+  D04:
+    decision: "Route automation trigger/action mutations through the databus service which enforces per-robot limits (NF03)."
+    because: "Automation chains are eventually-consistent runtime state; centralizing writes keeps limits consistent."
+    rejected: "Inline automation persistence inside the Spring Boot API."
+    accepted_loss: "Automation availability depends on the databus service."
+    revisit_when: "Databus becomes a bottleneck or single point of failure in production."
+data_model:
+  Space:
+    fields: [id, spaceId, name, owner, creator, props, preDeletionTime, isDeleted]
+    relations:
+      - {to: Member, kind: one-to-many, via: owner}
+      - {to: Node, kind: one-to-many, via: spaceId}
+      - {to: Asset, kind: one-to-many, via: spaceId}
+      - {to: SpaceApply, kind: one-to-many, via: spaceId}
+      - {to: Invitation, kind: one-to-many, via: spaceId}
+  Member:
+    fields: [id, spaceId, userId, memberName, email, mobile, isAdmin, isActive, status]
+    relations:
+      - {to: Space, kind: many-to-one, via: spaceId}
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: NodeRole, kind: one-to-many, via: memberId}
+      - {to: NodeFavorite, kind: one-to-many, via: memberId}
+      - {to: DatasheetRecordSubscription, kind: one-to-many, via: memberId}
+  SpaceRole:
+    fields: [id, spaceId, roleCode, resourceCodes]
+    relations:
+      - {to: Space, kind: many-to-one, via: spaceId}
+  SpaceApply:
+    fields: [id, spaceId, userId, applyStatus, notifyApplyStatus]
+    relations:
+      - {to: Space, kind: many-to-one, via: spaceId}
+      - {to: User, kind: many-to-one, via: userId}
+  Invitation:
+    fields: [id, spaceId, inviteType, email, link]
+    relations:
+      - {to: Space, kind: many-to-one, via: spaceId}
+  Node:
+    fields: [id, nodeId, spaceId, parentId, type, name, isDeleted, preDeletionTime]
+    relations:
+      - {to: Space, kind: many-to-one, via: spaceId}
+      - {to: Node, kind: many-to-one, via: parentId}
+      - {to: Datasheet, kind: one-to-one, via: nodeId}
+      - {to: NodeDesc, kind: one-to-one, via: nodeId}
+      - {to: NodeRole, kind: one-to-many, via: nodeId}
+      - {to: NodeFavorite, kind: one-to-many, via: nodeId}
+      - {to: NodeShareSetting, kind: one-to-one, via: nodeId}
+      - {to: AutomationRobot, kind: one-to-many, via: resourceId}
+      - {to: Asset, kind: one-to-many, via: nodeId}
+  NodeDesc:
+    fields: [id, nodeId, description]
+    relations:
+      - {to: Node, kind: many-to-one, via: nodeId}
+  NodeFavorite:
+    fields: [id, memberId, nodeId]
+    relations:
+      - {to: Member, kind: many-to-one, via: memberId}
+      - {to: Node, kind: many-to-one, via: nodeId}
+  NodeRole:
+    fields: [id, nodeId, memberId, roleCode]
+    relations:
+      - {to: Node, kind: many-to-one, via: nodeId}
+      - {to: Member, kind: many-to-one, via: memberId}
+  NodeShareSetting:
+    fields: [id, nodeId, shareId, props, isEnabled, updatedBy]
+    relations:
+      - {to: Node, kind: many-to-one, via: nodeId}
+      - {to: NodeShareOperate, kind: one-to-many, via: shareId}
+  NodeShareOperate:
+    fields: [id, shareId, operate]
+    relations:
+      - {to: NodeShareSetting, kind: many-to-one, via: shareId}
+  AutomationRobot:
+    fields: [id, robotId, resourceId, name, isDeleted, updatedBy]
+    relations:
+      - {to: Node, kind: many-to-one, via: resourceId}
+      - {to: AutomationTrigger, kind: one-to-many, via: robotId}
+      - {to: AutomationAction, kind: one-to-many, via: robotId}
+      - {to: AutomationRunHistory, kind: one-to-many, via: robotId}
+  AutomationTrigger:
+    fields: [id, triggerId, robotId, triggerTypeId, prevTriggerId, resourceId, input]
+    relations:
+      - {to: AutomationRobot, kind: many-to-one, via: robotId}
+      - {to: AutomationTrigger, kind: many-to-one, via: prevTriggerId}
+  AutomationAction:
+    fields: [id, actionId, robotId, actionTypeId, prevActionId, input]
+    relations:
+      - {to: AutomationRobot, kind: many-to-one, via: robotId}
+      - {to: AutomationAction, kind: many-to-one, via: prevActionId}
+  AutomationRunHistory:
+    fields: [id, robotId, triggerId, status, startedAt]
+    relations:
+      - {to: AutomationRobot, kind: many-to-one, via: robotId}
+      - {to: AutomationTrigger, kind: many-to-one, via: triggerId}
+  Datasheet:
+    fields: [id, dstId, nodeId, name, revision, isDeleted]
+    relations:
+      - {to: Node, kind: many-to-one, via: nodeId}
+      - {to: DatasheetRecord, kind: one-to-many, via: dstId}
+      - {to: DatasheetMeta, kind: one-to-one, via: dstId}
+      - {to: DatasheetOperation, kind: one-to-many, via: dstId}
+  DatasheetRecord:
+    fields: [id, dstId, recordId, data, revision]
+    relations:
+      - {to: Datasheet, kind: many-to-one, via: dstId}
+      - {to: DatasheetRecordComment, kind: one-to-many, via: recordId}
+      - {to: DatasheetRecordSubscription, kind: one-to-many, via: recordId}
+  DatasheetMeta:
+    fields: [id, dstId, meta]
+    relations:
+      - {to: Datasheet, kind: many-to-one, via: dstId}
+  DatasheetOperation:
+    fields: [id, dstId, operation]
+    relations:
+      - {to: Datasheet, kind: many-to-one, via: dstId}
+  DatasheetRecordComment:
+    fields: [id, recordId, content]
+    relations:
+      - {to: DatasheetRecord, kind: many-to-one, via: recordId}
+  DatasheetRecordSubscription:
+    fields: [id, recordId, memberId]
+    relations:
+      - {to: DatasheetRecord, kind: many-to-one, via: recordId}
+      - {to: Member, kind: many-to-one, via: memberId}
+  Asset:
+    fields: [id, spaceId, nodeId, checksum, headSum, fileSize, path, mimeType, isDeleted]
+    relations:
+      - {to: Space, kind: many-to-one, via: spaceId}
+      - {to: Node, kind: many-to-one, via: nodeId}
+      - {to: AssetAudit, kind: one-to-many, via: checksum}
+  AssetAudit:
+    fields: [id, assetId, auditType, result]
+    relations:
+      - {to: Asset, kind: many-to-one, via: assetId}
+  AssetUploadToken:
+    fields: [id, nodeId, token]
+    relations:
+      - {to: Node, kind: many-to-one, via: nodeId}
+  User:
+    fields: [id, username, email, mobilePhone, nickName, avatar, status]
+    relations:
+      - {to: Member, kind: one-to-many, via: userId}
+      - {to: Session, kind: one-to-many, via: userId}
+      - {to: DeveloperAsset, kind: one-to-many, via: userId}
+  Session:
+    fields: [id, userId, token, expiresAt]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  DeveloperAsset:
+    fields: [id, userId, type, manifest]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+contracts:
+  node_tree_api:
+    kind: http
+    producer: nodes
+    consumers: [spaces, datasheets, assets, shares]
+    idempotency: "Create/move/copy operations are guarded by node-space consistency and subtree checks (NOD-R02, NOD-R05)."
+    rules: [NOD-R02, NOD-R03, NOD-R05, NOD-R06, NOD-R07, NOD-R15, DSH-R01]
+  trash_lifecycle:
+    kind: job
+    producer: nodes
+    consumers: [datasheets]
+    idempotency: "Deleted nodes keep rows until retention expiry; recovery restores the same subtree (NOD-R08, NOD-R09, DSH-R04)."
+    on_failure: "Expired rubbish becomes permanently unrecoverable; failed recovery leaves the node in rubbish state (NOD-R09)."
+    rules: [NOD-R08, NOD-R09, DSH-R04]
+  share_link_api:
+    kind: http
+    producer: shares
+    consumers: [nodes, spaces]
+    idempotency: "First enablement generates the share id; later toggles reuse it under a Redis lock (SHA-R02, SHA-R04)."
+    rules: [SHA-R02, SHA-R04, SHA-R05, SHA-R08, SHA-R10, NOD-R11]
+  automation_pipeline:
+    kind: event
+    producer: automation
+    consumers: ["databus automation service"]
+    idempotency: "Trigger/action chains are ordered by prev-id references; robot writes are delegated to databus with count limits (AUT-R04, AUT-R05, AUT-R07)."
+    on_failure: "Databus returns robot-not-exists for stale robots; run history records each failed attempt (AUT-R07, AUT-R12)."
+    rules: [AUT-R04, AUT-R05, AUT-R07, AUT-R12, DSH-R09]
+  record_events:
+    kind: event
+    producer: datasheets
+    consumers: [automation, shares]
+    idempotency: "Record create/match events fire triggers once per committed revision (DSH-R05, AUT-R02)."
+    on_failure: "Failed automation runs are logged in AutomationRunHistory without rolling back the record write (AUT-R12)."
+    rules: [DSH-R05, DSH-R10, AUT-R02, AUT-R03]
+  asset_upload:
+    kind: job
+    producer: assets
+    consumers: ["MinIO / S3-compatible object storage"]
+    idempotency: "Assets keyed by checksum/headSum deduplicate identical content; callbacks finalize after the binary lands (AST-R03, AST-R06)."
+    on_failure: "Security-audit callbacks may disable risky scenes; failed uploads leave no asset record (AST-R06, AST-R07)."
+    rules: [AST-R03, AST-R05, AST-R06, AST-R07, AST-R09]
+  auth_session:
+    kind: http
+    producer: accounts
+    consumers: [spaces, nodes]
+    idempotency: "Login issues one session token; logout invalidates it; fifth password failure locks the account (ACC-R05, ACC-R07)."
+    rules: [ACC-R02, ACC-R05, ACC-R07, SPC-R01]
+external:
+  - "MySQL primary datastore"
+  - "Redis cache, locks and abuse counters"
+  - "RabbitMQ async job broker"
+  - "MinIO / S3-compatible object storage"
+  - "databus automation service"
+  - "SMTP email provider"
+  - "Captcha providers for email/SMS verification"
+  - "SSO/OAuth identity providers"
+structure:
+  backend-server/application: "Spring Boot modules: controller, manager, repository, shared"
+  packages/: "React/TypeScript monorepo: datasheet, components, room-server, databus-client"
+  gateway/conf.d: "nginx reverse proxy configuration"
+  docker-compose.yaml: "MySQL, Redis, RabbitMQ, MinIO and service images"

@@ -1,0 +1,70 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: ballots
+prefix: BAL
+summary: "Ballot casting: client-side encrypted vote submission, voter identification, cast vote records with hashes and tinyhashes, asynchronous cryptographic verification, quarantine handling and vote history."
+patterns: [embedded-queue]
+pattern_details:
+  embedded-queue:
+    roles:
+      jobs: [cast_vote_verify_and_store]
+      queue: django_tasks
+    evidence: ["helios/tasks.py"]
+    note: "DB-backed django-tasks worker verifies each cast vote cryptographically and stamps verified_at or invalidated_at"
+entities:
+  CastVote: [voter, vote, vote_hash, vote_tinyhash, cast_at, quarantined_p, released_from_quarantine_at, verified_at, invalidated_at, cast_ip]
+states:
+  CastVote: cast -> verified | invalidated | quarantined -> released_from_quarantine -> verified
+permissions:
+  voter: [cast_ballot, view_own_votes, track_ballot]
+  election_admin: [view_pending_count, force_tally_when_no_pending]
+  public_visitor: [track_ballot_by_hash_when_election_public]
+rules:
+  BAL-R01: The voting booth encrypts the ballot entirely on the voter's device; the server only receives the encrypted vote JSON, keeps it in the session and never sees plaintext choices.
+  BAL-R02: A ballot can only be cast while the election is frozen, voting has started and voting has not stopped; posts outside that window are rejected or redirected.
+  BAL-R03: Only a registered voter of the election can cast; a logged-in non-voter in an open-registration election is registered on the fly, and anonymous users are sent back to log in.
+  BAL-R04: Each cast creates a cast vote record with the vote hash and a unique short tinyhash derived from it, lengthening on collision; the client IP is stored from the first X-Forwarded-For hop or the remote address.
+  BAL-R05: Verification is asynchronous - the stored vote is checked cryptographically, marked verified_at on success or invalidated_at on failure, and only verified votes become the voter's current vote and enter the tally.
+  BAL-R06: A quarantined ballot cannot be verified or stored until released_from_quarantine_at is set, and quarantined votes are excluded from the pending-vote count.
+  BAL-R07: Re-casting keeps every cast vote as history; the voter's effective vote is replaced only when the new cast is later than the stored cast_at.
+  BAL-R08: No ballot can be cast once an encrypted tally exists or a result has been computed.
+  BAL-R09: An encrypted vote payload that is not parseable JSON at confirmation time is discarded with an error asking the voter to vote again, instead of failing the request.
+  BAL-R10: After a successful cast the session ballot is cleared, the voter sees a confirmation with the vote hash for tracking, and the voter session may be logged out depending on server configuration.
+  BAL-R11: The vote shortcut first verifies that cookies work and redirects through a test-cookie flow before reaching the booth.
+  BAL-R12: The confirmation page lists consistency issues such as a vote encrypted for a different election UUID, but these issues are warnings only and do not block casting.
+use_cases:
+  BAL-UC01:
+    priority: P1
+    story: Registered voter casts an encrypted ballot
+    rules: [BAL-R01, BAL-R02, BAL-R03, BAL-R04, BAL-R05]
+    acceptance:
+      - "Given a frozen election inside the voting window, when a registered voter confirms their encrypted ballot, then a cast vote record is created and queued for verification"
+      - "Given a verified ballot, when the background task completes, then verified_at is set and the vote becomes the voter's current vote"
+      - "Given an anonymous visitor, when they try to confirm a ballot, then they are redirected to log in instead of casting"
+  BAL-UC02:
+    priority: P1
+    story: Voter changes their vote before the deadline
+    rules: [BAL-R07, BAL-R02]
+    acceptance:
+      - "Given a voter who already cast, when they cast a newer ballot, then both cast votes remain in history and only the latest becomes the effective vote"
+      - "Given voting has stopped, when the voter tries to cast again, then the attempt is rejected"
+  BAL-UC03:
+    priority: P2
+    story: Voter tracks their cast ballot publicly
+    rules: [BAL-R04, BAL-R10]
+    acceptance:
+      - "Given a cast vote, when anyone opens its tinyhash or full-hash URL, then the encrypted vote JSON is shown for independent verification"
+      - "Given a successful cast, when the confirmation page loads, then the vote hash is displayed for tracking"
+  BAL-UC04:
+    priority: P3
+    story: Complaint-period quarantined ballots are held out of the count
+    rules: [BAL-R06]
+    acceptance:
+      - "Given a quarantined cast vote, when verification runs, then it refuses to process until the quarantine is released"
+      - "Given quarantined votes exist, when pending votes are counted, then they are excluded"
+edge_cases:
+- A ballot cut off or corrupted between booth and server arrives as unparseable JSON and must be dropped so the voter can retry -> BAL-R09
+- Two different votes can produce hash prefixes that collide on tinyhash, so the tinyhash lengthens until unique -> BAL-R04
+- A stale session voter id pointing at a deleted voter is forgotten instead of crashing the request -> BAL-R03
+- Verification failing marks invalidated_at rather than deleting the record, preserving the audit trail -> BAL-R05
+- A ballot encrypted for another election UUID is only flagged as an issue on the confirmation page; casting still proceeds -> BAL-R12

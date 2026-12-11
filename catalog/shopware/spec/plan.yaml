@@ -1,0 +1,222 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP 8.2+ Symfony 7 monolith (src/Core) with a custom Data Abstraction Layer over Doctrine DBAL 4"
+  database: "MySQL 8 / MariaDB 10.11 with versioned entity writes"
+  admin_frontend: "Vue 3 + Pinia/Vuex + Vite + TypeScript administration (src/Administration)"
+  storefront: "Twig + Bootstrap 5 + Webpack storefront (src/Storefront)"
+  apis: "three distinct APIs: Admin /api, Store /store-api and Sync /api/_action/sync"
+  async: "Symfony Messenger async transport for state-change events, scheduled tasks and document generation"
+  search: "optional OpenSearch/Elasticsearch indexing behind src/Elasticsearch"
+  cache: "Symfony Cache with optional Redis backend"
+decisions:
+  D01:
+    decision: "Persist entities through a custom Data Abstraction Layer instead of Doctrine ORM"
+    because: "Upstream Shopware replaced Doctrine ORM with its own DAL: every entity write is versioned and transactional (NF03) and all three APIs share the same entity definitions"
+    rejected: "Standard Doctrine ORM entities and repositories"
+    accepted_loss: "A bespoke query and hydration layer must be maintained instead of a mature ORM"
+    revisit_when: "Upstream reintroduces an ORM or changes the DAL contract"
+  D02:
+    decision: "Expose three separate APIs (Admin, Store, Sync) with privilege-scoped ACL instead of one generic CRUD surface"
+    because: "ACC-R01/R02 derive privileges per entity and operation; ACC-R07/R10 scope integrations and OAuth tokens; NF02 sales-channel context scopes storefront data"
+    rejected: "A single API surface shared by admin, storefront and integrations"
+    accepted_loss: "Three API schemas must be kept consistent for the same entities"
+    revisit_when: "Upstream merges or restructures the API split"
+  D03:
+    decision: "Dispatch domain events on every state change and process side effects asynchronously"
+    because: "NF03: every entity write is transactional with events dispatched on state changes; ORD-R11 validates transitions and fires state change events"
+    rejected: "Synchronous side effects inside the request that mutates state"
+    accepted_loss: "Side effects (documents, notifications) are eventually consistent"
+    revisit_when: "Upstream changes the event dispatch model or makes processing synchronous"
+  D04:
+    decision: "Scope customers, carts, orders, prices and visibility per sales channel"
+    because: "NF02 and ACC-R08: one install serves multiple storefronts and ProductVisibility stores visibility per sales channel (PRD-R03)"
+    rejected: "A single global catalog and customer base per installation"
+    accepted_loss: "Every commerce query must carry sales-channel context"
+    revisit_when: "Upstream adds a channel-less mode or restructures channel scoping"
+data_model:
+  User:
+    fields: [id, username, first_name, last_name, email, admin, active, acl_roles]
+    relations:
+      - {to: AclRole, kind: many-to-many, via: acl_roles}
+  AclRole:
+    fields: [id, name, privileges]
+    relations:
+      - {to: User, kind: many-to-many, via: acl_roles}
+      - {to: Integration, kind: many-to-many, via: acl_roles}
+  Integration:
+    fields: [id, label, admin, active, access_key, secret_access_key, acl_roles]
+    relations:
+      - {to: AclRole, kind: many-to-many, via: acl_roles}
+  SalesChannel:
+    fields: [id, name, type_id, active, maintenance, currency_id, language_id]
+    relations:
+      - {to: ProductVisibility, kind: one-to-many, via: sales_channel_id}
+      - {to: Cart, kind: one-to-many, via: sales_channel_id}
+      - {to: Order, kind: one-to-many, via: sales_channel_id}
+      - {to: Customer, kind: one-to-many, via: sales_channel_id}
+  Cart:
+    fields: [token, sales_channel_id, customer_id, customer_comment, affiliate_code, campaign_code, price, deliveries, errors, line_items, transactions]
+    relations:
+      - {to: SalesChannel, kind: many-to-one, via: sales_channel_id}
+      - {to: Customer, kind: many-to-one, via: customer_id}
+      - {to: LineItem, kind: one-to-many, via: line_items}
+      - {to: CartPrice, kind: one-to-one, via: price}
+  LineItem:
+    fields: [id, type, referenced_id, label, quantity, price, payload, promotion_id]
+    relations:
+      - {to: Product, kind: many-to-one, via: referenced_id}
+      - {to: Promotion, kind: many-to-one, via: promotion_id}
+  CartPrice:
+    fields: [total_price, net_price, tax_amount, tax_state]
+  Customer:
+    fields: [id, email, first_name, last_name, company, account_type, guest, active, customer_number, customer_group_id, sales_channel_id, default_billing_address_id, default_shipping_address_id, password, hash, double_opt_in_registration, double_opt_in_confirm_date, double_opt_in_email_sent_date, order_count, order_total_amount, last_order_date, first_login, last_login]
+    relations:
+      - {to: CustomerGroup, kind: many-to-one, via: customer_group_id}
+      - {to: SalesChannel, kind: many-to-one, via: sales_channel_id}
+      - {to: CustomerAddress, kind: many-to-one, via: default_billing_address_id}
+      - {to: CustomerAddress, kind: many-to-one, via: default_shipping_address_id}
+  CustomerAddress:
+    fields: [id, customer_id, first_name, last_name, street, zipcode, city, country_id]
+    relations:
+      - {to: Customer, kind: many-to-one, via: customer_id}
+  CustomerGroup:
+    fields: [id, name, display_gross]
+  Order:
+    fields: [id, order_number, sales_channel_id, customer_id, state, order_date_time, billing_address, shipping_address, price, currency_id, order_line_items, transactions, deliveries]
+    relations:
+      - {to: SalesChannel, kind: many-to-one, via: sales_channel_id}
+      - {to: Customer, kind: many-to-one, via: customer_id}
+      - {to: OrderLineItem, kind: one-to-many, via: order_line_items}
+      - {to: OrderTransaction, kind: one-to-many, via: transactions}
+      - {to: OrderDelivery, kind: one-to-many, via: deliveries}
+      - {to: OrderDocument, kind: one-to-many, via: order_id}
+  OrderLineItem:
+    fields: [id, order_id, product_id, promotion_id, quantity, unit_price, total_price, tax]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: Promotion, kind: many-to-one, via: promotion_id}
+  OrderTransaction:
+    fields: [id, order_id, state, payment_method_id, amount]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: OrderTransactionCapture, kind: one-to-many, via: order_transaction_id}
+  OrderDelivery:
+    fields: [id, order_id, state, shipping_method_id, shipping_costs]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  OrderDocument:
+    fields: [id, order_id, document_type_id, file]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  OrderTransactionCapture:
+    fields: [id, order_transaction_id, state, amount]
+    relations:
+      - {to: OrderTransaction, kind: many-to-one, via: order_transaction_id}
+      - {to: OrderTransactionCaptureRefund, kind: one-to-many, via: order_transaction_capture_id}
+  OrderTransactionCaptureRefund:
+    fields: [id, order_transaction_capture_id, state, amount]
+    relations:
+      - {to: OrderTransactionCapture, kind: many-to-one, via: order_transaction_capture_id}
+  Product:
+    fields: [id, version_id, parent_id, canonical_product_id, product_number, type, active, available, stock, available_stock, tax_id, manufacturer_id, min_purchase, max_purchase, purchase_steps, shipping_free, is_closeout, categories, media, prices]
+    relations:
+      - {to: Product, kind: many-to-one, via: parent_id}
+      - {to: Product, kind: many-to-one, via: canonical_product_id}
+      - {to: ProductPrice, kind: one-to-many, via: product_id}
+      - {to: ProductVisibility, kind: one-to-many, via: product_id}
+  ProductPrice:
+    fields: [id, product_id, rule_id, quantity_start, quantity_end, price]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: Rule, kind: many-to-one, via: rule_id}
+  ProductVisibility:
+    fields: [id, product_id, sales_channel_id, visibility]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: SalesChannel, kind: many-to-one, via: sales_channel_id}
+  Promotion:
+    fields: [id, name, active, code, valid_from, valid_until, priority, exclusive, use_codes, use_individual_codes, individual_code_pattern, prevent_combination, max_redemptions_global, max_redemptions_per_customer, order_count, exclusion_ids, cart_rules, persona_rules, order_rules]
+    relations:
+      - {to: PromotionDiscount, kind: one-to-many, via: promotion_id}
+      - {to: PromotionIndividualCode, kind: one-to-many, via: promotion_id}
+      - {to: Rule, kind: many-to-many, via: cart_rules}
+  PromotionDiscount:
+    fields: [id, promotion_id, type, value]
+    relations:
+      - {to: Promotion, kind: many-to-one, via: promotion_id}
+  PromotionIndividualCode:
+    fields: [id, promotion_id, code, code_count, individual_use]
+    relations:
+      - {to: Promotion, kind: many-to-one, via: promotion_id}
+  Rule:
+    fields: [id, name, description, payload, priority, invalid, areas, tags, module_types]
+    relations:
+      - {to: RuleCondition, kind: one-to-many, via: rule_id}
+  RuleCondition:
+    fields: [id, rule_id, type, value, script_id]
+    relations:
+      - {to: Rule, kind: many-to-one, via: rule_id}
+contracts:
+  admin_api:
+    kind: http
+    producer: access
+    consumers: [administration_ui, integration_clients]
+    idempotency: "Admin API operations require privileges scoped to entity and action; writes go through criteria/write validation (ACC-R01, ACC-R06)"
+    rules: [ACC-R01, ACC-R02, ACC-R03, ACC-R04, ACC-R05, ACC-R06, ACC-R07, ACC-R10, ACC-R11]
+  store_api:
+    kind: http
+    producer: cart
+    consumers: [storefront, integration_clients]
+    idempotency: "Carts are persisted by token through a pluggable persister so anonymous shoppers keep state across sessions (CRT-R04)"
+    rules: [CRT-R01, CRT-R03, CRT-R04, CRT-R14, CRT-R15, CST-R03, CST-R04, CST-R06, ORD-R05]
+  sync_api:
+    kind: http
+    producer: products
+    consumers: [integration_clients]
+    idempotency: "Sync API pushes versioned entity changes; reads are criteria-scoped and writes go through write validation (ACC-R06, PRD-R02)"
+    rules: [ACC-R06, PRD-R02, PRD-R03, PRD-R05, PRD-R13, ORD-R11]
+  checkout_conversion:
+    kind: http
+    producer: cart
+    consumers: [orders, customers]
+    idempotency: "Checkout converts the cart atomically into an order with line items, deliveries, transactions and a generated order number (ORD-R05)"
+    rules: [CRT-R01, CRT-R12, ORD-R05, ORD-R07, ORD-R10, ORD-R12, CST-R06]
+  order_state_events:
+    kind: event
+    producer: orders
+    consumers: [payment_providers, shipping_providers, document_renderer]
+    idempotency: "Every state machine transition fires a state change event and is validated against allowed transitions (ORD-R11); transactions and captures record money movement idempotently per amount (ORD-R09)"
+    on_failure: "Failed transitions are blocked by validation hooks (ORD-R14); async side effects retry via the Messenger transport without rolling back committed state"
+    rules: [ORD-R01, ORD-R02, ORD-R03, ORD-R04, ORD-R08, ORD-R09, ORD-R11, ORD-R14]
+  rule_evaluation:
+    kind: job
+    producer: rules
+    consumers: [cart, promotions, products]
+    idempotency: "Rule matching evaluates the condition tree against a typed scope; invalid rules are skipped so evaluation is deterministic (RUL-R05, RUL-R07)"
+    on_failure: "Rules that cannot be evaluated are marked invalid and skipped rather than failing the caller (RUL-R05)"
+    rules: [RUL-R01, RUL-R02, RUL-R03, RUL-R05, RUL-R06, RUL-R07, RUL-R08, RUL-R10, RUL-R11]
+  stock_validation:
+    kind: job
+    producer: products
+    consumers: [cart]
+    idempotency: "Cart recalculation revalidates stock on every change; corrections are recorded as cart errors instead of failing silently (CRT-R05, CRT-R14)"
+    on_failure: "Out-of-stock or step-misaligned quantities are corrected deterministically and reported in the cart error collection (CRT-R05, CRT-R06, CRT-R07, CRT-R08)"
+    rules: [PRD-R06, PRD-R07, PRD-R08, CRT-R05, CRT-R06, CRT-R07, CRT-R08, CRT-R14]
+  promotion_redemption:
+    kind: event
+    producer: promotions
+    consumers: [cart, orders]
+    idempotency: "Promotion order_count is system-maintained and protected from manual writes; redemption caps are checked per global and per-customer limits (PRM-R03, PRM-R11)"
+    on_failure: "Ineligible promotions are filtered by validity windows, priority and rule gating before discounts apply (PRM-R01, PRM-R02, PRM-R06, PRM-R10)"
+    rules: [PRM-R01, PRM-R02, PRM-R03, PRM-R04, PRM-R06, PRM-R09, PRM-R10, PRM-R11, CRT-R09]
+external:
+  - administration_ui
+  - storefront
+  - integration_clients
+  - payment_providers
+  - shipping_providers
+  - document_renderer
+  - search_engine
+  - cron_scheduler
+structure: "src/Core (Framework, DAL, checkout, state machines), src/Administration (Vue admin), src/Storefront (Twig), src/Elasticsearch (search), custom/ (project-level extensions), config/ (services, routes, state machines)"

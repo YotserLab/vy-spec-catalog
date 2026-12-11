@@ -1,0 +1,88 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: federation
+prefix: FED
+summary: Federation - signed delivery of entities between pods, signature verification, relays and inbound processing.
+patterns: [template-method, factory, embedded-queue]
+pattern_details:
+  template-method:
+    roles:
+      abstract: Diaspora::Federation::Dispatcher
+      concrete: [Diaspora::Federation::Dispatcher::Public, Diaspora::Federation::Dispatcher::Private]
+    evidence: ["lib/diaspora/federation/dispatcher.rb", "lib/diaspora/federation/dispatcher/public.rb", "lib/diaspora/federation/dispatcher/private.rb"]
+    note: "deliver_to_subscribers is fixed; deliver_to_remote raises NotImplementedError in the base and subclasses implement it"
+  factory:
+    roles:
+      factory: [Diaspora::Federation::Dispatcher.build, Diaspora::Federation::Entities.build]
+      products: [Dispatcher::Public, Dispatcher::Private, federation entities]
+    evidence: ["lib/diaspora/federation/dispatcher.rb", "lib/diaspora/federation/entities.rb", "lib/diaspora/federation/mappings.rb"]
+    note: "build picks public or private dispatch; Entities.build maps each model to its federation entity via Mappings"
+  embedded-queue:
+    roles:
+      jobs: [DeferredDispatchWorker, ReceiveLocalWorker, ReceiveWorker, FetchWebfingerWorker, FetchProfilePhotoWorker]
+      producer: Diaspora::Federation::Dispatcher.defer_dispatch
+    evidence: ["app/workers/", "lib/diaspora/federation/dispatcher.rb"]
+    note: "deliveries and entity receives run as background workers inside the pod process"
+entities:
+  Delivery:
+  - id
+  - entity_guid
+  - recipient_pod_id
+  - status
+  Relay:
+  - id
+  - url
+  - public
+  InboundEntity:
+  - id
+  - guid
+  - author_diaspora_id
+  - signature_valid
+states:
+  Delivery: queued -> delivered | failed -> retry
+  InboundEntity: received -> processed | rejected
+permissions:
+  guest: [read_public_federated_posts]
+  member: [publish_federated_post, receive_federated_content]
+  podmin: [configure_relays, inspect_deliveries, purge_cached_remote_data]
+rules:
+  FED-R01: Every federated entity (post, comment, like, reshare, message, profile update) is delivered to the inboxes of its subscribers' pods.
+  FED-R02: Outbound payloads are signed with the author's RSA private key; inbound entities are verified against the author's published public key.
+  FED-R03: Non-public posts are delivered only to the pods of contacts inside the post's selected aspects; public posts go to all subscribers.
+  FED-R04: Entities are deduplicated by guid so re-delivered or replayed payloads do not create duplicate local records.
+  FED-R05: Inbound entities from authors the local user has blocked are rejected and never stored.
+  FED-R06: Relay pods can redistribute public entities to their subscribers; relayed copies are deduplicated by guid.
+  FED-R07: Failed deliveries are retried with backoff and marked failed after exhausting attempts without duplicating processed entities.
+  FED-R08: Remote people, posts and profiles are cached locally; pods can purge cached remote data without notifying origin pods.
+  FED-R09: Profile updates propagate to contacts so remote copies of the profile stay synchronized.
+use_cases:
+  FED-UC01:
+    priority: P1
+    story: Post reaches subscribers on remote pods
+    rules: [FED-R01, FED-R02, FED-R03]
+    acceptance:
+    - "Given a member posts to aspect A, when delivery runs, then each remote contact in aspect A's pod receives a signed entity"
+    - "Given a remote pod receives the entity, when the signature verifies, then the post is stored and shown to matching users"
+  FED-UC02:
+    priority: P1
+    story: Replay and duplicate deliveries are ignored
+    rules: [FED-R04]
+    acceptance:
+    - "Given the same entity delivered twice, when it is processed again, then no duplicate post is created"
+  FED-UC03:
+    priority: P2
+    story: Blocked author's content is refused
+    rules: [FED-R05]
+    acceptance:
+    - "Given user M blocked person P, when P's pod delivers a post, then the pod rejects it and nothing is stored for M"
+  FED-UC04:
+    priority: P3
+    story: Public post amplified through a relay
+    rules: [FED-R06]
+    acceptance:
+    - "Given a public post, when a relay redistributes it, then relay subscribers receive it once despite multiple paths"
+edge_cases:
+  - "Invalid signature on inbound entity -> FED-R02"
+  - "Private post sent to a relay -> FED-R03"
+  - "Blocked author retrying delivery -> FED-R05"
+  - "Delivery retry duplicating entity -> FED-R07"

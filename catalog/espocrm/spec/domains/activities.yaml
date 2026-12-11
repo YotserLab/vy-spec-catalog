@@ -1,0 +1,93 @@
+domain: activities
+prefix: ATM
+summary: Task, meeting and call lifecycle, attendee acceptance state, parent-to-account denormalization, reminders, UID generation and source-email linkage.
+patterns: [state-machine, polymorphic-relation, observer]
+pattern_details:
+  observer:
+    roles:
+      subjects: [Task, Meeting, Call]
+      listeners: [Hooks\Meeting\Users, Hooks\Meeting\ParentLink, Hooks\Meeting\Uid, Hooks\Call\Users, Hooks\Call\ParentLink, Hooks\Task\DateCompleted]
+    evidence: ["application/Espo/Modules/Crm/Hooks/", "application/Espo/Modules/Crm/Classes/RecordHooks/Task/"]
+    note: "beforeSave/afterSave hooks sync attendees, denormalize accountId and stamp dateCompleted"
+  polymorphic-relation:
+    roles:
+      holders: [Task, Meeting, Call]
+      field: "parent (linkParent type,id)"
+      resolver: Hooks/*/ParentLink
+    evidence: ["application/Espo/Modules/Crm/Hooks/"]
+entities:
+  Task: [id, name, status, priority, dateStart, dateEnd, dateStartDate, dateEndDate, dateCompleted, isOverdue, reminders, description, parent, account, contact, originalEmail, emailId, assignedUserId, teams, collaborators, attachments, createdAt, modifiedAt, deleted]
+  Meeting: [id, name, status, dateStart, dateEnd, isAllDay, duration, reminders, description, parent, account, uid, joinUrl, externalService, acceptanceStatus, users, contacts, leads, sourceEmail, assignedUserId, teams, createdAt, modifiedAt, deleted]
+  Call: [id, name, status, dateStart, dateEnd, duration, direction, reminders, description, parent, account, uid, acceptanceStatus, users, contacts, leads, phoneNumbersMap, assignedUserId, teams, createdAt, modifiedAt, deleted]
+  Reminder: [seconds, type]
+states:
+  Task: "Not Started -> Started | Completed | Canceled | Deferred"
+  Meeting: "Planned -> Held | Not Held"
+  Call: "Planned -> Held | Not Held"
+permissions:
+  sales_agent: [create, read, edit, delete]
+  admin: [configure_reminder_limits]
+  system: [denormalize_account, generate_uid, set_date_completed, sync_attendees, link_email]
+rules:
+  ATM-R01: "Task status defaults to Not Started with options Not Started, Started, Completed, Canceled and Deferred, priority defaults to Normal with options Low, Normal, High and Urgent, and status, priority and dateEnd changes are audited."
+  ATM-R02: "Meeting and Call status defaults to Planned with options Planned, Held and Not Held, dateStart and dateEnd are required and dateStart is audited with a default of current time plus 15 minutes; Meeting duration defaults to 3600 seconds and Call duration to 300 seconds."
+  ATM-R03: "Call direction defaults to Outbound with options Outbound and Inbound, and per-contact phone numbers are stored in a phoneNumbersMap object."
+  ATM-R04: "The first transition of a task to Completed sets dateCompleted to the current time, leaving Completed clears the field, and importing with an existing dateCompleted keeps the imported value."
+  ATM-R05: "Each assigned user is automatically added to the users attendee relation on meetings and calls unless the eventAssignedUserIsAttendeeDisabled configuration is enabled."
+  ATM-R06: "On creation of a meeting or call, if the acting user is in the users attendee relation without an explicit status, their attendee status is set to Accepted."
+  ATM-R07: "Attendee acceptance is a relation-column status on the users, contacts and leads attendee collections with options None, Accepted, Tentative and Declined; the collections are audited."
+  ATM-R08: "When the parent of a task, meeting or call changes, accountId is first reset and then denormalized from the new parent: an Account parent supplies its id, a Converted lead supplies createdAccountId, otherwise the parent's own accountId is copied, and accountName is loaded."
+  ATM-R09: "A meeting or call uid is generated only at creation: the UID is taken from the sourceEmail ICS contents when present, otherwise a random UUID is generated."
+  ATM-R10: "Each reminder entry requires a non-negative integer seconds value and a type from the Reminder type options; the reminder count is limited to the reminderMaxCount configuration or 10 by default."
+  ATM-R11: "When a task carries an originalEmailId, the referenced email must exist and the user must have read access to it, after which the task's emailId link is set and the linkage is processed."
+  ATM-R12: "Task, meeting and call records carry required assignedUser and name fields, use soft deletion, and follow NF03 optional-datetime validation and NF05 stream side effects."
+use_cases:
+  ATM-UC01:
+    priority: P1
+    story: Sales agent completes a task and the completion time is recorded
+    rules: [ATM-R01, ATM-R04]
+    acceptance:
+      - "Given a task in Started status, when the user saves it as Completed, then dateCompleted is set to the current time"
+      - "Given a Completed task, when the status is changed back to Started, then dateCompleted is cleared"
+  ATM-UC02:
+    priority: P1
+    story: Meeting keeps the assigned user as an accepted attendee
+    rules: [ATM-R05, ATM-R06, ATM-R07]
+    acceptance:
+      - "Given a new meeting with assignedUser U, when the record is saved, then U is present in the users attendee relation"
+      - "Given the creating user is an attendee without status, when the meeting is created, then their attendee status becomes Accepted"
+  ATM-UC03:
+    priority: P1
+    story: Activity parent determines its account
+    rules: [ATM-R08]
+    acceptance:
+      - "Given a call parent set to an Account, when the call is saved, then accountId equals the parent account id"
+      - "Given a meeting parent changed to a Converted lead, when saved, then accountId equals the lead's createdAccountId"
+      - "Given an existing activity whose parentId changes, when saved, then accountId is recomputed from the new parent"
+  ATM-UC04:
+    priority: P2
+    story: Event reminders are validated before save
+    rules: [ATM-R10]
+    acceptance:
+      - "Given a reminder with negative seconds, when the record is saved, then validation fails"
+      - "Given 11 reminders on a meeting, when saved with the default limit, then validation fails"
+  ATM-UC05:
+    priority: P2
+    story: Meeting created from an email inherits its calendar identity
+    rules: [ATM-R09]
+    acceptance:
+      - "Given a meeting created with a sourceEmail containing ICS contents, when saved, then uid equals the ICS UID"
+      - "Given no sourceEmail, when the meeting is saved, then a random UUID uid is generated"
+  ATM-UC06:
+    priority: P3
+    story: Task linked to an email keeps an audited linkage
+    rules: [ATM-R11]
+    acceptance:
+      - "Given a task with an originalEmailId of an existing email and read access, when saved, then emailId is set"
+      - "Given no read access to the email, when saved, then a Forbidden error is raised"
+edge_cases:
+  - "Task re-imported with an existing dateCompleted -> ATM-R04"
+  - "Assigned users collection replaces single assignedUser on save -> ATM-R05"
+  - "Parent is a lead that is not Converted -> ATM-R08"
+  - "Attendee status explicitly supplied at creation -> ATM-R06"
+  - "Meeting uid already set before save -> ATM-R09"

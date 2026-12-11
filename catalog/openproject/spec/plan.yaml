@@ -1,0 +1,383 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: Ruby on Rails monolith (app/ modules) with service objects per domain
+  database: PostgreSQL with closure-table hierarchy and journaled (audited) writes
+  cache_queue: Redis plus GoodJob/DelayedJob-style background workers for jobs
+  frontend: Angular/Rails-served UI plus Primer design system; API-first REST
+  packaging: Official Docker image and Helm chart for self-hosting
+decisions:
+  D01:
+    decision: Keep a modular Rails monolith with per-domain service objects instead of splitting services
+    because: WPK/PRJ rules need cross-domain transactions (journal, sequence allocation, closure-tree updates) that NF02 requires to run inside savepoints; a monolith keeps those atomic
+    rejected: microservices per domain with distributed transactions
+    accepted_loss: single deployable unit scales vertically before horizontal sharding is needed
+    revisit_when: a single instance can no longer absorb write load or a domain needs independent release cadence
+  D02:
+    decision: Store work package hierarchy as a closure table updated inside savepoints
+    because: WPK-R05 and REL rules require ancestor/descendant queries and hierarchy mutations that must not stall concurrent writes (NF02)
+    rejected: adjacent-list parent_id traversal on every read
+    accepted_loss: closure rows must be maintained on every reparent operation
+    revisit_when: hierarchy depth or write volume makes closure maintenance the bottleneck
+  D03:
+    decision: Journal every work package and budget change in an append-only activity table
+    because: WPK-R13 and BUD rules require before/after history and internal comments; NF03 demands auditable change tracking
+    rejected: relying on database triggers or external audit log only
+    accepted_loss: journal writes add one insert per mutation and storage grows over time
+    revisit_when: journal volume makes reads or storage cost material
+data_model:
+  Budget:
+    fields:
+    - id
+    - project_id
+    - author_id
+    - subject
+    - description
+    - fixed_date
+    - base_amount
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  LaborBudgetItem:
+    fields:
+    - id
+    - budget_id
+    - principal_id
+    - hours
+    - amount
+    - comments
+    relations:
+    - to: Budget
+      kind: many-to-one
+      via: budget_id
+  MaterialBudgetItem:
+    fields:
+    - id
+    - budget_id
+    - cost_type_id
+    - units
+    - amount
+    - comments
+    relations:
+    - to: Budget
+      kind: many-to-one
+      via: budget_id
+    - to: CostType
+      kind: many-to-one
+      via: cost_type_id
+  TimeEntry:
+    fields:
+    - id
+    - user_id
+    - project_id
+    - entity_id
+    - entity_type
+    - spent_on
+    - hours
+    - comments
+    - rate_id
+    - overridden_costs
+    - start_time
+    - end_time
+    - budget_id
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: CostRate
+      kind: many-to-one
+      via: rate_id
+    - to: Budget
+      kind: many-to-one
+      via: budget_id
+  CostEntry:
+    fields:
+    - id
+    - user_id
+    - logged_by_id
+    - project_id
+    - entity_id
+    - entity_type
+    - cost_type_id
+    - units
+    - spent_on
+    - costs
+    - overridden_costs
+    - comments
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: CostType
+      kind: many-to-one
+      via: cost_type_id
+  CostType:
+    fields:
+    - id
+    - name
+    - unit_name
+    - is_default
+  CostRate:
+    fields:
+    - id
+    - name
+    - hourly_rate
+    - project_id
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  Project:
+    fields:
+    - id
+    - name
+    - identifier
+    - description
+    - active
+    - public
+    - workspace_type
+    - status_code
+    - parent_id
+    - templated
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: parent_id
+  Member:
+    fields:
+    - id
+    - principal_id
+    - project_id
+    - entity_id
+    - entity_type
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  Role:
+    fields:
+    - id
+    - name
+    - builtin
+    - position
+    - permissions
+  MemberRole:
+    fields:
+    - member_id
+    - role_id
+    - inherited_from_id
+    relations:
+    - to: Member
+      kind: many-to-one
+      via: member_id
+    - to: Role
+      kind: many-to-one
+      via: role_id
+  Relation:
+    fields:
+    - id
+    - from_id
+    - to_id
+    - relation_type
+    - lag
+    relations:
+    - to: WorkPackage
+      kind: many-to-one
+      via: from_id
+    - to: WorkPackage
+      kind: many-to-one
+      via: to_id
+  WorkPackageHierarchy:
+    fields:
+    - ancestor_id
+    - descendant_id
+    - generations
+    relations:
+    - to: WorkPackage
+      kind: many-to-one
+      via: ancestor_id
+    - to: WorkPackage
+      kind: many-to-one
+      via: descendant_id
+  WorkPackage:
+    fields:
+    - id
+    - project_id
+    - type_id
+    - status_id
+    - priority_id
+    - parent_id
+    - subject
+    - description
+    - start_date
+    - due_date
+    - done_ratio
+    - estimated_hours
+    - remaining_hours
+    - author_id
+    - reporter_id
+    - assigned_to_id
+    - responsible_id
+    - sequence_number
+    - identifier
+    - created_at
+    - updated_at
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: Status
+      kind: many-to-one
+      via: status_id
+    - to: Type
+      kind: many-to-one
+      via: type_id
+    - to: IssuePriority
+      kind: many-to-one
+      via: priority_id
+    - to: WorkPackage
+      kind: many-to-one
+      via: parent_id
+  Status:
+    fields:
+    - id
+    - name
+    - category
+    - position
+    - is_default
+    - is_readonly
+    - default_done_ratio
+    - excluded_from_totals
+  Type:
+    fields:
+    - id
+    - name
+    - position
+    - is_milestone
+  IssuePriority:
+    fields:
+    - id
+    - name
+    - position
+    - is_default
+contracts:
+  rest_api:
+    kind: http
+    producer: projects
+    consumers:
+    - work-packages
+    - relations
+    - budgets
+    - costs
+    rules:
+    - PRJ-R01
+    - PRJ-R02
+    - PRJ-R03
+    - PRJ-R04
+    - PRJ-R05
+    - PRJ-R06
+    - PRJ-R07
+    - PRJ-R08
+    - PRJ-R09
+    - PRJ-R10
+    - WPK-R01
+    - WPK-R02
+    - WPK-R03
+    - WPK-R04
+    - WPK-R05
+    - WPK-R06
+    - WPK-R07
+    - WPK-R08
+    - WPK-R09
+    - WPK-R10
+    - WPK-R11
+    - WPK-R12
+    - WPK-R13
+    - REL-R01
+    - REL-R02
+    - REL-R03
+    - REL-R04
+    - REL-R05
+    - REL-R06
+    - REL-R07
+    - REL-R08
+    - BUD-R01
+    - BUD-R02
+    - BUD-R03
+    - BUD-R04
+    - BUD-R05
+    - BUD-R06
+    - BUD-R07
+    - BUD-R08
+    - BUD-R09
+    - BUD-R10
+    - CST-R01
+    - CST-R02
+    - CST-R03
+    - CST-R04
+    - CST-R05
+    - CST-R06
+    - CST-R07
+    - CST-R08
+    - CST-R09
+    - CST-R10
+  activity_journal:
+    kind: event
+    producer: work-packages
+    consumers:
+    - budgets
+    - costs
+    - relations
+    idempotency: journal entries are append-only rows keyed by journal id; replays are deduplicated by that id
+    on_failure: journal write failure rolls back the triggering mutation so history never diverges from state
+    rules:
+    - WPK-R13
+    - BUD-R09
+    - BUD-R10
+    - CST-R09
+    - CST-R10
+  budget_spend_tracking:
+    kind: event
+    producer: costs
+    consumers:
+    - budgets
+    idempotency: spent totals are recomputed from entries; duplicate entry ids cannot double-count
+    on_failure: entry creation and spend update commit in one transaction; a failure rejects the entry
+    rules:
+    - CST-R01
+    - CST-R02
+    - CST-R03
+    - CST-R04
+    - CST-R05
+    - BUD-R05
+    - BUD-R06
+    - BUD-R07
+    - BUD-R08
+  hierarchy_closure_update:
+    kind: job
+    producer: work-packages
+    consumers:
+    - relations
+    idempotency: closure rows are rebuilt deterministically from the parent tree for a given state
+    on_failure: closure maintenance runs inside the reparent transaction; failure aborts the hierarchy change
+    rules:
+    - WPK-R05
+    - REL-R01
+    - REL-R02
+    - REL-R03
+    - REL-R04
+    - REL-R05
+    - REL-R06
+    - REL-R07
+    - REL-R08
+external:
+- PostgreSQL database
+- Redis cache and job backend
+- REST API clients (web UI, integrations)
+- LDAP/SAML identity providers (out of spec scope)
+structure:
+- 'app/modules: domain modules (work_packages, budgets, costs, projects)'
+- 'app/models: ActiveRecord entities'
+- 'app/services: business rule objects'
+- 'app/workers: background jobs'
+- 'config/locales: translations'

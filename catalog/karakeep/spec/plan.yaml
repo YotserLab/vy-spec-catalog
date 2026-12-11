@@ -1,0 +1,237 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  frontend: "Next.js + React + tRPC app (apps/web) with better-auth sessions"
+  api: "tRPC routers plus Hono worker service (apps/workers) running node-cron/liteque jobs"
+  database: "SQLite via Drizzle ORM and better-sqlite3, per-user isolation by userId foreign keys (NF03)"
+  search: "Meilisearch plugin by default compose; Turbopuffer plugin optional (packages/plugins)"
+  assets: "filesystem store under DATA_DIR; S3 plugin optional (packages/plugins/assetstore-*)"
+  crawler: "Readability/Defuddle + metascraper pipeline; remote Chrome via CDP for JS-heavy pages (CR-R10)"
+  queue: "liteque DB-backed queue by default; Restate plugin optional (packages/plugins/queue-*)"
+  ai: "optional OpenAI-compatible LLM API for tagging, summarization and embeddings"
+decisions:
+  D01:
+    decision: "Embed SQLite via Drizzle as the default database"
+    because: "self-hosted single instance needs zero external services to start (constraints.infra_allowed; NF03)"
+    rejected: "Postgres-only stack"
+    accepted_loss: "single-writer concurrency ceiling of a local SQLite file"
+    revisit_when: "multi-instance deployment or write concurrency outgrows SQLite"
+  D02:
+    decision: "Abstract search, vector store, queue, asset store and rate limiter behind plugins"
+    because: "the same codebase serves self-hosted and cloud tiers with swappable backends (constraints.infra_allowed)"
+    rejected: "hard-coded Meilisearch/S3/Redis dependencies in core"
+    accepted_loss: "plugin abstraction overhead and a larger tested-combination matrix"
+    revisit_when: "the plugin surface stabilizes into a smaller set of supported backends"
+  D03:
+    decision: "Default the job queue to liteque DB polling instead of a dedicated broker"
+    because: "self-hosters get background crawl/enrichment/rule jobs without operating Redis or another broker (constraints.infra_allowed)"
+    rejected: "mandatory external message broker for the default install"
+    accepted_loss: "higher polling latency and extra DB load under heavy queues"
+    revisit_when: "queue throughput outgrows DB polling and justifies a dedicated broker"
+  D04:
+    decision: "Isolate browser rendering in a separate Chrome service"
+    because: "JS-heavy pages need a real browser while web and worker images stay small (constraints.infra_allowed; CR-R10)"
+    rejected: "bundling Chromium into every worker process"
+    accepted_loss: "one extra service to operate in the compose stack"
+    revisit_when: "a lighter renderer covers the crawl corpus acceptably"
+data_model:
+  User:
+    fields: ["id: string", "email: string", "role: string", "bookmarkQuota: int", "storageQuota: int", "manualTierName: string"]
+    relations:
+      - {to: Invite, kind: one-to-many, via: invitedBy}
+      - {to: ApiKey, kind: one-to-many, via: userId}
+      - {to: Webhook, kind: one-to-many, via: userId}
+      - {to: Subscription, kind: one-to-many, via: userId}
+      - {to: Bookmark, kind: one-to-many, via: userId}
+      - {to: Highlight, kind: one-to-many, via: userId}
+      - {to: ReadingProgress, kind: one-to-many, via: userId}
+      - {to: ChatSession, kind: one-to-many, via: userId}
+      - {to: List, kind: one-to-many, via: userId}
+      - {to: Rule, kind: one-to-many, via: userId}
+      - {to: Tag, kind: one-to-many, via: userId}
+  Invite:
+    fields: ["email: string", "token: string", "usedAt: timestamp", "invitedBy: uuid"]
+    relations:
+      - {to: User, kind: many-to-one, via: invitedBy}
+  ApiKey:
+    fields: ["id: string", "userId: uuid", "key: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  Webhook:
+    fields: ["url: string", "token: string", "events: list", "userId: uuid"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  Subscription:
+    fields: ["userId: uuid", "stripeCustomerId: string", "status: string", "tier: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  Bookmark:
+    fields: ["id: string", "type: string", "title: string", "archived: boolean", "favourited: boolean", "userId: uuid", "source: string", "taggingStatus: string", "summarizationStatus: string", "embeddingStatus: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: BookmarkLink, kind: one-to-one}
+      - {to: BookmarkText, kind: one-to-one}
+      - {to: BookmarkAsset, kind: one-to-many}
+      - {to: CrawlJob, kind: one-to-many}
+      - {to: LinkAsset, kind: one-to-many}
+      - {to: ReaderViewAssessment, kind: one-to-one}
+      - {to: Highlight, kind: one-to-many}
+      - {to: ReadingProgress, kind: one-to-one}
+      - {to: ListMembership, kind: one-to-many}
+      - {to: TagAssignment, kind: one-to-many}
+  BookmarkLink:
+    fields: ["url: string", "crawlStatus: string", "crawlStatusCode: int", "crawledAt: timestamp"]
+    relations:
+      - {to: Bookmark, kind: one-to-one}
+  BookmarkText:
+    fields: ["text: string", "sourceUrl: string"]
+    relations:
+      - {to: Bookmark, kind: one-to-one}
+  BookmarkAsset:
+    fields: ["assetType: string", "assetId: string", "fileName: string", "sourceUrl: string"]
+    relations:
+      - {to: Bookmark, kind: many-to-one}
+  CrawlJob:
+    fields: ["bookmarkId: uuid", "crawlStatus: string", "crawlStatusCode: int", "crawledAt: timestamp"]
+    relations:
+      - {to: Bookmark, kind: many-to-one, via: bookmarkId}
+  LinkAsset:
+    fields: ["assetType: string", "assetId: string", "bookmarkId: uuid"]
+    relations:
+      - {to: Bookmark, kind: many-to-one, via: bookmarkId}
+  ReaderViewAssessment:
+    fields: ["status: string", "score: float", "reasons: list", "classifierVersion: string"]
+    relations:
+      - {to: Bookmark, kind: one-to-one}
+  SearchQuery:
+    fields: ["text: string", "searchMode: string", "matcher: string", "sortOrder: string", "cursor: string"]
+  Highlight:
+    fields: ["bookmarkId: uuid", "userId: uuid", "startOffset: int", "endOffset: int", "color: string", "text: string", "note: string"]
+    relations:
+      - {to: Bookmark, kind: many-to-one, via: bookmarkId}
+      - {to: User, kind: many-to-one, via: userId}
+  ReadingProgress:
+    fields: ["bookmarkId: uuid", "userId: uuid"]
+    relations:
+      - {to: Bookmark, kind: many-to-one, via: bookmarkId}
+      - {to: User, kind: many-to-one, via: userId}
+  ChatSession:
+    fields: ["id: string", "title: string", "userId: uuid"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  List:
+    fields: ["id: string", "name: string", "icon: string", "type: string", "query: string", "parentId: uuid", "public: boolean", "rssToken: string", "userId: uuid"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: List, kind: one-to-many, via: parentId}
+      - {to: ListMembership, kind: one-to-many}
+      - {to: ListCollaborator, kind: one-to-many}
+      - {to: ListInvitation, kind: one-to-many}
+  ListMembership:
+    fields: ["bookmarkId: uuid", "listId: uuid", "addedAt: timestamp", "listMembershipId: string"]
+    relations:
+      - {to: Bookmark, kind: many-to-one, via: bookmarkId}
+      - {to: List, kind: many-to-one, via: listId}
+  ListCollaborator:
+    fields: ["listId: uuid", "userId: uuid", "role: string"]
+    relations:
+      - {to: List, kind: many-to-one, via: listId}
+      - {to: User, kind: many-to-one, via: userId}
+  ListInvitation:
+    fields: ["listId: uuid", "userId: uuid", "role: string", "status: string", "invitedEmail: string"]
+    relations:
+      - {to: List, kind: many-to-one, via: listId}
+      - {to: User, kind: many-to-one, via: userId}
+  Rule:
+    fields: ["id: string", "name: string", "enabled: boolean", "event: string", "condition: string", "userId: uuid", "tagId: uuid"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: Tag, kind: many-to-one, via: tagId}
+      - {to: RuleAction, kind: one-to-many}
+  RuleAction:
+    fields: ["ruleId: uuid", "action: string", "listId: uuid", "tagId: uuid"]
+    relations:
+      - {to: Rule, kind: many-to-one, via: ruleId}
+      - {to: List, kind: many-to-one, via: listId}
+      - {to: Tag, kind: many-to-one, via: tagId}
+  Tag:
+    fields: ["id: string", "name: string", "normalizedName: string", "userId: uuid"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: TagAssignment, kind: one-to-many}
+      - {to: Rule, kind: one-to-many}
+  TagAssignment:
+    fields: ["bookmarkId: uuid", "tagId: uuid", "attachedBy: string", "attachedAt: timestamp"]
+    relations:
+      - {to: Bookmark, kind: many-to-one, via: bookmarkId}
+      - {to: Tag, kind: many-to-one, via: tagId}
+contracts:
+  bookmark-creation-api:
+    kind: http
+    producer: bookmarks
+    consumers: ["Web UI user", "API client"]
+    idempotency: "URL dedup and re-save semantics make repeated creates converge (BM-R02, BM-R03)"
+    rules: [BM-R01, BM-R02, BM-R03, BM-R04, BM-R09]
+  crawl-jobs:
+    kind: job
+    producer: bookmarks
+    consumers: [crawler]
+    idempotency: "crawl jobs carry bookmarkId and typed assets dedup by assetId (CR-R03, CR-R04)"
+    on_failure: "failed crawls leave crawlStatus failure with crawlStatusCode; post-crawl jobs only enqueue after success (CR-R01, CR-R07)"
+    rules: [CR-R01, CR-R02, CR-R03, CR-R06, CR-R07, CR-R10]
+  post-crawl-enrichment:
+    kind: job
+    producer: crawler
+    consumers: [enrichment]
+    idempotency: "inference, embedding and reindex jobs are re-enqueueable per bookmark status flags"
+    on_failure: "status flags (taggingStatus, summarizationStatus, embeddingStatus) bound retries and expose partial completion"
+    rules: [CR-R07, EN-R01, EN-R02, TG-R04]
+  search-and-reading-api:
+    kind: http
+    producer: enrichment
+    consumers: ["Web UI user", "API client"]
+    idempotency: "cursor-based pagination fetches limit+1 rows for hasMore (NF02)"
+    rules: [EN-R01, EN-R02, EN-R03, EN-R04, EN-R05]
+  automation-rules:
+    kind: event
+    producer: bookmarks
+    consumers: [rules]
+    idempotency: "addTag uses conflict-do-nothing and removeTag deletes by key, so re-evaluation is idempotent (RL-R06)"
+    on_failure: "rule evaluation is enqueued per matching event; a failed enqueue does not roll back the bookmark write"
+    rules: [RL-R01, RL-R02, RL-R05, RL-R06, RL-R08]
+  webhook-delivery:
+    kind: http
+    producer: access
+    consumers: ["Webhook subscriber endpoint"]
+    idempotency: "deliveries POST JSON with jobId/bookmarkId/url/type/operation and retry up to configured attempts (AC-R07, NF04)"
+    rules: [AC-R06, AC-R07]
+  public-list-rss:
+    kind: http
+    producer: lists
+    consumers: ["RSS reader", "Public list visitor"]
+    idempotency: "public endpoints expose read-only metadata and bookmarks of public lists only (LS-R08, AC-R09)"
+    rules: [LS-R08, LS-R09, AC-R09]
+  llm-enrichment-calls:
+    kind: http
+    producer: enrichment
+    consumers: ["OpenAI-compatible LLM API"]
+    idempotency: "tagging and summarization results are stored per bookmark status flags, so re-runs overwrite rather than duplicate"
+    rules: [EN-R01, EN-R02, TG-R04]
+  billing-sync:
+    kind: http
+    producer: ["Stripe", "RevenueCat"]
+    consumers: [access]
+    idempotency: "subscription status is synced per user; manualTierName blocks downgrades until an active paid subscription exists (AC-R02, AC-R03)"
+    rules: [AC-R02, AC-R03]
+external:
+  - "Website crawl target"
+  - "Remote Chrome browser"
+  - "Meilisearch"
+  - "OpenAI-compatible LLM API"
+  - "Webhook subscriber endpoint"
+  - "Stripe"
+  - "RevenueCat"
+  - "RSS reader"
+  - "Public list visitor"
+  - "Web UI user"
+  - "API client"
+structure: "pnpm monorepo: apps/{web,workers,cli,mcp,landing,mobile,browser-extension}, packages/{api,db,trpc,shared,plugins}"

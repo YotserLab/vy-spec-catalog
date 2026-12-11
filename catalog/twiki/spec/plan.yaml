@@ -1,0 +1,115 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  runtime: "Perl CGI scripts executed by Apache httpd (mod_perl or plain CGI)"
+  storage: "Plain-text topic files under data/ with embedded typed META blocks (TOPICINFO, TOPICPARENT, FORM, FIELD)"
+  revisions: "RCS store (ci/co) holding topic and attachment revision history"
+  access: "Per-session cached evaluation of ALLOW/DENY lists at root, web and topic level"
+  hosting: "Source tarball deployed on any POSIX host with a web server and writable data directory"
+decisions:
+  D01:
+    decision: "A topic is a single text file whose metadata lives inside the text as typed META blocks instead of separate database rows"
+    because: "Revision control, diff-friendly storage and zero-DB deployment all come from one file per topic (NF02, TOP-R02)"
+    rejected: "Relational database schema for topics and metadata"
+    accepted_loss: "Metadata is parsed on every read and topic writes are whole-file rewrites"
+    revisit_when: "Topic count or concurrent-edit volume makes file locking the bottleneck"
+  D02:
+    decision: "All persistent state lives on the filesystem under data/ with no database dependency"
+    because: "TWiki targets simple shared hosting where only CGI and a writable directory are guaranteed"
+    rejected: "Introducing a required RDBMS for users, sessions and ACLs"
+    accepted_loss: "No transactions; consistency relies on the .changes log and file-level locking"
+    revisit_when: "A deployment needs transactional multi-record updates"
+  D03:
+    decision: "Preferences resolve through a level stack (topic, web, user, global) with final-level short-circuiting"
+    because: "Web and topic overrides must work without copying global configuration (PRF-R01, WEB-R03)"
+    rejected: "Single global configuration with per-web copies"
+    accepted_loss: "Every preference lookup walks the stack and parses WebPreferences topics"
+    revisit_when: "Preference resolution shows up in profiling as a hot path"
+data_model:
+  Topic:
+    fields: [web, name, text, meta, revision]
+    relations:
+      - {to: Web, kind: many-to-one, via: web}
+      - {to: TopicMeta, kind: one-to-one, via: meta}
+  TopicMeta:
+    fields: [TOPICINFO, TOPICPARENT, FORM, FIELD, FILEATTACHMENT, TOPICMOVED, PREFERENCE]
+    relations: []
+  Lease:
+    fields: [web, topic, user, expires]
+    relations:
+      - {to: Topic, kind: many-to-one, via: topic}
+      - {to: User, kind: many-to-one, via: user}
+  Attachment:
+    fields: [web, topic, name, revisions, hidden, size, uploaded_by]
+    relations:
+      - {to: Topic, kind: many-to-one, via: topic}
+      - {to: User, kind: many-to-one, via: uploaded_by}
+  AttachmentMeta:
+    fields: [comment, date, user]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+  AccessRule:
+    fields: [level, mode, allow, deny]
+    relations: []
+  AccessCache:
+    fields: [user, isadmin, allowview, failure]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+  Preference:
+    fields: [name, value, level, final]
+    relations: []
+  PrefsStack:
+    fields: [levels]
+    relations: []
+  User:
+    fields: [cUID, login, wikiname, emails, must_change_password, data]
+    relations: []
+  Group:
+    fields: [name, members]
+    relations: []
+  LoginSession:
+    fields: [sid, user, created]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+  Web:
+    fields: [name, parent, topic_count]
+    relations:
+      - {to: Web, kind: many-to-one, via: parent}
+  WebPreferences:
+    fields: [web, values]
+    relations:
+      - {to: Web, kind: many-to-one, via: web}
+contracts:
+  view_cgi:
+    kind: http
+    producer: TWiki Browser
+    consumers: [topics, access, webs, users, attachments, prefs]
+    idempotency: "GET-style views are read-only; saves are revision-appending operations keyed by topic web+name"
+    on_failure: "na: synchronous CGI request; failures render error topics or HTTP error pages"
+    rules: "Every save and view requires CHANGE or VIEW permission -> TOP-R01, ACC-R01; access decisions are cached only for view and admin checks -> ACC-R07"
+  attachment_upload_cgi:
+    kind: http
+    producer: TWiki Browser
+    consumers: [attachments]
+    idempotency: "Each upload appends a revision; property-only saves update attributes without replacing content (ATT-R07)"
+    on_failure: "na: synchronous CGI request; upload failures abort the save with an error"
+    rules: "Upload requires CHANGE permission on the host topic -> ATT-R01; attachment metadata is recorded under FILEATTACHMENT meta -> ATT-R04"
+  rcs_revision_store:
+    kind: job
+    producer: topics
+    consumers: [RCS store]
+    idempotency: "Each save appends exactly one revision unless it replaces the top revision inside the configured window (TOP-R03)"
+    on_failure: "A failed ci/co leaves the previous revision intact; the save reports the RCS error to the caller"
+    rules: "Revisions record number, timestamp, user and comment via TOPICINFO -> TOP-R02; admin history rewrites are restricted -> TOP-R08"
+  change_notification_mail:
+    kind: event
+    producer: topics
+    consumers: [TWiki Mailer]
+    idempotency: "Notifications are driven by .changes log entries written once per save, rename or admin command (TOP-R15)"
+    on_failure: "Mail delivery failures are logged; the topic change itself is already committed"
+    rules: "Every save, rename and admin revision command writes a .changes entry -> TOP-R15"
+external:
+  - TWiki Browser
+  - TWiki Mailer
+  - RCS store
+  - Apache httpd
+structure: "Perl lib/TWiki module tree, pub/ cgi scripts, data/ content tree, templates/ skins"

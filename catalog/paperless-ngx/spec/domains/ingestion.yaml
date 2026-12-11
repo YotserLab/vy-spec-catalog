@@ -1,0 +1,150 @@
+domain: ingestion
+prefix: ING
+summary: Consume pipeline that turns incoming files into stored documents through preflights, parsing, OCR, archive
+  generation and overrides.
+patterns: [embedded-queue]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: celery
+      workers: [consume_file tasks, documents.tasks]
+    evidence: [src/documents/tasks.py, src/paperless/settings.py]
+    note: document consumption runs as celery tasks inside the application worker
+entities:
+  ConsumableDocument:
+  - source
+  - original_file
+  - original_path
+  - mailrule_id
+  - root_document_id
+  DocumentMetadataOverrides:
+  - title
+  - filename
+  - correspondent_id
+  - document_type_id
+  - tag_ids
+  - storage_path_id
+  - created
+  - asn
+  - owner_id
+  - view_users
+  - view_groups
+  - change_users
+  - change_groups
+  - custom_fields
+  - remote_ocr
+  - version_label
+  DocumentBarcode:
+  - document_id
+  - page
+  - value
+  - format
+  ConsumeJob:
+  - task_id
+  - filename
+  - progress
+  - status_message
+  - result
+states:
+  ConsumeJob: queued -> preflight -> parsing -> storing -> finished | failed | stopped | duplicate_rejected
+permissions:
+  member:
+  - upload_document
+  - upload_version
+  admin:
+  - upload_document
+  system:
+  - watch_consume_folder
+  - run_consume_pipeline
+rules:
+  ING-R01: A file enters consumption from exactly one of four sources - consume folder, API upload, web UI upload or
+    mail fetch - and the source is recorded on the task and offered to consumption workflows.
+  ING-R02: The folder watcher only queues files whose extension has a registered parser, and always skips hidden files,
+    macOS AppleDouble files, configured ignore patterns and well-known sync/NAS system directories.
+  ING-R03: A file is queued only after it stays unchanged for the configured stability delay; when recursive
+    subdirectory tagging is enabled, each intermediate directory name becomes an assigned tag created case-insensitively.
+  ING-R04: Before parsing, consumption fails if the input file no longer exists, and it fails as a duplicate when
+    delete-duplicates is enabled and another document shares the checksum or archive checksum, including trashed ones.
+  ING-R05: When delete-duplicates is disabled a checksum collision is logged but the file is consumed normally, so the
+    same content can exist as several documents.
+  ING-R06: An explicit archive serial number override aborts consumption when it is outside the allowed range or already
+    used by any document, including a trashed one.
+  ING-R07: The mime type is detected from file content; a .pdf file detected as a recoverable type is repaired with qpdf
+    first, and the unmodified original is kept for checksum and final storage.
+  ING-R08: A mime type without a registered parser fails the task with the unsupported_type status.
+  ING-R09: A PDF/A archive file is produced when the parser requires a PDF rendition for display; otherwise it follows
+    the archive generation policy - always, never, or auto for image inputs and PDFs without a born-digital text layer.
+  ING-R10: Barcodes can split a PDF at separator pages into multiple documents, assign an archive serial number from an
+    ASN-prefixed barcode and map barcode values to tags when enabled.
+  ING-R11: Metadata overrides supplied with the input are applied at store time and take precedence over classifier and
+    rule-based matching results.
+  ING-R12: Storage runs in one transaction that creates the record, generates a unique filename and writes the original,
+    thumbnail and archive files, so any failure rolls back the document entirely.
+  ING-R13: A successful consume deletes the input file and its AppleDouble shadow file; a failed consume leaves the
+    input untouched so it can be retried.
+  ING-R14: A missing or failing pre-consume script aborts before parsing; a missing or failing post-consume script fails
+    the task even though the document is already committed.
+  ING-R15: Consuming with a root_document_id creates a new version of that document under a row lock instead of a new
+    document, and bumps the root modified timestamp.
+use_cases:
+  ING-UC01:
+    priority: P1
+    story: System consumes a file dropped into the consumption folder
+    rules:
+    - ING-R02
+    - ING-R03
+    - ING-R07
+    - ING-R12
+    - ING-R13
+    acceptance:
+    - Given a supported pdf copied into the consume folder, when it stays unchanged for the stability delay, then it is
+      queued and consumed into a stored document
+    - Given a file removed before consumption starts, when preflight runs, then the task fails with file_not_found
+    - Given a Thumbs.db file, when the watcher scans the folder, then the file is ignored and never queued
+  ING-UC02:
+    priority: P1
+    story: Member uploads a document through the API with metadata overrides
+    rules:
+    - ING-R01
+    - ING-R06
+    - ING-R11
+    acceptance:
+    - Given an upload with correspondent, tags and a created date, when consumption stores the document, then the
+      overrides win over matching results
+    - Given an ASN override that already exists on another document, when the upload is consumed, then the task fails
+      with asn_already_exists
+  ING-UC03:
+    priority: P2
+    story: System produces a searchable archive from a scan
+    rules:
+    - ING-R07
+    - ING-R08
+    - ING-R09
+    acceptance:
+    - Given a born-digital PDF under the auto archive policy, when it is parsed, then no PDF/A archive is generated
+    - Given an image upload, when it is parsed, then an archive file is produced for display and OCR
+    - Given an executable file, when mime detection runs, then the task fails with unsupported_type
+  ING-UC04:
+    priority: P2
+    story: Scan with separator barcodes becomes multiple documents
+    rules:
+    - ING-R10
+    acceptance:
+    - Given a PDF with separator barcodes between pages, when barcode processing runs with splitting enabled, then one
+      consume task is queued per split part
+    - Given a barcode starting with the ASN prefix, when splitting finishes, then the numeric part is assigned as the
+      document archive serial number
+  ING-UC05:
+    priority: P3
+    story: Member uploads a new version of an existing document
+    rules:
+    - ING-R15
+    acceptance:
+    - Given an existing document, when a file is consumed with its id as root, then a new version row is created and no
+      new root document appears
+edge_cases:
+- Same file sent twice with delete-duplicates off produces two documents with identical checksums -> ING-R05
+- A duplicate matching a document already in trash is still rejected when delete-duplicates is on -> ING-R04
+- Post-consume script missing marks the task failed while the document stays fully stored -> ING-R14
+- pdf extension with wrong mime type is repaired in place and the untouched original is what gets stored -> ING-R07
+- Barcode ASN detection runs the ASN uniqueness check a second time after barcode reading -> ING-R10

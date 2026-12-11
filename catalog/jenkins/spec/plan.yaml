@@ -1,0 +1,118 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Java controller core; Jelly views for the web UI; Java remoting on agents"
+  runtime: "Embedded Winstone/Jetty servlet container serving the Jenkins WAR"
+  persistence: "File-based JENKINS_HOME (job configs, build records, queue state); optional external DB only via plugins"
+  queue: "Single controller-wide queue matching submitted tasks to node executors by labels and resource requirements"
+  agents: "Remoting protocol over TCP, JNLP or SSH-launched executors"
+  triggers: "In-controller cron timer spec and SCM polling; push webhooks are plugin-provided"
+  security: "Pluggable security realms for authentication and permission-scoped authorization strategies"
+  extensibility: "Jenkins plugin system provides job types, SCM providers, credentials and notifiers"
+decisions:
+  D01:
+    decision: "Plugin-delegated architecture: the core ships only job, queue, trigger and security contracts while job types, SCM providers and notifiers are plugins."
+    because: "The core stays stable while the ecosystem grows through plugins; constraints.infra_forbidden lists no plugin host, so plugins run inside the same JVM."
+    rejected: "Monolithic built-in implementations of every job type and SCM provider."
+    accepted_loss: "Core behavior depends on which plugins are installed; contract-level guarantees only."
+    revisit_when: "A plugin-less minimal distribution becomes a supported product."
+  D02:
+    decision: "File-based JENKINS_HOME persistence instead of a required relational database."
+    because: "Simple operations, survives controller restarts (NF03) and works on any filesystem without extra services."
+    rejected: "A mandatory RDBMS for all Jenkins state."
+    accepted_loss: "No transactional queries across jobs and builds; history bounded by retention policy (JOB-R06)."
+    revisit_when: "Fleet scale demands a shared or queryable datastore."
+  D03:
+    decision: "Poll-based triggers evaluated inside the controller rather than trusting inbound SCM push webhooks."
+    because: "Polling works behind NAT and needs no inbound endpoint; the last polled revision is persisted per job (TRG-R06)."
+    rejected: "Core handling of push webhook events from SCM servers."
+    accepted_loss: "Build latency is bounded by the poll interval; push is only available via plugins."
+    revisit_when: "Webhook ingestion becomes a core feature."
+data_model:
+  Job:
+    fields: [name, disabled, concurrent_build, buildable, quiet_period]
+    relations:
+      - {to: Build, kind: one-to-many, via: builds}
+      - {to: QueueItem, kind: one-to-many, via: task}
+      - {to: Trigger, kind: one-to-many, via: job}
+      - {to: SCMState, kind: one-to-one, via: scm_state}
+  Build:
+    fields: [number, result, cause, parameters, timestamp, duration]
+    relations:
+      - {to: Job, kind: many-to-one, via: job}
+      - {to: Executor, kind: many-to-one, via: executor}
+  QueueItem:
+    fields: [task, why_blocked, quiet_period_remaining]
+    relations:
+      - {to: Job, kind: many-to-one, via: task}
+      - {to: Node, kind: many-to-one, via: node}
+      - {to: Executor, kind: one-to-one, via: executor}
+  Node:
+    fields: [name, mode, num_executors, labels, offline]
+    relations:
+      - {to: Executor, kind: one-to-many, via: executors}
+  Executor:
+    fields: [idle, current_executable, node]
+    relations:
+      - {to: Node, kind: many-to-one, via: node}
+  User:
+    fields: [id, login, full_name, api_tokens]
+    relations: []
+  Permission:
+    fields: [id, scope, implied_by]
+    relations:
+      - {to: Permission, kind: many-to-one, via: implied_by}
+  AuthorizationStrategy:
+    fields: [type, grants]
+    relations: []
+  Trigger:
+    fields: [spec, job, enabled]
+    relations:
+      - {to: Job, kind: many-to-one, via: job}
+  SCMState:
+    fields: [revision, branch, last_poll]
+    relations:
+      - {to: Job, kind: many-to-one, via: job}
+contracts:
+  scm_poll:
+    kind: http
+    producer: triggers
+    consumers: ["Git and SVN source control servers (SCM polling targets)"]
+    idempotency: "The last polled revision is persisted per job so restarts do not reschedule the same revision (TRG-R06, JOB-R09)."
+    rules: [TRG-R03, TRG-R05, TRG-R06, JOB-R09]
+  timer_schedule:
+    kind: job
+    producer: triggers
+    consumers: [jobs]
+    idempotency: "The cron-like spec fires deterministically and each scheduled build records its own cause (TRG-R02, JOB-R08)."
+    on_failure: "Unparseable specs are rejected when the job is saved; disabled jobs never schedule (TRG-R04, TRG-R07)."
+    rules: [TRG-R01, TRG-R02, TRG-R04, TRG-R07, TRG-R08]
+  queue_assignment:
+    kind: queue
+    producer: jobs
+    consumers: [queue]
+    idempotency: "Queue items are matched to free compatible executors; a cancelled item is removed without producing a build (QUE-R06)."
+    on_failure: "Blocked items keep a why_blocked reason and are reassigned when executors or labels free up (QUE-R01, QUE-R08)."
+    rules: [QUE-R01, QUE-R02, QUE-R04, QUE-R05, QUE-R06, QUE-R07, QUE-R08, QUE-R10]
+  build_lifecycle:
+    kind: job
+    producer: jobs
+    consumers: [queue]
+    idempotency: "Each build gets a sequential number in its own directory; reruns create new builds (JOB-R02)."
+    on_failure: "Abort records ABORTED and keeps the build browsable; deleting a job is the only hard delete (JOB-R04, JOB-R11)."
+    rules: [JOB-R01, JOB-R02, JOB-R03, JOB-R04, JOB-R05, JOB-R06, JOB-R08, JOB-R10, JOB-R12]
+  web_authentication:
+    kind: http
+    producer: security
+    consumers: [jobs, queue, triggers]
+    idempotency: "API tokens and sessions authenticate idempotently; anonymous and authenticated principals are evaluated distinctly (SEC-R04, SEC-R06)."
+    on_failure: "na: synchronous request authentication; failures deny access rather than retrying."
+    rules: [SEC-R01, SEC-R02, SEC-R04, SEC-R05, SEC-R06, SEC-R07, SEC-R08]
+external:
+  - "Git and SVN source control servers (SCM polling targets)"
+  - "JNLP and SSH agent launch endpoints"
+  - "LDAP and SSO identity providers (plugin security realms)"
+structure:
+  core/src/main/java/hudson: "jobs, queue, triggers, security and build model"
+  war/src/main/webapp: "Jelly views and static web assets"
+  modules/: "Remoting, CLI and plugin-facing modules"
+  test/src/test: "Unit and integration tests for core behavior"

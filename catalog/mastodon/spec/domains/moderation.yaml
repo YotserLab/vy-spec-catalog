@@ -1,0 +1,189 @@
+domain: moderation
+prefix: MOD
+summary: Reports, staff strikes, appeals, suspension side effects, domain blocks and the admin action log.
+patterns: [rbac-matrix, state-machine]
+pattern_details:
+  rbac-matrix:
+    roles:
+      actors: [admin, moderator]
+      evaluator: UserRole
+      matrix: UserRole::FLAGS
+    evidence: ["app/models/user_role.rb", "app/models/admin/action_log.rb"]
+    note: "staff permissions stored as a bitmask of FLAGS on UserRole"
+  state-machine:
+    roles:
+      context: [Report, Appeal, Account]
+      states: [unresolved, resolved]
+      transitions: [ReportService, AppealService, SuspendAccountService]
+    evidence: ["app/models/report.rb", "app/services/report_service.rb", "app/services/appeal_service.rb"]
+    note: "reports resolve when action_taken_at is set; appeals and account suspension follow admin actions"
+entities:
+  Report:
+  - id
+  - account_id
+  - target_account_id
+  - status_ids
+  - comment
+  - category
+  - rule_ids
+  - action_taken_at
+  - action_taken_by_account_id
+  - assigned_account_id
+  - uri
+  - forwarded
+  ReportNote:
+  - id
+  - report_id
+  - account_id
+  - content
+  AccountWarning:
+  - id
+  - account_id
+  - target_account_id
+  - report_id
+  - action
+  - text
+  - status_ids
+  - overruled_at
+  Appeal:
+  - id
+  - account_id
+  - account_warning_id
+  - text
+  - approved_at
+  - approved_by_account_id
+  - rejected_at
+  - rejected_by_account_id
+  DomainBlock:
+  - id
+  - domain
+  - severity
+  - reject_media
+  - reject_reports
+  - obfuscate
+  - public_comment
+  - private_comment
+  AdminActionLog:
+  - id
+  - account_id
+  - action
+  - target_type
+  - target_id
+  - recorded_changes
+  - created_at
+states:
+  Report: unresolved -> resolved | reopened
+  Appeal: pending -> approved | rejected
+permissions:
+  user:
+  - create_report
+  - create_appeal
+  moderator:
+  - resolve_report
+  - reopen_report
+  - issue_warning
+  - review_appeal
+  - annotate_report
+  admin:
+  - suspend_account
+  - manage_domain_blocks
+  - read_action_log
+rules:
+  MOD-R01: A report's category is other, spam, legal or violation; providing rule ids forces the violation category and
+    a report in any other category must not carry rule ids.
+  MOD-R02: A local report's comment is limited to 1000 characters, every referenced rule id must exist, and reporting a
+    suspended or deleted account is rejected as not found.
+  MOD-R03: Statuses attached to a local user's report are filtered through that reporter's visibility before being
+    stored, so a report cannot pin statuses the reporter could not see.
+  MOD-R04: Staff are notified about a new report only when the target account has no other unresolved report, so
+    duplicate reports do not re-ping moderators.
+  MOD-R05: Resolving a report stamps action_taken_at and the acting staff account; unresolving clears both and marks the
+    report unresolved again.
+  MOD-R06: A report with the forward flag whose target is remote is delivered as a Flag activity to the target's home
+    inbox and to remote inboxes of accounts the reported statuses replied to.
+  MOD-R07: Strike actions are none, disable, mark_statuses_as_sensitive, delete_statuses, sensitive, silence and suspend
+    in ascending severity, and a strike may carry custom text and attached statuses.
+  MOD-R08: A strike can be appealed only once and only within 20 days of its creation; the appeal text is limited to
+    2000 characters and ends either approved or rejected by staff.
+  MOD-R09: Suspending an account marks it suspended, creates a deletion request, stores a canonical hash of its email so
+    the address cannot register again and kills the account's streaming sessions.
+  MOD-R10: Suspending a remote account locally rejects its outbound follows back to their targets before local cleanup
+    runs.
+  MOD-R11: Suspending an account privatizes its media attachments, deletes its trend entries and unmerges its statuses
+    from followers' home and list timelines; unsuspending re-merges and re-publishes them.
+  MOD-R12: A domain block is unique per domain with severity silence, suspend or noop plus independent reject_media and
+    reject_reports flags; a suspend-severity block suspends every known account of the domain.
+  MOD-R13: "A domain block may only be replaced by a strictly stronger one: suspend outranks silence which outranks noop,
+    and flag changes cannot weaken reject_media or reject_reports coverage."
+  MOD-R14: Every staff action is recorded in the admin action log with actor, action, target and timestamp, and a
+    report's history unions the log entries of the report, the target account, reported statuses and issued warnings.
+  MOD-R15: Statuses attached to a report keep deleted rows visible to staff through the discarded scope, so moderation
+    retains reported content even after the author removes it.
+use_cases:
+  MOD-UC01:
+    priority: P1
+    story: User reports an abusive account
+    rules:
+    - MOD-R01
+    - MOD-R02
+    - MOD-R03
+    acceptance:
+    - Given a visible status and category spam, when the user files the report, then it is stored with the status ids
+      attached
+    - Given rule ids and no explicit category, when the user reports, then the category is forced to violation
+    - Given a suspended target account, when the user reports it, then the report is rejected
+  MOD-UC02:
+    priority: P1
+    story: Moderator resolves a report with a strike
+    rules:
+    - MOD-R04
+    - MOD-R05
+    - MOD-R07
+    acceptance:
+    - Given an unresolved report, when the moderator resolves it, then action_taken_at and the acting account are
+      recorded
+    - Given a second report on the same target while one is open, when it is created, then staff are not notified again
+  MOD-UC03:
+    priority: P1
+    story: Admin suspends an account as a moderation action
+    rules:
+    - MOD-R09
+    - MOD-R11
+    acceptance:
+    - Given a local account, when the admin suspends it, then its media become private, trends are dropped and its
+      statuses leave followers' feeds
+    - Given the suspension is undone, when unsuspend runs, then timelines are re-merged and media are public again
+  MOD-UC04:
+    priority: P2
+    story: Sanctioned user appeals a strike
+    rules:
+    - MOD-R08
+    acceptance:
+    - Given a strike issued 5 days ago, when the user appeals with a justification, then a pending appeal exists for
+      staff review
+    - Given a strike older than 20 days, when the user tries to appeal, then the appeal is rejected as too late
+    - Given an appeal already rejected, when the user appeals the same strike again, then uniqueness validation rejects
+      it
+  MOD-UC05:
+    priority: P2
+    story: Admin blocks a hostile domain
+    rules:
+    - MOD-R12
+    - MOD-R13
+    acceptance:
+    - Given no existing block, when the admin suspends a domain, then all its known accounts become suspended
+    - Given a silence block, when the admin tries to replace it with noop, then the weaker severity is rejected
+  MOD-UC06:
+    priority: P3
+    story: Report forwards to the remote origin instance
+    rules:
+    - MOD-R06
+    acceptance:
+    - Given the reporter enabled forwarding and the target is remote, when the report is created, then a Flag activity
+      is delivered to the target's home inbox
+edge_cases:
+- A violation report requires every rule id to exist; a spam or other report must carry none -> MOD-R01
+- Deleting a reported status does not hide it from moderators because reports query through the discarded scope -> MOD-R15
+- An appeal rejected once cannot be reopened by filing a second appeal on the same strike -> MOD-R08
+- Suspending a remote account rejects its outbound follows so its targets stop expecting its delivery -> MOD-R10
+- Obfuscated domain blocks publish only a partially masked domain name publicly -> MOD-R12

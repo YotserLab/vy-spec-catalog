@@ -1,0 +1,985 @@
+stack:
+  web: Next.js application with public REST/tRPC API
+  workers: Node.js background workers for ingestion, evaluations, batch exports and automations
+  metadata: PostgreSQL via Prisma for orgs, projects, prompts, scores, datasets and configs
+  analytics: ClickHouse events table queried with project-scoped filters
+  ingestion: Redis queue plus S3-compatible event staging for batched telemetry
+  auth: API keys (public/secret pair) and session auth with project-scoped RBAC
+decisions:
+  D01:
+    decision: Next.js web tier plus Node.js workers over a shared codebase
+    because: constraints infra_allowed lists nextjs-web and nodejs-worker; one deployable app keeps self-hosting simple
+    rejected: separate SPA and API services
+    accepted_loss: web and worker scaling are coupled in deployment
+    revisit_when: traffic outgrows a single web tier
+  D02:
+    decision: ClickHouse for telemetry, PostgreSQL for product metadata
+    because: NF01 puts telemetry in ClickHouse via staged event log while NF03 keeps project-scoped resources in relational
+      tables
+    rejected: single store for both workloads
+    accepted_loss: cross-store consistency handled at the application layer
+    revisit_when: query patterns shift enough to justify one store
+  D03:
+    decision: Redis ingestion queue with S3 staging for batched events
+    because: NF02 groups events by entity id into one blob before queueing, smoothing ClickHouse writes
+    rejected: synchronous per-event database writes
+    accepted_loss: queue adds an infrastructure dependency
+    revisit_when: ingest volume drops enough to simplify the pipeline
+  D04:
+    decision: Cursor/limit pagination with a documented maximum page size
+    because: NF04 bounds public API pagination cost
+    rejected: offset-based pagination on large tables
+    accepted_loss: clients must handle opaque cursors
+    revisit_when: API consumers demand offset semantics
+data_model:
+  Organization:
+    fields:
+    - id
+    - name
+    - plan
+    - cloud_config
+    - public_sharing_disabled
+    - verified_domains
+    relations:
+    - to: OrganizationMembership
+      kind: one-to-many
+      via: org_id
+    - to: Project
+      kind: one-to-many
+      via: org_id
+    - to: Group
+      kind: one-to-many
+      via: org_id
+  Project:
+    fields:
+    - id
+    - org_id
+    - name
+    - retention_days
+    - deleted_at
+    - metadata
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: org_id
+    - to: ApiKey
+      kind: one-to-many
+      via: project_id
+  User:
+    fields:
+    - id
+    - name
+    - email
+    - admin
+    - feature_flags
+    relations:
+    - to: OrganizationMembership
+      kind: one-to-many
+      via: user_id
+    - to: ProjectMembership
+      kind: one-to-many
+      via: user_id
+    - to: ApiKey
+      kind: one-to-many
+      via: user_id
+    - to: NotificationPreference
+      kind: one-to-many
+      via: user_id
+  OrganizationMembership:
+    fields:
+    - id
+    - org_id
+    - user_id
+    - role
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: org_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+  ProjectMembership:
+    fields:
+    - project_id
+    - user_id
+    - role
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+  MembershipInvitation:
+    fields:
+    - id
+    - email
+    - org_id
+    - org_role
+    - project_id
+    - project_role
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: org_id
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  Group:
+    fields:
+    - id
+    - org_id
+    - display_name
+    - external_id
+    - source
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: org_id
+  RoleAssignment:
+    fields:
+    - id
+    - owner_id
+    - principal_id
+    - system_role
+    - project_id
+    - org_id
+    - expires_at
+    - tags
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: Organization
+      kind: many-to-one
+      via: org_id
+  ApiKey:
+    fields:
+    - id
+    - public_key
+    - hashed_secret_key
+    - scope
+    - project_id
+    - org_id
+    - user_id
+    - expires_at
+    - last_used_at
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: Organization
+      kind: many-to-one
+      via: org_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+  Dataset:
+    fields:
+    - id
+    - project_id
+    - name
+    - description
+    - metadata
+    - input_schema
+    - expected_output_schema
+    - remote_experiment_url
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: DatasetItem
+      kind: one-to-many
+      via: dataset_id
+    - to: DatasetRuns
+      kind: one-to-many
+      via: dataset_id
+  DatasetItem:
+    fields:
+    - id
+    - project_id
+    - dataset_id
+    - status
+    - input
+    - expected_output
+    - metadata
+    - source_trace_id
+    - source_observation_id
+    - valid_from
+    - valid_to
+    - is_deleted
+    relations:
+    - to: Dataset
+      kind: many-to-one
+      via: dataset_id
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: DatasetRunItem
+      kind: one-to-many
+      via: dataset_item_id
+  DatasetRuns:
+    fields:
+    - id
+    - project_id
+    - dataset_id
+    - name
+    - description
+    - metadata
+    relations:
+    - to: Dataset
+      kind: many-to-one
+      via: dataset_id
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: DatasetRunItem
+      kind: one-to-many
+      via: dataset_run_id
+  DatasetRunItem:
+    fields:
+    - id
+    - dataset_id
+    - dataset_run_id
+    - dataset_item_id
+    - trace_id
+    - observation_id
+    - output
+    - status
+    relations:
+    - to: DatasetRuns
+      kind: many-to-one
+      via: dataset_run_id
+    - to: DatasetItem
+      kind: many-to-one
+      via: dataset_item_id
+    - to: Trace
+      kind: many-to-one
+      via: trace_id
+    - to: Observation
+      kind: many-to-one
+      via: observation_id
+  Evaluator:
+    fields:
+    - id
+    - project_id
+    - name
+    - type
+    - is_built_in
+    - description
+    - blocked_at
+    - block_reason
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: EvaluatorVersion
+      kind: one-to-many
+      via: evaluator_id
+  EvaluatorVersion:
+    fields:
+    - id
+    - evaluator_id
+    - version
+    - prompt
+    - prompt_messages
+    - model
+    - provider
+    - variable_mapping
+    - output_definition
+    - source_code
+    - questions
+    relations:
+    - to: Evaluator
+      kind: many-to-one
+      via: evaluator_id
+  EvaluationRule:
+    fields:
+    - id
+    - project_id
+    - name
+    - status
+    - target_object
+    - filter
+    - sampling
+    - delay
+    - time_scope
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: EvaluationRuleEvaluatorAssignment
+      kind: one-to-many
+      via: evaluation_rule_id
+  EvaluationRuleEvaluatorAssignment:
+    fields:
+    - id
+    - evaluation_rule_id
+    - evaluator_id
+    - variable_mapping
+    relations:
+    - to: EvaluationRule
+      kind: many-to-one
+      via: evaluation_rule_id
+    - to: Evaluator
+      kind: many-to-one
+      via: evaluator_id
+  JobExecution:
+    fields:
+    - id
+    - project_id
+    - job_configuration_id
+    - status
+    - started_at
+    - finished_at
+    - error
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  TopicConfig:
+    fields:
+    - id
+    - project_id
+    - map_size
+    - cluster_distance_threshold
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  IngestionEvent:
+    fields:
+    - id
+    - type
+    - body
+    - project_id
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  IngestionBatch:
+    fields:
+    - events
+    - source
+    - attribution
+    relations:
+    - to: IngestionEvent
+      kind: one-to-many
+      via: events
+  IngestionQueue:
+    fields:
+    - project_id
+    - entity_id
+    - shard
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  Monitor:
+    fields:
+    - id
+    - project_id
+    - name
+    - view
+    - filters
+    - metric
+    - window_ms
+    - cadence_ms
+    - threshold_operator
+    - alert_threshold
+    - warning_threshold
+    - severity
+    - status
+    - next_run_at
+    - trigger_ids
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  Automation:
+    fields:
+    - id
+    - project_id
+    - name
+    - trigger_id
+    - action_id
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: Trigger
+      kind: many-to-one
+      via: trigger_id
+    - to: Action
+      kind: many-to-one
+      via: action_id
+    - to: AutomationExecution
+      kind: one-to-many
+      via: automation_id
+  Trigger:
+    fields:
+    - id
+    - project_id
+    - event_source
+    - event_actions
+    - filter
+    - status
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  Action:
+    fields:
+    - id
+    - project_id
+    - type
+    - config
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  AutomationExecution:
+    fields:
+    - id
+    - automation_id
+    - status
+    - scheduled_at
+    - executed_at
+    - error
+    relations:
+    - to: Automation
+      kind: many-to-one
+      via: automation_id
+  SlackIntegration:
+    fields:
+    - id
+    - project_id
+    - team_id
+    - team_name
+    - bot_token
+    - installer_user_id
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: User
+      kind: many-to-one
+      via: installer_user_id
+  NotificationPreference:
+    fields:
+    - id
+    - user_id
+    - project_id
+    - channel
+    - type
+    - enabled
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  Plan:
+    fields:
+    - id
+    - name
+    - entitlements
+    - entitlement_limits
+    relations: []
+  Media:
+    fields:
+    - id
+    - project_id
+    - entity_type
+    - entity_id
+    - field
+    - content_type
+    - bucket_path
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  BatchExport:
+    fields:
+    - id
+    - project_id
+    - status
+    - table_name
+    - query
+    - file_format
+    - file_url
+    - heartbeat
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  AuditLog:
+    fields:
+    - id
+    - org_id
+    - project_id
+    - api_key_id
+    - user_id
+    - resource_type
+    - resource_id
+    - action
+    - before
+    - after
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: org_id
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: ApiKey
+      kind: many-to-one
+      via: api_key_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+  EncryptionKey:
+    fields:
+    - id
+    - org_id
+    - status
+    - encrypted_data_key
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: org_id
+  Model:
+    fields:
+    - id
+    - scope
+    - project_id
+    - organization_id
+    - model_name
+    - match_pattern
+    - input_price
+    - output_price
+    - unit
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: Organization
+      kind: many-to-one
+      via: organization_id
+  Dashboard:
+    fields:
+    - id
+    - project_id
+    - name
+    - definition
+    - widgets
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  Prompt:
+    fields:
+    - id
+    - project_id
+    - name
+    - version
+    - type
+    - prompt
+    - config
+    - tags
+    - labels
+    - commit_message
+    - created_by
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: PromptDependency
+      kind: one-to-many
+      via: parent_id
+  PromptDependency:
+    fields:
+    - id
+    - project_id
+    - parent_id
+    - child_name
+    - child_label
+    - child_version
+    relations:
+    - to: Prompt
+      kind: many-to-one
+      via: parent_id
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  PromptProtectedLabels:
+    fields:
+    - id
+    - project_id
+    - label
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  Skill:
+    fields:
+    - id
+    - project_id
+    - name
+    - description
+    - frontmatter
+    - version
+    - tags
+    - labels
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: SkillFile
+      kind: one-to-many
+      via: skill_id
+  SkillFile:
+    fields:
+    - id
+    - project_id
+    - skill_id
+    - blob_id
+    - path
+    relations:
+    - to: Skill
+      kind: many-to-one
+      via: skill_id
+    - to: SkillBlob
+      kind: many-to-one
+      via: blob_id
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  SkillBlob:
+    fields:
+    - id
+    - project_id
+    - sha256_hash
+    - content_type
+    - content_length
+    - content
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  ScoreConfig:
+    fields:
+    - id
+    - project_id
+    - name
+    - data_type
+    - is_archived
+    - min_value
+    - max_value
+    - categories
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  Score:
+    fields:
+    - id
+    - project_id
+    - name
+    - value
+    - string_value
+    - data_type
+    - source
+    - config_id
+    - queue_id
+    - trace_id
+    - session_id
+    - dataset_run_id
+    - observation_id
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: ScoreConfig
+      kind: many-to-one
+      via: config_id
+    - to: AnnotationQueue
+      kind: many-to-one
+      via: queue_id
+    - to: Trace
+      kind: many-to-one
+      via: trace_id
+    - to: TraceSession
+      kind: many-to-one
+      via: session_id
+    - to: DatasetRuns
+      kind: many-to-one
+      via: dataset_run_id
+    - to: Observation
+      kind: many-to-one
+      via: observation_id
+  AnnotationQueue:
+    fields:
+    - id
+    - project_id
+    - name
+    - score_config_ids
+    - session_view_id
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: AnnotationQueueItem
+      kind: one-to-many
+      via: queue_id
+  AnnotationQueueItem:
+    fields:
+    - id
+    - queue_id
+    - object_id
+    - object_type
+    - status
+    - locked_at
+    - locked_by_user_id
+    - annotator_user_id
+    - completed_at
+    relations:
+    - to: AnnotationQueue
+      kind: many-to-one
+      via: queue_id
+    - to: User
+      kind: many-to-one
+      via: annotator_user_id
+  Trace:
+    fields:
+    - id
+    - project_id
+    - environment
+    - name
+    - timestamp
+    - tags
+    - release
+    - version
+    - user_id
+    - session_id
+    - input
+    - output
+    - metadata
+    - public
+    - bookmarked
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: TraceSession
+      kind: many-to-one
+      via: session_id
+    - to: Observation
+      kind: one-to-many
+      via: trace_id
+  Observation:
+    fields:
+    - id
+    - trace_id
+    - project_id
+    - type
+    - parent_observation_id
+    - start_time
+    - end_time
+    - level
+    - model
+    - usage_details
+    - cost_details
+    - prompt_id
+    - prompt_version
+    relations:
+    - to: Trace
+      kind: many-to-one
+      via: trace_id
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: Prompt
+      kind: many-to-one
+      via: prompt_id
+  TraceSession:
+    fields:
+    - id
+    - project_id
+    - environment
+    - bookmarked
+    - public
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  Comment:
+    fields:
+    - id
+    - project_id
+    - object_type
+    - object_id
+    - content
+    - data_field
+    - path
+    - range_start
+    - range_end
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+contracts:
+  ingest-telemetry:
+    kind: http
+    producer: sdk-clients
+    consumers:
+    - ingestion
+    idempotency: events grouped by entity id stored as one blob per entity per batch
+    on_failure: client retries batch; server dedups by event id within queue shard
+    rules:
+    - ING-R01
+    - ING-R02
+    - ING-R03
+    - ING-R04
+    - ING-R05
+    - ING-R06
+    - ING-R07
+    - ING-R08
+  queue-to-analytics:
+    kind: queue
+    producer: ingestion
+    consumers:
+    - traces
+    idempotency: entity blobs are upserted by id before ClickHouse staging
+    on_failure: Redis queue retries; S3-staged events replayed until indexed
+    rules:
+    - ING-R09
+    - ING-R10
+    - ING-R11
+    - ING-R12
+    - TRC-R01
+    - TRC-R02
+    - TRC-R03
+    - TRC-R04
+    - TRC-R05
+  score-ingest:
+    kind: http
+    producer: sdk-clients
+    consumers:
+    - scores
+    idempotency: score configs gate allowed names and data types per project
+    rules:
+    - SCO-R01
+    - SCO-R02
+    - SCO-R03
+    - SCO-R04
+    - SCO-R05
+    - SCO-R06
+    - SCO-R07
+    - SCO-R08
+    - SCO-R09
+    - SCO-R10
+    - SCO-R11
+  manage-prompts:
+    kind: http
+    producer: sdk-clients
+    consumers:
+    - prompts
+    idempotency: prompt versions are immutable; labels move between versions
+    rules:
+    - PRM-R01
+    - PRM-R02
+    - PRM-R03
+    - PRM-R04
+    - PRM-R05
+    - PRM-R06
+    - PRM-R07
+    - PRM-R08
+    - PRM-R09
+    - PRM-R10
+  dispatch-automation:
+    kind: job
+    producer: monitoring
+    consumers:
+    - slack
+    idempotency: automation executions recorded per trigger firing
+    on_failure: AutomationExecution stores status and error; next trigger retries
+    rules:
+    - MON-R01
+    - MON-R02
+    - MON-R03
+    - MON-R04
+    - MON-R05
+    - MON-R06
+    - MON-R07
+    - MON-R08
+    - MON-R09
+  run-evaluations:
+    kind: job
+    producer: evaluations
+    consumers:
+    - traces
+    idempotency: JobExecution tracks status per evaluation rule run
+    on_failure: failed executions marked with error; rule sampling bounds retries
+    rules:
+    - EVL-R01
+    - EVL-R02
+    - EVL-R03
+    - EVL-R04
+    - EVL-R05
+    - EVL-R06
+    - EVL-R07
+    - EVL-R08
+    - EVL-R09
+    - EVL-R10
+  export-batch:
+    kind: job
+    producer: platform
+    consumers:
+    - s3-compatible-storage
+    idempotency: heartbeat refreshes updatedAt every 5 minutes during long exports
+    on_failure: export status moves to FAILED or CANCELLED with error detail
+    rules:
+    - PLT-R01
+    - PLT-R02
+    - PLT-R03
+    - PLT-R04
+    - PLT-R05
+    - PLT-R06
+    - PLT-R07
+    - PLT-R08
+    - PLT-R09
+    - PLT-R10
+  authorize-access:
+    kind: http
+    producer: sdk-clients
+    consumers:
+    - access
+    idempotency: API key scopes and RBAC checked per request
+    rules:
+    - ACC-R01
+    - ACC-R02
+    - ACC-R03
+    - ACC-R04
+    - ACC-R05
+    - ACC-R06
+    - ACC-R07
+    - ACC-R08
+    - ACC-R09
+    - ACC-R10
+    - ACC-R11
+    - ACC-R12
+    - ACC-R13
+    - ACC-R14
+external:
+- sdk-clients
+- clickhouse
+- postgresql
+- redis
+- s3-compatible-storage
+- slack
+- llm-providers
+structure:
+- spec/
+- dist/ artifacts generated by catalog tooling

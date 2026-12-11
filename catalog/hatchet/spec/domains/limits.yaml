@@ -1,0 +1,75 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: limits
+prefix: LIM
+summary: Concurrency chains and strategies, rate limits, worker slots and scheduling-timeout cancellations that control how many tasks run at once.
+patterns: [strategy, repository, outbox]
+pattern_details:
+  strategy:
+    roles:
+      context: ConcurrencyStrategy
+      strategy: V1ConcurrencyStrategy
+      impls: [cancel_in_progress, cancel_newest, group_round_robin, cancel_queued_except_newest, cancel_queued_except_oldest]
+    evidence: ["pkg/enums/enums.gen.go", "pkg/scheduling/v1/concurrency/strategy.go", "pkg/scheduling/v1/concurrency/index.go"]
+    note: "limit_strategy enum selects the collision-resolution algorithm for concurrency slots"
+  repository:
+    roles:
+      store: Repository
+      impls: [ConcurrencyRepository, RateLimitRepository]
+    evidence: ["pkg/repository/repository.go", "pkg/repository/scheduler_concurrency.go"]
+    note: "concurrency strategies and rate limits persisted through dedicated repositories"
+  outbox:
+    roles:
+      outbox: pgoutbox.Outbox
+      publisher: ConcurrencyStrategy
+    evidence: ["pkg/scheduling/v1/concurrency/strategy.go"]
+    note: "concurrency slot events are written via the pgoutbox transactional outbox"
+entities:                   # Entity: [fields]
+  ConcurrencyStrategy: [expression, max_runs, limit_strategy, name, is_tenant_scoped, max_runs_expression, slots, workflow_run_id]
+  RateLimit: [key, units, key_expr, units_expr, duration]
+  WorkerSlotConfig: [slot_type, count]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  ConcurrencyStrategy: "active -> inactive | deactivated"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  workflow_developer: [declare_concurrency, declare_rate_limits]
+  tenant_api_token: [declare_concurrency, declare_rate_limits]
+  cluster_operator: [read_concurrency_overview]
+rules:
+  LIM-R01: A workflow or task may declare an ordered chain of concurrency entries evaluated in array order, where each entry's expression computes the group key for a run or task.
+  LIM-R02: A concurrency group allows at most max_runs concurrent occupants, defaulting to 1, and each filled slot holds one run or task.
+  LIM-R03: When a concurrency limit is reached the limit strategy decides the outcome; CANCEL_IN_PROGRESS is the default and cancels the running occupant.
+  LIM-R04: CANCEL_NEWEST cancels the newly arriving task, while CANCEL_QUEUED_EXCEPT_NEWEST and CANCEL_QUEUED_EXCEPT_OLDEST cancel queued occupants except the newest or the oldest respectively.
+  LIM-R05: GROUP_ROUND_ROBIN shares capacity fairly among groups instead of letting the first group monopolize the limit.
+  LIM-R06: A tenant-scoped concurrency entry is keyed by name and shared across all workflows of the tenant, letting one strategy cap several workflows together.
+  LIM-R07: Concurrency chains whose tenant-scoped strategies are ordered inconsistently across workflow versions are rejected, because inconsistent orders can deadlock.
+  LIM-R08: A max_runs CEL expression can set the limit per concurrency group; a non-integer or negative result fails the task, and zero holds the group until a newer task raises it.
+  LIM-R09: A task or workflow may declare rate limits over a key with consumed units and a window duration from seconds through years, with optional CEL expressions for key, units and limit values.
+  LIM-R10: A worker registers typed slots (default and durable) with counts, and tasks may request slot units so heavy or durable work is bounded separately.
+  LIM-R11: A task cancelled for concurrency reasons is recorded with a concurrency-limit cancellation reason, and one cancelled for exceeding its schedule window is recorded as scheduling-timed-out.
+  LIM-R12: A concurrency strategy becomes inactive when it no longer has slots and no workflow version references it; tenant-scoped strategies are retired by a separate batched check.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  LIM-UC01:
+    priority: P1
+    story: Developer caps concurrent runs of a workflow per tenant key
+    rules: [LIM-R01, LIM-R02, LIM-R03]
+    acceptance:
+      - "Given a workflow with concurrency max_runs 1 on a tenant expression, when a second run arrives while one is running, then the in-progress run is cancelled and the new run proceeds"
+      - "Given the limit is not reached, when a run arrives, then it is queued normally"
+  LIM-UC02:
+    priority: P2
+    story: Developer shares one concurrency strategy across several workflows
+    rules: [LIM-R06, LIM-R07]
+    acceptance:
+      - "Given two workflows declare the same tenant-scoped strategy name, when runs from both arrive, then they compete for the same shared limit"
+      - "Given two versions order tenant-scoped strategies inconsistently, when the second is registered, then registration is rejected"
+  LIM-UC03:
+    priority: P3
+    story: Developer smooths burst traffic with rate limits
+    rules: [LIM-R09]
+    acceptance:
+      - "Given a task with a rate limit of N units per hour keyed by tenant, when tasks exceed the budget, then excess tasks wait until the window resets"
+edge_cases:               # "situation -> LIM-R01" (each one points to a rule)
+- "Two workflows declare the same tenant strategy in different order -> LIM-R07"
+- "max_runs expression returns a negative or non-integer -> LIM-R08"
+- "Concurrency limit reached while new task arrives -> LIM-R03"
+- "Group limit held at zero waiting for a newer task -> LIM-R08"

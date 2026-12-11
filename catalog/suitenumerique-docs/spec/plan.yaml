@@ -1,0 +1,178 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Python 3.14 Django + DRF under django-configurations; OIDC auth via mozilla-django-oidc"
+  database: "PostgreSQL 16 with django-treebeard materialized-path document hierarchy"
+  tasks: "Celery workers on Redis for scans, mail, migrations and connection resets"
+  collaboration: "TypeScript yhub-server (@y/hub) over WebSocket with its own PostgreSQL store; Redis/Valkey streams between replicas"
+  storage: "S3-compatible object storage for attachments; document content lives only in yhub (NF01)"
+  frontend: "Next.js static-export SPA with BlockNote editor and Yjs y-websocket provider"
+  search: "Optional external indexer with a trigram database fallback"
+  mail: "MJML-compiled templates delivered over SMTP"
+decisions:
+  D01:
+    decision: "Document content lives only in the yhub collaboration server; the backend never stores or serves it (NF01)"
+    because: "Real-time co-editing needs a CRDT/Yjs server; constraints.infra_allowed already includes the separate yhub PostgreSQL"
+    rejected: "Storing content in the backend database or S3 object versions"
+    accepted_loss: "Every content read or write requires an authenticated yhub round-trip"
+    revisit_when: "yhub becomes unavailable or a non-collaborative read path is required at scale"
+  D02:
+    decision: "Model the document tree with django-treebeard materialized paths of fixed-width segments (NF02)"
+    because: "Subtree queries (access inheritance, trash, search scoping) become indexed prefix matches; moves stay rare"
+    rejected: "Adjacency list or nested-set model for the tree"
+    accepted_loss: "Path rewrites on subtree moves and collision retries on concurrent creation (DOC-R14)"
+    revisit_when: "Deep or frequently restructured trees make path maintenance costly"
+  D03:
+    decision: "Propagate access changes to connected editors through batched Celery connection resets instead of synchronous disconnects (NF04)"
+    because: "constraints.infra_allowed provides Celery+Redis; synchronous resets would block permission writes on live sockets"
+    rejected: "Synchronous per-connection revocation inside the permission write path"
+    accepted_loss: "A short window where revoked users keep editing until the reset batch runs"
+    revisit_when: "Compliance requires immediate revocation on access change"
+  D04:
+    decision: "Keep yhub replicas stateless by exchanging updates over Redis/Valkey streams compacted into yhub PostgreSQL"
+    because: "constraints.infra_forbidden rules out mandatory brokers beyond the already-allowed Redis; streams give horizontal scaling without sticky sessions"
+    rejected: "Single yhub replica; sticky-session websocket routing"
+    accepted_loss: "Stream compaction lag before updates are durable"
+    revisit_when: "Compaction lag exceeds acceptable history/activity freshness"
+  D05:
+    decision: "Serve search through an optional external indexer with a trigram database fallback (SRC-R02, SRC-R03)"
+    because: "Operators may not run an indexer; the fallback keeps search functional on plain PostgreSQL under constraints.infra_allowed"
+    rejected: "Indexer-only search with hard dependency"
+    accepted_loss: "Fallback relevance is weaker than the external indexer"
+    revisit_when: "Fallback query cost grows unacceptable on large trees"
+data_model:
+  Document:
+    fields: ["id: uuid", "title: string", "excerpt: string", "path: materialized path", "depth: int", "numchild: int", "link_reach: enum(restricted,authenticated,public)", "link_role: enum(reader,commenter,editor,administrator)", "creator: user ref", "deleted_at: timestamp", "ancestors_deleted_at: timestamp", "has_deleted_children: bool", "duplicated_from: Document ref", "attachments: list", "created_at: timestamp", "updated_at: timestamp"]
+    relations:
+      - {to: Document, kind: many-to-one, via: duplicated_from}
+      - {to: Attachment, kind: one-to-many, via: attachments}
+  Attachment:
+    fields: ["key: string", "document: Document ref", "owner: user ref", "content_type: mime", "status: enum(processing,ready)", "is_unsafe: bool"]
+    relations:
+      - {to: Document, kind: many-to-one, via: document}
+  DocumentAccess:
+    fields: ["id: uuid", "document: Document ref", "user: user ref", "team: team ref", "role: enum(reader,commenter,editor,administrator,owner)", "created_at: timestamp", "updated_at: timestamp"]
+    relations:
+      - {to: Document, kind: many-to-one, via: document}
+  Invitation:
+    fields: ["id: uuid", "document: Document ref", "email: string", "role: enum", "issuer: user ref", "created_at: timestamp"]
+    relations:
+      - {to: Document, kind: many-to-one, via: document}
+  DocumentAskForAccess:
+    fields: ["id: uuid", "document: Document ref", "user: user ref", "role: enum", "created_at: timestamp"]
+    relations:
+      - {to: Document, kind: many-to-one, via: document}
+  LinkTrace:
+    fields: ["id: uuid", "document: Document ref", "user: user ref"]
+    relations:
+      - {to: Document, kind: many-to-one, via: document}
+  Thread:
+    fields: ["id: uuid", "document: Document ref", "creator: user ref", "resolved: bool", "resolved_at: timestamp", "resolved_by: user ref", "metadata: map", "created_at: timestamp"]
+    relations:
+      - {to: Document, kind: many-to-one, via: document}
+      - {to: Comment, kind: one-to-many, via: comments}
+  Comment:
+    fields: ["id: uuid", "thread: Thread ref", "user: user ref", "body: string", "metadata: map", "created_at: timestamp"]
+    relations:
+      - {to: Thread, kind: many-to-one, via: thread}
+      - {to: Reaction, kind: one-to-many, via: reactions}
+      - {to: Mention, kind: one-to-many, via: mentions}
+  Reaction:
+    fields: ["id: uuid", "comment: Comment ref", "emoji: string", "users: list"]
+    relations:
+      - {to: Comment, kind: many-to-one, via: comment}
+  Mention:
+    fields: ["id: uuid", "document: Document ref", "user: user ref", "mentioned_by_user: user ref", "thread: Thread ref", "created_at: timestamp"]
+    relations:
+      - {to: Document, kind: many-to-one, via: document}
+      - {to: Thread, kind: many-to-one, via: thread}
+  YDoc:
+    fields: ["docid: string", "org: string", "state: string", "tombstoned: bool"]
+    relations: []
+  SearchIndex:
+    fields: ["document: Document ref", "title: string", "content: text", "accesses: list"]
+    relations:
+      - {to: Document, kind: one-to-one, via: document}
+contracts:
+  documents_api:
+    kind: http
+    producer: "Suite Docs web clients"
+    consumers: ["documents"]
+    idempotency: "Create is strict against existing rooms; duplicate and move are explicit operations; tree paths retry on collision"
+    rules: "DOC-R01 DOC-R07 DOC-R08 DOC-R10 DOC-R14"
+  sharing_api:
+    kind: http
+    producer: "Suite Docs web clients"
+    consumers: ["sharing"]
+    idempotency: "Access grants are upserts per user/team target; duplicate accesses are rejected"
+    rules: "SHR-R01 SHR-R02 SHR-R03 SHR-R04 SHR-R12"
+  comments_api:
+    kind: http
+    producer: "Suite Docs web clients"
+    consumers: ["comments"]
+    idempotency: "Comment edits are author-only; reaction uniqueness per user+emoji enforced"
+    rules: "COM-R02 COM-R03 COM-R05 COM-R09"
+  attachments_pipeline:
+    kind: job
+    producer: "Suite Docs web clients"
+    consumers: ["attachments", "Malware scanning service"]
+    idempotency: "Each upload gets a unique key under the document prefix; media status polls until ready"
+    on_failure: "Infected files are removed from the attachment list; files never reach ready without a clean scan; unsafe uploads are download-only (ATT-R04, ATT-R05, ATT-R08)"
+    rules: "ATT-R01 ATT-R02 ATT-R04 ATT-R05 ATT-R08"
+  collaboration_socket:
+    kind: event
+    producer: "Suite Docs web clients"
+    consumers: ["collaboration"]
+    idempotency: "Yjs updates are CRDT-merged so replays converge; connection resets are idempotent disconnects"
+    on_failure: "Lost ability on re-check drops the connection; HTTP polling fallback resumes reads while the socket is down"
+    rules: "COL-R03 COL-R04 COL-R05 COL-R09 COL-R10"
+  yhub_permission_checks:
+    kind: http
+    producer: "collaboration"
+    consumers: ["sharing", "documents"]
+    idempotency: "Ability lookups are read-only and repeatable per connection re-check"
+    rules: "COL-R02 COL-R03 COL-R08"
+  backend_yhub_admin_api:
+    kind: http
+    producer: "documents"
+    consumers: ["collaboration"]
+    idempotency: "Room create/restore/reset calls are idempotent; strict create returns conflict on existing content; deletes retry"
+    rules: "COL-R01 COL-R07 COL-R08 COL-R10 COL-R12"
+  content_updated_callback:
+    kind: http
+    producer: "collaboration"
+    consumers: ["documents", "search"]
+    idempotency: "Callback only bumps timestamps and re-indexes; repeated calls are harmless"
+    rules: "COL-R11 SRC-R07"
+  search_query:
+    kind: http
+    producer: "Suite Docs web clients"
+    consumers: ["search"]
+    idempotency: "Search is read-only; results are always filtered to caller-readable paths"
+    rules: "SRC-R01 SRC-R02 SRC-R03 SRC-R05 SRC-R06"
+  mention_notification:
+    kind: job
+    producer: "comments"
+    consumers: ["SMTP email server"]
+    idempotency: "Mention emails are suppressed for the same user within the cooldown window"
+    on_failure: "Celery retries failed sends; suppression state prevents duplicate notifications"
+    rules: "COM-R07 COM-R08"
+  access_change_resets:
+    kind: job
+    producer: "sharing"
+    consumers: ["collaboration"]
+    idempotency: "Batched resets are deduplicated per subtree; permanent deletion retries room removal"
+    on_failure: "Reset batches retry via Celery; clients losing rights are disconnected on the next batch"
+    rules: "COL-R09 COL-R10 SHR-R14 DOC-R15"
+external:
+  - "Suite Docs web clients"
+  - "OIDC identity provider"
+  - "S3-compatible object storage"
+  - "Malware scanning service"
+  - "External search indexer"
+  - "SMTP email server"
+structure:
+  - "src/backend: Django + DRF API (core app)"
+  - "src/yhub-server: TypeScript collaboration server (@y/hub)"
+  - "src/frontend: Next.js SPA and y-provider conversion service"
+  - "src/mail: MJML email templates"
+  - "compose.yml: local multi-service deployment"

@@ -1,0 +1,79 @@
+domain: login
+prefix: LOG
+summary: Login flow lifecycle, session activation, assurance-level calculation, refresh and re-authentication.
+patterns: [strategy, state-machine]
+pattern_details:
+  strategy:
+    roles:
+      context: login.StrategyProvider
+      strategy: login.Strategy
+      impls: [password.Strategy, oidc.Strategy, code.Strategy, totp.Strategy, lookup.Strategy, webauthn.Strategy, passkey.Strategy, idfirst.Strategy, saml.Strategy]
+    evidence: ["selfservice/flow/login/strategy.go", "selfservice/strategy/password/strategy.go", "selfservice/strategy/oidc/strategy.go", "selfservice/strategy/code/strategy_login.go"]
+    note: "Strategies.Strategy(id) selects the authentication method by credential type"
+  state-machine:
+    roles:
+      states: [choose_method, sent_email, passed_challenge, recovery_awaiting_address, recovery_awaiting_code]
+      context: login.Flow
+    evidence: ["selfservice/flow/state.go", "selfservice/flow/state_recovery_v1.mermaid", "selfservice/flow/state_recovery_v2.mermaid"]
+entities:
+  LoginFlow: [id, type, expiresAt, issuedAt, requestUrl, returnTo, activeMethod, ui, csrfToken, refresh, requestedAal, state, organizationId, internalContext]
+  Session: [id, active, expiresAt, authenticatedAt, authenticatorAssuranceLevel, authenticationMethods, issuedAt, logoutToken, identityId, devices, token]
+  AuthenticationMethod: [method, aal, completedAt, provider, organization, upstreamAcr, upstreamAmr]
+states:
+  LoginFlow: "choose_method -> sent_email -> passed_challenge"
+  Session: "inactive -> active -> expired | revoked"
+permissions:
+  anonymous_user: [start, authenticate]
+  identity_owner: [refresh, logout, elevate_aal]
+  application_client: [start_browser_flow, start_api_flow]
+rules:
+  LOG-R01: A new login flow starts in choose_method, defaults requestedAal to aal1, lowercases the aal query value and expires after the configured login lifespan, which defaults to one hour.
+  LOG-R02: A login flow whose expiresAt is before the current time is invalid and must be restarted.
+  LOG-R03: Setting refresh=true marks the login flow as forced re-authentication.
+  LOG-R04: Browser login flows carry a CSRF token in the flow and UI; API flows are represented by a distinct type.
+  LOG-R05: A session is active only when its active flag is true, expiresAt is in the future and the identity is active.
+  LOG-R06: Successful login activates and persists the session, records the completed authentication method and returns the session token in an API flow response.
+  LOG-R07: Session refresh extends expiresAt from the current time by the organization-specific session lifespan when present, otherwise the project default of 24 hours.
+  LOG-R08: A session can be refreshed only when the remaining lifetime is below the configured refresh minimum-time-left threshold.
+  LOG-R09: When highest_available assurance is required, an AAL1 session must be upgraded if the identity has a second factor available; if none is available the AAL1 session satisfies the check.
+  LOG-R10: Session assurance is aal0 with no authentication methods, aal2 only when both AAL1 and AAL2 evidence exist, and otherwise aal1; OIDC or SAML AAL2 evidence also counts as AAL1 evidence.
+  LOG-R11: Completing an additional authentication method appends it to AMR, refreshes authenticatedAt and recomputes the session assurance level.
+  LOG-R12: Logout by bearer token or session cookie revokes the matching session by token; cookie logout also expires the browser cookie.
+use_cases:
+  LOG-UC01:
+    priority: P1
+    story: Anonymous user logs in and receives an active session
+    rules: [LOG-R01, LOG-R05, LOG-R06]
+    acceptance:
+      - "Given valid first-factor credentials in an unexpired flow, when login succeeds, then an active session is persisted"
+      - "Given an API flow, when login succeeds, then the response contains the session token"
+  LOG-UC02:
+    priority: P1
+    story: Existing AAL1 session is upgraded when the identity has MFA available
+    rules: [LOG-R09, LOG-R10, LOG-R11]
+    acceptance:
+      - "Given highest_available is required and the identity has TOTP configured, when an AAL1 session is checked, then an AAL-not-satisfied redirect to login with aal=aal2 is produced"
+      - "Given the second factor then succeeds, when the method is appended, then authenticatedAt is refreshed and the session becomes aal2"
+  LOG-UC03:
+    priority: P1
+    story: Expired login flow cannot be completed
+    rules: [LOG-R02]
+    acceptance:
+      - "Given expiresAt in the past, when credentials are submitted, then a flow-expired error is returned"
+  LOG-UC04:
+    priority: P2
+    story: User refreshes a session near expiration
+    rules: [LOG-R07, LOG-R08]
+    acceptance:
+      - "Given less remaining lifetime than the refresh threshold, when refresh succeeds, then expiresAt is extended by the effective organization or project lifespan"
+  LOG-UC05:
+    priority: P2
+    story: User re-authenticates for a sensitive operation
+    rules: [LOG-R03]
+    acceptance:
+      - "Given refresh=true in the login URL, when the flow is created, then it is marked as forced re-authentication"
+edge_cases:
+  - "OIDC provider reports upstream MFA through configured acr or amr values -> LOG-R10"
+  - "Only a second-factor entry exists without first-factor evidence -> LOG-R10"
+  - "Session cookie and bearer token logout paths both revoke by token -> LOG-R12"
+  - "Identity is disabled after session issuance -> LOG-R05"

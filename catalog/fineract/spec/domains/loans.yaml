@@ -1,0 +1,174 @@
+domain: loans
+prefix: LOAN
+summary: Loan products and lifecycle from application through approval, disbursement, repayment schedule, transactions, write-off and closure.
+patterns: [state-machine, strategy, observer, command, repository]
+pattern_details:
+  state-machine:
+    roles:
+      state: LoanStatus
+      machine: [LoanLifecycleStateMachine, DefaultLoanLifecycleStateMachine, WorkingCapitalLoanLifecycleStateMachine]
+    evidence: ["fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanLifecycleStateMachine.java", "fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/DefaultLoanLifecycleStateMachine.java"]
+    note: "named loan states with explicitly validated transitions"
+  strategy:
+    roles:
+      context: Loan
+      strategy: LoanRepaymentScheduleTransactionProcessor
+      impls: [FineractStyleLoanRepaymentScheduleTransactionProcessor, RBILoanRepaymentScheduleTransactionProcessor, AdvancedPaymentScheduleTransactionProcessor, EarlyPaymentLoanRepaymentScheduleTransactionProcessor, CreocoreLoanRepaymentScheduleTransactionProcessor]
+    evidence: ["fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/transactionprocessor/"]
+    note: "repayment allocation algorithm chosen per loan product transaction processing strategy"
+  observer:
+    roles:
+      subject: [LoanTransactionBusinessEvent, LoanStatusChangeBusinessEvent]
+      listeners: [BusinessEventNotifierService, WebHookProcessor, TwilioHookProcessor]
+    evidence: ["fineract-core/src/main/java/org/apache/fineract/infrastructure/event/business/service/BusinessEventNotifierService.java", "fineract-provider/src/main/java/org/apache/fineract/infrastructure/hooks/processor/"]
+    note: "loan business events fan out to internal listeners and configured hook processors"
+  command:
+    roles:
+      invoker: PortfolioCommandSourceWritePlatformService
+      command: [CommandWrapper, CommandSource]
+      receiver: [NewCommandSourceHandler]
+    evidence: ["fineract-core/src/main/java/org/apache/fineract/commands/", "fineract-command/"]
+    note: "loan writes enter as logged commands processed through the command pipeline"
+  repository:
+    roles:
+      repository: LoanRepository
+      impl: SpringDataJpa
+    evidence: ["fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/LoanRepository.java"]
+    note: "Spring Data JPA repository over the loan table"
+entities:
+  LoanProduct:
+  - id
+  - name
+  - currency_code
+  - interest_method
+  - interest_calculation_period
+  - amortization_method
+  - days_in_year
+  - principal
+  - number_of_repayments
+  - interest_rate_per_period
+  - min_principal
+  - max_principal
+  - in_arrears_tolerance
+  Loan:
+  - id
+  - account_no
+  - client_id
+  - loan_officer_id
+  - product_id
+  - fund_id
+  - loan_status
+  - loan_sub_status
+  - principal
+  - approved_principal
+  - expected_disbursement_date
+  - actual_disbursement_date
+  - submitted_on_date
+  - approved_on_date
+  - closed_on_date
+  - currency_code
+  - interest_rate_per_period
+  LoanRepaymentPeriod:
+  - id
+  - loan_id
+  - period_number
+  - from_date
+  - due_date
+  - principal_amount
+  - interest_amount
+  - fees_amount
+  - penalty_amount
+  - obligations_met_on_date
+  - written_off_on_date
+  - rescheduled_on_date
+  LoanTransaction:
+  - id
+  - loan_id
+  - transaction_type
+  - transaction_date
+  - amount
+  - external_id
+  LoanDisbursementDetail:
+  - id
+  - loan_id
+  - expected_disbursedon_date
+  - principal
+states:
+  Loan: submitted_and_pending_approval -> approved -> active -> closed_obligations_met | closed_written_off | closed_reschedule_outstanding_amount | overpaid
+permissions:
+  loan_officer:
+  - apply_for_loan
+  - approve_loan
+  - disburse_loan
+  - make_loan_repayment
+  - waive_loan_charges
+  - write_off_loan
+  teller:
+  - record_loan_repayment
+  - record_charge_payment
+  api_integrator:
+  - manage_loans_via_api
+rules:
+  LOAN-R01: A new loan application starts in submitted-and-pending-approval; approval moves it to approved and disbursement moves it to active.
+  LOAN-R02: Disbursement is allowed only from approved status, or from closed-obligations-met when resuming an overpaid loan.
+  LOAN-R03: Undo of an approval returns the loan to submitted-and-pending-approval; undo of a disbursement returns it to approved.
+  LOAN-R04: Repayment transactions must be dated on or after the loan's submitted date and allocate to outstanding interest, fees, penalty and principal per the configured payment allocation order.
+  LOAN-R05: When cumulative repayments meet all obligations the loan closes as closed-obligations-met; further payments make it overpaid and reactivate it to active.
+  LOAN-R06: Write-off is allowed only for active loans and moves the loan to closed-written-off; recovery repayments on a written-off loan create recovery transactions.
+  LOAN-R07: A loan is closed as rescheduled-outstanding-amount when marked for rescheduling, and later disbursements move it back to active or closed per balance.
+  LOAN-R08: Multi-disbursement loans keep scheduled tranche disbursement details, each with expected date and principal, and tranches are disbursed independently.
+  LOAN-R09: Interest method (declining balance, flat, etc.), amortization (equal installments or equal principal) and days-in-year are product parameters copied onto the loan at creation.
+  LOAN-R10: Penalty and late interest accrue on overdue installments according to the product's penalty configuration and posting rules.
+  LOAN-R11: Waiving interest or charges creates waiver transactions that reduce amounts due; undo restores the waived amounts.
+  LOAN-R12: Transactions on a loan must use the loan's currency code.
+  LOAN-R13: Early repayment penalty is applied when the product configures it and repayment occurs before the scheduled end.
+  LOAN-R14: The non-performing (NPA) flag is cleared automatically when the loan reaches closed or overpaid status.
+use_cases:
+  LOAN-UC01:
+    priority: P1
+    story: Officer applies for, approves and disburses a loan
+    rules:
+    - LOAN-R01
+    - LOAN-R02
+    - LOAN-R09
+    acceptance:
+    - Given a client and product, when the officer submits a loan application, then the loan is created in submitted-and-pending-approval with the product's interest parameters
+    - Given an approved loan, when the officer records disbursement with actual date and amount, then the loan becomes active and a repayment schedule is generated
+    - Given a submitted loan, when the officer approves it, then the status becomes approved
+  LOAN-UC02:
+    priority: P1
+    story: Teller records a repayment against an active loan
+    rules:
+    - LOAN-R04
+    - LOAN-R05
+    acceptance:
+    - Given an active loan with outstanding installments, when a repayment is recorded, then it allocates to penalty, interest, fees and principal in order and updates the schedule
+    - Given a repayment covering all obligations, when it is processed, then the loan closes as closed-obligations-met
+  LOAN-UC03:
+    priority: P2
+    story: Officer writes off an active loan and later records recovery
+    rules:
+    - LOAN-R06
+    acceptance:
+    - Given an active loan with outstanding balance, when write-off is executed, then the loan becomes closed-written-off
+    - Given a closed-written-off loan, when a recovery repayment is received, then a recovery repayment transaction is recorded
+  LOAN-UC04:
+    priority: P2
+    story: Borrower overpays and the loan reactivates
+    rules:
+    - LOAN-R05
+    acceptance:
+    - Given a closed-obligations-met loan, when a payment exceeds remaining balance, then the loan becomes overpaid
+    - Given an overpaid loan, when another payment arrives while balance is zero, then the loan returns to active until obligations are met
+  LOAN-UC05:
+    priority: P3
+    story: Officer disburses a multi-disbursement loan in tranches
+    rules:
+    - LOAN-R08
+    acceptance:
+    - Given a loan with scheduled tranches, when each tranche is disbursed on its expected date, then outstanding principal reduces progressively and tranche disbursement charges may apply
+edge_cases:
+- Repayment dated before loan submission -> LOAN-R04
+- Disbursement attempted while still pending approval -> LOAN-R02
+- Payment on a written-off loan -> LOAN-R06
+- Undo approval after disbursement -> LOAN-R03

@@ -1,0 +1,202 @@
+domain: executions
+prefix: EXE
+summary: Durable record, retry, waiting, cancellation, deduplication and crash recovery
+  of workflow runs.
+patterns: [state-machine, embedded-queue, ports-and-adapters]
+pattern_details:
+  state-machine:
+    roles:
+      context: ExecutionService
+      states: [new, running, waiting, success, error, canceled, crashed]
+      transitions: [isTerminalExecutionStatus, execution-cancel, execution-crash]
+    evidence: ["packages/cli/src/executions/execution.service.ts", "packages/cli/src/executions/execution-cancel.service.ts", "packages/cli/src/executions/execution-crash.service.ts"]
+    note: "execution status moves through named states with terminal-state checks gating retries and cancellation"
+  embedded-queue:
+    roles:
+      queue: Bull job queue / engine work queue
+      producers: [ExecutionService, ActiveExecutions]
+      consumers: [worker processes, "@n8n/engine queue consumers"]
+    evidence: ["packages/cli/src/active-executions.ts", "packages/cli/src/scaling/scaling.service.ts", "packages/@n8n/engine/src/queue/"]
+    note: "executions run as queued jobs drained by in-app workers with enqueued-execution recovery"
+  ports-and-adapters:
+    roles:
+      ports: [WorkQueuePublisher, WorkQueueConsumer, ExecutionStore]
+      adapters: [InMemoryWorkQueue, RedisWorkQueuePublisher, RedisWorkQueueConsumer, TypeOrmExecutionStore]
+    evidence: ["packages/@n8n/engine/src/queue/", "packages/@n8n/engine/src/execution/", "packages/@n8n/engine/src/database/"]
+    note: "engine core depends on injected queue/store interfaces; Redis/in-memory/TypeORM are adapters"
+entities:
+  Execution:
+  - id
+  - mode
+  - status
+  - createdAt
+  - startedAt
+  - stoppedAt
+  - deletedAt
+  - workflowId
+  - workflowVersionId
+  - waitTill
+  - retryOf
+  - retrySuccessId
+  - deduplicationKey
+  - storedAt
+  - jsonSizeBytes
+  - binaryDataSizeBytes
+  - resumeAttempts
+  - usedPrivateCredentials
+  ExecutionData:
+  - executionId
+  - data
+  - workflowData
+  ExecutionAnnotation:
+  - executionId
+  - vote
+  - tags
+  - note
+  BinaryDataSize:
+  - jsonSizeBytes
+  - binaryDataSizeBytes
+states:
+  Execution: new -> running -> waiting -> running -> success | error | crashed | canceled
+    | unknown
+permissions:
+  project_admin:
+  - read
+  - list
+  - reveal
+  - retry
+  - cancel
+  - delete
+  project_editor:
+  - read
+  - list
+  - retry
+  - cancel
+  - delete
+  project_viewer:
+  - read
+  - list
+  api_client:
+  - read
+  - list
+  - retry
+  - cancel
+  - delete
+  system:
+  - persist
+  - resume
+  - recover
+  - auto_deactivate
+  - prune
+rules:
+  EXE-R01: Execution status is one of canceled, crashed, error, new, running, success,
+    unknown or waiting; terminal statuses are exactly canceled, crashed, error and
+    success.
+  EXE-R02: Only new, running or unknown executions may be overwritten to crashed by
+    recovery; waiting and terminal executions are never crash-recovered.
+  EXE-R03: An execution with waitTill set enters waiting; resuming clears waitTill
+    before the run continues.
+  EXE-R04: Cancellation writes status canceled, sets stoppedAt, clears waitTill and
+    records a cancellation error, racing completion by requiring the previously observed
+    status on update.
+  EXE-R05: A queued execution with status new cannot be retried, an execution without
+    executionData cannot be retried, and a successful finished execution cannot be
+    retried.
+  EXE-R06: A retry starts a new root execution in mode retry with retryOf pointing
+    at the original execution, and it removes only the last failed task result so
+    prior successful node data is reused.
+  EXE-R07: A retry using dynamic credentials is forbidden for everyone except the
+    user whose identity ran the original execution.
+  EXE-R08: When retrying with loadWorkflow, every node remaining on the execution
+    stack must still exist by name in the current workflow or the retry fails.
+  EXE-R09: deduplicationKey is optional, at most 255 characters and unique when present;
+    duplicate insertion is converted into a duplicate-execution outcome rather than
+    a second logical execution.
+  EXE-R10: If the newest executions of an active workflow reach the configured crash
+    count, default 3, and every one crashed, the workflow is automatically deactivated
+    and the project owner or admin is notified.
+  EXE-R11: Crash recovery reconstructs missing node results from event logs when available,
+    marking unfinished nodes crashed and assigning executionTime 0 to the crashed
+    node.
+  EXE-R12: Execution rows are soft-deleted through deletedAt for normal deletion,
+    while workflow deletion hard-deletes executions in batches before removing the
+    workflow.
+  EXE-R13: jsonSizeBytes counts only the serialized execution bundle excluding binary
+    data, binaryDataSizeBytes counts deduplicated offloaded binary blobs, and the
+    two sizes are additive.
+  EXE-R14: storedAt records the execution payload location as db, fs, s3 or az, while
+    the relational execution row remains the queryable index.
+use_cases:
+  EXE-UC01:
+    priority: P1
+    story: Workflow run persists a queryable execution from start to terminal status
+    rules:
+    - EXE-R01
+    - EXE-R03
+    - EXE-R13
+    - EXE-R14
+    acceptance:
+    - Given a triggered workflow, when execution starts, then a row exists in new
+      or running status with workflowId and mode
+    - Given a Wait node schedules a resume instant, when the engine pauses, then the
+      row is waiting with waitTill set
+    - Given binary data is offloaded, when sizes are persisted, then JSON and binary
+      byte counts remain separate
+  EXE-UC02:
+    priority: P1
+    story: User retries a failed execution from its failure point
+    rules:
+    - EXE-R05
+    - EXE-R06
+    - EXE-R07
+    - EXE-R08
+    acceptance:
+    - Given a failed execution with executionData, when the owner retries it, then
+      a new mode retry execution links retryOf to the original
+    - Given a successful execution, when retry is attempted, then a conflict error
+      is returned
+    - Given dynamic credentials ran as another user, when a different user retries,
+      then access is forbidden
+    - Given loadWorkflow and a renamed stack node, when retry is attempted, then the
+      retry fails naming the missing node
+  EXE-UC03:
+    priority: P1
+    story: User cancels a running or waiting execution
+    rules:
+    - EXE-R04
+    acceptance:
+    - Given a waiting execution, when the user cancels it, then status becomes canceled
+      and waitTill is null
+    - Given the execution finishes before cancellation lands, when the conditional
+      update fails, then the finished outcome is preserved
+  EXE-UC04:
+    priority: P1
+    story: Scheduler redelivery does not duplicate a logical execution
+    rules:
+    - EXE-R09
+    acceptance:
+    - Given an execution exists with a deduplication key, when the same key is inserted
+      again, then the duplicate is detected and no second logical execution is acknowledged
+  EXE-UC05:
+    priority: P2
+    story: Crash recovery marks interrupted work and protects the instance from crash
+      loops
+    rules:
+    - EXE-R02
+    - EXE-R10
+    - EXE-R11
+    acceptance:
+    - Given a running execution after process crash, when recovery finds no finish
+      logs, then it becomes crashed
+    - Given a waiting execution after process crash, when recovery runs, then its
+      waiting status is preserved
+    - Given the latest 3 executions all crashed, when recovery evaluates the workflow,
+      then it is deactivated and the responsible owner or admin is notified
+edge_cases:
+- Cancellation races natural completion -> EXE-R04
+- Execution row inserted but worker dies before start under a deduplication key ->
+  EXE-R09
+- Retry of an aborted execution without executionData -> EXE-R05
+- Finished row missing payload data is recovered differently from unfinished rows
+  -> EXE-R11
+- Binary payload moved to external storage leaves relational row small -> EXE-R14

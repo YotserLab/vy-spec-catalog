@@ -1,0 +1,417 @@
+stack:
+  engine: Java on the JVM with Lucene index format and a REST/Netty HTTP layer
+  cluster: master-eligible, data, ingest and coordinating node roles with shard routing and replication
+  storage: translog plus segment merges; refresh interval defaulting to 1 second
+  ingest: ingest pipelines with processor chains and per-processor on_failure handling
+  async: task framework for reindex, bulk-by-scroll, shard allocation and index lifecycle
+  security: fine-grained access control plugin, TLS and audit logging
+decisions:
+  D01:
+    decision: Java/Lucene engine behind a REST layer with plugin architecture
+    because: upstream builds on Lucene's proven index format; plugins extend ingest, security and analysis
+    rejected: rewriting the core in a systems language
+    accepted_loss: JVM memory footprint versus native engines
+    revisit_when: edge or embedded footprints become critical
+  D02:
+    decision: Translog durability with 1s refresh interval
+    because: NF01 bounds search visibility latency while translog covers crash recovery
+    rejected: fsync-per-document indexing
+    accepted_loss: up to ~1s delay before new docs are searchable
+    revisit_when: sub-second visibility becomes a hard SLA
+  D03:
+    decision: Disk watermarks (85/90/95%) driving shard allocation
+    because: NF03 throttles allocation and protects nodes before the flood stage
+    rejected: manual-only shard placement
+    accepted_loss: watermark events can surprise operators
+    revisit_when: storage autoscaling removes the pressure
+  D04:
+    decision: PIT plus search_after for deep pagination
+    because: NF02 bounds from+size by index.max_result_window (default 10000)
+    rejected: unbounded offset pagination
+    accepted_loss: clients manage PIT lifecycle
+    revisit_when: scroll-style access covers all deep-read use cases
+data_model:
+  ClusterHealth:
+    fields:
+    - status
+    - active_shards
+    - unassigned_shards
+    relations: []
+  Shard:
+    fields:
+    - index
+    - shard_id
+    - role
+    - state
+    relations:
+    - to: Index
+      kind: many-to-one
+      via: index
+  Node:
+    fields:
+    - name
+    - roles
+    - disk_usage
+    relations:
+    - to: Shard
+      kind: one-to-many
+      via: shards
+  AllocationFilter:
+    fields:
+    - attribute
+    - include
+    - exclude
+    relations: []
+  Document:
+    fields:
+    - index
+    - id
+    - seq_no
+    - primary_term
+    - version
+    - source
+    relations:
+    - to: Index
+      kind: many-to-one
+      via: index
+  IndexRequest:
+    fields:
+    - index
+    - id
+    - op_type
+    - if_seq_no
+    - if_primary_term
+    - version_type
+    relations:
+    - to: Index
+      kind: many-to-one
+      via: index
+    - to: Document
+      kind: many-to-one
+      via: id
+  BulkRequest:
+    fields:
+    - actions
+    - refresh
+    relations:
+    - to: Document
+      kind: many-to-many
+      via: actions
+  TranslogOperation:
+    fields:
+    - operation
+    - seq_no
+    relations:
+    - to: Document
+      kind: many-to-one
+      via: seq_no
+  Index:
+    fields:
+    - name
+    - number_of_shards
+    - number_of_replicas
+    - state
+    - blocks
+    - aliases
+    relations:
+    - to: IndexSettings
+      kind: one-to-one
+      via: name
+    - to: IndexMapping
+      kind: one-to-one
+      via: name
+    - to: IndexBlock
+      kind: one-to-many
+      via: blocks
+    - to: Shard
+      kind: one-to-many
+      via: index
+    - to: Alias
+      kind: one-to-many
+      via: name
+  IndexSettings:
+    fields:
+    - refresh_interval
+    - max_result_window
+    - number_of_replicas
+    - auto_expand_replicas
+    relations: []
+  IndexMapping:
+    fields:
+    - fields
+    - dynamic
+    - meta
+    relations: []
+  IndexBlock:
+    fields:
+    - name
+    - kind
+    relations:
+    - to: Index
+      kind: many-to-one
+      via: name
+  Alias:
+    fields:
+    - name
+    - index
+    - filter
+    - routing
+    relations:
+    - to: Index
+      kind: many-to-one
+      via: index
+  IngestPipeline:
+    fields:
+    - id
+    - processors
+    - version
+    relations:
+    - to: Processor
+      kind: one-to-many
+      via: processors
+  Processor:
+    fields:
+    - type
+    - params
+    - on_failure
+    relations: []
+  ReindexRequest:
+    fields:
+    - source
+    - dest
+    - slices
+    - conflicts
+    relations:
+    - to: Index
+      kind: many-to-many
+      via: source/dest
+  BulkByScroll:
+    fields:
+    - query
+    - slice
+    - max_docs
+    relations:
+    - to: Index
+      kind: many-to-one
+      via: index
+  SearchRequest:
+    fields:
+    - index
+    - query
+    - from
+    - size
+    - sort
+    - _source
+    - track_total_hits
+    relations:
+    - to: Index
+      kind: many-to-many
+      via: index
+    - to: Query
+      kind: one-to-one
+      via: query
+    - to: PIT
+      kind: many-to-one
+      via: pit
+  Query:
+    fields:
+    - type
+    - clauses
+    relations: []
+  PIT:
+    fields:
+    - id
+    - keep_alive
+    relations: []
+  SearchAfter:
+    fields:
+    - sort_values
+    relations: []
+  Aggregation:
+    fields:
+    - name
+    - type
+    - field
+    relations: []
+  Task:
+    fields:
+    - task_id
+    - action
+    - status
+    - start_time
+    - running_time
+    - parent_task_id
+    relations:
+    - to: TaskResult
+      kind: one-to-one
+      via: task_id
+  TaskResult:
+    fields:
+    - task_id
+    - status
+    - error
+    - response
+    relations: []
+  CancellableTask:
+    fields:
+    - task_id
+    - cancellation_requested
+    relations:
+    - to: Task
+      kind: many-to-one
+      via: task_id
+contracts:
+  index-documents:
+    kind: http
+    producer: bulk-ingesters
+    consumers:
+    - documents
+    idempotency: external versioning via if_seq_no/if_primary_term; op_type create/index/update
+    on_failure: version conflict returns 409; client retries with refreshed version
+    rules:
+    - DOC-R01
+    - DOC-R02
+    - DOC-R03
+    - DOC-R04
+    - DOC-R05
+    - DOC-R06
+    - DOC-R07
+    - DOC-R08
+    - DOC-R09
+    - DOC-R10
+    - DOC-R11
+    - DOC-R12
+  apply-ingest-pipeline:
+    kind: http
+    producer: bulk-ingesters
+    consumers:
+    - ingestion
+    idempotency: pipeline processors applied in order per document
+    on_failure: processor on_failure routes to drop/tag/redirect per config
+    rules:
+    - ING-R01
+    - ING-R02
+    - ING-R03
+    - ING-R04
+    - ING-R05
+    - ING-R06
+    - ING-R07
+    - ING-R08
+    - ING-R09
+    - ING-R10
+    - ING-R11
+    - ING-R12
+  persist-and-refresh:
+    kind: queue
+    producer: documents
+    consumers:
+    - tasks
+    idempotency: translog seq_no dedups replayed operations
+    on_failure: translog replay recovers unrefreshed docs; refresh makes them searchable
+    rules:
+    - DOC-R01
+    - DOC-R05
+    - DOC-R06
+    - DOC-R07
+    - DOC-R08
+    - TSK-R01
+    - TSK-R02
+    - TSK-R03
+    - TSK-R04
+    - TSK-R05
+    - TSK-R06
+    - TSK-R07
+    - TSK-R08
+    - TSK-R09
+    - TSK-R10
+    - TSK-R11
+    - TSK-R12
+  search-query:
+    kind: http
+    producer: search-clients
+    consumers:
+    - search
+    idempotency: read-only; PIT keeps point-in-time consistent across pages
+    on_failure: max_result_window breach returns error; PIT expiry requires restart
+    rules:
+    - SRCH-R01
+    - SRCH-R02
+    - SRCH-R03
+    - SRCH-R04
+    - SRCH-R05
+    - SRCH-R06
+    - SRCH-R07
+    - SRCH-R08
+    - SRCH-R09
+    - SRCH-R10
+    - SRCH-R11
+    - SRCH-R12
+    - SRCH-R13
+    - SRCH-R14
+  manage-cluster:
+    kind: http
+    producer: admin-clients
+    consumers:
+    - cluster
+    - index-management
+    - tasks
+    idempotency: index settings/mappings updates are PUT-idempotent where supported
+    on_failure: invalid settings rejected; long operations tracked as cancellable tasks
+    rules:
+    - CLU-R01
+    - CLU-R02
+    - CLU-R03
+    - CLU-R04
+    - CLU-R05
+    - CLU-R06
+    - CLU-R07
+    - CLU-R08
+    - CLU-R09
+    - CLU-R10
+    - CLU-R11
+    - CLU-R12
+    - CLU-R13
+    - CLU-R14
+    - IDX-R01
+    - IDX-R02
+    - IDX-R03
+    - IDX-R04
+    - IDX-R05
+    - IDX-R06
+    - IDX-R07
+    - IDX-R08
+    - IDX-R09
+    - IDX-R10
+    - IDX-R11
+    - IDX-R12
+  run-async-task:
+    kind: job
+    producer: ingestion
+    consumers:
+    - tasks
+    idempotency: reindex/bulk-by-scroll track progress as tasks with parent linkage
+    on_failure: task failure recorded in TaskResult; cancellation honored via CancellableTask
+    rules:
+    - ING-R09
+    - ING-R10
+    - ING-R11
+    - ING-R12
+    - TSK-R01
+    - TSK-R02
+    - TSK-R03
+    - TSK-R04
+    - TSK-R05
+    - TSK-R06
+    - TSK-R07
+    - TSK-R08
+    - TSK-R09
+    - TSK-R10
+    - TSK-R11
+    - TSK-R12
+external:
+- bulk-ingesters
+- search-clients
+- admin-clients
+structure:
+- spec/
+- dist/ artifacts generated by catalog tooling

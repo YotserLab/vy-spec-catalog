@@ -1,0 +1,91 @@
+domain: catalog
+prefix: CAT
+summary: Service and node registration in the catalog, anti-entropy sync, service kinds and tag overrides, plus the KV store with CAS, flags and transactions.
+patterns: [repository, observer, command]
+pattern_details:
+  repository:
+    roles:
+      repositories: [Store]
+      storage: memdb
+    evidence: ["agent/consul/state/catalog.go", "agent/consul/state/catalog_schema.go"]
+    note: "raft-materialized memdb store behind state.Store accessors"
+  observer:
+    roles:
+      subject: [LocalState, Store]
+      listeners: [notifyHandlers, EventPublisher]
+    evidence: ["agent/local/state.go", "agent/consul/state/catalog_events.go", "agent/consul/stream/event_publisher.go"]
+    note: "local state changes trigger TriggerSyncChanges on the anti-entropy syncer; catalog changes published to stream subscribers"
+  command:
+    roles:
+      invoker: Txn
+      command: [TxnNodeOp, TxnServiceOp, TxnCheckOp, TxnSessionOp, TxnKVOp]
+      receiver: Store
+    evidence: ["agent/consul/txn_endpoint.go"]
+    note: "catalog mutations packaged as TxnOps applied atomically in one transaction"
+entities:
+  Node:
+  - id
+  - node
+  - address
+  - datacenter
+  - meta
+  - tagged_addresses
+  Service:
+  - id
+  - service
+  - tags
+  - meta
+  - port
+  - address
+  - kind
+  - enable_tag_override
+  KVEntry:
+  - key
+  - value
+  - flags
+  - session
+  - lock_index
+  - modify_index
+  - create_index
+states:
+  Service: registered -> deregistered
+  KVEntry: absent -> present -> locked -> unlocked | deleted
+permissions:
+  operator: [register_node, register_service, deregister_service, write_kv, delete_kv]
+  service_owner: [register_service, deregister_service, read_kv]
+rules:
+  CAT-R01: Nodes and services are registered on an agent and replicated to the catalog; deregistering removes the service from discovery.
+  CAT-R02: A service registration must belong to a node and may declare address, port, tags, meta, weights and checks.
+  CAT-R03: Service kinds include typical, connect-proxy, mesh-gateway, terminating-gateway, ingress-gateway, api-gateway and inference-gateway.
+  CAT-R04: When enable_tag_override is set, service instance tags override the service-level tags during catalog sync.
+  CAT-R05: KV entries are keyed by path, hold opaque bytes plus flags and an optional session, and track create and modify indexes.
+  CAT-R06: KV writes support compare-and-swap on the modify index so concurrent writers cannot silently overwrite each other.
+  CAT-R07: KV supports delete, recursive delete-tree and lock acquire/release operations bound to sessions.
+  CAT-R08: Multi-key operations go through the transaction endpoint applying KV, node, service, check and session ops atomically.
+  CAT-R09: Agents reconcile local state with the catalog via anti-entropy sync, correcting drift between agent and server state.
+  CAT-R10: Health-filtered discovery returns only passing and warning instances and weights them for DNS responses.
+use_cases:
+  CAT-UC01:
+    priority: P1
+    story: Service registers on an agent and becomes discoverable
+    rules: [CAT-R01, CAT-R02, CAT-R09]
+    acceptance:
+      - "Given a node agent, when a service is registered locally, then anti-entropy syncs it to the catalog and discovery returns it"
+  CAT-UC02:
+    priority: P1
+    story: Client writes a KV value with CAS protection
+    rules: [CAT-R05, CAT-R06]
+    acceptance:
+      - "Given an existing KV entry, when a writer CAS-updates with the current modify index, then the write succeeds only if unchanged"
+  CAT-UC03:
+    priority: P2
+    story: Distributed lock acquired via KV session
+    rules: [CAT-R07]
+    acceptance:
+      - "Given a session, when a client acquires a KV lock key, then other sessions cannot acquire it until release or expiry"
+edge_cases:
+  - "CAS on stale modify index -> CAT-R06"
+  - "delete-tree on a prefix -> CAT-R07"
+  - "tag override enabled -> CAT-R04"
+  - "agent restart with local state -> CAT-R09"
+  - "service deregister while checks remain -> CAT-R01"

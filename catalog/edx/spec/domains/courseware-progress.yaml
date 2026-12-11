@@ -1,0 +1,137 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: courseware-progress
+prefix: CWP
+summary: Courseware access checks (visibility, start date, prerequisites, enrollment, audit expiry) and
+  per-user block progress and completion.
+patterns: [chain-of-responsibility, composite, plugin-architecture]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      handler: _has_access_course
+      chain: [_visible_to_nonstaff_users, check_course_open_for_learner, _can_view_courseware_with_prerequisites, check_course_expired, _has_staff_access_to_block]
+    evidence: ["lms/djangoapps/courseware/access.py", "lms/djangoapps/courseware/access_response.py", "lms/djangoapps/courseware/courses.py"]
+    note: "_has_access_course.can_load runs ordered checks that each return a typed AccessResponse error or grant"
+  composite:
+    roles:
+      component: XBlock
+      composite: [CourseBlock, SequenceBlock, VerticalBlock]
+    evidence: ["xmodule/x_module.py", "xmodule/seq_block.py", "xmodule/course_block.py"]
+    note: "course blocks form a has_children/get_children tree; aggregators derive state from child blocks"
+  plugin-architecture:
+    roles:
+      host: XBlock
+      plugins: [BlockCompletionTransformer]
+      registry: "stevedore entry points"
+    evidence: ["pyproject.toml", "lms/djangoapps/course_api/blocks/transformers/block_completion.py", "xmodule/x_module.py"]
+    note: "XBlocks and block-structure transformers register through setuptools entry points (stevedore)"
+entities:                   # Entity: [fields]
+  StudentModule:
+  - id
+  - user_id
+  - course_id
+  - module_state_key
+  - state
+  - module_type
+  - created
+  - modified
+  BlockCompletion:
+  - id
+  - user_id
+  - course_id
+  - block_key
+  - complete
+  - completion
+  - version
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  StudentModule: "empty -> initialized -> in_progress -> done"
+  BlockCompletion: "incomplete -> complete"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  learner: [load_courseware, mark_progress, view_own_progress]
+  course_staff: [load_courseware, view_all_progress, reset_progress]
+  staff: [load_courseware, view_all_progress, reset_progress]
+  visitor: [load_about_only]
+rules:
+  CWP-R01: Loading courseware requires, in order, that the course is visible to non-staff users, that the course
+    is open for the learner, that prerequisite courses are fulfilled and that the learner's access has not
+    expired; each failed check returns a typed error.
+  CWP-R02: Course staff bypass every learner-facing check in the load chain; masquerading staff count as staff.
+  CWP-R03: Content before the course start date is denied unless the global setting disables start dates;
+    masquerading as a student still enforces start dates.
+  CWP-R04: Beta testers access content days_early_for_beta days before the effective start date.
+  CWP-R05: An audit-mode enrollment in a course with a configured access duration expires at the later of the
+    enrollment creation date and the course start, plus that duration; masquerading users are exempt.
+  CWP-R06: Course blocks require an active enrollment unless the course visibility is public and the unenrolled
+    access flag is enabled for the course.
+  CWP-R07: Anonymous visitors may load only courses whose visibility allows public access; authenticated visitors
+    still need enrollment for private courses.
+  CWP-R08: Content guarded by milestone requirements stays inaccessible until all required prerequisite content
+    is completed by the learner.
+  CWP-R09: Block completion is stored per user per block; blocks marked excluded never count toward completion
+    while aggregator blocks complete when every non-excluded child is complete.
+  CWP-R10: Completing a graded block updates the learner's scores and may recompute subsection and course grades.
+  CWP-R11: The completion summary reports counts of complete and incomplete units and identifies the latest
+    completed block as the resume point.
+  CWP-R12: A learner keeps the ability to see the course exists after the enrollment window closes, because
+    see_exists passes when either load or enroll access is granted.
+  CWP-R13: Learners see grades computed over visible grades only; staff see the full grade breakdown.
+  CWP-R14: An expired audit enrollment receives an expired-access response that includes the expiration date
+    and any upgrade deadline.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  CWP-UC01:
+    priority: P1
+    story: Enrolled learner opens course content
+    rules:
+    - CWP-R01
+    - CWP-R02
+    - CWP-R06
+    acceptance:
+    - Given an active enrollment and an open course, when the learner opens a unit, then the content renders
+    - Given a learner without enrollment in a private course, when they open a unit, then enrollment is required
+  CWP-UC02:
+    priority: P1
+    story: Learner is blocked before the course start
+    rules:
+    - CWP-R03
+    - CWP-R04
+    acceptance:
+    - Given a course starting tomorrow, when a learner opens content today, then a start-date error is returned
+    - Given a beta tester, when they open content within days_early_for_beta of start, then access is granted
+  CWP-UC03:
+    priority: P1
+    story: Learner completes blocks and tracks progress
+    rules:
+    - CWP-R09
+    - CWP-R10
+    - CWP-R11
+    acceptance:
+    - Given a sequence of completable blocks, when the learner completes each one, then the completion summary
+      counts them and the resume point advances
+    - Given an aggregator unit whose children are all complete, when progress is computed, then the unit shows
+      complete
+  CWP-UC04:
+    priority: P2
+    story: Audit learner hits the access expiration
+    rules:
+    - CWP-R05
+    - CWP-R14
+    acceptance:
+    - Given an audit enrollment older than the course access duration, when the learner opens content, then an
+      expired-access error with the expiration date is returned
+    - Given the same learner masquerading check, when staff masquerades as the student, then access is granted
+  CWP-UC05:
+    priority: P2
+    story: Learner with unmet prerequisite cannot enter course
+    rules:
+    - CWP-R01
+    - CWP-R08
+    acceptance:
+    - Given a course listing an unpassed prerequisite, when the learner tries to load it, then access is denied
+    - Given all prerequisites passed, when the learner loads the course, then access is granted
+edge_cases:
+- Staff user masquerades as student before course start -> CWP-R03
+- Audit enrollment created before course start, expiration counts from course start -> CWP-R05
+- Public-outline course opened by anonymous visitor -> CWP-R07
+- Aggregator block with one excluded child incomplete -> CWP-R09
+- Learner completes last block, resume point is that block -> CWP-R11
+- Enrollment window closed but learner already enrolled -> CWP-R12

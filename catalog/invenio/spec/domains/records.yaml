@@ -1,0 +1,101 @@
+domain: records
+prefix: REC
+summary: Records are the published unit of research output; they start as drafts, go through schema-validated publish, carry persistent identifiers and versions, and can be embargoed or deleted.
+patterns: [plugin-architecture, command, state-machine, embedded-queue, observer]
+pattern_details:
+  plugin-architecture:
+    roles:
+      host: RDMRecordServiceConfig
+      plugins: [AccessComponent, MetadataComponent, PIDsComponent, ParentPIDsComponent, ReviewComponent, RecordDeletionComponent, SignalComponent, InternalNotesComponent, RDMDraftFilesComponent, CustomFieldsComponent, ContentModerationComponent]
+      hook: "components list via RDM_RECORDS_SERVICE_COMPONENTS"
+    evidence: ["invenio-rdm-records/invenio_rdm_records/services/config.py", "invenio-rdm-records/invenio_rdm_records/services/components/"]
+    note: "service methods fan out to every ServiceComponent hook; set is configurable"
+  command:
+    roles:
+      invoker: UnitOfWork
+      command: [RecordCommitOp, RecordDeleteOp, RecordIndexOp, RecordBulkIndexOp, RecordIndexDeleteOp, IndexRefreshOp, TaskOp, TaskRevokeOp, ChangeNotificationOp]
+      receiver: "record store, search indexer, celery registry"
+    evidence: ["invenio-records-resources/invenio_records_resources/services/uow.py"]
+    note: "service methods register Operation objects executed on uow.commit()"
+  state-machine:
+    roles:
+      entities: [Draft, Record, PersistentIdentifier]
+      guards: [IfDraft, IfDeleted, IfRecordDeleted, IfNewRecord]
+    evidence: ["invenio-rdm-records/invenio_rdm_records/services/generators.py", "invenio-drafts-resources/invenio_drafts_resources/services/records/service.py"]
+    note: "draft -> published -> embargoed -> deleted; PIDs move active -> redirected -> deleted"
+  embedded-queue:
+    roles:
+      jobs: [update_expired_embargos, register_or_update_pid, merge_avatars_into_groups]
+      broker: Celery
+    evidence: ["invenio-rdm-records/invenio_rdm_records/services/tasks.py", "invenio-rdm-records/invenio_rdm_records/services/pids/tasks.py", "invenio-rdm-records/invenio_rdm_records/fixtures/tasks.py"]
+    note: "scheduled celery tasks lift embargoes and register pids"
+  observer:
+    roles:
+      subject: SignalComponent
+      listeners: "receivers on invenio_rdm_records.services.signals"
+    evidence: ["invenio-rdm-records/invenio_rdm_records/services/components/signal.py", "invenio-rdm-records/invenio_rdm_records/services/signals/signals.py"]
+    note: "post-publish and record-deletion blinker signals dispatched as TaskOps"
+entities:
+  Record: [id, metadata, revision_id, created, updated, links, access]
+  Draft: [id, metadata, files, created, updated]
+  PersistentIdentifier: [pid_type, pid_value, record_id, status]
+  RecordVersion: [version_id, record_id, metadata]
+states:
+  Record: "draft -> published -> embargoed -> deleted"
+  PersistentIdentifier: "active -> redirected -> deleted"
+permissions:
+  depositor: [create_draft, read_draft, update_draft, publish, delete_own, create_version]
+  community_owner: [read_community_records, manage_community_records]
+  community_member: [submit_record, read_community_records]
+  admin: [read_all, moderate_records, manage_pids]
+  guest_requester: [request_access]
+rules:
+  REC-R01: Records are created as drafts through the records API; a draft is only visible to its creator until published.
+  REC-R02: Publishing a draft converts it into a published record and removes the draft; the draft endpoint then returns not-found.
+  REC-R03: Draft metadata is validated against the configured JSON schema before creation and again on publish.
+  REC-R04: Published records carry persistent identifiers (recid, DOI and configured schemes) resolvable through pidstore.
+  REC-R05: A persistent identifier can be redirected to another identifier; resolving a redirected PID returns a permanent redirect to the target.
+  REC-R06: Deleting a published record makes it unavailable with a gone response instead of leaking content.
+  REC-R07: New versions of a published record are created as drafts linked to the previous version and published through the same flow.
+  REC-R08: Records under embargo exist but restrict access until a scheduled task lifts the embargo at the configured date.
+  REC-R09: Only users holding update permission on a record can edit its draft or publish new versions.
+  REC-R10: Published records are indexed for search while drafts never appear in public search results.
+  REC-R11: Records can declare relations to other records (reviewed-by, supplement-to and similar link types).
+  REC-R12: Access to a record is decided by the access-control policy, which can restrict visibility to community members or named users.
+use_cases:
+  REC-UC01:
+    priority: P1
+    story: Depositor creates and publishes a research record
+    rules: [REC-R01, REC-R02, REC-R03]
+    acceptance:
+      - "Given a valid metadata payload, when the depositor posts a draft and publishes it, then the draft disappears and the record is readable by its PID"
+  REC-UC02:
+    priority: P1
+    story: Visitor resolves a record identifier
+    rules: [REC-R04, REC-R05, REC-R10]
+    acceptance:
+      - "Given a published record, when a visitor fetches its PID, then the record metadata is returned"
+      - "Given a redirected PID, when a visitor fetches it, then a permanent redirect points to the new identifier"
+  REC-UC03:
+    priority: P1
+    story: Depositor uploads a new version
+    rules: [REC-R07, REC-R09]
+    acceptance:
+      - "Given a published record, when the owner creates a version draft and publishes it, then the new version replaces it as latest"
+  REC-UC04:
+    priority: P2
+    story: Admin moderates a record deletion request
+    rules: [REC-R06]
+    acceptance:
+      - "Given an approved deletion, when the record is removed, then reading it returns gone instead of content"
+  REC-UC05:
+    priority: P2
+    story: Depositor schedules an embargoed release
+    rules: [REC-R08]
+    acceptance:
+      - "Given an embargo date in the future, when the date passes, then the scheduled task lifts restrictions automatically"
+edge_cases:
+  - "Publishing twice must not resurrect a consumed draft -> REC-R02"
+  - "Redirected PIDs must keep resolving to the moved record -> REC-R05"
+  - "Embargoed records exist in the system but are inaccessible until lift -> REC-R08"
+  - "Draft metadata failing schema validation is rejected before any draft is stored -> REC-R03"

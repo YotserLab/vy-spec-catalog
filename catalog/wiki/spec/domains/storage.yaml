@@ -1,0 +1,65 @@
+domain: storage
+prefix: STO
+summary: Content is mirrored to pluggable storage targets; an ordered outbox replays accepted changes as commits so git-like targets converge across instances.
+patterns: [strategy]
+pattern_details:
+  strategy:
+    roles:
+      context: "storage module"
+      strategy: "storage backend contract"
+      impls: ["azure", "db", "disk", "gcs", "git", "s3", "sftp storage modules"]
+    evidence: ["backend/modules/storage/"]
+    note: "page asset storage is delegated to interchangeable backend modules selected by configuration"
+entities:
+  StorageTarget: [id, siteId, module, isEnabled, contentTypes, assetDelivery, config, state]
+  StorageOutbox: [id, targetId, kind, op, path, previousPath, label, message, data, actorId, batchId, createdAt]
+  StorageSyncState: [targetId, remote, branch, commit, updatedAt]
+states:
+  StorageOutbox: "pending -> replayed"
+permissions:
+  admin: [manage_storage]
+  author: [write_pages]
+  api_client: [na: storage admin is manage:storage only]
+rules:
+  STO-R01: Each site configures storage targets per module (db, disk, s3, gcs, azure, git, sftp) selecting which content types are written and optionally served back.
+  STO-R02: Every page save, move and delete mirrors the page to its targets; assets are written to asset-capable targets in parallel.
+  STO-R03: For targets whose local copy is not shared (e.g. git working copy per pod), each change is recorded in the outbox as put/delete/move with a snapshot of the file bytes.
+  STO-R04: The sync task replays outbox entries oldest-first as commits on whichever instance runs it, so the database queue is the shared truth across HA instances.
+  STO-R05: A batchId groups changes made by one job (e.g. Check and Fix Content) into a single commit rather than one per change.
+  STO-R06: storageSyncState records the remote, branch and last agreed commit; a retargeted remote or branch restarts sync rather than diffing against an unknown commit.
+  STO-R07: "An import from a target is authoritative: it may write locked pages and deletions that normal saves refuse, tracked by an importing async context."
+  STO-R08: Pages and assets adopted from storage get their identity from the stored metadata; collisions with existing assets are guarded before adoption.
+  STO-R09: Target health is recorded as state (healthy/warning/error with message) by the storage model as it dispatches, surfaced on the admin status card.
+  STO-R10: Sensitive module config props are masked on read and an unchanged mask on write preserves the stored secret.
+  STO-R11: Asset delivery can stream or redirect via direct access URLs; servedTypes must be a subset of stored types.
+  STO-R12: Orphaned storage entries are reconciled by comparing the target's file listing against known pages and assets during sync.
+use_cases:
+  STO-UC01:
+    priority: P1
+    story: Author saves a page and it is committed to the git target.
+    rules: [STO-R02, STO-R03, STO-R04]
+    acceptance:
+      - "Given a git target enabled for pages, when a page is saved, then an outbox put entry with the file bytes is queued and the next sync commits it with the author's message"
+  STO-UC02:
+    priority: P1
+    story: Two HA instances both accept writes.
+    rules: [STO-R03, STO-R04, STO-R06]
+    acceptance:
+      - "Given two instances writing to one git remote, when sync runs, then both instances' outbox entries replay in id order as commits regardless of which pod made them"
+  STO-UC03:
+    priority: P2
+    story: Admin runs Check and Fix Content producing many changes.
+    rules: [STO-R05]
+    acceptance:
+      - "Given a content-fix run touching 40 pages, when sync replays, then the changes sharing a batchId become one commit"
+  STO-UC04:
+    priority: P2
+    story: Git remote gains a page edited externally.
+    rules: [STO-R07, STO-R08]
+    acceptance:
+      - "Given a remote commit adding a page, when sync pulls, then the page is adopted into the wiki even if a same-path local page was edit-locked"
+edge_cases:
+- "Import writes to locked page -> STO-R07 (accepted; remote authoritative)"
+- "Target retargeted to new branch -> STO-R06 (sync state reset)"
+- "Asset exists only on target -> STO-R03 (bytes preserved in outbox until pushed)"
+- "servedTypes superset of activeTypes -> STO-R11 (rejected by design)"

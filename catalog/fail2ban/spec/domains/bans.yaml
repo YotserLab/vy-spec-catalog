@@ -1,0 +1,101 @@
+domain: bans
+prefix: BAN
+summary: 'Ban lifecycle: per-IP failure counting inside findtime, promotion to ban at maxretry, bantime computation with increment options, expiry, manual unban and database restore.'
+patterns: [state-machine, observer]
+pattern_details:
+  state-machine:
+    roles:
+      context: BanTicket
+      states: [banned, unbanned]
+    evidence: ["fail2ban/server/ticket.py", "fail2ban/server/banmanager.py"]
+    note: "bans expire or are lifted manually and can be restored from the database"
+  observer:
+    roles:
+      subject: Filter
+      listeners: [ObserverThread]
+    evidence: ["fail2ban/server/filter.py", "fail2ban/server/observer.py", "fail2ban/server/jail.py"]
+    note: "filters report failureFound events; the observer thread asynchronously feeds the fail manager"
+entities:
+  FailTicket:
+  - ip
+  - time
+  - attempt
+  - retry
+  - matches
+  BanTicket:
+  - ip
+  - time
+  - bantime
+  - ban_count
+  - attempt
+  - restored
+states:
+  BanTicket: banned -> unbanned
+permissions:
+  operator:
+  - ban_unban_manually
+  - flush_bans
+  - configure_ban_time
+  analyst:
+  - read_ban_status
+rules:
+  BAN-R01: Failures accumulate per source address in the fail manager; each new failure inside findtime increments the retry count and merges matches bounded by maxMatches.
+  BAN-R02: When an address reaches maxretry failures within findtime, its FailTicket is promoted to a BanTicket and queued for the jail actions.
+  BAN-R03: Failures older than findtime are purged from the fail list, so the count effectively resets outside the sliding window.
+  BAN-R04: A BanTicket records the address, ban start time, bantime, ban count and attempt; tickets restored from the database are flagged restored.
+  BAN-R05: A ban expires when the current time exceeds ban start plus bantime; expired tickets are removed by the periodic unban cycle.
+  BAN-R06: With bantime.increment, the next bantime derives from the previous ban count via factor, formula or multipliers, capped by maxtime and randomized by rndtime.
+  BAN-R07: Manual unban removes the ticket and notifies the jail actions; unban --all clears every active ban.
+  BAN-R08: Restored bans correct their remaining bantime by elapsed time since ban start; tickets whose remaining time is not positive are skipped.
+  BAN-R09: New failures arriving for an already banned address do not create additional fail entries; reban logic may instead prolong the active ban.
+  BAN-R10: Bans and banned-IP history persist in SQLite so active bans survive restarts and feed bantime.increment.
+  BAN-R11: Addresses in ignoreip are filtered before a failure is queued, so they never reach the ban list.
+use_cases:
+  BAN-UC01:
+    priority: P1
+    story: Repeated SSH failures result in a ban
+    rules:
+    - BAN-R01
+    - BAN-R02
+    - BAN-R05
+    acceptance:
+    - Given maxretry 5 and findtime 10m, when an IP produces 5 failures within the window, then it is banned for bantime and the action executes
+    - Given a ban older than bantime, when the unban cycle runs, then the ticket is removed and the action unbans it
+  BAN-UC02:
+    priority: P1
+    story: Repeat offenders get exponentially longer bans
+    rules:
+    - BAN-R06
+    - BAN-R10
+    acceptance:
+    - Given bantime.increment enabled, when an IP is banned a third time, then its bantime follows the growth formula capped at maxtime plus jitter
+  BAN-UC03:
+    priority: P2
+    story: Active bans survive a server restart
+    rules:
+    - BAN-R04
+    - BAN-R08
+    - BAN-R10
+    acceptance:
+    - Given a database with current bans, when the jail starts, then valid bans are reinstated with corrected remaining time and expired ones skipped
+  BAN-UC04:
+    priority: P2
+    story: Operator unbans an address manually
+    rules:
+    - BAN-R07
+    - BAN-R11
+    acceptance:
+    - Given a banned IP, when unban <ip> is issued, then the ticket is removed and the jail action unban command runs
+  BAN-UC05:
+    priority: P3
+    story: Analyst inspects the current ban list
+    rules:
+    - BAN-R04
+    - BAN-R05
+    acceptance:
+    - Given active bans, when status is queried, then banned addresses with ban end times are listed per jail
+edge_cases:
+- Failures observed for an already banned IP are not re-added as new failures -> BAN-R09
+- A restored ban whose remaining bantime is zero or negative is ignored instead of re-banned -> BAN-R08
+- Stored matches per failure are truncated to the most recent maxMatches entries -> BAN-R01
+- Ban tickets carry a ban count used by the increment formula on subsequent bans -> BAN-R06

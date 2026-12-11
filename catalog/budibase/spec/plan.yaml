@@ -1,0 +1,199 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend_api: "Node.js/TypeScript Koa server (packages/server)"
+  background_worker: "Node.js worker process (packages/worker) for automation execution and scheduled jobs"
+  shared_core: "packages/backend-core for db access, security and users; packages/types for the document model"
+  database: "Apache CouchDB: one dedicated database per app plus a shared workspace database"
+  cache_queue: "Redis for cache, sessions and job queues"
+  object_storage: "S3-compatible object storage (MinIO or AWS S3) for attachments, local disk fallback"
+  frontend_builder: "Svelte SPA (packages/builder + frontend-core) for app building and runtime"
+  auth: "email/password sessions, OIDC/SCIM SSO, per-app role-based permissions"
+decisions:
+  D01:
+    decision: "Each app gets a dedicated CouchDB database isolated from other apps in the workspace"
+    because: "per-app isolation by design (APP-R11): independent data lifecycle, deletion and scaling"
+    rejected: "single shared database with app_id columns on every document"
+    accepted_loss: "cross-app queries need workspace-level APIs instead of direct joins"
+    revisit_when: "workloads need cross-app relational queries at scale"
+  D02:
+    decision: "Roles are builtin permission sets (PUBLIC, READ_ONLY, WRITE, POWER, ADMIN) plus custom roles inheriting a builtin base and other roles"
+    because: "uniform permission levels READ/WRITE/EXECUTE/ADMIN (ROL-R01) with an inheritance chain (ROL-R03) keep authorization predictable"
+    rejected: "per-user permission grants without role abstraction"
+    accepted_loss: "effective permissions must be computed as a union along the inheritance chain on each request"
+    revisit_when: "permission matrices grow beyond what role unions can express"
+  D03:
+    decision: "Automations run asynchronously through a job queue consumed by the worker process"
+    because: "automation runs are queued with concurrency quotas (AUT-R12) so heavy steps never block API requests"
+    rejected: "synchronous in-request execution of automation steps"
+    accepted_loss: "run results are eventually consistent; test runs are the synchronous escape hatch (AUT-R11)"
+    revisit_when: "latency-sensitive automations need sub-second end-to-end execution"
+  D04:
+    decision: "External SQL/REST datasources are mapped into Budibase tables with junction tables for many-to-many links"
+    because: "lets screens, rows and automations treat remote data like internal tables (DSC-R02, DSC-R04, TAB-R09)"
+    rejected: "per-datasource bespoke query UI without a unified table model"
+    accepted_loss: "remote schema drift requires re-introspection (DSC-R08) and remote rows use a synthetic rev (DSC-R13)"
+    revisit_when: "a datasource type cannot be expressed through the table/row abstraction"
+data_model:
+  WorkspaceApp:
+    fields: [id, name, url, navigation, theme, customTheme, isDefault, disabled, projectIds]
+    relations:
+      - {to: Table, kind: one-to-many, via: "app's dedicated database (APP-R11)"}
+      - {to: Screen, kind: one-to-many, via: "app's dedicated database (APP-R11)"}
+  Automation:
+    fields: [id, name, definition, disabled, trigger, steps, schema]
+    relations:
+      - {to: AutomationStep, kind: one-to-many, via: steps}
+      - {to: AutomationRun, kind: one-to-many, via: AutomationRun.automationId}
+  AutomationStep:
+    fields: [id, type, stepId, inputs, outputs, internal]
+    relations:
+      - {to: Automation, kind: many-to-one, via: "Automation.definition.steps"}
+  AutomationRun:
+    fields: [id, automationId, status, trigger, logs, outputs]
+    relations:
+      - {to: Automation, kind: many-to-one, via: automationId}
+  Datasource:
+    fields: [id, name, type, source, config, schemas, entities, isDeployed]
+    relations:
+      - {to: Query, kind: one-to-many, via: Query.datasourceId}
+      - {to: RestTemplate, kind: one-to-many, via: "datasource (DSC-R05)"}
+  Query:
+    fields: [id, name, datasourceId, query, fields, schema, parameters]
+    relations:
+      - {to: Datasource, kind: many-to-one, via: datasourceId}
+  RestTemplate:
+    fields: [id, name, path, method, headers, body]
+    relations:
+      - {to: Datasource, kind: many-to-one, via: "datasource (DSC-R05)"}
+  Role:
+    fields: [id, name, permissionId, inherits, permissions, uiMetadata]
+    relations:
+      - {to: Permission, kind: many-to-many, via: permissions}
+      - {to: Role, kind: many-to-many, via: inherits}
+  BuiltinPermission:
+    fields: [id, name, permissions]
+    relations:
+      - {to: Permission, kind: many-to-many, via: permissions}
+  Permission:
+    fields: [type, level]
+  Row:
+    fields: [id, tableId, data, rev, createdAt, updatedAt]
+    relations:
+      - {to: Table, kind: many-to-one, via: tableId}
+      - {to: Attachment, kind: one-to-many, via: "attachment columns in data (ROW-R06)"}
+  Attachment:
+    fields: [url, key, size, extension]
+    relations:
+      - {to: Row, kind: many-to-one, via: "row attachment column"}
+  SearchQuery:
+    fields: [luceneQuery, sort, limit, skip]
+  Screen:
+    fields: [id, name, layoutId, routing, props, components, showNavigation, variant]
+    relations:
+      - {to: WorkspaceApp, kind: many-to-one, via: "app's dedicated database (APP-R11)"}
+      - {to: Layout, kind: many-to-one, via: layoutId}
+      - {to: Component, kind: one-to-many, via: components}
+      - {to: Table, kind: many-to-many, via: "data-bound components (SCR-R05)"}
+  Layout:
+    fields: [id, name, props, components]
+    relations:
+      - {to: Component, kind: one-to-many, via: components}
+  Component:
+    fields: [id, type, styles, children, eventHandlers]
+    relations:
+      - {to: Component, kind: one-to-many, via: children}
+  Navigation:
+    fields: [links, logoUrl]
+  Table:
+    fields: [id, name, sourceType, schema, views, primary, primaryDisplay, indexes, rowHeight]
+    relations:
+      - {to: WorkspaceApp, kind: many-to-one, via: "app's dedicated database (APP-R11)"}
+      - {to: FieldSchema, kind: one-to-many, via: schema}
+      - {to: View, kind: one-to-many, via: views}
+      - {to: Row, kind: one-to-many, via: Row.tableId}
+      - {to: Table, kind: many-to-many, via: "LINK columns (TAB-R08)"}
+  FieldSchema:
+    fields: [name, type, subtype, constraints, autocolumn, default]
+    relations:
+      - {to: Table, kind: many-to-one, via: "Table.schema"}
+  View:
+    fields: [id, name, schema, sort, filters, groupBy, calculationFields]
+    relations:
+      - {to: Table, kind: many-to-one, via: "Table.views"}
+  User:
+    fields: [id, email, firstName, lastName, tenantId, roles, builder, admin, userGroups, status, ssoId]
+    relations:
+      - {to: Role, kind: many-to-many, via: roles}
+      - {to: UserGroup, kind: many-to-many, via: userGroups}
+      - {to: Invite, kind: one-to-many, via: "Invite.email"}
+  Invite:
+    fields: [id, email, info, expiresAt]
+    relations:
+      - {to: User, kind: many-to-one, via: email}
+  UserGroup:
+    fields: [id, name, memberUserIds]
+    relations:
+      - {to: User, kind: many-to-many, via: memberUserIds}
+  UserBindings:
+    fields: [userId, roleId, globalId, provider, providerType]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: Role, kind: many-to-one, via: roleId}
+contracts:
+  row_api:
+    kind: http
+    producer: row
+    consumers: [screen, automation]
+    idempotency: "row writes validated against schema and applied with CouchDB rev optimistic concurrency (ROW-R07, ROW-R13)"
+    rules: [ROW-R01, ROW-R02, ROW-R07, ROW-R09, ROW-R10, ROW-R13]
+  screen_runtime:
+    kind: screen
+    producer: screen
+    consumers: [app, role]
+    idempotency: "screens are read-only builder artifacts; renders are idempotent (SCR-R12)"
+    rules: [SCR-R01, SCR-R02, SCR-R03, SCR-R05, SCR-R07]
+  automation_queue:
+    kind: queue
+    producer: [row, automation]
+    consumers: [automation]
+    idempotency: "each AutomationRun is a distinct queued record; test runs are isolated (AUT-R11, AUT-R12)"
+    on_failure: "a failing step marks the run failed and stops subsequent steps; errors land in AutomationRun.logs (AUT-R07)"
+    rules: [AUT-R01, AUT-R02, AUT-R03, AUT-R05, AUT-R07, AUT-R12]
+  automation_webhook:
+    kind: http
+    producer: automation
+    consumers: [external_webhook_callers]
+    idempotency: "each inbound payload creates a run; replays produce duplicate runs unless the automation deduplicates"
+    on_failure: "invalid payloads fail the run before steps execute; trigger filters stop non-matching runs (AUT-R03)"
+    rules: [AUT-R09, AUT-R13, AUT-R04]
+  cron_triggers:
+    kind: job
+    producer: automation
+    consumers: [automation]
+    idempotency: "cron fires once per schedule occurrence; missed schedules re-fire once after restart (AUT-R10)"
+    on_failure: "missed or failed cron runs are logged on the AutomationRun; disabled automations never fire (AUT-R04, AUT-R10)"
+    rules: [AUT-R10, AUT-R04, AUT-R12]
+  datasource_queries:
+    kind: http
+    producer: datasource
+    consumers: [table, row]
+    idempotency: "saved queries are parameterized and re-executed per request; results cached per request context (DSC-R07, DSC-R08)"
+    on_failure: "remote errors surface to the caller; schema drift requires re-introspection (DSC-R08, DSC-R11)"
+    rules: [DSC-R02, DSC-R07, DSC-R08, DSC-R09, DSC-R13]
+  user_management:
+    kind: http
+    producer: user
+    consumers: [role, app]
+    idempotency: "invites are single-use with expiresAt; accepting creates the user once (USR-R03)"
+    rules: [USR-R01, USR-R02, USR-R03, USR-R05, USR-R07, USR-R08]
+external:
+  - couchdb
+  - redis
+  - s3_compatible_object_storage
+  - smtp_server
+  - oidc_identity_provider
+  - scim_identity_provider
+  - external_sql_databases
+  - external_rest_apis
+  - external_webhook_callers
+structure: "packages/server (API), packages/worker (jobs), packages/backend-core (db/security), packages/builder + frontend-core (Svelte UI), packages/types (shared model)"

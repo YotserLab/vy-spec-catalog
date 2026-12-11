@@ -1,0 +1,201 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP application (civicrm-core) embedded in Drupal, WordPress or Backdrop CMS hosts"
+  orm: "CiviCRM DAO layer over the host CMS database API"
+  datastore: "MySQL/MariaDB single database per installation (multi-tenant discarded)"
+  api: "APIv3 legacy actions plus APIv4 entity actions with per-entity permission checks (NF05)"
+  frontend: "Smarty templates and AngularJS admin screens (out of scope)"
+  jobs: "cron-triggered jobs for membership status recalculation and recurring contributions"
+decisions:
+  D01:
+    decision: "Run as PHP inside a host CMS (Drupal, WordPress or Backdrop) instead of standalone"
+    because: "Upstream civicrm-core ships CMS integration modules, settings and hooks; authentication and users are delegated to the host (discarded auth pack)"
+    rejected: "A standalone CRM application with its own user system"
+    accepted_loss: "Release cadence and bootstrap are coupled to the host CMS"
+    revisit_when: "Upstream ships a supported standalone runtime"
+  D02:
+    decision: "Keep all CRM entities in one relational database"
+    because: "Vision and schema share one database; multi-tenant isolation was verified absent (discarded multi-tenant pack)"
+    rejected: "Per-domain or per-campaign data stores"
+    accepted_loss: "One large shared schema serves every entity"
+    revisit_when: "Upstream introduces sharding or per-tenant databases"
+  D03:
+    decision: "Model statuses and types as extensible option groups, not closed enums"
+    because: "NF03: option-group values are administrator-extensible defaults, not closed enums"
+    rejected: "Fixed enum columns for statuses and financial types"
+    accepted_loss: "Referential integrity for option values is enforced in code, not the schema"
+    revisit_when: "Upstream makes any option group a closed set"
+  D04:
+    decision: "Use soft delete with restore flows for most entities"
+    because: "NF02: is_deleted flags and restore flows are the default; hard deletion is reserved for explicit operations"
+    rejected: "Hard deletes as the default removal mechanism"
+    accepted_loss: "Deleted rows persist and every query must respect is_deleted"
+    revisit_when: "Upstream changes the deletion model for core entities"
+  D05:
+    decision: "Store and compare monetary amounts with bcmath precision of 5 decimal places"
+    because: "NF01: amounts are per currency and payment completion compares at 5-decimal precision"
+    rejected: "Float or integer-cent storage for money"
+    accepted_loss: "Amount handling must consistently use bcmath helpers"
+    revisit_when: "Upstream adopts a different monetary precision contract"
+data_model:
+  Activity:
+    fields: [id, activity_type_id, subject, details, activity_date_time, status_id, is_current_revision, source_contact_id, parent_id, campaign_id, contribution_id, membership_id, is_test, is_bulk_email, result]
+    relations:
+      - {to: ActivityType, kind: many-to-one, via: activity_type_id}
+      - {to: ActivityStatus, kind: many-to-one, via: status_id}
+      - {to: Contact, kind: many-to-one, via: source_contact_id}
+      - {to: Activity, kind: many-to-one, via: parent_id}
+      - {to: Campaign, kind: many-to-one, via: campaign_id}
+      - {to: Contribution, kind: many-to-one, via: contribution_id}
+      - {to: Membership, kind: many-to-one, via: membership_id}
+  ActivityContact:
+    fields: [id, activity_id, contact_id, record_type_id]
+    relations:
+      - {to: Activity, kind: many-to-one, via: activity_id}
+      - {to: Contact, kind: many-to-one, via: contact_id}
+  ActivityStatus:
+    fields: [id, name, label, is_reserved, is_default]
+  ActivityType:
+    fields: [id, name, label, is_reserved, icon]
+  Campaign:
+    fields: [id, name, title, description, campaign_type_id, status_id, parent_id, is_active, start_date, end_date, goal_revenue, goal_general, actual_revenue, actual_cost, expected_revenue, expected_cost, external_identifier, exposure, url, managers]
+    relations:
+      - {to: Campaign, kind: many-to-one, via: parent_id}
+  CampaignGroup:
+    fields: [id, campaign_id, entity_table, entity_id, group_type]
+    relations:
+      - {to: Campaign, kind: many-to-one, via: campaign_id}
+  Contact:
+    fields: [id, contact_type, contact_sub_type, display_name, first_name, last_name, legal_name, is_deleted, is_deceased, do_not_email, do_not_sms, do_not_phone, is_opt_out, source, created_date, created_id, modified_date]
+  Address:
+    fields: [id, contact_id, is_primary, street_address, supplemental_address_1, city, postal_code, country_id, state_province_id, county_id]
+    relations:
+      - {to: Contact, kind: many-to-one, via: contact_id}
+  Email:
+    fields: [id, contact_id, email, is_primary, is_bulk_mail, on_hold, hold_date, reset_date, signature_text]
+    relations:
+      - {to: Contact, kind: many-to-one, via: contact_id}
+  Phone:
+    fields: [id, contact_id, phone, phone_numeric, is_primary, location_type_id, do_not_call]
+    relations:
+      - {to: Contact, kind: many-to-one, via: contact_id}
+  Contribution:
+    fields: [id, contact_id, financial_type_id, contribution_status_id, total_amount, net_amount, fee_amount, currency, receive_date, trxn_id, invoice_id, contribution_recur_id, payment_instrument_id, is_template, non_deductible_amount, honor_contact_id, campaign_id]
+    relations:
+      - {to: Contact, kind: many-to-one, via: contact_id}
+      - {to: FinancialType, kind: many-to-one, via: financial_type_id}
+      - {to: ContributionRecur, kind: many-to-one, via: contribution_recur_id}
+      - {to: Contact, kind: many-to-one, via: honor_contact_id}
+      - {to: Campaign, kind: many-to-one, via: campaign_id}
+  FinancialType:
+    fields: [id, name, description, is_active, is_deductible, is_reserved]
+  ContributionRecur:
+    fields: [id, contact_id, amount, frequency_unit, frequency_interval, contribution_status_id, start_date, next_scheduled_date, installment_number, payment_token_id, auto_renew]
+    relations:
+      - {to: Contact, kind: many-to-one, via: contact_id}
+  Payment:
+    fields: [id, contribution_id, financial_trxn_id, total_amount, currency, payment_date, is_completed, is_refunded, instrument_id]
+    relations:
+      - {to: Contribution, kind: many-to-one, via: contribution_id}
+  ContributionSoft:
+    fields: [id, contribution_id, contact_id, amount, soft_credit_type_id]
+    relations:
+      - {to: Contribution, kind: many-to-one, via: contribution_id}
+      - {to: Contact, kind: many-to-one, via: contact_id}
+  LineItem:
+    fields: [id, contribution_id, price_field_value_id, label, qty, unit_price, line_total, tax_amount, line_total_inclusive]
+    relations:
+      - {to: Contribution, kind: many-to-one, via: contribution_id}
+  Group:
+    fields: [id, name, title, description, group_type_id, is_active, saved_search_id, parents, children, where]
+    relations:
+      - {to: Group, kind: many-to-many, via: parents}
+  GroupContact:
+    fields: [id, contact_id, group_id, status, location_id, date_added]
+    relations:
+      - {to: Contact, kind: many-to-one, via: contact_id}
+      - {to: Group, kind: many-to-one, via: group_id}
+  SubscriptionHistory:
+    fields: [id, contact_id, group_id, status, date]
+    relations:
+      - {to: Contact, kind: many-to-one, via: contact_id}
+      - {to: Group, kind: many-to-one, via: group_id}
+  Tag:
+    fields: [id, name, parent_id, used_for_contact, used_for_activity, color]
+    relations:
+      - {to: Tag, kind: many-to-one, via: parent_id}
+  EntityTag:
+    fields: [id, entity_table, entity_id, tag_id]
+    relations:
+      - {to: Tag, kind: many-to-one, via: tag_id}
+  MembershipType:
+    fields: [id, name, membership_type, financial_type_id, minimum_fee, duration_unit, duration_interval, period_type, fixed_period_start_day, fixed_period_rollover_day, auto_renew, relationship_type_id, relationship_direction, member_of_contact_id, domain_id, visibility, is_active]
+    relations:
+      - {to: FinancialType, kind: many-to-one, via: financial_type_id}
+      - {to: RelationshipType, kind: many-to-one, via: relationship_type_id}
+      - {to: Contact, kind: many-to-one, via: member_of_contact_id}
+  MembershipStatus:
+    fields: [id, name, label, is_current_member, is_admin, is_default, is_active, start_event, end_event, start_event_adjust_unit, start_event_adjust_interval, end_event_adjust_unit, end_event_adjust_interval]
+  Membership:
+    fields: [id, contact_id, membership_type_id, status_id, join_date, start_date, end_date, is_override, is_pay_later, owner_membership_id, contribution_recur_id, campaign_id]
+    relations:
+      - {to: Contact, kind: many-to-one, via: contact_id}
+      - {to: MembershipType, kind: many-to-one, via: membership_type_id}
+      - {to: MembershipStatus, kind: many-to-one, via: status_id}
+      - {to: Membership, kind: many-to-one, via: owner_membership_id}
+      - {to: ContributionRecur, kind: many-to-one, via: contribution_recur_id}
+      - {to: Campaign, kind: many-to-one, via: campaign_id}
+  MembershipLog:
+    fields: [id, membership_id, status_id, modified_id, modified_date]
+    relations:
+      - {to: Membership, kind: many-to-one, via: membership_id}
+      - {to: MembershipStatus, kind: many-to-one, via: status_id}
+  MembershipPayment:
+    fields: [id, membership_id, contribution_id]
+    relations:
+      - {to: Membership, kind: many-to-one, via: membership_id}
+      - {to: Contribution, kind: many-to-one, via: contribution_id}
+  RelationshipType:
+    fields: [id, name_a_b, name_b_a, contact_type_a, contact_type_b, contact_sub_type_a, contact_sub_type_b, is_active, is_reserved, is_contact_a_to_b, is_symmetric]
+  Relationship:
+    fields: [id, contact_id_a, contact_id_b, relationship_type_id, start_date, end_date, is_active]
+    relations:
+      - {to: Contact, kind: many-to-one, via: contact_id_a}
+      - {to: Contact, kind: many-to-one, via: contact_id_b}
+      - {to: RelationshipType, kind: many-to-one, via: relationship_type_id}
+contracts:
+  api-entity-actions:
+    kind: http
+    producer: contacts
+    consumers: ["API clients"]
+    idempotency: "APIv4 entity actions are write-once per call; permission checks run per entity/action in the backend (NF05)"
+    rules: [CON-R01, CON-R02, CTB-R01, MEM-R01, CAM-R01, ACT-R01]
+  contribution-page-submit:
+    kind: http
+    producer: "CMS host"
+    consumers: [contributions]
+    idempotency: "Contribution page submissions deduplicate by transaction id where provided"
+    rules: [CTB-R02, CTB-R03, CTB-R04, CTB-R05]
+  payment-processor-webhook:
+    kind: http
+    producer: "payment processors"
+    consumers: [contributions]
+    idempotency: "trxn_id deduplicates processor notifications; amounts compare at 5-decimal bcmath precision (NF01)"
+    rules: [CTB-R06, CTB-R07, CTB-R08, CTB-R09]
+  membership-status-job:
+    kind: job
+    producer: memberships
+    consumers: [contributions, activities]
+    idempotency: "Status recalculation is date-derived and idempotent; re-runs produce the same statuses"
+    on_failure: "Failed runs retry on the next cron invocation; partial writes roll back per NF04"
+    rules: [MEM-R02, MEM-R03, MEM-R04, MEM-R05, MEM-R06]
+external:
+  - "CMS host"
+  - "API clients"
+  - "payment processors"
+  - "mailing engine"
+structure:
+  - "Civi/ core entity and DAO code"
+  - "api/ APIv3 and APIv4 action layers"
+  - "CRM/Core/BAO business objects per domain"
+  - "ang/ and templates/ admin screens (out of scope)"

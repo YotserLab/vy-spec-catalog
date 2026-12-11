@@ -1,0 +1,217 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: Python 3 (ansible-core CLI)
+  execution: agentless push over connection plugins (ssh, paramiko, local, psrp, winrm)
+  playbooks: YAML plays, tasks, handlers, roles, blocks/rescue/always
+  templating: Jinja2 expressions, filters, lookups, template module
+  variables: precedence-ordered vars, facts, group_vars/host_vars, magic variables
+  secrets: ansible-vault file encryption plus no_log masking
+  inventory: plugin-based (ini, yaml, scripts, dynamic inventory) with group patterns
+  packaging: ansible-galaxy collections/roles as signed tarballs with requirements.yml
+  plugins: action, callback, filter, lookup, test, become, vars, connection plugins
+decisions:
+  D01:
+    decision: "Agentless execution: the controller pushes modules over connection plugins instead of running a target daemon (NF03, constraints.infra_allowed)."
+    because: "No agent install or upgrade on managed hosts; credentials and modules travel per task."
+    rejected: "Agent-based model like Puppet/Ruby or Salt minions."
+    accepted_loss: "Each connection must be re-established; no persistent host-side state."
+    revisit_when: "Managed hosts without SSH/WinRM reachability become a target segment."
+  D02:
+    decision: "Idempotent modules that report changed=false when desired state holds (NF01)."
+    because: "Playbook reruns must converge safely and support check mode and retries."
+    rejected: "Imperative scripts with no declared desired state."
+    accepted_loss: "Module authors must model desired state; complex modules are harder to write."
+    revisit_when: "A use case cannot be expressed idempotently even with command/shell fallback."
+  D03:
+    decision: "Variable resolution via documented precedence plus ansible-vault for at-rest secrets (NF02)."
+    because: "Deterministic, inspectable resolution beats implicit context; vault keeps secrets out of playbooks."
+    rejected: "A central secrets manager or runtime config service (constraints.infra_forbidden)."
+    accepted_loss: "Vault passphrases must be distributed out of band; no per-secret ACLs."
+    revisit_when: "Enterprise secret-manager integration demand (controller side, e.g. AWX)."
+  D04:
+    decision: "Package distribution through ansible-galaxy tarballs and requirements.yml instead of a hosted service."
+    because: "Galaxy is the canonical registry; tarballs are verifiable offline artifacts."
+    rejected: "A proprietary package manager or private-only registry."
+    accepted_loss: "No dependency resolver; versions pinned explicitly in requirements.yml."
+    revisit_when: "Dependency resolution becomes a recurring user pain point."
+data_model:
+  Playbook:
+    fields: [name, plays]
+    relations:
+      - {to: Play, kind: one-to-many, via: plays}
+  Play:
+    fields: [name, hosts, gather_facts, serial, strategy, forks, vars, roles, sections]
+    relations:
+      - {to: PlaySection, kind: one-to-one, via: sections}
+      - {to: RoleInvocation, kind: one-to-many, via: roles}
+      - {to: Variable, kind: one-to-many, via: vars}
+  PlaySection:
+    fields: [pre_tasks, tasks, post_tasks, handlers]
+    relations:
+      - {to: Task, kind: one-to-many, via: tasks}
+      - {to: Handler, kind: one-to-many, via: handlers}
+  Task:
+    fields: [action, args, when, notify, register, loop, retries]
+    relations:
+      - {to: TaskResult, kind: one-to-one, via: register}
+      - {to: Handler, kind: many-to-many, via: notify}
+      - {to: Module, kind: many-to-one, via: action}
+  TaskResult:
+    fields: [status, changed, failed, unreachable, msg]
+    relations: []
+  Handler:
+    fields: [listen, notify topics]
+    relations:
+      - {to: Task, kind: many-to-many, via: notify}
+  Block:
+    fields: [block, rescue, always]
+    relations:
+      - {to: Task, kind: one-to-many, via: block}
+  Variable:
+    fields: [name, value, origin, scope]
+    relations: []
+  Fact:
+    fields: [name, value, source]
+    relations:
+      - {to: InventoryHost, kind: many-to-one, via: source}
+  MagicVariable:
+    fields: [inventory_hostname, groups, hostvars, group_names]
+    relations:
+      - {to: InventoryHost, kind: one-to-one, via: inventory_hostname}
+      - {to: InventoryGroup, kind: many-to-many, via: groups}
+  VaultSecret:
+    fields: [ciphertext, vault_id]
+    relations: []
+  InventoryHost:
+    fields: [name, vars, groups]
+    relations:
+      - {to: InventoryGroup, kind: many-to-many, via: groups}
+      - {to: Variable, kind: one-to-many, via: vars}
+  InventoryGroup:
+    fields: [name, hosts, children, vars]
+    relations:
+      - {to: InventoryHost, kind: one-to-many, via: hosts}
+      - {to: InventoryGroup, kind: many-to-many, via: children}
+      - {to: Variable, kind: one-to-many, via: vars}
+  InventorySource:
+    fields: [path_or_plugin, format]
+    relations:
+      - {to: InventoryGroup, kind: one-to-many, via: format}
+  Role:
+    fields: [tasks, handlers, vars, defaults, meta, templates, files]
+    relations:
+      - {to: Task, kind: one-to-many, via: tasks}
+      - {to: Handler, kind: one-to-many, via: handlers}
+      - {to: Variable, kind: one-to-many, via: vars}
+      - {to: RoleDependency, kind: one-to-many, via: meta}
+  RoleDependency:
+    fields: [role, version, apply]
+    relations:
+      - {to: Role, kind: many-to-one, via: role}
+  RoleInvocation:
+    fields: [name, tasks_from, vars, apply]
+    relations:
+      - {to: Role, kind: many-to-one, via: name}
+      - {to: Variable, kind: one-to-many, via: vars}
+  Module:
+    fields: [action, argspec, supports_check_mode, supports_async]
+    relations:
+      - {to: ModuleResult, kind: one-to-one, via: action}
+      - {to: ActionPlugin, kind: one-to-one, via: action}
+  ModuleResult:
+    fields: [changed, failed, msg, stdout, stderr]
+    relations: []
+  ActionPlugin:
+    fields: [wraps module, transports args]
+    relations:
+      - {to: Module, kind: many-to-one, via: wraps module}
+  ConnectionPlugin:
+    fields: [ssh, paramiko, local, psrp, winrm]
+    relations:
+      - {to: Module, kind: one-to-many, via: ssh}
+  PluginType:
+    fields: [filter, lookup, test, callback, become, vars]
+    relations:
+      - {to: FilterPlugin, kind: one-to-many, via: filter}
+      - {to: LookupPlugin, kind: one-to-many, via: lookup}
+  GalaxyRequirement:
+    fields: [collections, roles, versions, sources]
+    relations:
+      - {to: InstalledCollection, kind: many-to-many, via: collections}
+  CollectionManifest:
+    fields: [namespace, name, version, description, authors, license_file, build_ignore]
+    relations:
+      - {to: CollectionArtifact, kind: one-to-one, via: version}
+  CollectionArtifact:
+    fields: [tarball, signatures]
+    relations:
+      - {to: InstalledCollection, kind: one-to-many, via: tarball}
+  InstalledCollection:
+    fields: [namespace, name, version, path]
+    relations: []
+  TemplateExpression:
+    fields: [source, context, result]
+    relations:
+      - {to: RenderedTemplate, kind: many-to-one, via: source}
+  LookupPlugin:
+    fields: [name, terms, variables]
+    relations:
+      - {to: Variable, kind: many-to-many, via: variables}
+  FilterPlugin:
+    fields: [name, input, args]
+    relations:
+      - {to: TemplateExpression, kind: one-to-many, via: input}
+  RenderedTemplate:
+    fields: [source_file, destination]
+    relations:
+      - {to: TemplateExpression, kind: one-to-many, via: source}
+contracts:
+  playbook_run:
+    kind: job
+    producer: playbook
+    consumers: [tasks, inventory, variables, roles, modules]
+    idempotency: "Task results are deterministic; a module reports changed=false when desired state holds (TSK-R05, MOD-R01)."
+    on_failure: "Failed or unreachable hosts are recorded in TaskResult; play continues per any_errors_fatal/serial policy (TSK-R03, TSK-R07)."
+    rules: [PLY-R01, TSK-R01, TSK-R03, TSK-R05, TSK-R07, MOD-R01, INV-R01]
+  connection_transport:
+    kind: http
+    producer: inventory
+    consumers: [modules, playbook]
+    idempotency: "Each module call is a fresh connection; retries re-establish the connection (MOD-R05, INV-R06)."
+    rules: [INV-R06, MOD-R05, MOD-R07, PLY-R09]
+  variable_resolution:
+    kind: job
+    producer: variables
+    consumers: [playbook, tasks, templating]
+    idempotency: "Resolution is deterministic: same inputs produce the same value per precedence rules (VAR-R01, VAR-R04)."
+    on_failure: "Undefined variables fail templating unless default() or the undefined filter is used (TMP-R02, VAR-R08)."
+    rules: [VAR-R01, VAR-R04, VAR-R08, TMP-R01, TMP-R02]
+  galaxy_install:
+    kind: http
+    producer: galaxy
+    consumers: [roles, modules]
+    idempotency: "Install of an already-present collection version is a no-op; signatures are verified (GAL-R05, GAL-R08)."
+    rules: [GAL-R01, GAL-R05, GAL-R07, GAL-R08]
+  handler_notification:
+    kind: event
+    producer: tasks
+    consumers: [playbook]
+    idempotency: "Handlers run once per play at the end even when notified multiple times (TSK-R09)."
+    on_failure: "A failed handler marks the task run failed but already-executed tasks keep their results (TSK-R10)."
+    rules: [TSK-R09, TSK-R10, PLY-R05]
+  templating_render:
+    kind: job
+    producer: templating
+    consumers: [modules, playbook]
+    idempotency: "Rendering the same source with the same context yields the same output (TMP-R01)."
+    on_failure: "Syntax errors abort the task with the template line reported; unsafe values are not re-evaluated (TMP-R04, TMP-R07)."
+    rules: [TMP-R01, TMP-R04, TMP-R07]
+external:
+  - "Managed hosts over SSH/WinRM/PSRP (constraints.infra_allowed)"
+  - "Ansible Galaxy package registry"
+  - "Ansible Vault encrypted files"
+  - "ansible-vault passphrase store (operator-managed)"
+structure:
+  lib/ansible: "engine, executor, plugins, inventory, vars, galaxy CLI and modules"
+  bin/: "ansible, ansible-playbook, ansible-galaxy, ansible-vault entrypoints"
+  test/: "unit and integration suites for executor and plugins"

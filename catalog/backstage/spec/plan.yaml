@@ -1,0 +1,156 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Node.js backend plugin system (backend-defaults) exposing catalog, scaffolder, search and permission APIs"
+  database: "Knex migrations over SQLite, PostgreSQL or MySQL chosen at deploy time"
+  catalog: "catalog-info.yaml descriptors ingested from registered Locations by processors plus a stitching step"
+  search: "pluggable search backends; PostgreSQL default, optional Elasticsearch module"
+  scaffolder: "isomorphic-git and filesystem actions executing template steps in isolated workspaces"
+  auth: "pluggable auth providers (guest, GitHub, OIDC, SAML, etc.) resolved per deployment"
+  permissions: "permission framework evaluating plugin-contributed policies server-side per request"
+  frontend: "React SPA assembled from frontend plugins"
+decisions:
+  D01:
+    decision: "Everything ships as backend/frontend plugins over a minimal core"
+    because: "the plugin ecosystem is the product model and keeps the core deployable per constraints.infra_allowed"
+    rejected: "a monolithic fixed feature set"
+    accepted_loss: "a plugin compatibility matrix to maintain across versions"
+    revisit_when: "plugin API churn prevents ecosystem growth"
+  D02:
+    decision: "catalog-info.yaml descriptors in git repositories are the single source of truth, ingested incrementally"
+    because: "NF02 requires resumable ingestion and CAT-R03 fixes the descriptor format; git-native flow fits engineering orgs"
+    rejected: "UI-first catalog editing as the source of truth"
+    accepted_loss: "entities are only as fresh as the last ingest (CAT-R07)"
+    revisit_when: "near-real-time catalog freshness becomes a requirement"
+  D03:
+    decision: "Knex query builder over SQLite, PostgreSQL or MySQL instead of an opinionated ORM"
+    because: "backend-defaults DatabaseManager supports all three per constraints.infra_allowed"
+    rejected: "a single-database ORM"
+    accepted_loss: "schema migrations and raw SQL live in backend-defaults"
+    revisit_when: "one database backend is dropped upstream"
+  D04:
+    decision: "Search behind a pluggable backend interface with PostgreSQL as default and Elasticsearch optional"
+    because: "constraints.infra_allowed marks Elasticsearch optional; SRCH-R02/R09 require backend interchangeability"
+    rejected: "a hard dependency on Elasticsearch"
+    accepted_loss: "relevance and facet features vary per backend"
+    revisit_when: "Postgres search cannot meet relevance requirements"
+data_model:
+  CatalogEntity:
+    fields: [kind, namespace, name, metadata, spec, relations, status]
+    relations:
+      - {to: Descriptor, kind: many-to-one, via: descriptor}
+      - {to: Location, kind: many-to-one, via: location}
+      - {to: CatalogEntity, kind: many-to-many, via: relations}
+      - {to: SearchDocument, kind: one-to-many, via: entityRef}
+      - {to: UserIdentity, kind: one-to-many, via: ownership_entity_refs}
+  Location:
+    fields: [type, target, presence]
+    relations:
+      - {to: CatalogEntity, kind: one-to-many, via: location}
+      - {to: Descriptor, kind: one-to-many, via: location}
+  Descriptor:
+    fields: [apiVersion, kind, metadata, spec]
+    relations:
+      - {to: CatalogEntity, kind: one-to-one, via: entity}
+  PermissionPolicy:
+    fields: [plugin, resource_type, rule, effect]
+    relations:
+      - {to: PermissionRule, kind: many-to-one, via: rule}
+  PermissionRule:
+    fields: [name, resource_type, apply_condition, queries]
+  UserIdentity:
+    fields: [user_entity_ref, ownership_entity_refs]
+    relations:
+      - {to: CatalogEntity, kind: many-to-one, via: user_entity_ref}
+      - {to: CatalogEntity, kind: many-to-many, via: ownership_entity_refs}
+  SearchDocument:
+    fields: [type, namespace, name, title, text, facets]
+    relations:
+      - {to: CatalogEntity, kind: many-to-one, via: entityRef}
+      - {to: SearchBackend, kind: many-to-one, via: backend}
+  SearchBackend:
+    fields: [type, index, collator]
+  SearchQuery:
+    fields: [term, filters, pagination]
+  Template:
+    fields: [kind, namespace, name, spec_parameters, spec_steps, owner]
+    relations:
+      - {to: CatalogEntity, kind: one-to-one, via: entity}
+      - {to: ScaffolderAction, kind: one-to-many, via: template}
+      - {to: ScaffoldTask, kind: one-to-many, via: template}
+  ScaffolderAction:
+    fields: [id, template, inputs, outputs, integration]
+    relations:
+      - {to: Template, kind: many-to-one, via: template}
+  ScaffoldTask:
+    fields: [id, template, parameters, status, workspace]
+    relations:
+      - {to: Template, kind: many-to-one, via: template}
+contracts:
+  catalog-ingestion:
+    kind: job
+    producer: catalog
+    consumers: [search]
+    idempotency: "re-ingesting a location updates or removes entities idempotently (CAT-R08, CAT-R09)"
+    on_failure: "a failed location keeps its last good entities and records processing status (CAT-R07, NF02)"
+    rules: [CAT-R04, CAT-R05, CAT-R07, CAT-R08, CAT-R09]
+  descriptor-fetch:
+    kind: http
+    producer: catalog
+    consumers: ["git repositories"]
+    idempotency: "location reads are repeatable fetches of descriptor files (CAT-R03, CAT-R12)"
+    on_failure: "fetch failure marks the location's entities with error status; other locations continue (NF02)"
+    rules: [CAT-R03, CAT-R04, CAT-R12]
+  catalog-api:
+    kind: http
+    producer: catalog
+    consumers: [permissions, "web browsers"]
+    idempotency: "entity reads are idempotent; writes are validated then persisted (CAT-R10, CAT-R11)"
+    rules: [CAT-R01, CAT-R10, CAT-R11]
+  permission-evaluation:
+    kind: http
+    producer: permissions
+    consumers: [catalog, templates, search]
+    idempotency: "decisions are per-request evaluations over the authenticated identity (PERM-R04, PERM-R12)"
+    rules: [PERM-R01, PERM-R04, PERM-R09, PERM-R11, PERM-R12]
+  search-api:
+    kind: http
+    producer: search
+    consumers: ["web browsers"]
+    idempotency: "queries are read-only with pagination; results filtered by read permission (SRCH-R03, SRCH-R06)"
+    rules: [SRCH-R02, SRCH-R03, SRCH-R04, SRCH-R06]
+  search-indexing:
+    kind: event
+    producer: catalog
+    consumers: [search]
+    idempotency: "documents re-indexed on entity change; repeat indexing converges to same document (SRCH-R07)"
+    on_failure: "indexing failure leaves stale documents until next entity change; queries still serve last index"
+    rules: [SRCH-R01, SRCH-R07]
+  scaffolder-run:
+    kind: job
+    producer: templates
+    consumers: ["git hosting providers"]
+    idempotency: "dry-run performs no side effects; real runs publish once per task (TPL-R05, TPL-R06)"
+    on_failure: "failed tasks preserve step logs and report the failing step (TPL-R11)"
+    rules: [TPL-R03, TPL-R05, TPL-R06, TPL-R07, TPL-R08, TPL-R11]
+  auth-providers:
+    kind: http
+    producer: permissions
+    consumers: ["OIDC/SAML identity providers"]
+    idempotency: "sign-in flows are per-request; guest provider needs no external call"
+    rules: [PERM-R12]
+external:
+  - git repositories
+  - git hosting providers
+  - OIDC/SAML identity providers
+  - Elasticsearch
+  - PostgreSQL
+  - MySQL
+  - SQLite
+  - web browsers
+structure:
+  - packages/backend-defaults Knex database manager and migrations
+  - packages/backend plugin API and core services
+  - packages/catalog-backend catalog ingestion and stitching
+  - packages/scaffolder-backend template actions and tasks
+  - packages/search-backend search engine modules
+  - packages/app React frontend plugins

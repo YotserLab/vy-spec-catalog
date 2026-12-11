@@ -1,0 +1,528 @@
+stack:
+  backend: Clojure on the JVM (Ring/Jetty) serving the REST and embed APIs
+  frontend: ClojureScript SPA for the main application
+  metadata: application database (Postgres/MySQL/H2) for users, collections, cards, dashboards, permissions
+  query: MBQL compiled to native SQL per warehouse via JDBC drivers
+  jobs: Quartz scheduler for metadata sync, pulses, alerts, serialization and cache warming
+  auth: session tokens, SSO/LDAP providers and signed JWTs for embedding
+decisions:
+  D01:
+    decision: Single JVM application with Clojure backend and frontend
+    because: upstream ships one deployable; constraints infra_allowed covers self-hosted and containers
+    rejected: service-per-feature split
+    accepted_loss: monolith scaling and independent deploys
+    revisit_when: multi-region or team-scale deployment demands decomposition
+  D02:
+    decision: Application database for metadata; warehouses queried live over JDBC
+    because: NF02 stores credentials and channel details encrypted in the application database
+    rejected: metadata stored inside each warehouse
+    accepted_loss: query load lands on customer warehouses
+    revisit_when: warehouse-side pushdown or caching proves insufficient
+  D03:
+    decision: Unguessable public_uuid links plus signed JWT embedding tokens
+    because: NF04 public share links use unguessable public_uuid values; embedding uses signed JWTs
+    rejected: sequential ids exposed in public URLs
+    accepted_loss: revocation relies on token expiry and flags
+    revisit_when: granular per-resource embed scopes are required
+data_model:
+  Collection:
+    fields:
+    - id
+    - name
+    - description
+    - location
+    - type
+    - namespace
+    - authority_level
+    - personal_owner_id
+    - archived
+    - is_remote_synced
+    relations:
+    - to: User
+      kind: many-to-one
+      via: personal_owner_id
+    - to: CollectionItem
+      kind: one-to-many
+      via: collection_id
+  CollectionItem:
+    fields:
+    - id
+    - collection_id
+    - model
+    - model_id
+    - created_at
+    relations:
+    - to: Collection
+      kind: many-to-one
+      via: collection_id
+    - to: Card
+      kind: many-to-one
+      via: model_id
+  Dashboard:
+    fields:
+    - id
+    - name
+    - description
+    - parameters
+    - collection_id
+    - archived
+    - public_uuid
+    - made_public_by_id
+    - enable_embedding
+    - embedding_params
+    relations:
+    - to: Collection
+      kind: many-to-one
+      via: collection_id
+    - to: User
+      kind: many-to-one
+      via: made_public_by_id
+    - to: DashboardCard
+      kind: one-to-many
+      via: dashboard_id
+    - to: DashboardTab
+      kind: one-to-many
+      via: dashboard_id
+  DashboardCard:
+    fields:
+    - id
+    - dashboard_id
+    - card_id
+    - row
+    - col
+    - size_x
+    - size_y
+    - series
+    - parameter_mappings
+    - visualization_settings
+    relations:
+    - to: Dashboard
+      kind: many-to-one
+      via: dashboard_id
+    - to: Card
+      kind: many-to-one
+      via: card_id
+  DashboardTab:
+    fields:
+    - id
+    - dashboard_id
+    - name
+    relations:
+    - to: Dashboard
+      kind: many-to-one
+      via: dashboard_id
+  Pulse:
+    fields:
+    - id
+    - name
+    - cards
+    - dashboard_id
+    - parameters
+    - channels
+    - schedule
+    - skip_if_empty
+    - alert_condition
+    - alert_above_goal
+    - alert_first_only
+    - archived
+    relations:
+    - to: Dashboard
+      kind: many-to-one
+      via: dashboard_id
+    - to: Card
+      kind: many-to-many
+      via: cards
+    - to: PulseChannel
+      kind: one-to-many
+      via: pulse_id
+  PulseChannel:
+    fields:
+    - id
+    - pulse_id
+    - channel_type
+    - enabled
+    - details
+    - recipients
+    - schedule_type
+    - schedule_day
+    - schedule_hour
+    - schedule_frame
+    relations:
+    - to: Pulse
+      kind: many-to-one
+      via: pulse_id
+    - to: PulseChannelRecipient
+      kind: one-to-many
+      via: pulse_channel_id
+  PulseChannelRecipient:
+    fields:
+    - id
+    - pulse_channel_id
+    - recipient_type
+    - recipient_id
+    - email_address
+    relations:
+    - to: PulseChannel
+      kind: many-to-one
+      via: pulse_channel_id
+    - to: User
+      kind: many-to-one
+      via: recipient_id
+  PermissionsGroup:
+    fields:
+    - id
+    - name
+    - memberships
+    relations:
+    - to: User
+      kind: many-to-many
+      via: memberships
+    - to: CollectionPermission
+      kind: one-to-many
+      via: group_id
+    - to: DataPermission
+      kind: one-to-many
+      via: group_id
+  CollectionPermission:
+    fields:
+    - group_id
+    - collection path
+    - access level read|read-and-write
+    relations:
+    - to: PermissionsGroup
+      kind: many-to-one
+      via: group_id
+    - to: Collection
+      kind: many-to-one
+      via: collection path
+  DataPermission:
+    fields:
+    - group_id
+    - database/table
+    - permission type
+    - value level
+    relations:
+    - to: PermissionsGroup
+      kind: many-to-one
+      via: group_id
+    - to: Database
+      kind: many-to-one
+      via: database/table
+  Card:
+    fields:
+    - id
+    - name
+    - description
+    - display
+    - visualization_settings
+    - dataset_query
+    - collection_id
+    - collection_position
+    - dataset
+    - query_type
+    - result_metadata
+    - cache_ttl
+    - archived
+    - public_uuid
+    - enable_embedding
+    - embedding_params
+    relations:
+    - to: Collection
+      kind: many-to-one
+      via: collection_id
+    - to: Database
+      kind: many-to-one
+      via: dataset
+  SerdesEntity:
+    fields:
+    - serdes/meta model name
+    - identity keys forming the entity ref
+    - serialized columns
+    relations: []
+  SerdesSpec:
+    fields:
+    - per-model export/import spec describing identity
+    - copy and track fields
+    relations: []
+  PublicLink:
+    fields:
+    - entity_type (card|dashboard|action|document)
+    - public_uuid (encrypted)
+    - made_public_by_id
+    - enabled
+    relations:
+    - to: User
+      kind: many-to-one
+      via: made_public_by_id
+    - to: Card
+      kind: many-to-one
+      via: entity_type
+    - to: Dashboard
+      kind: many-to-one
+      via: entity_type
+  EmbeddingToken:
+    fields:
+    - signed JWT carrying resource id
+    - params and expiry
+    relations: []
+  User:
+    fields:
+    - id
+    - email
+    - first_name
+    - last_name
+    - password
+    - password_salt
+    - is_active
+    - is_superuser
+    - type
+    - reset_token
+    - reset_triggered
+    - invite_method
+    - tenant_id
+    relations:
+    - to: AuthIdentity
+      kind: one-to-many
+      via: user_id
+    - to: Session
+      kind: one-to-many
+      via: user_id
+  AuthIdentity:
+    fields:
+    - id
+    - user_id
+    - provider
+    - provider_id
+    - details
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+  Session:
+    fields:
+    - id
+    - user_id
+    - created_at
+    - device_info
+    - tenant_id
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+  Database:
+    fields:
+    - id
+    - name
+    - engine
+    - details
+    - is_full_sync
+    - is_on_demand
+    - metadata_sync_schedule
+    - cache_field_values_schedule
+    - points_of_interest
+    - is_sample
+    - is_audit
+    relations: []
+  Table:
+    fields:
+    - id
+    - name
+    - display_name
+    - description
+    - schema
+    - db_id
+    - active
+    - visibility_type
+    - data_layer
+    - entity_type
+    - field_order
+    - data_authority
+    relations:
+    - to: Database
+      kind: many-to-one
+      via: db_id
+  Field:
+    fields:
+    - id
+    - name
+    - display_name
+    - base_type
+    - semantic_type
+    - effective_type
+    - database_type
+    - database_position
+    - fingerprint
+    - coercion_strategy
+    - visibility_type
+    relations: []
+contracts:
+  query-warehouse:
+    kind: http
+    producer: warehouses
+    consumers:
+    - data-warehouses
+    idempotency: queries are read-only; result downloads capped by permission level (NF01)
+    on_failure: query timeout or driver error surfaces to the card; results not cached as success
+    rules:
+    - WH-R01
+    - WH-R02
+    - WH-R03
+    - WH-R04
+    - WH-R05
+    - WH-R06
+    - WH-R07
+    - WH-R08
+    - WH-R09
+    - WH-R10
+    - WH-R11
+    - WH-R12
+    - QUE-R01
+    - QUE-R02
+    - QUE-R03
+    - QUE-R04
+    - QUE-R05
+    - QUE-R06
+    - QUE-R07
+    - QUE-R08
+    - QUE-R09
+    - QUE-R10
+    - QUE-R11
+    - QUE-R12
+  serve-content:
+    kind: http
+    producer: questions
+    consumers:
+    - web-clients
+    idempotency: GET-oriented content API; public links gated by public_uuid
+    on_failure: permission or archived checks return 403/404 before data access
+    rules:
+    - QUE-R01
+    - QUE-R02
+    - QUE-R03
+    - DSH-R01
+    - DSH-R02
+    - DSH-R03
+    - DSH-R04
+    - DSH-R05
+    - DSH-R06
+    - DSH-R07
+    - DSH-R08
+    - DSH-R09
+    - DSH-R10
+    - COL-R01
+    - COL-R02
+    - COL-R03
+    - COL-R04
+    - COL-R05
+    - COL-R06
+    - COL-R07
+    - COL-R08
+    - COL-R09
+    - COL-R10
+    - COL-R11
+  send-pulse:
+    kind: job
+    producer: notifications
+    consumers:
+    - email
+    - slack
+    idempotency: pulse schedule and skip_if_empty prevent duplicate sends per tick
+    on_failure: failed channel logged; next scheduled tick retries
+    rules:
+    - NTF-R01
+    - NTF-R02
+    - NTF-R03
+    - NTF-R04
+    - NTF-R05
+    - NTF-R06
+    - NTF-R07
+    - NTF-R08
+    - NTF-R09
+    - NTF-R10
+    - NTF-R11
+  authenticate:
+    kind: http
+    producer: sso-providers
+    consumers:
+    - users
+    idempotency: session tokens expire; SSO assertions verified per login
+    on_failure: failed SSO falls back to password auth or denies access
+    rules:
+    - USR-R01
+    - USR-R02
+    - USR-R03
+    - USR-R04
+    - USR-R05
+    - USR-R06
+    - USR-R07
+    - USR-R08
+    - USR-R09
+    - USR-R10
+    - USR-R11
+  embed-content:
+    kind: http
+    producer: sharing
+    consumers:
+    - embedding-clients
+    idempotency: signed JWT params bound to resource id and expiry
+    on_failure: invalid or expired token rejected; disabled embedding returns error
+    rules:
+    - SHR-R01
+    - SHR-R02
+    - SHR-R03
+    - SHR-R04
+    - SHR-R05
+    - SHR-R06
+    - SHR-R07
+    - SHR-R08
+  transfer-serialization:
+    kind: job
+    producer: serialization
+    consumers:
+    - metabase-peer
+    idempotency: serdes specs define identity keys per entity for upsert on import
+    on_failure: version mismatch rejected; partial import rolled back per spec
+    rules:
+    - SER-R01
+    - SER-R02
+    - SER-R03
+    - SER-R04
+    - SER-R05
+    - SER-R06
+    - SER-R07
+    - SER-R08
+    - SER-R09
+    - SER-R10
+  enforce-permissions:
+    kind: http
+    producer: permissions
+    consumers:
+    - questions
+    - dashboards
+    - collections
+    - warehouses
+    idempotency: group membership and collection/data permissions evaluated per request
+    on_failure: denied permission returns 403 before query execution
+    rules:
+    - PERM-R01
+    - PERM-R02
+    - PERM-R03
+    - PERM-R04
+    - PERM-R05
+    - PERM-R06
+    - PERM-R07
+    - PERM-R08
+    - PERM-R09
+    - PERM-R10
+    - PERM-R11
+external:
+- data-warehouses
+- email
+- slack
+- sso-providers
+- embedding-clients
+- web-clients
+- metabase-peer
+structure:
+- spec/
+- dist/ artifacts generated by catalog tooling

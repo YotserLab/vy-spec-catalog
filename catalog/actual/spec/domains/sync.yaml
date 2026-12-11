@@ -1,0 +1,87 @@
+domain: sync
+prefix: SYN
+summary: CRDT-based multi-device sync of budget files plus sync-server file registry, encryption-key metadata, sharing and access control.
+patterns: [event-sourcing, command, soft-delete]
+pattern_details:
+  event-sourcing:
+    roles:
+      log: Message
+      clock: Timestamp
+      index: merkle.TrieNode
+      transport: encoder
+      store: messages_pending
+    evidence: ["packages/loot-core/src/server/sync/index.ts",
+      "packages/loot-core/src/server/sync/encoder.ts",
+      "packages/crdt/src/crdt/merkle.ts", "packages/crdt/src/crdt/timestamp.ts"]
+    note: "local state is derived by applying timestamp-deduplicated CRDT messages; a pruned merkle trie detects divergence"
+  command:
+    roles:
+      invoker: mutator
+      history: [MESSAGE_HISTORY, CURSOR]
+      ops: [withUndo, appendMessages, undo, redo]
+    evidence: ["packages/loot-core/src/server/undo.ts",
+      "packages/loot-core/src/server/mutators.ts"]
+    note: "mutations are grouped into message batches with oldData snapshots forming a bounded undo/redo stack"
+  soft-delete:
+    roles:
+      flag: tombstone
+      entities: [transactions, accounts, categories, category_groups, rules, schedules]
+      filter: "tombstone = 0"
+    evidence: ["packages/loot-core/src/server/db/index.ts",
+      "packages/loot-core/src/server/transactions/index.ts"]
+    note: "deletes set tombstone so CRDT removal messages replicate; live views filter tombstone = 0"
+entities:
+  BudgetFile: [id, name, group_id, owner, deleted, sync_version, encrypt_meta, encrypt_key_id, encrypt_salt, encrypt_test]
+  FileAccess: [file_id, user_id]
+  SyncMessage: [timestamp, is_encrypted, content]
+states:
+  BudgetFile: "active -> deleted(soft); group_id reassigned on sync reset"
+permissions:
+  owner: [upload, download, list, rename, delete, create_key, reset, share]
+  shared_user: [upload, download, list, sync]
+  api_client: [sync, download, list, get_key]   # limited to granted file ids
+rules:
+  SYN-R01: "Local mutations emit CRDT sync messages batched per sync group; each message carries a hybrid-logical timestamp."
+  SYN-R02: "A sync request sends pending messages plus a 'since' timestamp; the server replies with a merkle trie and stored messages newer than 'since'."
+  SYN-R03: "The server stores messages per group deduplicated by timestamp and maintains a pruned merkle trie for divergence detection."
+  SYN-R04: "Messages with unparseable timestamps or timestamps more than 5 minutes in the future are rejected and roll back the whole batch."
+  SYN-R05: "Budget files belong to an owner and may grant access to other users; the owner or a server admin manages the file while grantees can sync and download it."
+  SYN-R06: "Uploading a new file atomically writes the payload and registers name, group id, sync format version and encryption metadata."
+  SYN-R07: "Re-uploading without a group id (sync reset) generates a fresh group id, orphaning the previous sync history."
+  SYN-R08: "Deleting a file is a soft delete that also revokes budget-scoped API keys and resets stored secrets for that file."
+  SYN-R09: "Encryption key material (key id, salt, test content) is stored per file server-side and only the file owner may create or replace it."
+  SYN-R10: "File download validates the resolved path stays inside the user-files directory and requires file access."
+  SYN-R11: "Sync modes enabled, offline, disabled and import control whether local changes produce sync messages; leaving enabled mode clears the active sync group."
+  SYN-R12: "Repair rebuilds the local merkle hash and reset clears local sync state; message count is exposed for diagnostics."
+  SYN-R13: "Sync requests without a 'since' timestamp are rejected, and uploads whose fileId differs only by case from an existing file are refused."
+use_cases:
+  SYN-UC01:
+    priority: P1
+    story: Owner syncs a budget across two devices
+    rules: [SYN-R01, SYN-R02, SYN-R03]
+    acceptance:
+      - "Given pending local messages, when sync runs, then the server stores them deduplicated by timestamp and returns newer remote messages plus the trie"
+      - "Given identical timestamps from two devices, when messages arrive, then only the first insert counts"
+  SYN-UC02:
+    priority: P1
+    story: Owner uploads a budget file to the sync server
+    rules: [SYN-R05, SYN-R06, SYN-R10]
+    acceptance:
+      - "Given a new file upload, when it completes, then the file is registered with owner, fresh group id and returned to the owner only with access rights"
+      - "Given a non-owner without grant, when download is attempted, then it is rejected with file-access-not-allowed"
+  SYN-UC03:
+    priority: P2
+    story: Shared user syncs a file granted by the owner
+    rules: [SYN-R05, SYN-R09]
+    acceptance:
+      - "Given a file access grant, when the shared user syncs or downloads, then it succeeds; when creating encryption keys, then it is rejected"
+  SYN-UC04:
+    priority: P2
+    story: Owner deletes a synced file
+    rules: [SYN-R08]
+    acceptance:
+      - "Given file ownership, when delete runs, then the file is marked deleted, budget API keys are revoked and secrets reset"
+edge_cases:
+  - "Clock-skewed message -> SYN-R04 whole batch rejected"
+  - "Case-variant file id collision -> SYN-R13 upload rejected"
+  - "Missing 'since' -> SYN-R02 request rejected as since-required"

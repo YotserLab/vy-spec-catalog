@@ -1,0 +1,97 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  server: "Node.js Express 4 application (server.js, routes/, lib/) with Mongoose 5 data layer"
+  database: "MongoDB storing tenants, users, roles, policies, courses, content objects, plugins and assets"
+  build_pipeline: "Grunt (Gruntfile.js) compiling course JSON into preview/publish builds with grunt-contrib-* tasks"
+  plugins: "bower registry packages plus zip upload, managed by lib/pluginmanager.js and lib/bowermanager.js"
+  storage: "content-addressed file storage under the tenant data dir keyed by SHA-1"
+  frontend: "frontend/src SPA for the authoring UI"
+decisions:
+  D01:
+    decision: "Authorize every request by merging role statements with user policy statements where a deny effect short-circuits"
+    because: "NF02 requires per-request policy evaluation with explicit deny precedence across tenants"
+    rejected: "static role checks without per-user policy documents"
+    accepted_loss: "policy evaluation runs on every request and statements must be kept small"
+    revisit_when: "policy evaluation shows up in request latency profiles"
+  D02:
+    decision: "Tag every tenant-owned document with _tenantId and run content queries on the caller's tenant database connection"
+    because: "NF01 enforces tenant isolation at the data layer rather than only in controllers"
+    rejected: "shared collections filtered only by application-level checks"
+    accepted_loss: "schema and migrations must carry the tenant field everywhere"
+    revisit_when: "a single-tenant deployment mode is offered"
+  D03:
+    decision: "Build courses through the Grunt pipeline and cache builds, rebuilding only on flag, force or publish/export"
+    because: "NF03 makes preview fast while publish and export always produce a fresh build"
+    rejected: "on-the-fly rendering of course JSON on every preview request"
+    accepted_loss: "build artifacts consume disk and stale-cache bugs are possible"
+    revisit_when: "build times or artifact storage become a bottleneck"
+  D04:
+    decision: "Store uploaded files content-addressed by SHA-1 so identical files share one stored object"
+    because: "NF04 deduplicates assets and makes integrity checks trivial"
+    rejected: "per-upload unique filenames"
+    accepted_loss: "deleting one reference must not remove the shared object while others use it"
+    revisit_when: "hash collisions or storage layout limits become a concern"
+data_model:
+  Tenant: {fields: [id, name, display_name, is_master, is_deleted, database]}
+  User: {fields: [id, tenant_id, email, first_name, last_name, password_hash, roles, is_deleted, failed_login_count], relations: [{to: Tenant, kind: many-to-one, via: tenant_id}]}
+  Role: {fields: [id, name, version, statement]}
+  Policy: {fields: [id, user_id, statement], relations: [{to: User, kind: many-to-one, via: user_id}]}
+  PasswordReset: {fields: [id, user_id, token, expires], relations: [{to: User, kind: many-to-one, via: user_id}]}
+  Course: {fields: [id, tenant_id, title, hero_image, tags, is_shared, share_with_users, created_by, created_at, updated_at, updated_by, has_preview], relations: [{to: Tenant, kind: many-to-one, via: tenant_id}]}
+  ContentObject: {fields: [id, course_id, parent_id, sort_order, type, title, is_deleted], relations: [{to: Course, kind: many-to-one, via: course_id}, {to: ContentObject, kind: many-to-one, via: parent_id}]}
+  Article: {fields: [id, course_id, parent_id, sort_order, title], relations: [{to: Course, kind: many-to-one, via: course_id}, {to: ContentObject, kind: many-to-one, via: parent_id}]}
+  Block: {fields: [id, course_id, parent_id, sort_order, title], relations: [{to: Course, kind: many-to-one, via: course_id}, {to: Article, kind: many-to-one, via: parent_id}]}
+  Component: {fields: [id, course_id, parent_id, sort_order, component, component_type, data], relations: [{to: Course, kind: many-to-one, via: course_id}, {to: Block, kind: many-to-one, via: parent_id}]}
+  Config: {fields: [id, course_id, theme, menu, default_language, question_weight, generate_sourcemap, extensions], relations: [{to: Course, kind: many-to-one, via: course_id}]}
+  Tag: {fields: [id, title, is_deleted]}
+  PluginType: {fields: [id, type, name, version, display_name, description, component, target_attribute, is_available_in_editor, is_added_by_default, framework, is_local_package]}
+  PluginPackage: {fields: [name, version, type, files]}
+  PluginUse: {fields: [plugin_type_id, course_id], relations: [{to: PluginType, kind: many-to-one, via: plugin_type_id}, {to: Course, kind: many-to-one, via: course_id}]}
+  CourseBuild: {fields: [course_id, tenant_id, build_folder, rebuild_flag, download_zip], relations: [{to: Course, kind: many-to-one, via: course_id}]}
+  ImportJob: {fields: [course_id, tenant_id, user_id, unzipped_folder, import_info], relations: [{to: Course, kind: many-to-one, via: course_id}, {to: User, kind: many-to-one, via: user_id}]}
+  Asset: {fields: [id, title, description, repository, filename, directory, path, thumbnail_path, tags, created_by, date_created, is_deleted], relations: [{to: User, kind: many-to-one, via: created_by}]}
+  CourseAsset: {fields: [id, course_id, asset_id, content_type, content_type_parent_id], relations: [{to: Course, kind: many-to-one, via: course_id}, {to: Asset, kind: many-to-one, via: asset_id}]}
+contracts:
+  content_crud:
+    kind: http
+    producer: content
+    consumers: [assets, plugins]
+    rules: [CNT-R01, CNT-R02, CNT-R03, CNT-R04, CNT-R05, CNT-R06, CNT-R07, CNT-R08, CNT-R09, CNT-R10]
+  course_preview_publish:
+    kind: job
+    producer: output
+    consumers: [content, plugins]
+    on_failure: "a failed grunt build leaves the previous build intact and reports the error to the author"
+    rules: [OUT-R01, OUT-R02, OUT-R03, OUT-R04, OUT-R05, OUT-R06, OUT-R07, CNT-R14, CNT-R15]
+  course_import:
+    kind: job
+    producer: output
+    consumers: [content, plugins, assets]
+    on_failure: "import failures roll back partial content writes and surface import_info errors"
+    rules: [OUT-R08, OUT-R09, OUT-R10, OUT-R11, CNT-R11, CNT-R12, CNT-R13]
+  plugin_lifecycle:
+    kind: http
+    producer: plugins
+    consumers: [content, output]
+    rules: [PLG-R01, PLG-R02, PLG-R03, PLG-R04, PLG-R05, PLG-R06, PLG-R07, PLG-R08, PLG-R09, PLG-R10]
+  asset_library:
+    kind: http
+    producer: assets
+    consumers: [content]
+    rules: [AST-R01, AST-R02, AST-R03, AST-R04, AST-R05, AST-R06, AST-R07, AST-R08, AST-R09, AST-R10]
+  access_policy_check:
+    kind: http
+    producer: access
+    consumers: [content, plugins, output, assets]
+    rules: [ACC-R01, ACC-R02, ACC-R03, ACC-R04, ACC-R05, ACC-R06, ACC-R07, ACC-R08, ACC-R09, ACC-R10, ACC-R11, ACC-R12, ACC-R13, ACC-R14]
+external:
+  - "MongoDB database"
+  - "bower registry and zip-uploaded plugin package sources"
+  - "Adapt Framework runtime that consumes published course builds"
+  - "SMTP mailer for invitations and password resets"
+structure:
+  - "server.js + routes/: Express entry point and route modules"
+  - "lib/: managers (content, plugin, bowermanager, output, permissions, role)"
+  - "lib/dml: Mongoose schemas and migrations"
+  - "Gruntfile.js: build pipeline for preview/publish"
+  - "frontend/src: authoring SPA"

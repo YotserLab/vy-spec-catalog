@@ -1,0 +1,203 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go single binary split into nomad server (Raft FSM + scheduler) and nomad client agent"
+  consensus: "embedded Raft log for cluster state with Serf gossip for membership; no external datastore (constraints.infra_forbidden)"
+  api: "HTTP/JSON API plus CLI; clients and servers also exchange RPC over the Serf/Raft ports"
+  drivers: "task drivers: docker, containerd, exec, raw_exec, java, qemu and mock for tests"
+  tenancy: "namespaces with quotas plus ACL tokens, policies and roles"
+decisions:
+  D01:
+    decision: "All cluster state is replicated through an embedded Raft log; servers form a Serf gossip ring for membership only"
+    because: "an orchestrator must not depend on an external database for its own state; Raft gives consensus and replayable FSM application (constraints.infra_forbidden)"
+    rejected: "external sql/kv datastore as the source of truth"
+    accepted_loss: "server state is bounded by Raft log compaction and snapshotting"
+    revisit_when: "state size outgrows practical Raft snapshot sizes"
+  D02:
+    decision: "Jobs are declarative specs compiled by the scheduler into allocations placed on eligible nodes honoring constraints, affinities, spreads and quotas"
+    because: "placement must be deterministic and auditable; every rejected node produces an evaluation record (SCH-R01, SCH-R04, SCH-R08)"
+    rejected: "imperative per-node assignment APIs"
+    accepted_loss: "scheduling is eventually consistent until evaluations settle"
+    revisit_when: "placement latency requires a different scheduling architecture"
+  D03:
+    decision: "Rolling updates run through UpdateStrategy with max_parallel, health checks, progress deadlines and auto_revert"
+    because: "production workloads need bounded blast radius and automatic rollback on unhealthy allocations (DEP-R04, DEP-R07)"
+    rejected: "stop-the-world redeploys of all allocations"
+    accepted_loss: "mixed-version allocation sets exist during the rollout window"
+    revisit_when: "canary analysis needs external metrics beyond Nomad health checks"
+  D04:
+    decision: "Multi-tenancy is enforced by namespaces carrying quotas, plus ACL tokens resolving policies and roles per request"
+    because: "shared clusters need hard resource ceilings and auditable authorization without per-job ACLs (NSC-R03, ACL-R03)"
+    rejected: "cluster-wide ACLs without namespace scoping"
+    accepted_loss: "namespace quota accounting adds bookkeeping to every allocation"
+    revisit_when: "fine-grained per-allocation quotas beyond namespace ceilings are required"
+  D05:
+    decision: "Task execution is abstracted behind drivers so the same job spec runs on docker, exec, qemu or raw_exec runtimes"
+    because: "workloads range from containers to binaries and VMs; driver isolation keeps core scheduling runtime-agnostic (JOB-R05, ALC-R02)"
+    rejected: "container-only scheduling"
+    accepted_loss: "driver-specific features leak into task config blocks"
+    revisit_when: "a new runtime cannot be expressed inside the existing driver contract"
+data_model:
+  Job:
+    fields: [id, name, namespace, type, version, status, priority, region, datacenters, task_groups, periodic, parameterized_job, stop]
+    relations:
+      - {to: Namespace, kind: many-to-one, via: namespace}
+      - {to: TaskGroup, kind: one-to-many, via: task_groups}
+      - {to: JobVersion, kind: one-to-many, via: version}
+      - {to: Deployment, kind: one-to-many, via: job_id}
+      - {to: Allocation, kind: one-to-many, via: job_id}
+      - {to: Evaluation, kind: one-to-many, via: job_id}
+  TaskGroup:
+    fields: [name, count, networks, update, reschedule, tasks]
+    relations:
+      - {to: Job, kind: many-to-one, via: "Job.task_groups membership"}
+      - {to: Task, kind: one-to-many, via: tasks}
+      - {to: UpdateStrategy, kind: one-to-one, via: update}
+      - {to: ReschedulePolicy, kind: one-to-one, via: reschedule}
+  Task:
+    fields: [name, driver, config, resources, lifecycle]
+    relations:
+      - {to: TaskGroup, kind: many-to-one, via: "TaskGroup.tasks membership"}
+  JobVersion:
+    fields: [version, job_snapshot]
+    relations:
+      - {to: Job, kind: many-to-one, via: "Job.version pointer"}
+  Namespace:
+    fields: [name, description, quota, capabilities, meta, required_extra_claims, optional_extra_claims]
+    relations:
+      - {to: Job, kind: one-to-many, via: namespace}
+      - {to: QuotaSpec, kind: one-to-one, via: quota}
+  QuotaSpec:
+    fields: [name, description, limits]
+    relations:
+      - {to: QuotaLimit, kind: one-to-many, via: limits}
+      - {to: Namespace, kind: many-to-one, via: "Namespace.quota"}
+  QuotaLimit:
+    fields: [region, region_limit]
+    relations:
+      - {to: QuotaResources, kind: one-to-one, via: "embedded resources"}
+  QuotaResources:
+    fields: [cpu, cores, memory_mb, memory_max_mb, devices, secrets_mb, storage, node_pools]
+  ACLToken:
+    fields: [accessor_id, secret_id, policies, roles, namespaces, no_default_policy, type]
+    relations:
+      - {to: ACLPolicy, kind: many-to-many, via: policies}
+      - {to: ACLRole, kind: many-to-many, via: roles}
+      - {to: Namespace, kind: many-to-many, via: namespaces}
+  ACLPolicy:
+    fields: [name, description, rules]
+    relations:
+      - {to: ACLToken, kind: many-to-many, via: policies}
+      - {to: ACLRole, kind: many-to-many, via: policies}
+  ACLRole:
+    fields: [name, policies, description]
+    relations:
+      - {to: ACLPolicy, kind: many-to-many, via: policies}
+      - {to: ACLToken, kind: many-to-many, via: roles}
+  Server:
+    fields: [name, region, datacenter, role, raft_state, serf_status]
+    relations:
+      - {to: Region, kind: many-to-one, via: region}
+  Client:
+    fields: [name, node_id, datacenter, status, scheduling_eligibility, drain_strategy]
+    relations:
+      - {to: Node, kind: many-to-one, via: node_id}
+  Region:
+    fields: [name]
+  AutopilotState:
+    fields: [healthy, failure_tolerance, leader]
+    relations:
+      - {to: Server, kind: many-to-one, via: leader}
+  Node:
+    fields: [id, name, datacenter, node_pool, status, attributes, resources, meta]
+    relations:
+      - {to: Allocation, kind: one-to-many, via: node_id}
+      - {to: Client, kind: one-to-many, via: node_id}
+      - {to: NodeDrain, kind: one-to-many, via: node_id}
+  Allocation:
+    fields: [id, job_id, task_group, node_id, desired_status, client_status, deployment_status, reschedule_tracker]
+    relations:
+      - {to: Job, kind: many-to-one, via: job_id}
+      - {to: TaskGroup, kind: many-to-one, via: task_group}
+      - {to: Node, kind: many-to-one, via: node_id}
+      - {to: Deployment, kind: many-to-one, via: "Deployment.allocations membership"}
+      - {to: AllocDeploymentStatus, kind: one-to-many, via: "AllocDeploymentStatus.canary"}
+  RestartPolicy:
+    fields: [attempts, interval, delay, mode]
+  ReschedulePolicy:
+    fields: [attempts, interval, delay, delay_function, max_delay, unlimited]
+  NodeDrain:
+    fields: [node_id, deadline, force]
+    relations:
+      - {to: Node, kind: many-to-one, via: node_id}
+      - {to: Client, kind: many-to-one, via: "Client.drain_strategy"}
+  Deployment:
+    fields: [id, job_id, job_version, status, status_description, allocations, task_states, canaries, progress_deadline]
+    relations:
+      - {to: Job, kind: many-to-one, via: job_id}
+      - {to: JobVersion, kind: many-to-one, via: job_version}
+      - {to: Allocation, kind: one-to-many, via: allocations}
+      - {to: AllocDeploymentStatus, kind: one-to-many, via: deployment_id}
+  UpdateStrategy:
+    fields: [max_parallel, min_healthy_time, healthy_deadline, progress_deadline, health_check, auto_revert, auto_promote, canary]
+  AllocDeploymentStatus:
+    fields: [deployment_id, healthy, canary]
+    relations:
+      - {to: Deployment, kind: many-to-one, via: deployment_id}
+      - {to: Allocation, kind: many-to-one, via: canary}
+  Constraint:
+    fields: [ltarget, rtarget, operand]
+  Affinity:
+    fields: [name, weight, terms, preference]
+  Spread:
+    fields: [attribute, weight, percentages]
+  Evaluation:
+    fields: [job_id, status, quota_limit_reached]
+    relations:
+      - {to: Job, kind: many-to-one, via: job_id}
+      - {to: Namespace, kind: many-to-one, via: "quota_limit_reached"}
+contracts:
+  http_api:
+    kind: http
+    producer: jobs
+    consumers: [nomad_cli, ui_browser, automation_tool]
+    idempotency: "job registration is keyed by job id+namespace; re-registering the same spec creates a new JobVersion without side effects (JOB-R02, JOB-R06)"
+    rules: [JOB-R02, JOB-R06, NSC-R02, ACL-R02]
+  acl_enforcement:
+    kind: http
+    producer: acl
+    consumers: [jobs, namespaces, allocations]
+    idempotency: "every mutating request resolves token -> policies -> rules once per call; denials are deterministic per ACL rules (ACL-R04, ACL-R07)"
+    rules: [ACL-R01, ACL-R04, ACL-R06, ACL-R07, ACL-R09]
+  raft_replication:
+    kind: event
+    producer: cluster
+    consumers: [scheduling, deployments, jobs]
+    idempotency: "Raft log entries apply in order; FSM application is deterministic so followers converge to identical state (CLU-R03, CLU-R06)"
+    on_failure: "followers replay missed log entries or receive InstallSnapshot; a partitioned leader steps down on losing quorum (CLU-R05, CLU-R08)"
+    rules: [CLU-R02, CLU-R03, CLU-R05, CLU-R06, CLU-R08]
+  alloc_lifecycle:
+    kind: event
+    producer: allocations
+    consumers: [deployments, scheduling]
+    idempotency: "client status updates are monotonic per allocation; desired vs client status reconciliation is idempotent (ALC-R03, ALC-R06)"
+    on_failure: "lost clients mark allocations failed and trigger ReschedulePolicy or deployment rollback per strategy (ALC-R08, DEP-R08)"
+    rules: [ALC-R03, ALC-R06, ALC-R08, ALC-R10, DEP-R08]
+  quota_gate:
+    kind: job
+    producer: namespaces
+    consumers: [scheduling]
+    idempotency: "quota usage is recomputed from live allocations per region; placement that would exceed a limit is rejected with an Evaluation record (NSC-R04, SCH-R09)"
+    on_failure: "evaluations that hit quota limits are blocked and re-queued when usage drops or the spec changes (NSC-R06, SCH-R10)"
+    rules: [NSC-R03, NSC-R04, NSC-R06, SCH-R09, SCH-R10]
+external:
+  - nomad_cli
+  - ui_browser
+  - automation_tool
+  - consul
+  - task_driver_runtime
+structure:
+  - "command/: CLI entrypoints"
+  - "nomad/: server core (FSM, scheduler, RPC)"
+  - "client/: client agent"
+  - "drivers/: task driver plugins"
+  - "api/: HTTP API handlers"

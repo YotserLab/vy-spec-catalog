@@ -1,0 +1,95 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: builds
+prefix: BLD
+summary: Build records created from hooks and schedules with a linear status lifecycle, sequential numbering, cancel/retry/promote/rollback and SCM commit statuses.
+patterns: [state-machine, repository, observer]
+pattern_details:
+  state-machine:
+    roles:
+      entity: core.Build
+      states: [StatusSkipped, StatusBlocked, StatusDeclined, StatusWaiting, StatusPending, StatusRunning, StatusPassing, StatusFailing, StatusKilled, StatusError]
+    evidence: ["core/status.go", "core/build.go"]
+    note: "named status constants guarded by IsDone/IsFailed switches; cancel/retry/promote re-drive the lifecycle"
+  repository:
+    roles:
+      interface: core.BuildStore
+      impl: store/build
+    evidence: ["core/build.go", "store/build/build.go"]
+    note: "build persistence sits behind the BuildStore collection interface backed by SQL"
+  observer:
+    roles:
+      subject: core.Pubsub
+      listeners: [pubsub.hub, pubsub hub_redis, events handlers]
+    evidence: ["core/pubsub.go", "pubsub/hub.go", "pubsub/hub_redis.go", "handler/api/events/build.go", "service/canceler/canceler.go"]
+    note: "build and cancel events are published to a message hub whose subscribers feed SSE streams"
+entities:                   # Entity: [fields]
+  Build:
+  - number
+  - status
+  - event
+  - action
+  - ref
+  - trigger
+  - parent
+  - deploy
+  - message
+  - author
+  - params
+states:
+  Build: pending -> running -> success | failure | killed | error | skipped | declined
+permissions:
+  developer: [read_builds, trigger_builds, cancel_builds, retry_builds]
+  repo_admin: [promote_builds, rollback_builds, read_builds]
+rules:
+  BLD-R01: Every accepted trigger creates a build in pending status carrying the event, action, ref, author, message and parameters of the hook.
+  BLD-R02: A build number is allocated from the repository's atomic counter at creation time and is unique per repository.
+  BLD-R03: A build is done when its status is success, failure, killed, error, skipped or declined; waiting_on_dependencies, pending, running and blocked are unfinished.
+  BLD-R04: Cancelling a build marks it and its running stages and steps as killed and notifies the SCM of the terminal status.
+  BLD-R05: A failed or cancelled build can be retried, which creates a new build linked to the original.
+  BLD-R06: A build can be promoted to a deployment target, recording the target and creating a promote event build.
+  BLD-R07: A rollback creates a new build that re-runs the configuration of a previous successful build.
+  BLD-R08: Every build state change is pushed to the SCM as a commit status so the change request shows pipeline state.
+  BLD-R09: A build created from an unverified or validator-blocked pipeline has its stages blocked until a repo admin approves them.
+  BLD-R10: Build list endpoints expose build metadata but never secret values or pipeline configuration contents.
+use_cases:
+  BLD-UC01:
+    priority: P1
+    story: Push webhook produces a numbered build that reports status to SCM
+    rules:
+    - BLD-R01
+    - BLD-R02
+    - BLD-R08
+    acceptance:
+    - Given an active repository, when a signed push webhook arrives, then a pending build with the next number is created
+    - Given the build reaches a terminal status, when statuses sync, then the SCM commit status reflects it
+  BLD-UC02:
+    priority: P1
+    story: Developer cancels a running build
+    rules:
+    - BLD-R04
+    - BLD-R08
+    acceptance:
+    - Given a running build, when a developer with write permission cancels it, then the build and its active steps end killed
+    - Given the cancelled build, when SCM statuses sync, then the commit status shows the killed state
+  BLD-UC03:
+    priority: P2
+    story: Repo admin promotes a verified build to production
+    rules:
+    - BLD-R06
+    - REP-R07
+    acceptance:
+    - Given a successful build on a protected repo, when the admin promotes it to production, then a promote build targets that deployment
+    - Given a blocked build awaiting approval, when the admin approves it, then its stages leave blocked state
+  BLD-UC04:
+    priority: P3
+    story: Operator rolls back to a previous build
+    rules:
+    - BLD-R07
+    - BLD-R05
+    acceptance:
+    - Given a list of past builds, when a rollback is requested for an older one, then a new build reruns that build's configuration
+edge_cases:
+- Two webhooks arrive simultaneously - the atomic counter still assigns distinct build numbers -> BLD-R02
+- Cancel on an already-finished build is a no-op and does not change the recorded result -> BLD-R04
+- Promote on a build whose pipeline was never verified keeps stages blocked until approval -> BLD-R09

@@ -1,0 +1,150 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:                      # layer: choice (only what is decided)
+  language: "PHP 8 with the Laravel application framework"
+  backend: "MShop domain managers in aimeos-core exposing CRUD, search and validation per domain"
+  database: "MySQL by default; PostgreSQL and SQLite through Laravel database adapters"
+  tenancy: "siteid column on every item with configurable site-level search restriction (NF01)"
+  money: "decimal strings formatted at currency precision, never floats (NF02)"
+  concurrency: "serializable invoice-number allocation on the site row (NF03)"
+  integration: "in-process manager calls and plugin/provider extension points; no message bus in scope"
+decisions:                  # D01: "decision (why)" string, or dict (spec_version 2):
+  D01:                     #   {decision, because, rejected, accepted_loss, revisit_when}
+    decision: "Every persisted item carries siteid and searches are restricted by a configurable site level"
+    because: "NF01 requires multi-site tenancy where catalogs, prices, orders and coupons are scoped per site"
+    rejected: "one global catalog shared by all sites, or a separate schema per site"
+    accepted_loss: "every query and write pays a site filter plus a denormalized siteid column"
+    revisit_when: "cross-site reporting or site counts outgrow row-level siteid scoping"
+  D02:
+    decision: "Store monetary values as decimal strings formatted at the currency precision"
+    because: "NF02 forbids float drift in prices, costs, rebates and tax values"
+    rejected: "float or bare integer minor units without currency-aware formatting"
+    accepted_loss: "prices need string formatting and parsing on every read and write"
+    revisit_when: "a currency with non-decimal precision breaks the formatted-string model"
+  D03:
+    decision: "Allocate invoice numbers in a serializable transaction on the site row, retrying once on deadlock"
+    because: "NF03 must guarantee unique invoice numbers per site under concurrent orders"
+    rejected: "auto-increment columns or non-locking counters"
+    accepted_loss: "invoice allocation serializes on the site row during checkout"
+    revisit_when: "checkout throughput on a single hot site becomes the bottleneck"
+  D04:
+    decision: "Model product references as typed list entries (domain, type, refid) instead of per-type join tables"
+    because: "catalog ProductList lets one product reference media, texts, prices and attributes polymorphically"
+    rejected: "a dedicated join table for every referenced domain"
+    accepted_loss: "refid is not a database foreign key; referential integrity stays at the application level"
+    revisit_when: "orphaned references become a measurable data-quality problem"
+data_model:                 # Entity (from domains): {fields: [...], relations: [{to, kind, via}]}
+  Product:
+    fields: [id, siteid, typeid, code, label, url, dataset, datestart, dateend, instock, status, scale]
+    relations:
+    - {to: Site, kind: many-to-one, via: siteid}
+    - {to: ProductList, kind: one-to-many, via: parentid}
+    - {to: ProductProperty, kind: one-to-many, via: parentid}
+  ProductList:
+    fields: [id, parentid, domain, type, refid, position, status, datestart, dateend]
+    relations:
+    - {to: Product, kind: many-to-one, via: parentid}
+  ProductProperty:
+    fields: [id, parentid, type, code, value, langid]
+    relations:
+    - {to: Product, kind: many-to-one, via: parentid}
+  Coupon:
+    fields: [id, siteid, label, provider, config, datestart, dateend, status]
+    relations:
+    - {to: Site, kind: many-to-one, via: siteid}
+    - {to: CouponCode, kind: one-to-many, via: parentid}
+  CouponCode:
+    fields: [id, parentid, code, count, datestart, dateend, ref]
+    relations:
+    - {to: Coupon, kind: many-to-one, via: parentid}
+  Customer:
+    fields: [id, siteid, code, label, email, status, groups, dateverified, password]
+    relations:
+    - {to: Site, kind: many-to-one, via: siteid}
+    - {to: CustomerAddress, kind: one-to-many, via: parentid}
+  CustomerAddress:
+    fields: [id, parentid, type, address fields snapshot]
+    relations:
+    - {to: Customer, kind: many-to-one, via: parentid}
+  Site:
+    fields: [id, code, label, level, parentid, status, invoiceno, refid, theme, logo, icon]
+    relations:
+    - {to: Site, kind: one-to-many, via: parentid}
+  Language:
+    fields: [id, code, label, status]
+  Currency:
+    fields: [id, code, label, status, decimals]
+  Locale:
+    fields: [id, siteid, languageid, currencyid, status, position]
+    relations:
+    - {to: Site, kind: many-to-one, via: siteid}
+    - {to: Language, kind: many-to-one, via: languageid}
+    - {to: Currency, kind: many-to-one, via: currencyid}
+  Order:
+    fields: [id, siteid, customerid, channel, comment, price, costs, rebate, taxvalue, taxflag, currencyid, languageid, statuspayment, statusdelivery, invoiceno, datepayment, datedelivery, relatedid]
+    relations:
+    - {to: Site, kind: many-to-one, via: siteid}
+    - {to: Customer, kind: many-to-one, via: customerid}
+    - {to: Currency, kind: many-to-one, via: currencyid}
+    - {to: Language, kind: many-to-one, via: languageid}
+    - {to: OrderProduct, kind: one-to-many, via: orderid}
+    - {to: OrderAddress, kind: one-to-many, via: orderid}
+    - {to: OrderService, kind: one-to-many, via: orderid}
+    - {to: OrderStatus, kind: one-to-many, via: orderid}
+  OrderProduct:
+    fields: [id, orderid, position, productid, productcode, name, quantity, quantityopen, price, attributes]
+    relations:
+    - {to: Order, kind: many-to-one, via: orderid}
+    - {to: Product, kind: many-to-one, via: productid}
+  OrderAddress:
+    fields: [id, orderid, type, address fields snapshot]
+    relations:
+    - {to: Order, kind: many-to-one, via: orderid}
+  OrderService:
+    fields: [id, orderid, type, code, price, attributes]
+    relations:
+    - {to: Order, kind: many-to-one, via: orderid}
+  OrderStatus:
+    fields: [id, orderid, parentid, type, value, mtime]
+    relations:
+    - {to: Order, kind: many-to-one, via: orderid}
+    - {to: OrderStatus, kind: one-to-many, via: parentid}
+  Price:
+    fields: [id, siteid, typeid, domain, currencyid, label, quantity, value, costs, rebate, taxrate, taxflag, status]
+    relations:
+    - {to: Site, kind: many-to-one, via: siteid}
+    - {to: Currency, kind: many-to-one, via: currencyid}
+  Rule:
+    fields: [id, siteid, typeid, provider, config, status, pos]
+    relations:
+    - {to: Site, kind: many-to-one, via: siteid}
+contracts:                  # "name": "text -> RULE" or dict {kind, producer, consumers, ...}
+  site_locale_context:
+    kind: http
+    producer: locale
+    consumers: [catalog, price, rule, order, coupon, customer]
+    idempotency: "context resolution is deterministic per site, language and currency with documented fallbacks"
+    rules: [LOC-R04, LOC-R05, LOC-R07]
+  price_resolution:
+    kind: http
+    producer: price
+    consumers: [catalog, order]
+    idempotency: "price lookups are read-only; equal criteria return the same price item"
+    rules: [PRC-R05, PRC-R06, PRC-R08, CAT-R03]
+  coupon_redemption:
+    kind: http
+    producer: coupon
+    consumers: [order]
+    idempotency: "codes are locked and remaining counts decremented inside the order save, so retries cannot double-redeem"
+    rules: [CPO-R08, CPO-R09, ORD-R11]
+  invoice_numbering:
+    kind: http
+    producer: order
+    consumers: [locale]
+    idempotency: "serializable site-row allocation with one deadlock retry yields exactly one number per order"
+    rules: [ORD-R05, LOC-R06]
+external:                    # outside systems interacting with the spec
+- "payment and delivery provider plugins (out of scope; they only feed status updates)"
+- "application framework authentication (Laravel guard) outside the domain layer"
+structure:                   # main folders/files (optional)
+- "catalog/<slug>/spec/domains/*.yaml: domain rules, entities, states"
+- "aimeos-core MShop managers: one manager class per domain"

@@ -1,0 +1,80 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: offsets
+prefix: "OFF"
+summary: Per-partition offset contexts that record source positions, pluggable offset backing stores and asynchronous commit policies.
+patterns: [ports-and-adapters, strategy]
+pattern_details:
+  ports-and-adapters:
+    roles:
+      port: OffsetStoreProvider
+      adapters: [KafkaOffsetStoreProvider, JdbcOffsetStoreProvider, RedisOffsetStoreProvider, NatsOffsetStoreProvider]
+      stores: [JdbcOffsetBackingStore, RedisOffsetBackingStore, NatsOffsetBackingStore]
+    evidence: ["debezium-storage/debezium-storage-api/src/main/java/io/debezium/spi/storage/OffsetStoreProvider.java", "debezium-storage/"]
+    note: "offset backends are discovered through a ServiceLoader SPI so Kafka Connect stays optional"
+  strategy:
+    roles:
+      strategy: OffsetCommitPolicy
+      impls: [AlwaysCommitOffsetPolicy, PeriodicCommitOffsetPolicy]
+    evidence: ["debezium-api/src/main/java/io/debezium/engine/spi/OffsetCommitPolicy.java"]
+    note: "always commits after every processed record; periodic commits at most once per flush interval"
+entities:
+  OffsetContext:
+  - partition
+  - offset
+  - transaction_context
+  OffsetStore:
+  - type
+  - location
+  - flush_interval
+  OffsetCommitPolicy:
+  - mode
+  - interval
+states:
+  "na: offsets are append-only position records; they have no lifecycle beyond commit"
+permissions:
+  platform_engineer:
+  - configure_offset_store
+  - set_commit_policy
+rules:
+  OFF-R01: "Each connector task maintains an offset context per source partition storing positions such as binlog coordinates, LSNs or oplog timestamps."
+  OFF-R02: "Offsets are persisted through a pluggable backing store: Kafka Connect offset topics, the file store, JDBC, Redis or NATS."
+  OFF-R03: "The always commit policy flushes offsets on every processed message; the periodic policy flushes at most once per configured interval."
+  OFF-R04: "offset.flush.interval.ms controls the minimum time between periodic commits and defaults to 60 seconds in Debezium Engine."
+  OFF-R05: "On restart the connector loads the last committed offset and resumes streaming from that position."
+  OFF-R06: "A missing or unusable offset makes the snapshot mode decide recovery, for example when_needed triggers a fresh snapshot."
+  OFF-R07: "Offset commits are asynchronous to event emission, so a crash between emit and commit replays already-sent events."
+  OFF-R08: "Connectors with transaction metadata record the last processed transaction id in the offset for downstream transaction events."
+  OFF-R09: "Each source partition owns an independent offset key so parallel tasks never share a position."
+  OFF-R10: "The file offset store persists offsets to a local file and is the default backing store for Debezium Engine."
+  OFF-R11: "JDBC, Redis and NATS offset stores let non-Kafka deployments persist positions durably."
+  OFF-R12: "Heartbeat events advance the offset even when no data events flow, so idle connectors still make progress."
+  OFF-R13: "Offsets are validated against the source on load; an offset pointing past retained history triggers re-snapshot behavior."
+  OFF-R14: "Offset storage failures surface through the task's error handling rather than silently dropping positions."
+use_cases:
+  OFF-UC01:
+    priority: P1
+    story: Connector resumes streaming after a restart without re-snapshotting
+    rules: [OFF-R01, OFF-R05, OFF-R09]
+    acceptance:
+      - "Given a committed offset at binlog position X, when the task restarts, then streaming resumes from X for that partition"
+      - "Given two source partitions, when offsets commit, then each partition keeps its own position"
+  OFF-UC02:
+    priority: P2
+    story: Operator tunes commit frequency for throughput versus durability
+    rules: [OFF-R03, OFF-R04, OFF-R07]
+    acceptance:
+      - "Given periodic policy with a 60 second interval, when events flow faster, then offsets flush at most once per interval"
+      - "Given a crash after emission but before commit, when the task restarts, then already-emitted events may be replayed"
+  OFF-UC03:
+    priority: P3
+    story: Serverless deployment persists offsets without Kafka
+    rules: [OFF-R02, OFF-R10, OFF-R11]
+    acceptance:
+      - "Given Debezium Engine with the file store, when the engine stops, then offsets are readable from the offset file on next start"
+      - "Given a JDBC offset store, when the engine runs, then positions persist in the configured database table"
+edge_cases:
+  - "Offset store unavailable during commit -> OFF-R14"
+  - "Offset older than source retention -> OFF-R13"
+  - "Commit during heavy throughput -> OFF-R03, OFF-R04"
+  - "Empty partition with only heartbeats -> OFF-R12"

@@ -1,0 +1,135 @@
+domain: voting
+prefix: VOT
+summary: Up/down votes on posts and comments, per-community vote modes, karma aggregation and rank computation.
+patterns: [polymorphic-relation]
+pattern_details:
+  polymorphic-relation:
+    roles:
+      relation: ObjectId<PostOrComment>
+      targets: [ApubPost, ApubComment]
+    evidence: ["crates/apub/activities/src/voting/vote.rs", "crates/apub/objects/src/objects/mod.rs"]
+    note: "a single vote activity/record addresses either a post or a comment"
+
+entities:
+  Vote:
+  - person_id
+  - item_id
+  - item_kind
+  - vote_is_upvote
+  - voted_at
+  PersonActions:
+  - person_id
+  - target_id
+  - followed_at
+  - blocked_at
+  - follow_pending
+  - noted_at
+  - note
+  - voted_at
+  - upvotes
+  - downvotes
+  RankStats:
+  - score
+  - upvotes
+  - downvotes
+  - hot_rank
+  - hot_rank_active
+  - controversy_rank
+  - scaled_rank
+  - interactions_month
+states:
+  Vote: none -> upvote -> none ; none -> downvote -> none ; upvote -> downvote ; downvote -> upvote
+permissions:
+  admin:
+  - vote
+  - list_votes
+  - configure_site_vote_defaults
+  moderator:
+  - vote
+  - list_votes
+  - configure_community_vote_modes
+  user:
+  - vote
+  - unvote
+  - view_own_votes
+  visitor:
+  - read_scores
+  remote_user:
+  - vote
+  - unvote
+rules:
+  VOT-R01: A vote value is upvote, downvote or removal (none); each person holds at most one vote per post or comment.
+  VOT-R02: A vote in the opposite direction replaces the previous vote, and a removed vote can be cast again later.
+  VOT-R03: Bot accounts flagged bot_account cannot vote.
+  VOT-R04: Each community configures post upvotes, post downvotes, comment upvotes and comment downvotes independently as all, local, subscribed or disable, defaulting to the site settings.
+  VOT-R05: A vote rejected by the community's vote mode removes any existing vote of that person on the item before returning vote not allowed.
+  VOT-R06: A subscribed-only vote requires the voter to have an accepted follow on the community, and a local-only vote requires a local account.
+  VOT-R07: Item score equals upvotes minus downvotes and is maintained by database triggers on every vote change.
+  VOT-R08: hot_rank equals log(greatest(2, score plus 2)) divided by (hours since publish plus 2) to the power 1.8, and is zero for items older than 7 days or dated in the future.
+  VOT-R09: hot_rank_active applies the hot formula to newest_comment_time_necro instead of the publish time.
+  VOT-R10: newest_comment_time_necro only counts comments published within 2 days after the post, so late comments cannot bump old posts in the Active sort.
+  VOT-R11: scaled_rank equals hot_rank divided by log(2 plus community interactions_month), boosting posts from smaller communities.
+  VOT-R12: controversy_rank equals (upvotes plus downvotes) raised to the smaller/larger ratio, computed only when both sides are non-zero and unequal.
+  VOT-R13: Ranks are recomputed in batches every 10 minutes by a scheduled task in addition to per-item trigger updates.
+  VOT-R14: Post sorts are active, hot, new, old, top, most_comments, new_comments, controversial and scaled; comment sorts are hot, top, new, old and controversial; feed listing scope is all, local, subscribed, moderator_view or suggested.
+  VOT-R15: The list of who voted on a post or comment is only readable by moderators of that community or admins.
+use_cases:
+  VOT-UC01:
+    priority: P1
+    story: User upvotes or downvotes a post
+    rules:
+    - VOT-R01
+    - VOT-R02
+    - VOT-R07
+    acceptance:
+    - Given a post, when a user casts an upvote, then the post score increases by one
+    - Given an existing upvote, when the user casts a downvote, then their vote switches and the score drops by two
+    - Given an existing vote, when the user sends vote none, then the vote is removed
+  VOT-UC02:
+    priority: P1
+    story: Votes are checked against community vote modes
+    rules:
+    - VOT-R04
+    - VOT-R05
+    - VOT-R06
+    acceptance:
+    - Given a community with downvotes disabled, when a user downvotes, then it is rejected and their previous vote on the item is removed
+    - Given a local-only upvote mode and a remote user, when they upvote, then it is rejected
+    - Given a subscribed-only mode and a user with an accepted follow, when they vote, then the vote is allowed
+  VOT-UC03:
+    priority: P1
+    story: Fresh posts surface through the hot sort
+    rules:
+    - VOT-R08
+    - VOT-R13
+    - VOT-R14
+    acceptance:
+    - Given two posts of equal score, when the newer one is ranked, then it has the higher hot_rank
+    - Given a post older than 7 days, when ranks are recomputed, then its hot_rank is zero
+  VOT-UC04:
+    priority: P2
+    story: Active sort resists necrobumping
+    rules:
+    - VOT-R09
+    - VOT-R10
+    acceptance:
+    - Given a comment added 5 days after its post, when hot_rank_active is recomputed, then the post keeps its original necro-capped time
+  VOT-UC05:
+    priority: P2
+    story: Small communities compete in the scaled sort
+    rules:
+    - VOT-R11
+    acceptance:
+    - Given two posts of equal hot_rank in communities with different monthly interactions, when scaled_rank is computed, then the smaller community's post ranks higher
+  VOT-UC06:
+    priority: P3
+    story: Moderator audits who voted on a post
+    rules:
+    - VOT-R15
+    acceptance:
+    - Given a moderator of the community, when they list post likes, then they see voters and directions; a regular user is rejected
+edge_cases:
+- Voter switches direction so the aggregate must move by two, not one -> VOT-R02
+- After a community disables downvotes, a voter's rejected downvote attempt deletes their own earlier vote on that item -> VOT-R05
+- A post published with a future date never earns hot_rank -> VOT-R08
+- Post with equal upvotes and downvotes gets zero controversy even at high volume -> VOT-R12

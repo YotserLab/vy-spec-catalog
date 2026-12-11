@@ -1,0 +1,179 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "TypeScript monorepo (yarn workspaces + lerna) under packages/*"
+  crypto: "sncrypto (libsodium): Argon2id KDF, XChaCha20-Poly1305 item encryption"
+  sync: "HTTPS JSON sync protocol to an external dumb sync server"
+  storage: "Encrypted local persistence plus OS keychain/passcode-wrapped root key"
+  files: "Client-side encrypted chunked upload/download via short-lived valet tokens"
+  apps: "Web, desktop (Electron) and mobile shells consuming packages/snjs and packages/models"
+  extensions: "Component items describing hosted/local editors, themes and feature repos"
+decisions:
+  D01:
+    decision: "Encrypt every item client-side so the sync server only ever stores ciphertext, key parameters and session tokens"
+    because: "Zero-knowledge privacy: the server cannot read notes, files or keys (NF01, NOT-R01, FIL-R01)."
+    rejected: "Server-side encryption or plaintext sync with access control only"
+    accepted_loss: "Key recovery, search and server-side features are impossible by design"
+    revisit_when: "na: core privacy guarantee"
+  D02:
+    decision: "Derive the root key with Argon2id and encrypt items with per-protocol-version items keys (XChaCha20-Poly1305)"
+    because: "Strong KDF resists offline attacks and versioned items keys keep old data decryptable across upgrades (NF02, NF03, CRY-R01, CRY-R03)."
+    rejected: "A single master key encrypting all items directly"
+    accepted_loss: "Key rotation requires re-encrypting every items key (CRY-R06)"
+    revisit_when: "A new protocol version makes rotation mandatory"
+  D03:
+    decision: "Use a pull-based sync protocol: push only dirty items and deleted payloads, download paginated by sync token until caught up"
+    because: "Minimizes bandwidth on metered devices and makes offline-first queues trivial to reason about (NF05, SYN-R01, SYN-R02, SYN-R06)."
+    rejected: "WebSocket push sync or full-state replacement on each change"
+    accepted_loss: "Fresh devices pay a full initial download and conflicts resolve to duplicate copies"
+    revisit_when: "Real-time collaboration becomes a requirement"
+  D04:
+    decision: "Support multiple key systems per account: a personal system plus shared vaults, each described by a VaultListing carrying root key params"
+    because: "Shared vaults need independent key material and membership without exposing the personal vault (VLT-R01, VLT-R02, VLT-R05)."
+    rejected: "One key system per account with shared items inside it"
+    accepted_loss: "Vault listings add a sync entity and cross-vault references must be rejected (VLT-R09)"
+    revisit_when: "Trusted-contact or organizational key hierarchies are added"
+  D05:
+    decision: "Encrypt local persistence whenever an account root key exists, with a passcode-wrapped root key fallback"
+    because: "Devices without a secure keychain still get at-rest encryption (NF04, CRY-R12, CRY-R13)."
+    rejected: "Storing item keys in plain local storage"
+    accepted_loss: "Local passcode adds a user-managed secret that can be forgotten"
+    revisit_when: "Platform keychain coverage becomes universal"
+data_model:
+  Session:
+    fields: [accessToken, refreshToken, readOnly, updated_at, device]
+    relations:
+      - {to: User, kind: many-to-one, via: device}
+  User:
+    fields: [uuid, email, keyParams, mfaEnabled]
+    relations:
+      - {to: Session, kind: one-to-many, via: device}
+      - {to: Subscription, kind: one-to-one, via: uuid}
+  RootKey:
+    fields: [masterKey, serverPassword, keyParams, version]
+    relations:
+      - {to: ItemsKey, kind: one-to-many, via: keyParams}
+      - {to: WrappedRootKey, kind: one-to-one, via: encryptedPayload}
+  ItemsKey:
+    fields: [uuid, itemsKey, version, keyParams, created_at]
+    relations:
+      - {to: RootKey, kind: many-to-one, via: keyParams}
+      - {to: Payload, kind: one-to-many, via: items_key_id}
+      - {to: EncryptedPayload, kind: one-to-many, via: items_key_id}
+  EncryptedPayload:
+    fields: [items_key_id, enc_item_key, content]
+    relations:
+      - {to: ItemsKey, kind: many-to-one, via: items_key_id}
+  WrappedRootKey:
+    fields: [encryptedPayload, wrappingKeyParams]
+    relations:
+      - {to: RootKey, kind: one-to-one, via: encryptedPayload}
+  Payload:
+    fields: [uuid, content_type, items_key_id, enc_item_key, content, created_at, updated_at, required_version]
+    relations:
+      - {to: ItemsKey, kind: many-to-one, via: items_key_id}
+      - {to: DeletedPayload, kind: one-to-one, via: uuid}
+      - {to: Note, kind: one-to-one, via: uuid}
+  DeletedPayload:
+    fields: [uuid, content_type, deleted]
+    relations:
+      - {to: Payload, kind: many-to-one, via: uuid}
+  SyncState:
+    fields: [last_sync_token, pagination_token]
+    relations: []
+  Note:
+    fields: [uuid, content_type, title, text, noteType, editorIdentifier, references, trashed, starred, pinned, archived, locked, protected, conflict_of, appData, created_at, updated_at, user_modified_at]
+    relations:
+      - {to: Tag, kind: many-to-many, via: references}
+      - {to: Note, kind: many-to-one, via: conflict_of}
+      - {to: Payload, kind: one-to-one, via: uuid}
+  Tag:
+    fields: [uuid, title, parent, expanded, preferences]
+    relations:
+      - {to: Tag, kind: many-to-one, via: parent}
+      - {to: Note, kind: many-to-many, via: references}
+  SmartView:
+    fields: [uuid, name, predicate, icon]
+    relations:
+      - {to: Note, kind: one-to-many, via: predicate}
+  FileItem:
+    fields: [uuid, remoteIdentifier, name, mimeType, key, encryptionHeader, decryptedSize, encryptedChunkSizes, noteUuids]
+    relations:
+      - {to: Note, kind: many-to-many, via: noteUuids}
+      - {to: UploadSession, kind: one-to-one, via: remoteIdentifier}
+  UploadSession:
+    fields: [valetToken, chunkCount]
+    relations:
+      - {to: FileItem, kind: one-to-one, via: valetToken}
+  Component:
+    fields: [uuid, name, hosted_url, local_url, area, permissions, noteType, valid_until, offlineOnly, autoupdateDisabled, associatedItemIds, disassociatedItemIds]
+    relations:
+      - {to: Note, kind: many-to-many, via: associatedItemIds}
+  FeatureRepo:
+    fields: [features, updated_at]
+    relations:
+      - {to: Feature, kind: one-to-many, via: features}
+  Subscription:
+    fields: [uuid, planName, expiresAt, features]
+    relations:
+      - {to: Feature, kind: many-to-many, via: features}
+      - {to: User, kind: many-to-one, via: uuid}
+  Feature:
+    fields: [identifier, name, description, roleFields, isServerFeature, isThirdParty]
+    relations: []
+  KeySystemRootKey:
+    fields: [uuid, systemIdentifier, encryptedKey, storageMode]
+    relations:
+      - {to: VaultListing, kind: one-to-one, via: systemIdentifier}
+  VaultListing:
+    fields: [uuid, name, description, icon, systemIdentifier, rootKeyParams, keyStorageMode, sharing, designatedSurvivor]
+    relations:
+      - {to: KeySystemRootKey, kind: many-to-one, via: systemIdentifier}
+      - {to: SharedVault, kind: many-to-one, via: sharing}
+  SharedVault:
+    fields: [uuid, ownerUserUuid, members, fileBytesUsed]
+    relations:
+      - {to: User, kind: many-to-one, via: ownerUserUuid}
+      - {to: VaultListing, kind: one-to-many, via: sharing}
+contracts:
+  sync-api:
+    kind: http
+    producer: sync
+    consumers: [sync-server]
+    idempotency: "Push sends only dirty items; pull is paginated by sync token and repeated until caught up; first sync downloads before uploading (SYN-R01, SYN-R03, SYN-R04)"
+    rules: "read-only sessions never upload -> SYN-R05; offline queue -> SYN-R06; deletions propagate as deleted payloads -> SYN-R07"
+  auth-api:
+    kind: http
+    producer: auth
+    consumers: [sync-server]
+    idempotency: "Key params are fetched before sign-in; protocol-version mismatches are rejected deterministically (AUT-R02, AUT-R04)"
+    rules: "root key derived locally -> AUT-R01, AUT-R02; MFA second factor -> AUT-R06; session tokens with read-only flag -> AUT-R07, AUT-R08"
+  file-transfer-api:
+    kind: http
+    producer: files
+    consumers: [files-host]
+    idempotency: "Upload sessions authorize sequential 1-based chunk ids; closing finalizes the file item (FIL-R02, FIL-R03, FIL-R04)"
+    rules: "client-side encryption before upload -> FIL-R01; chunked download by index -> FIL-R06; valet token refresh -> FIL-R09"
+  vault-sync-api:
+    kind: http
+    producer: vaults
+    consumers: [sync-server]
+    idempotency: "Shared vault members sync by passing vault uuids; full re-download possible by omitting the sync token (VLT-R06, SYN-R14)"
+    rules: "key-system-scoped items -> VLT-R01; listing conflict resolution -> VLT-R03; cross-vault file links rejected -> VLT-R09"
+  component-delivery:
+    kind: http
+    producer: extensions
+    consumers: [component-cdn]
+    idempotency: "Components are encrypted items fetched like any other item; hosted URLs and local URLs are both declarative (EXT-R01, EXT-R08)"
+    rules: "permissions scoped per content type -> EXT-R02, EXT-R03; expiry via valid_until -> EXT-R04"
+  subscription-gating:
+    kind: http
+    producer: plans
+    consumers: [sync-server]
+    idempotency: "Feature availability is resolved client-side from feature descriptions and subscription state; the client never processes payments (BIL-R01, BIL-R08)"
+    rules: "feature usable only when subscription grants it -> BIL-R02; offline gated features stay disabled -> BIL-R03"
+external:
+  - sync-server
+  - files-host
+  - component-cdn
+  - payment-provider
+structure: "packages/snjs (sync+crypto client), packages/models, packages/features, packages/responses, packages/encryption, apps under packages/web, packages/desktop, packages/mobile"

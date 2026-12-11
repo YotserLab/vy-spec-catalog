@@ -1,0 +1,95 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Python 3.12+ Django 6 with django-ninja REST API under apps/ feature modules"
+  database: "PostgreSQL 18 with declarative partitioning (organization HASH inside uuid7 time RANGE) via django-postgres-partition"
+  cache_queue: "Valkey/Redis backing django-vcache and django-vtasks background work"
+  ingest_runtime: "Rust extension (gt_rust / crates/gt-envelope) for streaming decompression of ingest bodies"
+  storage: "django-storages backends (S3/Azure/GCS) for uploaded artifacts and attachments"
+decisions:
+  D01:
+    decision: "Accept Sentry-envelope-compatible ingest authenticated by project DSN keys instead of a proprietary protocol"
+    because: "EVT-R01 to EVT-R02 let stock Sentry SDKs ship events with zero integration work; the envelope item whitelist (EVT-R13) keeps the surface bounded"
+    rejected: "a GlitchTip-native ingest format or SDK requirement"
+    accepted_loss: "must track upstream Sentry wire-format quirks and maintain clean-room compatibility"
+    revisit_when: "Sentry changes envelope semantics in a way the item whitelist cannot absorb"
+  D02:
+    decision: "Store high-volume tables (issue events, uptime checks, logs) in Postgres declarative partitions keyed by organization and time, forbidding cross-organization scans"
+    because: "NF01/NF02 target very high ingest volume with per-type retention; constraints.infra_forbidden rules out Elasticsearch/OpenSearch and Kafka"
+    rejected: "Elasticsearch/OpenSearch indexing or a Kafka ingest pipeline"
+    accepted_loss: "every query must prune on organization_id and id range or it locks every leaf partition; this discipline is enforced by review, not the schema"
+    revisit_when: "query patterns emerge that cannot be expressed as pruned Postgres scans"
+  D03:
+    decision: "Decompress and frame ingest envelopes in a compiled Rust extension (gt_rust) with a hard streaming size cap"
+    because: "NF04 requires bounding decompressed bodies at 5 MB before they reach Python memory; a Rust streaming decoder prevents zip-bomb and recursion attacks"
+    rejected: "Python-side gzip/zlib decompression in Django middleware"
+    accepted_loss: "the ingest path has a hard dependency on a compiled extension with no pure-Python fallback"
+    revisit_when: "never expected; revisit only if the Rust toolchain becomes unmaintainable"
+  D04:
+    decision: "Run background work (alert evaluation, uptime probes, retention sweeps) on django-vtasks backed by Valkey rather than Celery"
+    because: "VTASKS_SCHEDULE elects a single scheduler cluster-wide, matching the single-runner semantics retention and probe loops need; Valkey is already the cache (constraints.infra_allowed)"
+    rejected: "Celery with a separate broker or an in-process thread pool"
+    accepted_loss: "manual aenqueue calls can race with scheduled runs; callers must guard idempotency themselves"
+    revisit_when: "task fan-out or priority queues outgrow vtasks"
+data_model:
+  Organization: {fields: [id, slug, name, isAcceptingEvents, eventThrottleRate, openMembership, scrubIpAddresses, meteredBillingEnabled, overageSpendCapCents, stripeCustomerId, isDeleted]}
+  OrganizationUser: {fields: [id, organizationId, userId, email, role], relations: [{to: Organization, kind: many-to-one, via: organizationId}]}
+  Team: {fields: [id, slug, organizationId, members, projects], relations: [{to: Organization, kind: many-to-one, via: organizationId}]}
+  Project: {fields: [id, slug, name, organizationId, platform, firstEvent, scrubIpAddresses, eventThrottleRate, scrubConfig, isDeleted], relations: [{to: Organization, kind: many-to-one, via: organizationId}]}
+  Environment: {fields: [id, name, organizationId, projects, isHidden], relations: [{to: Organization, kind: many-to-one, via: organizationId}]}
+  APIToken: {fields: [id, userId, label, token, scopes, created]}
+  ProjectKey: {fields: [id, projectId, publicKey, isActive, rateLimitCount, rateLimitWindow, name], relations: [{to: Project, kind: many-to-one, via: projectId}]}
+  IngestEnvelope: {fields: [projectId, header, items, receivedAt], relations: [{to: Project, kind: many-to-one, via: projectId}]}
+  ProcessingEvent: {fields: [projectId, organizationId, issueHash, title, level, transaction, metadata, eventData, tags, releaseId, uuid, received], relations: [{to: Project, kind: many-to-one, via: projectId}, {to: Organization, kind: many-to-one, via: organizationId}, {to: Release, kind: many-to-one, via: releaseId}]}
+  Issue: {fields: [id, projectId, shortId, type, title, culprit, metadata, firstSeen, count, status, level, firstReleaseId, resolvedInReleaseId, assignedToOrgUserId, assignedToTeamId, isPublic, isDeleted], relations: [{to: Project, kind: many-to-one, via: projectId}, {to: Release, kind: many-to-one, via: firstReleaseId}, {to: Release, kind: many-to-one, via: resolvedInReleaseId}, {to: OrganizationUser, kind: many-to-one, via: assignedToOrgUserId}, {to: Team, kind: many-to-one, via: assignedToTeamId}]}
+  IssueEvent: {fields: [id, issueId, projectId, organizationId, eventId, timestamp, level, title, transaction, data, tags, hashes, releaseId], relations: [{to: Issue, kind: many-to-one, via: issueId}, {to: Project, kind: many-to-one, via: projectId}, {to: Organization, kind: many-to-one, via: organizationId}, {to: Release, kind: many-to-one, via: releaseId}]}
+  Comment: {fields: [id, issueId, userId, text, created], relations: [{to: Issue, kind: many-to-one, via: issueId}]}
+  UserReport: {fields: [id, projectId, issueId, eventId, name, email, comments], relations: [{to: Project, kind: many-to-one, via: projectId}, {to: Issue, kind: many-to-one, via: issueId}]}
+  Release: {fields: [id, organizationId, version, ref, url, released, ownerId, repositoryId, commitCount, deployCount, data], relations: [{to: Organization, kind: many-to-one, via: organizationId}]}
+  ReleaseProject: {fields: [projectId, releaseId], relations: [{to: Project, kind: many-to-one, via: projectId}, {to: Release, kind: many-to-one, via: releaseId}]}
+  Deploy: {fields: [id, releaseId, environment, url, dateStarted, dateFinished], relations: [{to: Release, kind: many-to-one, via: releaseId}]}
+  ProjectAlert: {fields: [id, projectId, name, timespanMinutes, quantity, uptime, environments], relations: [{to: Project, kind: many-to-one, via: projectId}]}
+  AlertRecipient: {fields: [id, alertId, recipientType, url, config, tagsToAdd], relations: [{to: ProjectAlert, kind: many-to-one, via: alertId}]}
+  Notification: {fields: [id, projectAlertId, isSent, issues, created], relations: [{to: ProjectAlert, kind: many-to-one, via: projectAlertId}]}
+  Monitor: {fields: [id, projectId, organizationId, environmentId, name, url, monitorType, interval, timeout, expectedStatus, expectedBody, confirmationThreshold, endpointId, cachedIsUp, cachedLastChange, cachedConsecutiveDown], relations: [{to: Project, kind: many-to-one, via: projectId}, {to: Organization, kind: many-to-one, via: organizationId}, {to: Environment, kind: many-to-one, via: environmentId}]}
+  MonitorCheck: {fields: [id, monitorId, organizationId, isUp, isChange, reason, responseTime, data], relations: [{to: Monitor, kind: many-to-one, via: monitorId}, {to: Organization, kind: many-to-one, via: organizationId}]}
+  StatusPage: {fields: [id, organizationId, name, isPublic, monitors], relations: [{to: Organization, kind: many-to-one, via: organizationId}]}
+contracts:
+  sentry_sdk_envelope_ingest:
+    kind: http
+    producer: "sentry-compatible SDKs"
+    consumers: [ingest]
+    idempotency: "client event ids are deduplicated within the cache window (EVT-R06); re-delivered envelopes are safely reprocessed"
+    on_failure: "throttled projects get 429 with Retry-After (EVT-R05); invalid DSN attempts are block-cached; oversized bodies get 413 (EVT-R07)"
+    rules: [EVT-R01, EVT-R03, EVT-R05, EVT-R06, EVT-R07, EVT-R10, EVT-R11]
+  alert_notification_delivery:
+    kind: job
+    producer: alerts
+    consumers: ["email SMTP transport", "webhook endpoints"]
+    idempotency: "each issue notifies a given alert at most once via linked notifications (ALT-R04)"
+    on_failure: "one failing recipient does not block the others; notifications fall back to email when no recipients are configured (ALT-R07)"
+    rules: [ALT-R01, ALT-R04, ALT-R06, ALT-R07, ALT-R08]
+  uptime_probe_cycle:
+    kind: job
+    producer: uptime
+    consumers: ["monitored HTTP/TCP endpoints"]
+    idempotency: "probe results are stored per check; official state only flips after confirmation_threshold consecutive failures (UPT-R03, UPT-R06)"
+    on_failure: "failed checks are recorded with enumerated reasons (UPT-R09); heartbeat monitors rely on external pings instead of probes (UPT-R07)"
+    rules: [UPT-R01, UPT-R03, UPT-R04, UPT-R06, UPT-R07, UPT-R09]
+  organization_api_management:
+    kind: http
+    producer: "api clients (dashboard, scripts)"
+    consumers: [organizations, issues, releases, uptime]
+    idempotency: "na: REST mutations are naturally idempotent per request semantics"
+    rules: [ORG-R03, ISS-R01, REL-R01, UPT-R01]
+external:
+  - "sentry-compatible SDKs"
+  - "email SMTP transport"
+  - "webhook endpoints"
+  - "monitored HTTP/TCP endpoints"
+  - "api clients (dashboard, scripts)"
+  - "S3-compatible object storage"
+structure:
+  - "apps/: Django feature apps (event_ingest, issues, organizations, uptime, alerts, releases)"
+  - "glitchtip/: project settings and configuration"
+  - "crates/ + gt_rust: Rust ingest decompression extension"
+  - "sentry/: vendored-compat API layer modules"

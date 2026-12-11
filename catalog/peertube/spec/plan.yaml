@@ -1,0 +1,234 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "Node.js 22 + Express REST API with express-validator middleware and rate limiters"
+  orm: "Sequelize models over PostgreSQL with pg_trgm and unaccent extensions"
+  jobs: "BullMQ queues on Redis for transcoding, federation inbox/outbox, imports and moderation"
+  federation: "ActivityPub over signed HTTP inbox/outbox endpoints"
+  media: "FFmpeg transcoding with optional external peertube-runner workers and S3-compatible object storage"
+  auth: "OAuth2 bearer tokens with per-user TOTP 2FA and HTTP-signature actor authentication"
+decisions:
+  D01:
+    decision: "Single Node.js monolith serving REST, ActivityPub and feeds behind nginx"
+    because: "one deployable unit keeps self-hosting and upgrades simple for instance operators (NF04)"
+    rejected: "microservices split per domain"
+    accepted_loss: "vertical scaling is limited to primary/secondary process roles"
+    revisit_when: "federation fan-out exceeds what one instance can serve"
+  D02:
+    decision: "Background work on BullMQ queues backed by Redis"
+    because: "keeps API responses fast while transcoding and federation run asynchronously (NF01, NF03)"
+    rejected: "in-process timers and setTimeout job scheduling"
+    accepted_loss: "adds a hard Redis dependency to every installation"
+    revisit_when: "queue throughput outgrows a single Redis instance"
+  D03:
+    decision: "ActivityPub federation over signed HTTP inbox/outbox, no central broker"
+    because: "federation peers are plain HTTPS endpoints and HTTP signatures provide authenticity (FED-R02)"
+    rejected: "routing federation through a central message broker"
+    accepted_loss: "outbox fan-out is one HTTP POST per follower inbox"
+    revisit_when: "federation volume justifies a relay or caching layer"
+  D04:
+    decision: "FFmpeg transcoding pipeline with pluggable external runner workers"
+    because: "transcoding is CPU-heavy and benefits from dedicated workers off the API host (NF01)"
+    rejected: "running all transcoding inside the API process"
+    accepted_loss: "runner availability adds latency to the publish pipeline"
+    revisit_when: "runner orchestration becomes operationally complex"
+data_model:
+  User:
+    fields: [username, email, passwordHash, role, emailVerified, otpSecret, videoQuota, videoQuotaDaily, adminFlags]
+    relations:
+    - {to: Account, kind: one-to-one, via: account}
+  Account:
+    fields: [name, displayName, userId, actorId]
+    relations:
+    - {to: User, kind: many-to-one, via: userId}
+    - {to: Actor, kind: many-to-one, via: actorId}
+    - {to: VideoChannel, kind: one-to-many, via: accountId}
+  VideoChannel:
+    fields: [name, displayName, accountId]
+    relations:
+    - {to: Account, kind: many-to-one, via: accountId}
+    - {to: Video, kind: one-to-many, via: channelId}
+    - {to: VideoPlaylist, kind: one-to-many, via: channelId}
+  ActorFollow:
+    fields: [actorId, targetActorId, state]
+    relations:
+    - {to: Actor, kind: many-to-one, via: actorId}
+    - {to: Actor, kind: many-to-one, via: targetActorId}
+  UserRegistration:
+    fields: [username, state, processedAt]
+    relations: []
+  VideoComment:
+    fields: [text, videoId, accountId, inReplyToCommentId, originCommentId, heldForReview, url, deletedAt]
+    relations:
+    - {to: Video, kind: many-to-one, via: videoId}
+    - {to: Account, kind: many-to-one, via: accountId}
+    - {to: VideoComment, kind: many-to-one, via: inReplyToCommentId}
+  VideoCommentAbuse:
+    fields: [abuseId, videoCommentId]
+    relations:
+    - {to: Abuse, kind: many-to-one, via: abuseId}
+    - {to: VideoComment, kind: many-to-one, via: videoCommentId}
+  AccountAutomaticTagPolicy:
+    fields: [accountId, policy, tags]
+    relations:
+    - {to: Account, kind: many-to-one, via: accountId}
+  Actor:
+    fields: [url, preferredUsername, publicKey, followerCount, followingCount]
+    relations:
+    - {to: ActorFollow, kind: one-to-many, via: actorId}
+  Activity:
+    fields: [id, type, actor, object]
+    relations:
+    - {to: Actor, kind: many-to-one, via: actor}
+  InboxActivity:
+    fields: [activity, signatureActorId]
+    relations:
+    - {to: Activity, kind: many-to-one, via: activity}
+    - {to: Actor, kind: many-to-one, via: signatureActorId}
+  LiveVideo:
+    fields: [videoId, saveReplay, permanentLive, latencyMode, maxDuration]
+    relations:
+    - {to: Video, kind: one-to-one, via: videoId}
+  LiveVideoSession:
+    fields: [sessionId, status, startedAt, endedAt, replayVideoId]
+    relations:
+    - {to: LiveVideo, kind: many-to-one, via: sessionId}
+    - {to: Video, kind: many-to-one, via: replayVideoId}
+  LiveVideoReplaySetting:
+    fields: [keepReplaysInSync, replayFilenamePrefix]
+    relations: []
+  LiveVideoSchedule:
+    fields: [startAt, endAt]
+    relations: []
+  Abuse:
+    fields: [reporterAccountId, state, predefinedReason, processedAt, moderationComment]
+    relations:
+    - {to: Account, kind: many-to-one, via: reporterAccountId}
+    - {to: AbuseMessage, kind: one-to-many, via: abuseId}
+    - {to: VideoBlacklist, kind: one-to-many, via: abuseId}
+  AbuseMessage:
+    fields: [abuseId, message, accountId]
+    relations:
+    - {to: Abuse, kind: many-to-one, via: abuseId}
+    - {to: Account, kind: many-to-one, via: accountId}
+  VideoBlacklist:
+    fields: [videoId, reason, internalNote, unfederated, type]
+    relations:
+    - {to: Video, kind: many-to-one, via: videoId}
+  ServerBlocklist:
+    fields: [serverId, blocklistSubscriptionId]
+    relations:
+    - {to: Actor, kind: many-to-one, via: serverId}
+    - {to: BlocklistSubscription, kind: many-to-one, via: blocklistSubscriptionId}
+  AccountBlocklist:
+    fields: [targetAccountId, blocklistSubscriptionId]
+    relations:
+    - {to: Account, kind: many-to-one, via: targetAccountId}
+    - {to: BlocklistSubscription, kind: many-to-one, via: blocklistSubscriptionId}
+  BlocklistSubscription:
+    fields: [name, hosts]
+    relations:
+    - {to: ServerBlocklist, kind: one-to-many, via: blocklistSubscriptionId}
+    - {to: AccountBlocklist, kind: one-to-many, via: blocklistSubscriptionId}
+  WatchedWord:
+    fields: [word, action]
+    relations: []
+  AutomaticTag:
+    fields: [name, policy]
+    relations: []
+  VideoPlaylist:
+    fields: [displayName, privacy, channelId, position, url]
+    relations:
+    - {to: VideoChannel, kind: many-to-one, via: channelId}
+    - {to: VideoPlaylistElement, kind: one-to-many, via: playlistId}
+  VideoPlaylistElement:
+    fields: [playlistId, videoId, position, startTimestamp, stopTimestamp, type]
+    relations:
+    - {to: VideoPlaylist, kind: many-to-one, via: playlistId}
+    - {to: Video, kind: many-to-one, via: videoId}
+  Video:
+    fields: [id, uuid, name, channelId, privacy, state, nsfw, commentsPolicy, scheduledUpdateAt, publishedAt, firstPublishedAt, duration, views, likes, dislikes, files]
+    relations:
+    - {to: VideoChannel, kind: many-to-one, via: channelId}
+    - {to: VideoFile, kind: one-to-many, via: files}
+    - {to: VideoComment, kind: one-to-many, via: videoId}
+    - {to: VideoPlaylistElement, kind: one-to-many, via: videoId}
+    - {to: VideoImport, kind: one-to-many, via: videoId}
+    - {to: LiveVideo, kind: one-to-one, via: videoId}
+  VideoFile:
+    fields: [resolution, size, fps, storage]
+    relations:
+    - {to: Video, kind: many-to-one, via: videoId}
+  VideoImport:
+    fields: [targetUrl, state, error]
+    relations:
+    - {to: Video, kind: many-to-one, via: videoId}
+  VideoCaption:
+    fields: [language, fileUrl]
+    relations:
+    - {to: Video, kind: many-to-one, via: videoId}
+  VideoChapter:
+    fields: [timecode, title]
+    relations:
+    - {to: Video, kind: many-to-one, via: videoId}
+  VideoPassword:
+    fields: [password]
+    relations:
+    - {to: Video, kind: many-to-one, via: videoId}
+contracts:
+  rest-api:
+    kind: http
+    producer: videos
+    consumers: [peertube web client, peertube-cli, peertube-runner]
+    idempotency: "GET endpoints are idempotent; mutations are validated and duplicate creates rejected"
+    rules: [VID-R01, VID-R03, ACC-R03, PLS-R03]
+  activitypub-inbox:
+    kind: http
+    producer: remote ActivityPub instances
+    consumers: [federation]
+    idempotency: "activities are deduplicated by their ActivityPub URL and signature actor must match the activity actor"
+    rules: [FED-R02, FED-R03, FED-R04, FED-R06]
+  activitypub-outbox:
+    kind: http
+    producer: federation
+    consumers: [remote ActivityPub instances]
+    idempotency: "fan-out sends each activity once per follower inbox with retries on failure"
+    rules: [FED-R07, FED-R08, FED-R12]
+  transcoding-queue:
+    kind: queue
+    producer: videos
+    consumers: [videos]
+    idempotency: "jobs are keyed by video state and buildNextVideoState only advances from the current state"
+    on_failure: "failed jobs retry with backoff; the video stays in a non-published state and can be reprocessed"
+    rules: [VID-R02, VID-R03, VID-R13]
+  federation-inbox-queue:
+    kind: queue
+    producer: federation
+    consumers: [federation]
+    idempotency: "inbox batches are truncated to the configured maximum and activities are deduplicated before dispatch"
+    on_failure: "View and Download activities run on a separate lower-priority queue; failures retry and are logged"
+    rules: [FED-R03, FED-R11, FED-R13]
+  live-sessions:
+    kind: job
+    producer: live
+    consumers: [live]
+    idempotency: "session ids are unique and ending a session frees its in-memory quota slot"
+    on_failure: "repeated bad socket health or ffmpeg errors end the session; replay recording is best-effort"
+    rules: [LIV-R02, LIV-R05, LIV-R06]
+  abuse-reports:
+    kind: http
+    producer: moderation
+    consumers: [moderation]
+    idempotency: "each report starts pending and transitions once to accepted or rejected with processedAt"
+    rules: [MOD-R01, MOD-R02, MOD-R03]
+external:
+- peertube web client
+- peertube-cli
+- peertube-runner
+- remote ActivityPub instances
+- SMTP server
+- S3-compatible object storage
+structure:
+- server/core/controllers: Express route handlers for REST, ActivityPub, feeds and tracker
+- server/core/models: Sequelize database models
+- server/core/lib: business logic for videos, live, federation, jobs and moderation
+- server/core/middlewares: auth, validation, rate limiting and primary-only routing

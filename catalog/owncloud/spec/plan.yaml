@@ -1,0 +1,204 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+# Migrated to spec_version 2 (constraints, ADR-lite decisions, structured data_model/contracts).
+stack:
+  runtime: PHP >= 8.3 application on Apache or Nginx
+  framework: ownCloud core PHP app (OCP/OC namespaces, Symfony components)
+  database: MySQL/MariaDB, PostgreSQL or SQLite via PDO
+  cache: APCu local cache with Redis or Memcached distributed cache
+  files_api: SabreDAV WebDAV endpoint for file operations
+  background_jobs: cron.php and occ background job runner
+  frontend: server-rendered PHP pages plus JavaScript apps
+decisions:
+  D01:
+    decision: Serve files through a SabreDAV WebDAV endpoint as the primary file API
+    because: WebDAV gives PUT/GET/MKCOL/move semantics that sync clients already speak and constraints.infra_allowed
+      lists no proprietary protocol
+    rejected: a custom REST-only file API without DAV semantics
+    accepted_loss: DAV quirks and partial-content handling must be implemented for every client
+    revisit_when: upstream adopts a new primary client protocol
+  D02:
+    decision: Keep file metadata in SQL and file bytes on pluggable storage backends
+    because: NF01 quota enforcement and path addressing need transactional metadata; pluggable storage
+      unifies local, SMB, SFTP and remote mounts (constraints.infra_allowed)
+    rejected: object-storage-only layout without a metadata database
+    accepted_loss: metadata store and storage backend must stay consistent on move and delete
+    revisit_when: upstream makes object storage the primary backend
+  D03:
+    decision: Federate shares via cloud IDs and shared-secret-authenticated server-to-server notifications
+    because: NF04 requires authenticated server calls; cloud IDs (user@host) give a stable cross-server
+      address without a central directory (constraints.infra_allowed)
+    rejected: a central federation directory or unsigned notifications
+    accepted_loss: each peer server must be configured as trusted manually
+    revisit_when: OCM provider discovery becomes mandatory upstream
+data_model:
+  UserAccount:
+    fields:
+    - uid
+    - display_name
+    - email
+    - enabled
+    - quota
+  Group:
+    fields:
+    - gid
+    - display_name
+    - members
+    relations:
+    - to: UserAccount
+      kind: many-to-many
+      via: members
+  ExternalStorage:
+    fields:
+    - mount_point
+    - backend
+    - auth_type
+    - credentials_ref
+    - owner_scope
+    relations:
+    - to: StorageAuth
+      kind: one-to-one
+      via: credentials_ref
+  StorageAuth:
+    fields:
+    - auth_type
+    - credentials
+  RemoteShare:
+    fields:
+    - share_id
+    - remote_server
+    - remote_cloud_id
+    - node_path
+    - permissions
+    - state
+    relations:
+    - to: TrustedServer
+      kind: many-to-one
+      via: remote_server
+    - to: Share
+      kind: one-to-one
+      via: share_id
+  TrustedServer:
+    fields:
+    - server_url
+    - shared_secret
+  CloudId:
+    fields:
+    - uid
+    - server_host
+    relations:
+    - to: UserAccount
+      kind: many-to-one
+      via: uid
+  FileNode:
+    fields:
+    - path
+    - mime_type
+    - size
+    - mtime
+    - owner_id
+    relations:
+    - to: UserAccount
+      kind: many-to-one
+      via: owner_id
+  FolderNode:
+    fields:
+    - path
+    - owner_id
+    - children
+    relations:
+    - to: UserAccount
+      kind: many-to-one
+      via: owner_id
+  QuotaUsage:
+    fields:
+    - owner_id
+    - used_bytes
+    - quota_bytes
+    relations:
+    - to: UserAccount
+      kind: one-to-one
+      via: owner_id
+  Share:
+    fields:
+    - share_id
+    - share_type
+    - share_with
+    - node_path
+    - permissions
+    - state
+    - token
+    - password_hash
+    - expiration
+    relations:
+    - to: FileNode
+      kind: many-to-one
+      via: node_path
+  TrashItem:
+    fields:
+    - original_path
+    - deleted_time
+    - size
+    - owner_id
+    - restore_path
+    relations:
+    - to: UserAccount
+      kind: many-to-one
+      via: owner_id
+  FileVersion:
+    fields:
+    - file_path
+    - version_id
+    - size
+    - timestamp
+    - owner_id
+    relations:
+    - to: UserAccount
+      kind: many-to-one
+      via: owner_id
+    - to: FileNode
+      kind: many-to-one
+      via: file_path
+contracts:
+  dav-file-api:
+    kind: http
+    producer: files
+    consumers:
+    - WebDAV clients
+    idempotency: PUT overwrites the target path; DELETE removes the node; repeated requests converge
+    rules:
+    - FI-R01
+    - FI-R02
+    - FI-R03
+    - FI-R04
+    - FI-R07
+  federated-share-notification:
+    kind: http
+    producer: federation
+    consumers:
+    - federated ownCloud/Nextcloud servers
+    idempotency: each remote share carries a unique token; the recipient dedupes by share id
+    rules:
+    - FE-R02
+    - FE-R03
+    - FE-R05
+    - FE-R08
+  retention-and-quota-jobs:
+    kind: job
+    producer: trashbin
+    consumers:
+    - files
+    idempotency: purge is driven by the retention deadline; re-running deletes only expired items
+    on_failure: a failed purge retries on the next cron run; items stay until deleted
+    rules:
+    - TB-R05
+    - TB-R07
+    - TB-R08
+    - VE-R04
+    - VE-R05
+    - FI-R05
+external:
+- WebDAV clients
+- federated ownCloud/Nextcloud servers
+- SMB/CIFS storage servers
+- SFTP servers
+- Redis or Memcached cache

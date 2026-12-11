@@ -1,0 +1,74 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: timelines
+prefix: TIM
+summary: Timelines - fanout-to-Redis lists for home, local, user, channel and list timelines, antennas with keyword filters and per-user cache limits.
+patterns: [cache]
+pattern_details:
+  cache:
+    roles:
+      cache: FanoutTimelineService
+      store: redisForTimelines
+      producers: [NoteCreateService, FanoutTimelineEndpointService]
+      consumers: [QueryService, FanoutTimelineEndpointService]
+    evidence: ["packages/backend/src/core/FanoutTimelineService.ts", "packages/backend/src/core/FanoutTimelineEndpointService.ts", "packages/backend/src/core/CacheService.ts"]
+    note: "bounded Redis lists memoize per-user timelines with ltrim trimming and DB fallback"
+entities:
+  TimelineList:
+  - name
+  - maxlen
+  - noteIds
+  Antenna:
+  - name
+  - src
+  - userListId
+  - keywords
+  - excludeKeywords
+  - hasUserList
+  Following:
+  - followerId
+  - followeeId
+  - withReplies
+  - isFollowerHibernated
+states:
+  Antenna: created -> updated -> deleted
+  TimelineList: live -> trimmed
+permissions:
+  guest: [read_local_and_global_timelines]
+  user: [read_home_timeline, create_antenna, manage_own_antennas, read_user_lists_timelines]
+rules:
+  TIM-R01: When fanout is enabled, every new note is pushed to Redis lists per timeline type; reads paginate by note-id cursors (untilId/sinceId) over those lists.
+  TIM-R02: Notes older than three minutes are only prepended to a timeline if their id is newer than the list tail, preventing out-of-order remote notes from breaking pagination.
+  TIM-R03: Lists are trimmed probabilistically (~10% of pushes) to their configured max length; home timelines are capped per user, local and channel timelines have fixed caps.
+  TIM-R04: Home timeline fanout targets followers (skipping hibernated followers), channel followers, and the author's own home timeline; specified-visibility notes only reach listed users.
+  TIM-R05: Replies are excluded from followers' home timelines unless the follow or list membership has withReplies enabled.
+  TIM-R06: Notes with files go to separate WithFiles variants of home, user and local timelines with half the cache length.
+  TIM-R07: Public local notes go to the local timeline; public local replies go to a replies variant and per-reply-target lists.
+  TIM-R08: Channel notes go to the channel timeline and to home timelines of the channel's followers.
+  TIM-R09: User lists produce their own timelines fed by list memberships, honoring withReplies and specified-visibility restrictions.
+  TIM-R10: Antennas are user-created filtered timelines with a source (home, all, users, list, users_blacklist) and required keyword or excludeKeyword groups; creation is limited by the antennaLimit policy.
+  TIM-R11: When fanout is disabled or Redis misses, endpoints fall back to database queries filtered by visibility and followings.
+  TIM-R12: Deleting a note removes it from timelines via stream events; remote deletes propagate through federation tombstones.
+use_cases:
+  TIM-UC01:
+    priority: P1
+    story: As a user I open my home timeline and see notes from accounts I follow.
+    rules: [TIM-R01, TIM-R04, TIM-R05]
+    acceptance:
+    - "Given I follow a user, when they post a public note, then it appears on my home timeline but replies appear only if I enabled withReplies."
+  TIM-UC02:
+    priority: P2
+    story: As a user I create an antenna tracking keywords across all public notes.
+    rules: [TIM-R10]
+    acceptance:
+    - "Given I have antenna slots left, when I create an antenna with keywords, then matching notes stream into my antenna timeline."
+  TIM-UC03:
+    priority: P2
+    story: As an instance with fanout disabled I still get timelines from the database.
+    rules: [TIM-R11]
+    acceptance:
+    - "Given enableFanoutTimeline is false, when I request the home timeline, then notes are queried from the database with the same visibility rules."
+edge_cases:
+- "A remote note arriving late with an old timestamp is dropped from timeline lists to protect pagination (TIM-R02)."
+- "A specified-visibility note skips followers not listed in visibleUserIds during fanout (TIM-R04)."
+- "Timeline lists are trimmed lazily, so a burst of pushes can temporarily exceed maxlen before the probabilistic trim runs (TIM-R03)."

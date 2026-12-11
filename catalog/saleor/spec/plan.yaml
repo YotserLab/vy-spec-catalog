@@ -1,0 +1,143 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Python 3, Django ORM, Celery for async work"
+  api: "GraphQL via Graphene (saleor/graphql) with permission-scoped fields"
+  data: "PostgreSQL; Redis/Valkey for cache and Celery broker"
+  extensibility: "plugin manager for taxes, payments, shipping and webhooks"
+  deploy: "containerized pods behind a load balancer (horizontal scale-out, NF02)"
+decisions:
+  D01:
+    decision: "Expose commerce operations through a channel-aware GraphQL API over Django domain services"
+    because: "NF03 requires every object and API call to be scoped by channel, user, customer or app permission."
+    rejected: "REST-only API or direct ORM access from clients"
+    accepted_loss: "clients must learn the GraphQL schema"
+    revisit_when: "GraphQL tooling becomes a blocker for integrators"
+  D02:
+    decision: "Run checkout completion inside a DB transaction with a locked row and dispatch events only after commit"
+    because: "NF02 demands safety under concurrent pods; CHK-R04 and ORD-R14 require atomicity plus post-commit webhooks."
+    rejected: "Optimistic check-then-act completion"
+    accepted_loss: "long transactions must be kept short to protect the shared DB"
+    revisit_when: "never: concurrent checkout races corrupt orders"
+  D03:
+    decision: "Support both legacy Payment and TransactionItem flows and derive order aggregates from them"
+    because: "A02 documents both flows; PAY-R04..R07 and ORD-R13 make authorize/charge status derived, not stored state."
+    rejected: "Forcing a single payment model"
+    accepted_loss: "two code paths for payment state"
+    revisit_when: "the legacy flow is fully deprecated upstream"
+  D04:
+    decision: "Keep provider integrations (taxes, payments, shipping, notifications) behind the plugin manager"
+    because: "Provider implementations are out of scope; plugins are the extension seam the core calls."
+    rejected: "Hard-coding gateway logic in the domain layer"
+    accepted_loss: "plugin failures surface as commerce errors"
+    revisit_when: "plugin isolation becomes a security requirement"
+data_model:
+  Checkout:
+    fields: ["token: string", "user_id: string", "email: string", "channel_id: int", "currency: string", "shipping_address_id: int", "billing_address_id: int", "voucher_code: string", "authorize_status: enum", "completing_started_at: timestamp", "tax_error: string", "total: decimal"]
+    relations:
+      - {to: CheckoutLine, kind: one-to-many, via: token}
+      - {to: Order, kind: one-to-one, via: checkout_token}
+      - {to: Payment, kind: one-to-many, via: checkout_id}
+      - {to: TransactionItem, kind: one-to-many, via: checkout_id}
+  CheckoutLine:
+    fields: ["id: int", "checkout_id: string", "variant_id: int", "quantity: int", "price_override: decimal", "undiscounted_unit_price: decimal"]
+    relations:
+      - {to: Checkout, kind: many-to-one, via: checkout_id}
+  Order:
+    fields: ["id: int", "number: int", "status: enum", "origin: enum", "channel_id: int", "user_id: int", "total: decimal", "authorize_status: enum", "charge_status: enum", "checkout_token: string"]
+    relations:
+      - {to: Checkout, kind: one-to-one, via: checkout_token}
+      - {to: OrderLine, kind: one-to-many, via: order_id}
+      - {to: Fulfillment, kind: one-to-many, via: order_id}
+      - {to: Payment, kind: one-to-many, via: order_id}
+      - {to: TransactionItem, kind: one-to-many, via: order_id}
+  OrderLine:
+    fields: ["id: int", "order_id: int", "variant_id: int", "quantity: int", "quantity_fulfilled: int", "unit_price: decimal", "is_shipping_required: bool"]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: FulfillmentLine, kind: one-to-many, via: order_line_id}
+  Fulfillment:
+    fields: ["id: int", "order_id: int", "status: enum", "tracking_number: string", "fulfillment_order: int"]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: FulfillmentLine, kind: one-to-many, via: fulfillment_id}
+  FulfillmentLine:
+    fields: ["id: int", "fulfillment_id: int", "order_line_id: int", "quantity: int", "stock_id: int"]
+    relations:
+      - {to: Fulfillment, kind: many-to-one, via: fulfillment_id}
+      - {to: OrderLine, kind: many-to-one, via: order_line_id}
+  Payment:
+    fields: ["id: int", "checkout_id: string", "order_id: int", "gateway: string", "currency: string", "total: decimal", "captured_amount: decimal", "charge_status: enum", "is_active: bool", "customer_id: int"]
+    relations:
+      - {to: Checkout, kind: many-to-one, via: checkout_id}
+      - {to: Order, kind: many-to-one, via: order_id}
+  TransactionItem:
+    fields: ["id: int", "checkout_id: string", "order_id: int", "currency: string", "authorized_value: decimal", "charged_value: decimal", "refunded_value: decimal", "canceled_value: decimal", "psp_reference: string"]
+    relations:
+      - {to: Checkout, kind: many-to-one, via: checkout_id}
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: TransactionEvent, kind: one-to-many, via: transaction_id}
+  TransactionEvent:
+    fields: ["id: int", "transaction_id: int", "type: enum", "amount_value: decimal", "currency: string", "psp_reference: string", "created_at: timestamp"]
+    relations:
+      - {to: TransactionItem, kind: many-to-one, via: transaction_id}
+contracts:
+  graphql-api:
+    kind: http
+    producer: "GraphQL API"
+    consumers: [checkout, orders, payments]
+    idempotency: "queries are read-only; mutations are permission-scoped and channel-aware (NF03)"
+    rules: [CHK-R02, ORD-R02, PAY-R15]
+  checkout-completion:
+    kind: job
+    producer: checkout
+    consumers: [orders, payments]
+    idempotency: "completion locks the checkout row; a retried completion returns the existing order with the same token (CHK-R04)"
+    on_failure: "transaction rolls back; voucher usage is released and stock reservations freed (CHK-R10, CHK-R13)"
+    rules: [CHK-R02, CHK-R04, CHK-R10, CHK-R11, CHK-R13, PAY-R11]
+  order-webhooks:
+    kind: event
+    producer: orders
+    consumers: ["Apps"]
+    idempotency: "events are emitted only after the state-change transaction commits; order events are auditable (ORD-R14, ORD-R15)"
+    on_failure: "delivery is retried asynchronously; the order state itself is already committed"
+    rules: [ORD-R04, ORD-R07, ORD-R14]
+  payment-events:
+    kind: event
+    producer: payments
+    consumers: ["Apps"]
+    idempotency: "transaction item totals are recalculated from successful events, so redelivery is safe (PAY-R09)"
+    on_failure: "events are persisted first; webhook delivery retries without changing funds"
+    rules: [PAY-R08, PAY-R09, PAY-R14]
+  payment-gateway-calls:
+    kind: job
+    producer: payments
+    consumers: ["payment gateway plugins"]
+    idempotency: "gateway calls carry psp_reference and transaction kind so retries map to the same outcome (PAY-R02)"
+    on_failure: "failure is recorded as a transaction failure event; the order aggregate is unaffected"
+    rules: [PAY-R02, PAY-R08, PAY-R12]
+  background-tasks:
+    kind: queue
+    producer: checkout
+    consumers: ["Celery workers"]
+    idempotency: "tasks are scheduled via on_commit and are safe to retry on any pod (NF02)"
+    on_failure: "task retries are bounded; checkout expiry and webhook delivery are idempotent"
+    rules: [CHK-R02, ORD-R14]
+external:
+  - "PostgreSQL"
+  - "Redis"
+  - "Celery workers"
+  - "Apps"
+  - "payment gateway plugins"
+  - "tax plugins"
+  - "shipping plugins"
+  - "SMTP server"
+  - "webhook endpoints"
+  - "GraphQL API"
+  - "GraphQL clients"
+structure:
+  - "saleor/checkout (checkout domain: lines, completion, vouchers)"
+  - "saleor/order (order, fulfillment, order events)"
+  - "saleor/payment (legacy payments and transaction flow)"
+  - "saleor/graphql (Graphene schema and mutations)"
+  - "saleor/plugins and saleor/webhook (plugin manager, webhook transport)"
+  - "saleor/celeryconf.py and saleor/schedulers (async tasks)"

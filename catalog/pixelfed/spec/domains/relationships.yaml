@@ -1,0 +1,149 @@
+domain: relationships
+prefix: REL
+summary: Follows, follow requests, blocks, mutes and the counters and filters derived from them.
+patterns: [observer, embedded-queue]
+pattern_details:
+  observer:
+    roles:
+      subject: [Follower, UserFilter]
+      listeners: [FollowerObserver, UserFilterObserver]
+    evidence: ["app/Observers/FollowerObserver.php", "app/Observers/UserFilterObserver.php", "app/Providers/AppServiceProvider.php"]
+    note: "observers sync follow counters, story index and feed pipelines on create/delete"
+  embedded-queue:
+    roles:
+      queue: Laravel queue (ShouldQueue jobs)
+      jobs: [FollowPipeline\FollowPipeline, FollowPipeline\FollowAcceptPipeline, FollowPipeline\FollowRejectPipeline, FollowPipeline\UnfollowPipeline, FollowPipeline\FollowActivityPubDeliver, FollowPipeline\FollowersSyncPipeline]
+    evidence: ["app/Jobs/FollowPipeline/"]
+    note: "follow/unfollow, accept/reject and federation delivery run as queued pipelines"
+entities:
+  Follower:
+  - id
+  - profile_id
+  - following_id
+  - local_profile
+  FollowRequest:
+  - id
+  - follower_id
+  - following_id
+  - activity
+  UserFilter:
+  - id
+  - user_id
+  - filterable_id
+  - filterable_type
+  - filter_type
+  Relationship:
+  - profile_id
+  - target_profile_id
+  - following
+  - followed_by
+  - blocking
+  - muting
+states:
+  FollowRequest: pending -> accepted | removed
+permissions:
+  user:
+  - follow
+  - unfollow
+  - approve_request
+  - block
+  - unblock
+  - mute
+  - unmute
+  remote_actor:
+  - send_follow
+  - send_accept
+  - send_undo
+rules:
+  REL-R01: An account cannot follow itself, a deleted-status profile, a migrated account or a profile on an
+    instance-banned domain, and following an account that blocked the actor is rejected.
+  REL-R02: Following a local public account creates a follower row immediately; following a private local account
+    creates a follow request awaiting the target's approval.
+  REL-R03: Following any remote account creates a follow request that materializes into a follower row only when the
+    remote sends an Accept.
+  REL-R04: A profile may hold at most 7500 outgoing follows; exceeding the cap rejects the follow.
+  REL-R05: Follows and follow requests are deduplicated per follower-following pair; re-following an existing
+    relationship returns the current state without duplicating rows.
+  REL-R06: Unfollowing deletes the follower row, or the pending follow request when no follow exists, and a remote
+    target additionally receives an Undo activity.
+  REL-R07: Blocking an account deletes follows in both directions, recounts both profiles' counters, removes the blocked
+    account's notifications to the blocker and stores one user filter row for the pair.
+  REL-R08: An account cannot block or mute itself, a migrated account or an admin; an account holds at most 200 blocks
+    and 500 mutes.
+  REL-R09: Muting stores a per-user filter that hides the muted account's content from the muter's feeds without
+    notifying or unfollowing the target.
+  REL-R10: Blocks and mutes share a single filter table keyed by user, filterable and filter_type, so one pair can hold
+    both a block and a mute.
+  REL-R11: Follower and following counters are denormalized on the profile rows and recounted whenever a relationship
+    changes.
+  REL-R12: Follow, share and similar actions are gated by role permissions such as can-follow when the user carries
+    role assignments.
+  REL-R13: Remote follows and unfollows send signed Follow or Undo activities to the target's shared inbox, falling
+    back to its inbox, when remote follows are enabled.
+  REL-R14: An approved follow request converts into a follower row and the request is consumed; a rejected or
+    un-followed request is simply removed.
+  REL-R15: A private account's followers list is populated only through its own approvals, and its profile audience
+    resolves to private.
+use_cases:
+  REL-UC01:
+    priority: P1
+    story: User follows another account
+    rules:
+    - REL-R01
+    - REL-R02
+    - REL-R03
+    - REL-R04
+    - REL-R05
+    acceptance:
+    - Given a local public target, when the user follows, then a follower row is created and counts update
+    - Given a local private target, when the user follows, then a follow request is created instead
+    - Given a remote target, when the user follows, then a follow request waits for the remote Accept
+    - Given the user already follows the target, when they follow again, then the existing relationship is returned
+    - Given the target blocked the user, when the user tries to follow, then it is rejected
+  REL-UC02:
+    priority: P1
+    story: Private account approves a follow request
+    rules:
+    - REL-R02
+    - REL-R14
+    acceptance:
+    - Given a pending request, when the target approves, then a follower row is created and the request is consumed
+    - Given a pending request, when the source unfollows, then the request is removed
+  REL-UC03:
+    priority: P1
+    story: User blocks a harassing account
+    rules:
+    - REL-R07
+    - REL-R08
+    - REL-R11
+    acceptance:
+    - Given mutual follows, when the user blocks the target, then both follows are removed and counters are recounted
+    - Given an admin target, when the user tries to block, then it is rejected
+    - Given 200 existing blocks, when the user blocks one more, then the limit rejects it
+  REL-UC04:
+    priority: P2
+    story: User mutes an account
+    rules:
+    - REL-R08
+    - REL-R09
+    acceptance:
+    - Given an account, when the user mutes it, then its content leaves the muter's feeds while follows remain
+    - Given a migrated account, when the user tries to mute, then it is rejected
+  REL-UC05:
+    priority: P2
+    story: Remote follow handshake completes
+    rules:
+    - REL-R03
+    - REL-R13
+    - REL-R14
+    acceptance:
+    - Given a remote target and remote follows enabled, when the user follows, then a signed Follow is delivered to the
+      target's shared inbox
+    - Given a pending remote request, when the Accept arrives, then the request becomes a follower row
+    - Given the user unfollows a remote target, when the action runs, then an Undo activity is delivered
+edge_cases:
+- A follow of a remote account is always a request first, even when the remote profile appears public -> REL-R03
+- Blocking an admin is refused outright, so staff accounts cannot be filtered out by users -> REL-R08
+- Unfollowing with only a pending request deletes the request instead of a follower row -> REL-R06
+- A migrated profile refuses follows, blocks and mutes even though its data still resolves -> REL-R01
+- Blocks and mutes coexist on the same pair because they differ only by filter_type -> REL-R10

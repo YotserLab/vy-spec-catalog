@@ -1,0 +1,67 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: tally
+prefix: TAL
+summary: "Encrypted tally lifecycle: homomorphic summation of verified ballots, Helios trustee auto-decryption, combination of trustee decryption factors into plaintext counts, winner computation and explicit result release."
+patterns: [embedded-queue]
+pattern_details:
+  embedded-queue:
+    roles:
+      jobs: [election_compute_tally, tally_helios_decrypt]
+      queue: django_tasks
+    evidence: ["helios/tasks.py"]
+    note: "tally sums verified votes in a queued task; the Helios trustee decryption share is chained as a follow-up task"
+entities:
+  EncryptedTally: [election, ciphertexts]
+  ElectionResult: [election, counts, result_proof, result_released_at]
+states:
+  EncryptedTally: pending -> computed -> factors_combined
+permissions:
+  election_admin: [compute_tally, combine_decryptions, release_result, set_result_and_proof]
+  trustee: [decrypt_share]
+  public_visitor: [view_result_after_release]
+rules:
+  TAL-R01: Tally computation only proceeds when every question uses homomorphic tallying; elections with any other tally type cannot be tallied through this flow.
+  TAL-R02: The admin cannot start the tally while any cast vote is still pending verification, meaning unverified, non-invalidated and non-quarantined.
+  TAL-R03: Starting the tally records voting_ended_at and tallying_started_at, then queues an asynchronous task that homomorphically sums every verified cast vote without decrypting any ballot.
+  TAL-R04: When the election has a Helios trustee, its decryption share is computed automatically by a follow-up task after the tally.
+  TAL-R05: Combining decryptions gathers every trustee's factors, decrypts the tally and stores the result only when a count exists for every answer of every question; otherwise a decryption error is raised and nothing is stored.
+  TAL-R06: Results are publicly visible only after result_released_at is set; before release only election admins see them.
+  TAL-R07: Releasing results requires a complete decrypted result and sets result_released_at; the admin may optionally trigger a result notification email to voters.
+  TAL-R08: Winners are computed per question honoring the configured maximum number of winners, and ties for the last seat leave seats unfilled rather than picking arbitrarily.
+  TAL-R09: The number of pending votes used to gate tallying excludes quarantined ballots entirely.
+use_cases:
+  TAL-UC01:
+    priority: P1
+    story: Admin computes the encrypted tally after voting ends
+    rules: [TAL-R01, TAL-R02, TAL-R03, TAL-R09]
+    acceptance:
+      - "Given verified votes and no pending votes, when the admin starts the tally, then voting_ended_at and tallying_started_at are set and an encrypted tally task is queued"
+      - "Given a vote still awaiting verification, when the admin tries to tally, then the tally page shows the pending count and no tally is started"
+      - "Given a question with a non-homomorphic tally type, when the admin tries to tally, then the request is redirected without tallying"
+  TAL-UC02:
+    priority: P1
+    story: Trustees decrypt and the admin combines shares into results
+    rules: [TAL-R04, TAL-R05]
+    acceptance:
+      - "Given an encrypted tally and a Helios trustee, when the tally task finishes, then the Helios decryption factors are stored automatically"
+      - "Given all trustees submitted valid factors, when the admin combines decryptions, then the plaintext counts are stored as the election result"
+      - "Given factors that do not decrypt the tally, when the admin combines, then a decryption failure is shown and no result is stored"
+  TAL-UC03:
+    priority: P1
+    story: Admin releases results and voters see winners
+    rules: [TAL-R06, TAL-R07, TAL-R08]
+    acceptance:
+      - "Given a complete result not yet released, when a public visitor requests it, then access is denied"
+      - "Given a complete result, when the admin releases it, then result_released_at is set and the public can view counts and winners"
+      - "Given a tie for the last available seat, when winners are computed, then the tied seat stays unfilled"
+  TAL-UC04:
+    priority: P2
+    story: Admin notifies voters when results are out
+    rules: [TAL-R07]
+    acceptance:
+      - "Given the admin releases results with the email option, when the redirect completes, then voter notification emails are queued with the result template"
+edge_cases:
+- Decryption factors that produce a None count for any answer mean the combined factors are wrong, so the whole result is rejected -> TAL-R05
+- Quarantined ballots are intentionally held out of both the pending count and the tally, so they never block or enter the count -> TAL-R09
+- compute_tally uses a single DB transaction with chunked iteration so the server-side cursor stays on one connection under transaction pooling -> TAL-R03

@@ -1,0 +1,201 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP monolith (OpenMage/Magento 1 architecture) served via PHP-FPM with cron.php consumers"
+  database: "MySQL/MariaDB holding EAV attribute tables plus flat index tables"
+  cache: "Redis for application cache and sessions where configured"
+  frontend_cache: "Varnish full-page cache in front of the storefront"
+  search: "Elasticsearch/OpenSearch optional for catalog search"
+  async: "cron consumers plus RabbitMQ where the deployment enables it"
+  frontend: "PHP templates; admin panel and RequireJS/Knockout storefront scripts (out of spec scope)"
+decisions:
+  D01:
+    decision: "Catalog is EAV: product attributes are typed values scoped per website and store view."
+    because: "CAT-R02 and CAT-R03 need per-store attribute values without one column per attribute."
+    rejected: "Fixed-column product tables."
+    accepted_loss: "Read paths need flat index tables to avoid heavy EAV joins (NF03)."
+    revisit_when: "Attribute count or storefront read latency makes EAV untenable."
+  D02:
+    decision: "Quote-to-order conversion copies addresses, items, totals and payment data atomically in one transaction."
+    because: "CRT-R10 guarantees a checkout either produces a complete order or nothing."
+    rejected: "Asynchronous order creation after checkout submit."
+    accepted_loss: "Very large carts lengthen the checkout transaction."
+    revisit_when: "Checkout latency targets require a staged async conversion."
+  D03:
+    decision: "Indexers rebuild flat denormalized tables from EAV sources on save events, manually or on a schedule."
+    because: "NF03 keeps storefront reads join-free; IDX-R08 materializes index tables keyed by entity and store."
+    rejected: "Querying EAV attribute tables directly on every storefront request."
+    accepted_loss: "Index data can be stale between reindex runs."
+    revisit_when: "Real-time index freshness becomes a hard requirement."
+  D04:
+    decision: "Sales rules and catalog rules store serialized condition/action trees evaluated at runtime."
+    because: "PRM-R05 and PRM-R06 need flexible promotion logic configurable without code changes."
+    rejected: "A fixed set of discount types only."
+    accepted_loss: "Rule trees are opaque to static analysis and debugging."
+    revisit_when: "Promotion complexity outgrows the serialized rule DSL."
+data_model:
+  AdminUser:
+    fields: [user_id, username, firstname, lastname, email, is_active, role_id]
+    relations:
+      - {to: AclRole, kind: many-to-one, via: role_id}
+  AclRole:
+    fields: [role_id, parent_id, tree_level, sort_order, role_type, user_id, role_name]
+    relations:
+      - {to: AclRole, kind: many-to-one, via: parent_id}
+      - {to: AdminUser, kind: many-to-one, via: user_id}
+  AclResource:
+    fields: [resource_id, resource_name, parent_id, sort_order, acl_allowed]
+    relations:
+      - {to: AclResource, kind: many-to-one, via: parent_id}
+  CustomerGroup:
+    fields: [customer_group_id, customer_group_code, tax_class_id, price_display]
+    relations: []
+  Quote:
+    fields: [entity_id, reserved_order_id, store_id, website_id, customer_id, customer_group_id, currency, coupon_code, is_active, is_virtual, totals_collected_flag, items_count, items_qty, grand_total, base_grand_total]
+    relations:
+      - {to: CustomerGroup, kind: many-to-one, via: customer_group_id}
+  QuoteItem:
+    fields: [item_id, quote_id, product_id, sku, qty, price, row_total, parent_item_id, options]
+    relations:
+      - {to: Quote, kind: many-to-one, via: quote_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: QuoteItem, kind: many-to-one, via: parent_item_id}
+  QuoteAddress:
+    fields: [address_id, quote_id, address_type, firstname, lastname, street, city, country_id, totals]
+    relations:
+      - {to: Quote, kind: many-to-one, via: quote_id}
+  Product:
+    fields: [entity_id, type_id, attribute_set_id, sku, name, status, visibility, price, website_ids, category_ids, stock_item]
+    relations:
+      - {to: Category, kind: many-to-many, via: category_ids}
+      - {to: StockItem, kind: one-to-one, via: stock_item}
+  Category:
+    fields: [entity_id, name, path, level, is_active, include_in_menu, parent_id]
+    relations:
+      - {to: Category, kind: many-to-one, via: parent_id}
+  ProductAttribute:
+    fields: [attribute_id, attribute_code, backend_type, frontend_input, is_global]
+    relations: []
+  Indexer:
+    fields: [indexer_id, code, model, mode, status, schedule]
+    relations: []
+  IndexProcess:
+    fields: [process_id, indexer_code, status, started_at, ended_at]
+    relations:
+      - {to: Indexer, kind: many-to-one, via: indexer_code}
+  IndexEvent:
+    fields: [event_id, type, entity, entity_id, process_id]
+    relations:
+      - {to: IndexProcess, kind: many-to-one, via: process_id}
+  IndexData:
+    fields: [indexer_code, entity_id, value]
+    relations:
+      - {to: Indexer, kind: many-to-one, via: indexer_code}
+  StockItem:
+    fields: [item_id, product_id, stock_id, qty, min_qty, min_sale_qty, max_sale_qty, qty_increments, is_in_stock, manage_stock, backorders, notify_stock_qty, use_config_manage_stock, use_config_backorders]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: Stock, kind: many-to-one, via: stock_id}
+  Stock:
+    fields: [stock_id, stock_name, website_id]
+    relations: []
+  StockStatusIndex:
+    fields: [product_id, website_id, stock_id, qty, stock_status]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: Stock, kind: many-to-one, via: stock_id}
+  Order:
+    fields: [entity_id, increment_id, state, status, store_id, customer_id, grand_total, total_paid, total_refunded, is_virtual, can_ship_flag]
+    relations: []
+  OrderItem:
+    fields: [item_id, order_id, product_id, qty_ordered, qty_invoiced, qty_shipped, qty_refunded, qty_canceled]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+  Invoice:
+    fields: [entity_id, increment_id, order_id, state, grand_total]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  Shipment:
+    fields: [entity_id, increment_id, order_id, state]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  Creditmemo:
+    fields: [entity_id, increment_id, order_id, state, grand_total]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  OrderStatusHistory:
+    fields: [entity_id, parent_id, status, comment, is_customer_notified]
+    relations:
+      - {to: Order, kind: many-to-one, via: parent_id}
+  TierPrice:
+    fields: [entity_id, product_id, customer_group_id, website_id, qty, price]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: CustomerGroup, kind: many-to-one, via: customer_group_id}
+  CatalogRule:
+    fields: [rule_id, name, is_active, from_date, to_date, simple_action, discount_amount, stop_rules_processing]
+    relations: []
+  ProductPriceIndex:
+    fields: [entity_id, customer_group_id, website_id, price, final_price]
+    relations:
+      - {to: CustomerGroup, kind: many-to-one, via: customer_group_id}
+  SalesRule:
+    fields: [rule_id, name, description, is_active, from_date, to_date, website_ids, customer_group_ids, coupon_type, coupon_code, uses_per_coupon, uses_per_customer, times_used, simple_action, discount_amount, discount_step, simple_free_shipping, stop_rules_processing, sort_order, conditions_serialized, actions_serialized]
+    relations: []
+  Coupon:
+    fields: [id, rule_id, code, times_used, usage_limit]
+    relations:
+      - {to: SalesRule, kind: many-to-one, via: rule_id}
+contracts:
+  admin_api:
+    kind: http
+    producer: "API integration client"
+    consumers: [access, catalog, orders]
+    idempotency: "API calls are authenticated per request with keys mapped to roles"
+    rules: [ACL-R07, ACL-R06, CAT-R12]
+  checkout_submit:
+    kind: http
+    producer: cart
+    consumers: [orders]
+    idempotency: "quote to order conversion is atomic, so a retried submit cannot create a duplicate order"
+    rules: [CRT-R10, ORD-R01, ORD-R12]
+  indexer_run:
+    kind: job
+    producer: indexing
+    consumers: [indexing]
+    idempotency: "a process lock prevents concurrent runs of the same indexer"
+    on_failure: "process status records error and pending events remain for the next run"
+    rules: [IDX-R05, IDX-R06, IDX-R07]
+  cron_dispatch:
+    kind: job
+    producer: indexing
+    consumers: [indexing, orders]
+    idempotency: "cron jobs are idempotent per scheduled task"
+    on_failure: "failed jobs are retried on the next cron tick and logged in the process tables"
+    rules: [IDX-R04, ORD-R11]
+  payment_gateway_call:
+    kind: http
+    producer: orders
+    consumers: ["Payment gateway"]
+    idempotency: "invoice registration decrements uninvoiced quantities once per invoice"
+    rules: [ORD-R03, ORD-R08, ORD-R05]
+  shipping_rate_call:
+    kind: http
+    producer: cart
+    consumers: ["Shipping carrier API"]
+    idempotency: "rate lookups are read-only and recomputed per quote address"
+    rules: [CRT-R05, CRT-R12]
+  order_notification_mail:
+    kind: job
+    producer: orders
+    consumers: ["Mail transport"]
+    idempotency: "status history records are appended once per status change"
+    on_failure: "mail failures are logged and do not roll back the order state change"
+    rules: [ORD-R11, ORD-R13]
+external:
+  - "API integration client"
+  - "Payment gateway"
+  - "Shipping carrier API"
+  - "Mail transport"
+  - "Search engine backend"
+structure: "na: spec describes the upstream OpenMage codebase layout, not a new greenfield structure"

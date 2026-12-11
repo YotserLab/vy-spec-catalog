@@ -1,0 +1,108 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: search
+prefix: SRC
+summary: Forward geocoding search endpoint - accepts a free-text query or structured address parts, clamps result limits, deduplicates and filters by country, viewbox, feature type and data layer.
+patterns: [factory, strategy, decorator, chain-of-responsibility, plugin-architecture]
+pattern_details:
+  factory:
+    roles:
+      factory: [make_query_analyzer, create_tokenizer]
+      products: [AbstractQueryAnalyzer, AbstractTokenizer]
+    evidence: ["src/nominatim_api/search/query_analyzer_factory.py", "src/nominatim_db/tokenizer/factory.py"]
+    note: "tokenizer name read from DB property/import config selects the module loaded via importlib"
+  strategy:
+    roles:
+      context: [SearchBuilder, Geocoder]
+      strategy: AbstractSearch
+      impls: [NearSearch, PoiSearch, PlaceSearch, CountrySearch, AddressSearch, PostcodeSearch]
+    evidence: ["src/nominatim_api/search/db_searches/"]
+    note: "each token assignment builds one AbstractSearch whose lookup() queries placex differently"
+  decorator:
+    roles:
+      decorator: NearSearch
+      wrapped: AbstractSearch
+    evidence: ["src/nominatim_api/search/db_search_builder.py", "src/nominatim_api/search/db_searches/near_search.py"]
+    note: "wrap_near_search wraps an existing search to restrict it to near places of a category"
+  chain-of-responsibility:
+    roles:
+      handler: QueryPreprocessor
+      chain: [QueryProcessingFunc]
+    evidence: ["src/nominatim_api/search/query_preprocessor.py", "src/nominatim_api/query_preprocessing/"]
+    note: "configured preprocessing steps run sequentially over the phrase list"
+  plugin-architecture:
+    roles:
+      registry: Configuration.load_plugin_module
+      plugins: [nominatim_api.query_preprocessing, nominatim_db.tokenizer.sanitizers]
+    evidence: ["src/nominatim_api/config.py", "src/nominatim_db/config.py"]
+    note: "preprocessor and sanitizer modules are loaded dynamically by step name from configuration"
+entities:
+  SearchResult:
+    - place_id
+    - osm_type
+    - osm_id
+    - display_name
+    - lat
+    - lon
+    - category
+    - type
+    - rank
+    - boundingbox
+states: "na: read-only query endpoint, no lifecycle"
+permissions:
+  anonymous: [search]
+  user: [search]
+rules:
+  SRC-R01: A search accepts either a free-text q parameter or structured parts (amenity, street, city, county, state, postalcode, country) but never both together.
+  SRC-R02: The limit parameter defaults to 10 and is clamped between 1 and 50 results.
+  SRC-R03: When dedupe is enabled (the default) the backend fetches extra candidates and drops results sharing the same OSM id or the same category, display name and address rank.
+  SRC-R04: countrycodes restricts results to the given comma-separated country list.
+  SRC-R05: viewbox optionally biases or bounds results; bounded=1 makes it a hard filter instead of a preference.
+  SRC-R06: featureType maps to rank ranges - country 4, state 8, city 14-16, settlement 8-20 - and forces address-layer filtering.
+  SRC-R07: The layer parameter accepts a comma-separated list of data layers; unknown layer names are rejected and multiple layers are unioned.
+  SRC-R08: A query consisting only of coordinates is treated as a reverse lookup with a 0.1 degree radius.
+  SRC-R09: exclude_place_ids removes previously returned places from subsequent queries.
+  SRC-R10: include and exclude parameters filter results by feature class or type names.
+  SRC-R11: Structured queries with no recognized parts fall back to searching the joined text.
+use_cases:
+  SRC-UC01:
+    priority: P1
+    story: User searches for an address by free text
+    rules:
+      - SRC-R01
+      - SRC-R02
+      - SRC-R03
+    acceptance:
+      - "Given q='1600 Pennsylvania Ave', when searched, then up to 10 deduplicated results are returned in the requested format"
+      - "Given both q and city parameters, when submitted, then the request is rejected as invalid usage"
+  SRC-UC02:
+    priority: P1
+    story: User searches within a region
+    rules:
+      - SRC-R04
+      - SRC-R05
+    acceptance:
+      - "Given countrycodes=de and a viewbox with bounded=1, when searched, then only German results inside the box are returned"
+      - "Given bounded absent, when searched with a viewbox, then results outside the box may still appear ranked lower"
+  SRC-UC03:
+    priority: P2
+    story: User searches for a category of places
+    rules:
+      - SRC-R06
+      - SRC-R10
+    acceptance:
+      - "Given featureType=city, when searched, then only results with rank between 14 and 16 are returned"
+      - "Given exclude=place:house, when searched, then matching excluded types are filtered out"
+  SRC-UC04:
+    priority: P3
+    story: User searches structured address fields
+    rules:
+      - SRC-R01
+      - SRC-R11
+    acceptance:
+      - "Given city and country parameters without q, when searched, then the structured address search runs over those parts"
+      - "Given only unrecognized structured parts, when searched, then the joined text is used as the query"
+edge_cases:
+  - "A query that parses to coordinates with no remaining text delegates to the reverse endpoint -> SRC-R08"
+  - "Results are localized per Accept-Language or the configured default language -> SRC-R03"
+  - "Dedupe compares placex results by OSM id or by category, display name and address rank; non-placex results always pass -> SRC-R03"

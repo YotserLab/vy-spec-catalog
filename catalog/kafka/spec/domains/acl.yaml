@@ -1,0 +1,110 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: acl
+prefix: ACL
+summary: "Authorization model: authenticated principals, typed resources, per-operation allow/deny ACLs, wildcards and super users."
+patterns: [rbac-matrix, ports-and-adapters, cache]
+pattern_details:
+  rbac-matrix:
+    roles:
+      actors: [KafkaPrincipal, User, Group]
+      resolver: StandardAuthorizer
+      matrix: [AclBinding, ResourcePattern, AccessControlEntry, StandardAcl]
+    evidence: ["clients/src/main/java/org/apache/kafka/common/acl/", "metadata/src/main/java/org/apache/kafka/metadata/authorizer/StandardAuthorizer.java"]
+    note: "permission = resource pattern x principal x host x operation x allow/deny, deny overrides allow"
+  ports-and-adapters:
+    roles:
+      port: Authorizer
+      adapters: [StandardAuthorizer, AclAuthorizer]
+    evidence: ["clients/src/main/java/org/apache/kafka/server/authorizer/Authorizer.java", "metadata/src/main/java/org/apache/kafka/metadata/authorizer/", "core/src/main/scala/kafka/security/authorizer/AclAuthorizer.scala"]
+    note: "authorization backend plugged via authorizer.class.name; brokers only see the Authorizer interface"
+  cache:
+    roles:
+      cache: AclCache
+      source: StandardAclStore
+      key: resource-pattern
+    evidence: ["metadata/src/main/java/org/apache/kafka/metadata/authorizer/AclCache.java"]
+    note: "literal and prefixed wildcard ACLs are memoized per resource name for lookup"
+entities:                   # Entity: [fields]
+  Principal:
+  - type
+  - name
+  Acl:
+  - principal
+  - resource_type
+  - resource_name
+  - operation
+  - permission_type
+  Resource:
+  - type
+  - name
+  AclBinding:
+  - acl_id
+  - resource
+  - operation
+states: "na: ACLs, principals and resources are declarative data with no lifecycle state machine"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  admin:
+  - create_acls
+  - delete_acls
+  - describe_acls
+  producer_app:
+  - produce
+  - idempotent_write
+  consumer_app:
+  - fetch
+  - join_group
+rules:
+  ACL-R01: Every request is authorized against the principal extracted from the authenticated connection, such as a User principal or the anonymous principal.
+  ACL-R02: Resources are typed as TOPIC, GROUP, CLUSTER or TRANSACTIONAL_ID and each ACL binds one operation to one named resource.
+  ACL-R03: Operations include READ, WRITE, CREATE, DELETE, ALTER, DESCRIBE, DESCRIBE_CONFIGS, ALTER_CONFIGS, CLUSTER_ACTION, IDEMPOTENT_WRITE and delegation-token operations.
+  ACL-R04: Permission types are ALLOW and DENY, and a matching DENY overrides any matching ALLOW for the same request.
+  ACL-R05: Resource names support the wildcard '*' to match every resource of a type, and ANY matches any resource in filter and describe queries.
+  ACL-R06: A principal listed in super.users bypasses all ACL checks and retains full administrative access.
+  ACL-R07: When no authorizer is configured every request is allowed; when one is configured, requests without a matching ALLOW are denied by default.
+  ACL-R08: Producing requires WRITE on each topic, fetching requires READ, and idempotent produce additionally requires IDEMPOTENT_WRITE on the cluster resource.
+  ACL-R09: Group coordination requests are authorized against the GROUP resource and require READ for join, sync, heartbeat, leave and offset operations.
+  ACL-R10: "Admin operations require their specific operation: topic creation needs CREATE, deletion needs DELETE and config changes need ALTER_CONFIGS."
+  ACL-R11: Describe requests filter results to resources the principal may see instead of failing the whole request.
+  ACL-R12: ACL changes propagate through the metadata log so every broker enforces the same authorization rules.
+  ACL-R13: Authorization failures surface to clients as topic authorization failed, group authorization failed or cluster authorization failed errors per request.
+  ACL-R14: Requests on behalf of another principal via delegation tokens are checked against both the token and the impersonated principal.
+  ACL-R15: Filtered describe results never reveal the existence of resources the principal is not authorized to see.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  ACL-UC01:
+    priority: P1
+    story: Producer publishes only to authorized topics
+    rules: [ACL-R01, ACL-R08, ACL-R07]
+    acceptance:
+    - "Given WRITE allowed on topic orders, when the producer sends to orders, then the produce succeeds"
+    - "Given no ACL for topic payments, when the producer sends to payments, then the request fails with topic authorization failed"
+  ACL-UC02:
+    priority: P1
+    story: Consumer joins only authorized groups
+    rules: [ACL-R09, ACL-R11]
+    acceptance:
+    - "Given READ allowed on group analytics, when the consumer joins, then join and heartbeat succeed"
+    - "Given DescribeGroups, when the principal lacks DESCRIBE on a group, then that group is filtered out of the response"
+  ACL-UC03:
+    priority: P1
+    story: Admin grants wildcard access to a team
+    rules: [ACL-R05, ACL-R02, ACL-R12]
+    acceptance:
+    - "Given an ACL granting READ on resource pattern '*', when any consumer fetches any topic, then the fetch is authorized"
+    - "Given a new ACL added on one broker, when it propagates via metadata, then all brokers enforce it"
+  ACL-UC04:
+    priority: P2
+    story: DENY overrides a broad ALLOW
+    rules: [ACL-R04]
+    acceptance:
+    - "Given ALLOW READ on '*' and DENY READ on topic secrets, when a consumer fetches secrets, then it is denied while other topics remain readable"
+  ACL-UC05:
+    priority: P2
+    story: Super user performs cluster administration
+    rules: [ACL-R06]
+    acceptance:
+    - "Given the admin principal in super.users, when it runs any admin operation, then authorization always passes"
+edge_cases:
+- "Request without a matching ALLOW when authorizer enabled -> ACL-R07"
+- "DENY and ALLOW both matching -> ACL-R04"
+- "Describe on partially authorized resource set -> ACL-R11"

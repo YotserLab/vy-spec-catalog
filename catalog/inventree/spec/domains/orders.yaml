@@ -1,0 +1,96 @@
+domain: orders
+prefix: ORD
+summary: Purchase order placement and receipt, sales order issue, allocation, shipment completion and cancellation side effects.
+patterns: [state-machine, observer, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      entities: [PurchaseOrder, SalesOrder, SalesOrderShipment]
+      transitions: "@inventree_transition methods on order models"
+      states: [PurchaseOrderStatus, SalesOrderStatus]
+      mixin: StateTransitionMixin
+    evidence: ["src/backend/InvenTree/order/models.py", "src/backend/InvenTree/order/status_codes.py", "src/backend/InvenTree/generic/states/transition.py"]
+    note: "place/receive/issue/ship/complete are django-fsm transitions; shipment completion may transition the order"
+  observer:
+    roles:
+      subject: [PurchaseOrderEvents, SalesOrderEvents, ReturnOrderEvents, TransferOrderEvents]
+      listeners: "EventMixin plugins via trigger_event"
+    evidence: ["src/backend/InvenTree/order/events.py", "src/backend/InvenTree/plugin/base/event/mixins.py"]
+    note: "order lifecycle events dispatched to plugins (purchaseorder.completed, salesordershipment.completed, ...)"
+  embedded-queue:
+    roles:
+      jobs: "order.tasks"
+      queue: [offload_task, schedule_task]
+    evidence: ["src/backend/InvenTree/order/tasks.py", "src/backend/InvenTree/InvenTree/tasks.py"]
+    note: "overdue checks and allocation side effects run offloaded"
+entities:
+  PurchaseOrder: [id, reference, supplier_id, status, issue_date, complete_date]
+  PurchaseOrderLineItem: [id, order_id, part_id, quantity, received]
+  SalesOrder: [id, reference, customer_id, status, shipment_date]
+  SalesOrderLineItem: [id, order_id, part_id, quantity, shipped]
+  SalesOrderShipment: [id, order_id, shipment_date, tracking_number, invoice_number]
+  SalesOrderAllocation: [id, line_id, shipment_id, item_id, quantity]
+states:
+  PurchaseOrder: "pending -> placed | on hold | cancelled; placed -> on hold | complete | cancelled; on hold -> placed | cancelled"
+  SalesOrder: "pending -> in progress | on hold | cancelled; in progress -> shipped | complete | on hold | cancelled; shipped -> complete | cancelled"
+permissions:
+  worker: [receive, allocate, ship]
+  manager: [place, issue, hold, cancel, complete, receive, ship]
+  integration: [read, receive, allocate]
+  system: [complete_shipment, notify]
+rules:
+  ORD-R01: "Purchase order statuses are pending, placed, on hold, complete, cancelled, lost and returned."
+  ORD-R02: "Pending, on-hold and placed purchase orders are open; cancelled, lost and returned purchase orders are failed terminal groups."
+  ORD-R03: "A purchase order can be placed only from pending or on hold, and placing records the issue date and notifies responsible users."
+  ORD-R04: "A purchase order can complete only from placed; completion records completion date and schedules pricing refreshes for unique received parts."
+  ORD-R05: "A purchase order can be cancelled only while pending, on hold or placed."
+  ORD-R06: "Purchase lines are pending while received quantity is less than ordered quantity and complete once received is greater than or equal to quantity."
+  ORD-R07: "Stock can be received only against a purchase order in placed status."
+  ORD-R08: "Bulk receipt locks all purchase-order line rows before reading or incrementing received quantities, preventing concurrent receipts from losing updates."
+  ORD-R09: "Every received line must belong to the target purchase order and have a linked supplier part and base part."
+  ORD-R10: "Receipt creates stock items in the selected location, increments line received quantities and records received-against-purchase-order tracking entries with serials, batch, status and notes where supplied."
+  ORD-R11: "Sales order statuses are pending, in progress, shipped, on hold, complete, cancelled, lost and returned."
+  ORD-R12: "A sales order can be issued from pending or on hold to in progress."
+  ORD-R13: "A sales order can be cancelled from pending, on hold, in progress or shipped, and cancellation deletes all pending stock allocations."
+  ORD-R14: "Sales order lines are complete when shipped quantity is at least ordered quantity; virtual parts are excluded from pending stock-allocation calculations."
+  ORD-R15: "Completing a shipment validates it, stores optional tracking, invoice and link fields, then offloads per-line stock removal, shipped-quantity updates and shipment-date completion to a background task."
+use_cases:
+  ORD-UC01:
+    priority: P1
+    story: Manager places a purchase order
+    rules: [ORD-R02, ORD-R03]
+    acceptance:
+      - "Given pending status, when place is requested, then status becomes placed and issue date is recorded"
+      - "Given complete status, when place is requested, then transition is illegal"
+  ORD-UC02:
+    priority: P1
+    story: Worker receives supplier stock
+    rules: [ORD-R06, ORD-R07, ORD-R08, ORD-R09, ORD-R10]
+    acceptance:
+      - "Given a placed order and valid lines, when receipt succeeds, then stock items are created and received quantities increase"
+      - "Given pending order status, when receipt is attempted, then validation fails"
+      - "Given two concurrent receipts, when both commit, then received quantity reflects both without a lost update"
+  ORD-UC03:
+    priority: P1
+    story: Manager cancels a sales order
+    rules: [ORD-R11, ORD-R13]
+    acceptance:
+      - "Given allocated stock on an in-progress order, when cancellation succeeds, then allocations are deleted"
+  ORD-UC04:
+    priority: P1
+    story: Worker ships allocated stock
+    rules: [ORD-R14, ORD-R15]
+    acceptance:
+      - "Given valid allocated shipment, when completion starts, then shipment metadata is saved and completion work is offloaded"
+      - "Given a line fully shipped, when line completion is evaluated, then shipped quantity is at least ordered quantity"
+  ORD-UC05:
+    priority: P2
+    story: Purchase order is completed
+    rules: [ORD-R04, ORD-R06]
+    acceptance:
+      - "Given all lines fully received and order placed, when completion succeeds, then completion date is set and pricing updates are scheduled"
+edge_cases:
+  - "Receipt line belongs to a different purchase order -> ORD-R09"
+  - "Duplicate concurrent shipment completion -> ORD-R15, NF02"
+  - "Sales order cancellation after shipment -> ORD-R13"
+  - "Virtual part never requires stock allocation -> ORD-R14"

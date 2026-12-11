@@ -1,0 +1,136 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go, single binary serving the HTTP API (net/http based routing)"
+  frontend: "React + TypeScript SPA built into embedded static assets"
+  database: "SQL metadata store: PostgreSQL, MySQL or SQLite"
+  cache: "in-process caching plus optional Redis-compatible remote cache"
+  alerting: "unified alerting service with an embedded Alertmanager-compatible notifier"
+  config: "YAML file provisioning directories (conf/provisioning) synced on interval"
+decisions:
+  D01:
+    decision: "Unified alerting service evaluates all rule types through one pipeline and routes notifications via notification policies and contact points"
+    because: "a single evaluation and notification model replaces per-datasource alert engines and simplifies silences, mute timings and state handling"
+    rejected: "keeping separate legacy alerting engines per datasource"
+    accepted_loss: "migration effort and removal of legacy alert features during the transition"
+    revisit_when: "na: settled upstream architecture since Grafana 8"
+  D02:
+    decision: "File-based provisioning owns dashboards, folders, datasources, alert rules, contact points and notification policies from YAML config files"
+    because: "provisioned resources are reproducible and GitOps-friendly, marked read-only and deleted when absent from config"
+    rejected: "API-only management for every deployment"
+    accepted_loss: "provisioned resources cannot be mutated or deleted through the API"
+    revisit_when: "when an operator needs per-resource drift between files and the API"
+  D03:
+    decision: "Datasource query implementations live behind the plugin SDK boundary"
+    because: "plugin isolation lets third parties add datasources without touching core, while the core keeps proxying, permissions and secret handling"
+    rejected: "built-in query implementations for every datasource type in core"
+    accepted_loss: "plugin versioning and SDK compatibility burden"
+    revisit_when: "na: stable plugin contract in production for years"
+  D04:
+    decision: "Ship as one Go binary embedding the frontend assets"
+    because: "a single artifact simplifies installation and upgrades; PostgreSQL is optional for scale"
+    rejected: "separating frontend and backend deployments as required components"
+    accepted_loss: "larger binary size and monolithic process"
+    revisit_when: "when horizontal scaling demands splitting read and write paths"
+data_model:
+  Dashboard:
+    fields: [id, uid, org_id, title, version, folder_uid, is_folder, plugin_id, api_version, data, deleted, created_by, updated_by]
+    relations:
+      - {to: Folder, kind: many-to-one, via: folder_uid}
+      - {to: Organization, kind: many-to-one, via: org_id}
+      - {to: DashboardVersion, kind: one-to-many, via: dashboard_id}
+      - {to: DashboardProvisioning, kind: one-to-one, via: dashboard_id}
+  Folder:
+    fields: [uid, org_id, title, parent_uid, fullpath, has_acl, managed_by]
+    relations:
+      - {to: Organization, kind: many-to-one, via: org_id}
+      - {to: Folder, kind: many-to-one, via: parent_uid}
+  DashboardVersion:
+    fields: [dashboard_id, version, data, message, restored_from]
+    relations:
+      - {to: Dashboard, kind: many-to-one, via: dashboard_id}
+  DashboardProvisioning:
+    fields: [dashboard_id, name, external_id, checksum]
+    relations:
+      - {to: Dashboard, kind: many-to-one, via: dashboard_id}
+  DashboardSnapshot:
+    fields: [id, name, key, delete_key, org_id, user_id, external, external_url, external_delete_url, expires, dashboard_encrypted, dashboard]
+    relations:
+      - {to: Organization, kind: many-to-one, via: org_id}
+  DataSource:
+    fields: [id, uid, org_id, name, type, access, url, is_default, json_data, secure_json_data, read_only, basic_auth, basic_auth_user, database, with_credentials]
+    relations:
+      - {to: Organization, kind: many-to-one, via: org_id}
+  AlertRule:
+    fields: [uid, org_id, title, condition, data, folder_uid, rule_group, rule_group_index, interval_seconds, version, record, for_duration, keep_firing_for, no_data_state, exec_err_state, missing_series_evals_to_resolve, labels, annotations, is_paused, provenance]
+    relations:
+      - {to: Organization, kind: many-to-one, via: org_id}
+      - {to: Folder, kind: many-to-one, via: folder_uid}
+      - {to: AlertState, kind: one-to-many, via: cache_id}
+  AlertState:
+    fields: [cache_id, state, state_reason, active_at, resolved_at, last_evaluation_time, value]
+    relations:
+      - {to: AlertRule, kind: many-to-one, via: cache_id}
+  NotificationPolicy:
+    fields: [routes, group_by, group_wait, group_interval, repeat_interval]
+  ContactPoint:
+    fields: [name, type, settings, secure_settings]
+  MuteTiming:
+    fields: [name, time_intervals]
+  Silence:
+    fields: [matchers, starts_at, ends_at, created_by]
+  Organization:
+    fields: [id, name, address]
+  OrgUser:
+    fields: [org_id, user_id, role]
+    relations:
+      - {to: Organization, kind: many-to-one, via: org_id}
+  Team:
+    fields: [uid, org_id, name, is_provisioned]
+    relations:
+      - {to: Organization, kind: many-to-one, via: org_id}
+  TeamMember:
+    fields: [team_id, user_id, permission, external]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+contracts:
+  provisioning_sync:
+    kind: job
+    producer: file provisioner
+    consumers: [dashboards, datasources, alerting]
+    idempotency: "each run upserts by stable identity (org plus name/UID) and deletes provisioned resources absent from files"
+    on_failure: "a failed sync logs the error and leaves the last successfully synced state in place"
+    rules: [DSH-R08, DAT-R08, DAT-R09, ALT-R12]
+  datasource_proxy:
+    kind: http
+    producer: datasources
+    consumers: [Prometheus, Loki, Elasticsearch, Graphite, InfluxDB]
+    idempotency: "queries are read-only; health checks run the plugin check path without mutating stored config"
+    rules: [DAT-R11, DAT-R12]
+  notification_dispatch:
+    kind: http
+    producer: alerting
+    consumers: [PagerDuty, Slack, SMTP email]
+    idempotency: "notification policies deduplicate and group alerts via group_wait, group_interval and repeat_interval"
+    rules: [ALT-R13, ALT-R15]
+  snapshot_service:
+    kind: http
+    producer: snapshots
+    consumers: [external snapshot service]
+    idempotency: "external snapshot upload stores returned external and delete URLs; reads return not found after expiry"
+    rules: [SNP-R04, SNP-R07]
+external:
+  - file provisioner
+  - Prometheus
+  - Loki
+  - Elasticsearch
+  - Graphite
+  - InfluxDB
+  - PagerDuty
+  - Slack
+  - SMTP email
+  - external snapshot service
+structure:
+  - "pkg/ (Go backend packages)"
+  - "apps/ (modular Go apps: alerting, dashboards, datasources)"
+  - "conf/provisioning/ (YAML provisioning files)"
+  - "public/ and pkg/ (React frontend assets)"

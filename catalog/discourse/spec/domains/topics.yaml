@@ -1,0 +1,122 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: topics
+prefix: TOP
+summary: Topic lifecycle - archetypes, category gating, close/archive/pin/unlist flags, soft delete and scheduled status updates.
+patterns: [soft-delete, observer, embedded-queue]
+pattern_details:
+  soft-delete:
+    roles:
+      concern: Trashable
+      fields: [deleted_at, deleted_by_id]
+    evidence: ["app/models/concerns/trashable.rb", "app/models/topic.rb"]
+    note: "topics include Trashable; permanent deletion requires all posts trashed first"
+  observer:
+    roles:
+      subject: [PostCreator, TopicTimer]
+      listeners: ["plugin on(:topic_created) handlers", "plugin on(:topic_timer_changed) handlers"]
+    evidence: ["lib/post_creator.rb", "app/models/topic_timer.rb", "lib/discourse_event.rb"]
+    note: "topic creation and timer lifecycle emit events consumed by plugins and core"
+  embedded-queue:
+    roles:
+      broker: "Sidekiq via Jobs::Base"
+      jobs: [close_topic, open_topic, toggle_topic_closed, delete_topic, bump_topic, clear_slow_mode]
+      scheduler: TopicTimer
+    evidence: ["app/models/topic_timer.rb", "app/jobs/regular/"]
+    note: "TopicTimer rows schedule future status changes executed by Sidekiq jobs"
+entities:
+  Topic:
+  - id
+  - title
+  - archetype
+  - category_id
+  - user_id
+  - closed
+  - archived
+  - visible
+  - pinned_at
+  - pinned_globally
+  - pinned_until
+  - deleted_at
+  - deleted_by_id
+  - posts_count
+  - reply_count
+  - views
+  - bumped_at
+  - slow_mode_seconds
+  - visibility_reason_id
+  Category:
+  - id
+  - read_restricted
+  - topic_create_allowed_groups
+  TopicTimer:
+  - execute_at
+  - status
+  - enabled
+states:
+  Topic: open -> closed
+  Topic: active -> archived
+  Topic: listed -> unlisted
+  Topic: live -> trashed -> recovered
+  TopicTimer: scheduled -> executed
+permissions:
+  guest: [read_public_topics]
+  member: [create_topic_in_allowed_category, reply_as_new_topic, edit_own_topic_within_window, delete_own_topic]
+  leader: [moderate_visible_topics, see_unlisted_topics, create_unlisted_topic]
+  moderator: [close_open_archive_pin_topics, move_topic_to_allowed_category, toggle_topic_visibility, review_topics]
+  administrator: [bypass_all_topic_permissions]
+rules:
+  TOP-R01: Topics carry an archetype (regular, private_message, banner, plus plugin-registered values) that determines listing eligibility and access rules; only regular topics are listable.
+  TOP-R02: Closing sets closed=true; closed topics reject replies from regular users but still accept posts from staff, TL4 leaders and category moderators, and private messages can be closed too.
+  TOP-R03: Archiving sets archived=true and requires moderator-or-above rights (or category group moderator); archived topics reject new posts and most edits except for staff and configured edit groups.
+  TOP-R04: Topic status changes (close, open, archive, pin, unlist) go through a status updater that writes a moderator-action post, applies the flag atomically and emits topic_status_updated; scheduled updates run later via topic timers.
+  TOP-R05: Setting visible=false marks the topic unlisted with a visibility_reason; unlisted topics stay reachable by direct link but are excluded from discovery for anyone who cannot see unlisted topics (staff and TL4 only, plus the owner).
+  TOP-R06: Trashing a topic is a soft delete that records deleted_at and deleted_by_id, decrements the category topic count when visible and emits topic_trashed; recover reverses it and emits topic_recovered.
+  TOP-R07: Deleting a non-first post never deletes its topic; deleting the first post delegates to topic deletion rules, and a topic is fully removed only through the topic delete path.
+  TOP-R08: Creating a topic requires membership in a group allowed to create topics and a target category that allows topic creation for the actor; when uncategorized topics are disabled a category is mandatory.
+  TOP-R09: Private message topics are visible only to their allowed users plus moderators; a non-participant moderator sees them through the flagged-PM scope rather than the participant list.
+  TOP-R10: Pinning sets pinned_at, optional pinned_globally and optional pinned_until; globally pinned topics surface across categories while local pins stay inside their category.
+  TOP-R11: Duplicate titles are rejected unless the site setting allows duplicates or the topic is a private message; fancy_title is capped at 400 characters.
+  TOP-R12: Editing a topic requires edit rights on its category and is blocked when the first post is locked; edits to the first post additionally respect the post edit time limit.
+  TOP-R13: Converting a topic to or from the private_message or banner archetype requires the corresponding conversion or banner permission, and such topics are excluded from normal lists.
+  TOP-R14: Category topics (is_category_topic) cannot be deleted through the normal topic deletion path.
+use_cases:
+  TOP-UC01:
+    priority: P1
+    story: Member starts a discussion in an allowed category
+    rules: [TOP-R01, TOP-R08, TOP-R11]
+    acceptance:
+    - "Given a member belongs to a topic-create-allowed group and the category allows topic creation, when they submit a title and first post, then a regular topic is created with the first post as post_number 1"
+    - "Given a category that does not allow the actor to create topics, when they try to post there, then creation is denied"
+  TOP-UC02:
+    priority: P1
+    story: Moderator closes a heated topic
+    rules: [TOP-R02, TOP-R04]
+    acceptance:
+    - "Given an open topic, when a moderator sets status closed, then closed becomes true, a moderator-action post is written and topic_status_updated fires"
+    - "Given a closed topic, when a regular member replies, then the reply is rejected while a TL4 leader or moderator can still post"
+  TOP-UC03:
+    priority: P2
+    story: Staff unlists a topic from discovery
+    rules: [TOP-R05, TOP-R06]
+    acceptance:
+    - "Given a listed topic, when staff toggle visibility off, then visible=false with a manually_unlisted reason and the topic disappears from lists but stays readable by direct link"
+    - "Given an unlisted topic, when a regular member browses discovery, then the topic is hidden while staff and TL4 leaders still see it and the owner keeps access by link"
+  TOP-UC04:
+    priority: P2
+    story: Members exchange private messages
+    rules: [TOP-R09, TOP-R13]
+    acceptance:
+    - "Given two users allowed to send private messages, when one creates a PM topic, then only participants and moderators can see it"
+    - "Given a regular topic, when a non-moderator tries to convert it to a private message, then conversion is denied"
+  TOP-UC05:
+    priority: P3
+    story: Scheduled topic close via timer
+    rules: [TOP-R04]
+    acceptance:
+    - "Given a topic timer scheduled to close the topic, when it executes, then the topic is closed with the configured silent or visible status update"
+edge_cases:
+  - "Topic deleted while visible -> TOP-R06"
+  - "First post deleted directly -> TOP-R07"
+  - "Unlisted topic discovered through a feed -> TOP-R05"
+  - "Banner archetype visibility rules -> TOP-R13"

@@ -1,0 +1,173 @@
+domain: approvals
+prefix: APR
+summary: Human input, publish approval routing, waitpoints, delayed resume and external
+  completion signals.
+patterns: [state-machine, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      entity: Waitpoint
+      states: [WaitpointStatus.PENDING, WaitpointStatus.COMPLETED, WaitpointStatus.CONSUMED]
+      transitions: [createForPause, complete, consume]
+    evidence: ["packages/server/api/src/app/waitpoints/waitpoint-types.ts",
+      "packages/server/api/src/app/waitpoints/waitpoint-service.ts"]
+    note: "waitpoints are keyed by flow run and step name; creation is idempotent and consume is a separate state"
+  embedded-queue:
+    roles:
+      queue: barrier-queue
+      factory: barrier-queue-factory
+      queues: [QueueName.BARRIER_EVALUATION]
+      jobs: [BarrierJobData, waitpoint-timeout-job, fan-out-dispatcher-job, waitpoint-deadline-sweep]
+    evidence: ["packages/server/api/src/app/waitpoints/barrier-queue.ts",
+      "packages/server/api/src/app/waitpoints/barrier-queue-factory.ts",
+      "packages/server/api/src/app/waitpoints/waitpoint-timeout-job.ts"]
+    note: "barrier evaluation, resume deadlines and timeout sweeps run as BullMQ jobs inside the app"
+entities:
+  Waitpoint:
+  - id
+  - flowRunId
+  - projectId
+  - type
+  - version
+  - status
+  - stepName
+  - resumeDateTime
+  - responseToSend
+  - workerHandlerId
+  - httpRequestId
+  - resumePayload
+  - sealed
+  - policy
+  - deadLetteredAt
+  WaitpointSignal:
+  - id
+  - waitpointId
+  - projectId
+  - status
+  - refId
+  - sequence
+  - label
+  - result
+  FormResponse:
+  - id
+  - title
+  - props
+  - projectId
+  - version
+  ChatUIResponse:
+  - id
+  - title
+  - props
+  - projectId
+  - platformLogoUrl
+  - platformName
+states:
+  Waitpoint: PENDING -> COMPLETED -> CONSUMED | dead_lettered
+permissions:
+  project_admin:
+  - inspect_waitpoints
+  - approve_publish
+  - resume
+  project_editor:
+  - inspect_waitpoints
+  - submit_publish
+  - resume
+  project_viewer:
+  - inspect_waitpoints
+  external_user:
+  - submit_form
+  - submit_chat
+  - respond_to_webhook_pause
+  system:
+  - create_waitpoint
+  - complete_waitpoint
+  - consume_waitpoint
+  - deadline_sweep
+rules:
+  APR-R01: Pause types are DELAY, WEBHOOK and BARRIER; every waitpoint belongs to exactly
+    one flow run and project.
+  APR-R02: A waitpoint is uniquely keyed by flowRunId and stepName, so repeated creation
+    for the same paused step returns the existing waitpoint instead of duplicating it.
+  APR-R03: Waitpoint status progresses from PENDING to COMPLETED when a resume payload
+    arrives and then to CONSUMED when the worker or resume path has taken ownership of it.
+  APR-R04: A completion update is conditional on status PENDING; if another delivery already
+    completed or consumed the waitpoint, later duplicate signals are ignored.
+  APR-R05: Delay waitpoints may carry resumeDateTime, and requested deadlines are clamped
+    so they do not exceed the containing flow run lifetime.
+  APR-R06: Webhook waitpoints can carry responseToSend and httpRequestId so the original
+    HTTP caller receives the configured response when the run resumes or completes the
+    pause.
+  APR-R07: Deadline sweeping scans indexed live PENDING rows with non-null resumeDateTime
+    and dead-letters overdue waitpoints rather than relying only on in-memory timers.
+  APR-R08: Completed BARRIER waitpoints that remain undelivered are recovered by a separate
+    indexed sweep, with stale or unrecoverable barriers marked deadLetteredAt.
+  APR-R09: A run failure discards unrelated non-barrier waitpoints for downstream steps,
+    while barrier waitpoints and the failed step's own waitpoint are preserved according
+    to the failure cleanup rule.
+  APR-R10: Public form lookup accepts only forms-piece triggers named form_submission or
+    file_submission; chat lookup accepts only forms-piece trigger chat_submission.
+  APR-R11: Public human-input lookup uses the published version by default and returns
+    not found when the flow is absent or unpublished unless draft lookup is explicitly
+    requested.
+  APR-R12: "Publish approval is a hook decision around publication: NEEDS_APPROVAL submits the flow version and requested status, while approval or rejection internals are owned by the implementing edition."
+use_cases:
+  APR-UC01:
+    priority: P1
+    story: Engine pauses a run and later resumes it exactly once
+    rules:
+    - APR-R01
+    - APR-R02
+    - APR-R03
+    - APR-R04
+    acceptance:
+    - Given a run pauses at step approval, when the pause is created twice, then the same
+      flowRunId and stepName waitpoint is reused
+    - Given a resume signal arrives, when the row is PENDING, then it becomes COMPLETED
+      with resumePayload
+    - Given duplicate signals race, when one completion succeeds, then the loser does not
+      overwrite the completed payload
+    - Given the worker consumes the completion, when delivery finishes, then status becomes
+      CONSUMED
+  APR-UC02:
+    priority: P1
+    story: Delay or webhook pause survives worker restart
+    rules:
+    - APR-R05
+    - APR-R06
+    - APR-R07
+    acceptance:
+    - Given a delayed resume time, when the process restarts, then the deadline sweep can
+      rediscover the pending row from the database
+    - Given a webhook pause configured with a response, when resume occurs, then responseToSend
+      is available for the waiting HTTP request
+    - Given a requested deadline beyond the run lifetime, when the waitpoint is created,
+      then the deadline is clamped
+  APR-UC03:
+    priority: P1
+    story: External user opens a public form or chat experience
+    rules:
+    - APR-R10
+    - APR-R11
+    acceptance:
+    - Given a published form_submission trigger, when a public form is requested, then form
+      props and resolved piece version are returned
+    - Given an unpublished flow without draft mode, when a public form is requested, then
+      not found is returned
+    - Given a non-forms trigger, when a public chat is requested, then not found is returned
+  APR-UC04:
+    priority: P2
+    story: Publish request requires approval in an approving edition
+    rules:
+    - APR-R12
+    acceptance:
+    - Given routePublish returns NEEDS_APPROVAL, when publish is requested, then the candidate
+      version and requested status are submitted for approval
+    - Given approval is pending, when the core service returns, then publishedVersionId and
+      flow status are unchanged
+edge_cases:
+- Engine retries pause creation after uncertain insert outcome -> APR-R02
+- Duplicate webhook resume submitted twice -> APR-R04
+- Worker crashes after completing but before consuming waitpoint -> APR-R03
+- Deadline timer is lost in memory -> APR-R07
+- Barrier completion is never delivered -> APR-R08
+- Public user guesses draft flow id -> APR-R11

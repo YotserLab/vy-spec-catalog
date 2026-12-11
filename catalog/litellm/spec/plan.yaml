@@ -1,0 +1,331 @@
+stack:
+  proxy: Python FastAPI proxy exposing OpenAI-compatible HTTP endpoints
+  router: LiteLLM router over ModelDeployment entries with strategies, fallbacks and cooldowns
+  state: Redis for shared router/spend counters with relational DB persistence for keys, teams and budgets
+  providers: adapters for OpenAI, Anthropic, Bedrock, Azure OpenAI and Vertex AI
+  cache: semantic and exact-response cache backends (Redis, in-memory, vector stores)
+  guardrails: pluggable pre/post call guardrail callbacks with allow/deny/mask verdicts
+decisions:
+  D01:
+    decision: OpenAI-compatible HTTP facade over pluggable provider adapters
+    because: constraints infra_allowed centers on a self-hosted OpenAI-compatible proxy; one contract covers many providers
+    rejected: per-provider native APIs exposed to clients
+    accepted_loss: lowest-common-denominator feature set per provider
+    revisit_when: provider-specific features become a hard requirement
+  D02:
+    decision: Redis shared state for cooldowns and spend counters with DB fallback
+    because: NF01/NF02 share router state across workers and constraints.infra_forbidden bans per-worker counters that diverge
+    rejected: in-process-only counters
+    accepted_loss: Redis becomes a soft dependency for correct multi-worker behavior
+    revisit_when: deployments are provably single-worker
+  D03:
+    decision: Virtual keys with team/user budget hierarchy enforced per request
+    because: NF03 writes a spend log per request feeding later aggregation and budget checks
+    rejected: organization-level quotas only
+    accepted_loss: key and team management overhead
+    revisit_when: usage-based billing changes the hierarchy
+  D04:
+    decision: Fallback chains plus deployment cooldowns on provider errors
+    because: router state tracks cooldowns so failed deployments rotate out automatically
+    rejected: fail-fast to a single provider
+    accepted_loss: fallbacks can mask provider outages and change cost profiles
+    revisit_when: cost guarantees require strict single-provider routing
+data_model:
+  Budget:
+    fields:
+    - max_budget
+    - budget_duration
+    - tpm_limit
+    - rpm_limit
+    - model_max_budget
+    - soft_budget
+    - budget_id
+    relations:
+    - to: SpendCounter
+      kind: one-to-many
+      via: scope
+  SpendCounter:
+    fields:
+    - scope
+    - window
+    - spent
+    relations: []
+  SpendLog:
+    fields:
+    - request_id
+    - model
+    - spend
+    - key_alias
+    - team_id
+    - user_id
+    - end_user
+    - tags
+    - timestamp
+    - api_base
+    - prompt_tokens
+    - completion_tokens
+    relations:
+    - to: VirtualKey
+      kind: many-to-one
+      via: key_alias
+    - to: Team
+      kind: many-to-one
+      via: team_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+  CacheEntry:
+    fields:
+    - cache_key
+    - response
+    - ttl
+    - similarity_score
+    relations:
+    - to: CacheBackend
+      kind: many-to-one
+      via: backend_type
+  CacheBackend:
+    fields:
+    - backend_type
+    - connection
+    - embedding_model
+    relations: []
+  ProxyEndpoint:
+    fields:
+    - path
+    - call_type
+    - required_scope
+    relations: []
+  PassthroughRoute:
+    fields:
+    - path
+    - provider
+    - credential_source
+    relations: []
+  Guardrail:
+    fields:
+    - name
+    - mode
+    - callbacks
+    - scan_raw_request
+    - run_in_parallel
+    relations: []
+  GuardrailResult:
+    fields:
+    - verdict
+    - violations
+    - masked_content
+    relations:
+    - to: Guardrail
+      kind: many-to-one
+      via: name
+  ModelDeployment:
+    fields:
+    - model_name
+    - litellm_params_model
+    - api_base
+    - timeout
+    - rpm_limit
+    - tpm_limit
+    relations: []
+  ModelGroup:
+    fields:
+    - model_name
+    - deployments
+    - routing_strategy
+    relations:
+    - to: ModelDeployment
+      kind: one-to-many
+      via: deployments
+  FallbackChain:
+    fields:
+    - source_model
+    - fallback_models
+    relations:
+    - to: ModelGroup
+      kind: many-to-one
+      via: source_model
+  CooldownEntry:
+    fields:
+    - deployment_id
+    - expires_at
+    relations:
+    - to: ModelDeployment
+      kind: many-to-one
+      via: deployment_id
+  VirtualKey:
+    fields:
+    - token
+    - key_alias
+    - models
+    - team_id
+    - user_id
+    - organization_id
+    - metadata
+    - rpm_limit
+    - tpm_limit
+    - max_parallel_requests
+    - max_budget
+    - budget_duration
+    - duration
+    - blocked
+    relations:
+    - to: Team
+      kind: many-to-one
+      via: team_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+  Team:
+    fields:
+    - team_id
+    - models
+    - max_budget
+    relations: []
+  User:
+    fields:
+    - user_id
+    - max_budget
+    - spend
+    relations: []
+contracts:
+  proxy-inference:
+    kind: http
+    producer: client-applications
+    consumers:
+    - gateway
+    idempotency: request id tracked in spend log; retries billed per attempt
+    on_failure: provider failover via fallback chain; cooldown marks failing deployment
+    rules:
+    - GWY-R01
+    - GWY-R02
+    - GWY-R03
+    - GWY-R04
+    - GWY-R05
+    - GWY-R06
+    - GWY-R07
+    - GWY-R08
+    - GWY-R09
+    - GWY-R10
+  authorize-key:
+    kind: http
+    producer: virtual-keys
+    consumers:
+    - gateway
+    idempotency: key validation and model scope check per request
+    on_failure: invalid, expired or blocked keys rejected before routing
+    rules:
+    - KEY-R01
+    - KEY-R02
+    - KEY-R03
+    - KEY-R04
+    - KEY-R05
+    - KEY-R06
+    - KEY-R07
+    - KEY-R08
+    - KEY-R09
+    - KEY-R10
+  enforce-budget:
+    kind: http
+    producer: budgets
+    consumers:
+    - gateway
+    idempotency: spend counters read Redis first then persisted totals (NF02)
+    on_failure: budget exceeded returns 429 before provider call
+    rules:
+    - BUD-R01
+    - BUD-R02
+    - BUD-R03
+    - BUD-R04
+    - BUD-R05
+    - BUD-R06
+    - BUD-R07
+    - BUD-R08
+    - BUD-R09
+    - BUD-R10
+    - BUD-R11
+    - BUD-R12
+  route-deployment:
+    kind: http
+    producer: routing
+    consumers:
+    - gateway
+    idempotency: cooldown and rpm/tpm limits evaluated per request
+    on_failure: all deployments cooling down returns provider error to client
+    rules:
+    - RTE-R01
+    - RTE-R02
+    - RTE-R03
+    - RTE-R04
+    - RTE-R05
+    - RTE-R06
+    - RTE-R07
+    - RTE-R08
+    - RTE-R09
+    - RTE-R10
+    - RTE-R11
+    - RTE-R12
+  check-cache:
+    kind: http
+    producer: caching
+    consumers:
+    - gateway
+    idempotency: cache key derived from request hash; similarity search optional
+    on_failure: cache miss or backend error falls through to provider call
+    rules:
+    - CCH-R01
+    - CCH-R02
+    - CCH-R03
+    - CCH-R04
+    - CCH-R05
+    - CCH-R06
+    - CCH-R07
+    - CCH-R08
+  run-guardrails:
+    kind: http
+    producer: guardrails
+    consumers:
+    - gateway
+    idempotency: verdict cached per rule configuration where supported
+    on_failure: guardrail error fails closed or open per mode configuration
+    rules:
+    - GRD-R01
+    - GRD-R02
+    - GRD-R03
+    - GRD-R04
+    - GRD-R05
+    - GRD-R06
+    - GRD-R07
+    - GRD-R08
+  call-provider:
+    kind: http
+    producer: gateway
+    consumers:
+    - openai-api
+    - anthropic-api
+    - aws-bedrock
+    - azure-openai
+    - vertex-ai
+    idempotency: provider request ids recorded in spend log for reconciliation
+    on_failure: retry/fallback per deployment config; spend logged for every attempt
+    rules:
+    - GWY-R01
+    - GWY-R05
+    - GWY-R06
+    - RTE-R05
+    - RTE-R06
+    - RTE-R07
+    - RTE-R08
+    - RTE-R09
+    - RTE-R10
+external:
+- client-applications
+- openai-api
+- anthropic-api
+- aws-bedrock
+- azure-openai
+- vertex-ai
+- redis
+structure:
+- spec/
+- dist/ artifacts generated by catalog tooling

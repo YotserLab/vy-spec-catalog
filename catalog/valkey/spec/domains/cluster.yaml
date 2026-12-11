@@ -1,0 +1,82 @@
+domain: cluster
+prefix: CLU
+summary: Valkey Cluster mode distributing 16384 hash slots across shard primaries with shard IDs, atomic slot migration, slot stats, replica failover and the gossip bus.
+entities:
+  ClusterNode:
+  - id
+  - shard_id
+  - role
+  - ip
+  - port
+  - slots
+  ClusterShard:
+  - id
+  - primary
+  - replicas
+  ClusterSlot:
+  - id
+  - primary
+  - replicas
+  - migrating_to
+  - importing_from
+  SlotMigrationJob:
+  - slot
+  - direction
+  - state
+states:
+  ClusterSlot: served -> migrating -> imported
+  ClusterNode: handshake -> connected -> fail -> replica-promoted
+permissions:
+  operator:
+  - manage_cluster_topology
+  - migrate_slots
+  - query_cluster_state
+rules:
+  CLU-R01: Cluster mode splits the keyspace into 16384 hash slots; a key's slot is CRC16 of the key modulo 16384.
+  CLU-R02: A hash tag is the substring between the first '{' and the next '}' in the key; when non-empty it replaces the whole key in the slot computation.
+  CLU-R03: Multi-key commands require all keys in the same slot or fail with CROSSSLOT; commands touching keys during slot migration can fail with TRYAGAIN.
+  CLU-R04: When a command targets a slot served by another node the server replies -MOVED <slot> <ip>:<port> so clients update their slot map.
+  CLU-R05: During slot migration the source replies -ASK <slot> <ip>:<port>; the client resends with ASKING to allow reading the migrating key.
+  CLU-R06: ASK redirects apply to a single command; the client returns to MOVED-based routing once migration completes.
+  CLU-R07: When the cluster state is not ok write commands fail with CLUSTERDOWN unless cluster-require-full-coverage is disabled.
+  CLU-R08: Nodes are grouped into shards identified by CLUSTER MYSHARDID; CLUSTER SHARDS reports each shard's primary, replicas and slots.
+  CLU-R09: CLUSTER SLOT-STATS reports per-slot CPU time and network bytes ordered ascending or descending for load analysis.
+  CLU-R10: CLUSTER MIGRATESLOTS performs atomic slot migration between shards, coordinating import/export states and key transfer in one operation.
+  CLU-R11: Each node runs a cluster bus on client port + 10000 exchanging gossip, ping/pong and failure-detection messages with peers.
+  CLU-R12: Replicas replicate their shard primary and are promoted by failover election when the primary is detected failed past cluster-node-timeout.
+  CLU-R13: READONLY lets a client read from replicas; READWRITE restores primary-only reads; these modes affect replica reads in cluster.
+  CLU-R14: CLUSTER KEYSLOT, COUNTKEYSINSLOT, GETKEYSINSLOT, SLOTS, NODES, INFO, ADDSLOTS, DELSLOTS, FLUSHSLOTS and RESET manage and inspect the topology.
+  CLU-R15: Sharded pub/sub channels in cluster mode are bound to a slot and delivered only to subscribers of nodes serving that slot.
+use_cases:
+  CLU-UC01:
+    priority: P1
+    story: Client routes keys across a cluster transparently
+    rules: [CLU-R01, CLU-R02, CLU-R04]
+    acceptance:
+    - Given key 'user:{42}:name', when CLUSTER KEYSLOT runs, then the slot equals CRC16('42') mod 16384 regardless of prefix
+    - Given a command for a remote slot, when it executes, then the server returns MOVED with the serving node address
+  CLU-UC02:
+    priority: P1
+    story: Operator migrates slots atomically between shards
+    rules: [CLU-R05, CLU-R06, CLU-R10]
+    acceptance:
+    - Given CLUSTER MIGRATESLOTS moving a slot, when it completes, then keys and ownership transfer atomically and clients get MOVED to the target
+    - Given a client that cached the old node during migration, when it queries the slot, then it receives ASK and resends with ASKING
+  CLU-UC03:
+    priority: P2
+    story: Operator inspects shard layout and per-slot load
+    rules: [CLU-R08, CLU-R09, CLU-R14]
+    acceptance:
+    - Given CLUSTER SHARDS, when run, then each shard lists its primary, replicas and owned slots
+    - Given CLUSTER SLOT-STATS ORDERBY cpu DESC, when run, then the busiest slots by CPU are returned first
+  CLU-UC04:
+    priority: P2
+    story: Replica takes over when primary fails
+    rules: [CLU-R11, CLU-R12]
+    acceptance:
+    - Given primary unreachable past node-timeout, when a majority of primaries mark it failed, then the best replica is promoted for its slots
+edge_cases:
+- Empty hash tags '{}' are ignored and the whole key is hashed -> CLU-R02
+- MGET across slots fails with CROSSSLOT even if keys exist; clients must split by slot -> CLU-R03
+- ASK only works for the single redirected command; pipelines need ASKING per command -> CLU-R06
+- CLUSTER MIGRATESLOTS is atomic at the slot level; partial key transfers are not observable -> CLU-R10

@@ -1,0 +1,131 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  runtime: "JavaScript in the browser (classic edition) and Node.js editions; no server required in core (NF02)"
+  store: "in-memory flat map title -> tiddler fields, with shadow tiddlers from module sources and queued change events (STR-R01, STR-R04, NF02)"
+  content: "wikitext parsed into typed parse-tree nodes by ordered regex-claimed rules; rendered to HTML/widgets (CNT-R01, CNT-R11)"
+  queries: "bracketed filter language compiled via wiki.compileFilter with lazily streamed operators (FLT-R01, FLT-R10, FLT-R11)"
+  persistence: "saver modules serialize the whole store to downloads, filesystem (browser extensions), HTTP PUT, TiddlyWeb or git forges (SAV-R03, SAV-R04)"
+  sync: "syncer task queue (save/delete/load/sync-from-server) driven by a compiled sync filter against a pluggable sync adaptor (SYN-R01, SYN-R04)"
+decisions:
+  D01:
+    decision: "All persistent state is a flat title-to-fields map with no database engine or relational schema"
+    because: "tiddlers are the atomic unit and the local-first model must work fully offline in a browser (NF02, TID-R01)"
+    rejected: "a database or normalized entity model behind the store"
+    accepted_loss: "cross-tiddler queries run as filter expressions, not SQL joins"
+    revisit_when: "store size makes full-map scans too slow"
+  D02:
+    decision: "Tiddlers are immutable value objects; edits add a new tiddler with the same title and fields merge left-to-right"
+    because: "immutability makes change events and sync diffs trivially correct (TID-R01, TID-R04, NF01, STR-R04)"
+    rejected: "in-place field mutation"
+    accepted_loss: "every edit allocates a new tiddler and re-indexes dependents"
+    revisit_when: "memory pressure on very large wikis"
+  D03:
+    decision: "Shadow tiddlers ship with the code as defaults and real tiddlers override them by title, with safe mode able to strip overrides"
+    because: "plugins and core UI need overridable defaults without a separate layer (STR-R01, STR-R02, STR-R10)"
+    rejected: "a dedicated defaults table or config files"
+    accepted_loss: "every lookup must check real before shadow"
+    revisit_when: "override lookup cost becomes measurable"
+  D04:
+    decision: "Sync is pull-and-push through a pluggable adaptor with a throttle interval and typed task queue, not live replication"
+    because: "adaptors differ wildly (TiddlyWeb, git forges, HTTP PUT) and offline-first requires queued work (SYN-R04, SYN-R05, SYN-R06, constraints.infra_allowed)"
+    rejected: "server-side replication or websockets as the primary mechanism"
+    accepted_loss: "remote changes are seen only on poll intervals; conflicts resolve last-writer-wins per tiddler"
+    revisit_when: "collaborative editing demands real-time convergence"
+data_model:
+  Tiddler:
+    fields: [title, text, type, tags, created, modified, creator, modifier, revision, draft.of, plugin-type, version]
+    relations:
+    - {to: ShadowTiddler, kind: one-to-one, via: title}
+    - {to: SyncTask, kind: one-to-many, via: title}
+    - {to: TiddlerInfo, kind: one-to-one, via: title}
+  ShadowTiddler:
+    fields: [title, source, tiddler]
+    relations:
+    - {to: Tiddler, kind: one-to-one, via: title}
+  PluginTiddler:
+    fields: [title, plugin-type, version, text]
+    relations:
+    - {to: Tiddler, kind: one-to-one, via: title}
+  WikiStore:
+    fields: [tiddlers, shadow_tiddlers, plugin_tiddlers, indexers]
+    relations:
+    - {to: Tiddler, kind: one-to-many, via: tiddlers}
+    - {to: ShadowTiddler, kind: one-to-many, via: shadow_tiddlers}
+    - {to: PluginTiddler, kind: one-to-many, via: plugin_tiddlers}
+  ParseTree:
+    fields: [type, attributes, children]
+    relations:
+    - {to: Tiddler, kind: many-to-one, via: attributes}
+    - {to: TextReference, kind: one-to-many, via: children}
+  TextReference:
+    fields: [title, field, index]
+    relations:
+    - {to: Tiddler, kind: many-to-one, via: title}
+  FilterExpression:
+    fields: [source, operators, operand]
+    relations:
+    - {to: FilterOperator, kind: one-to-many, via: operators}
+    - {to: Tiddler, kind: many-to-one, via: source}
+  FilterOperator:
+    fields: [name, prefix, operand]
+    relations:
+    - {to: FilterExpression, kind: many-to-one, via: operators}
+  SaverHandler:
+    fields: [wiki, dirtyTracking, numChanges, pendingAutoSave]
+    relations:
+    - {to: SaverModule, kind: one-to-many, via: wiki}
+    - {to: WikiStore, kind: one-to-one, via: wiki}
+  SaverModule:
+    fields: [name, capabilities, wikiSaver]
+    relations:
+    - {to: SaverHandler, kind: many-to-one, via: name}
+  Syncer:
+    fields: [syncadaptor, tiddlerInfo, taskQueue]
+    relations:
+    - {to: SyncTask, kind: one-to-many, via: taskQueue}
+    - {to: TiddlerInfo, kind: one-to-many, via: tiddlerInfo}
+    - {to: WikiStore, kind: one-to-one, via: syncadaptor}
+  TiddlerInfo:
+    fields: [title, revision, adaptorInfo, changeCount]
+    relations:
+    - {to: Tiddler, kind: one-to-one, via: title}
+    - {to: Syncer, kind: many-to-one, via: title}
+  SyncTask:
+    fields: [type, title]
+    relations:
+    - {to: Syncer, kind: many-to-one, via: type}
+    - {to: Tiddler, kind: many-to-one, via: title}
+contracts:
+  wiki_rendering:
+    kind: screen
+    producer: content
+    consumers: [tiddlers, store]
+    idempotency: "parse trees are rebuilt deterministically from tiddler fields on each render; missing targets render a placeholder (CNT-R01, CNT-R09)"
+    rules: [CNT-R01, CNT-R02, CNT-R04, CNT-R05, CNT-R08, CNT-R09, CNT-R10]
+  store_changes:
+    kind: event
+    producer: store
+    consumers: [savers, sync, filters]
+    idempotency: "change events carry old and new tiddler state and are flushed in order, so listeners see a consistent sequence (STR-R04, STR-R05)"
+    on_failure: "queued change events retry on the next flush; indexers resubscribe to the event stream (STR-R05, STR-R06)"
+    rules: [STR-R01, STR-R02, STR-R04, STR-R05, STR-R06, TID-R04]
+  whole_wiki_save:
+    kind: http
+    producer: savers
+    consumers: [save_targets]
+    idempotency: "whole-wiki saves serialize the full store, so repeating a save overwrites the same target deterministically (SAV-R03, SAV-R05)"
+    rules: [SAV-R01, SAV-R02, SAV-R03, SAV-R04, SAV-R05, SAV-R07]
+  sync_adaptor:
+    kind: http
+    producer: sync
+    consumers: [sync_adaptors]
+    idempotency: "each synced title tracks revision and changeCount so unchanged tiddlers are not re-uploaded (SYN-R02, SYN-R03)"
+    rules: [SYN-R01, SYN-R02, SYN-R03, SYN-R04, SYN-R05, SYN-R07, SYN-R08, SYN-R09]
+  filter_queries:
+    kind: screen
+    producer: filters
+    consumers: [content, sync, savers]
+    idempotency: "compiled filters are pure functions over the store and can be reused safely (FLT-R10, FLT-R11, FLT-R12)"
+    rules: [FLT-R01, FLT-R02, FLT-R05, FLT-R06, FLT-R08, FLT-R10, FLT-R11, FLT-R12]
+external: [save_targets, sync_adaptors]
+structure: "core/ modules (wiki.js, tiddler.js, parser, filters, syncer, saverhandler), editions/ per platform, boot/ for edition loaders, languages/ for i18n"

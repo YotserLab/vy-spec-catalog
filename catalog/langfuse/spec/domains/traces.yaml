@@ -1,0 +1,76 @@
+domain: traces
+prefix: TRC
+summary: "Trace, observation, session and comment domain model served from ClickHouse with tags, bookmarks, public sharing and deletion."
+patterns: [polymorphic-relation, repository, embedded-queue]
+pattern_details:
+  polymorphic-relation:
+    roles:
+      host: Comment
+      discriminator: objectType
+      targets: [TRACE, OBSERVATION, SESSION, PROMPT]
+    evidence: ["packages/shared/prisma/schema.prisma", "web/src/features/comments/validateCommentReferenceObject.ts"]
+    note: "comments attach to any commentable object through (object_type, object_id)"
+  repository:
+    roles:
+      repositories: [traces, observations, trace-sessions, scores, comments]
+      store: ClickHouse
+    evidence: ["packages/shared/src/server/repositories/traces.ts", "packages/shared/src/server/repositories/observations.ts", "packages/shared/src/server/repositories/trace-sessions.ts", "packages/shared/src/server/repositories/comments.ts"]
+    note: "all ClickHouse reads/writes go through repository functions; callers never issue raw queries"
+  embedded-queue:
+    roles:
+      queues: [TraceUpsert, TraceDelete, EventsDispatch]
+      workers: [traceDelete processor]
+    evidence: ["packages/shared/src/server/queues.ts", "worker/src/queues/traceDelete.ts"]
+entities:
+  Trace: [id, project_id, environment, name, timestamp, tags, release, version, user_id, session_id, input, output, metadata, public, bookmarked]
+  Observation: [id, trace_id, project_id, type, parent_observation_id, start_time, end_time, level, model, usage_details, cost_details, prompt_id, prompt_version]
+  TraceSession: [id, project_id, environment, bookmarked, public]
+  Comment: [id, project_id, object_type, object_id, content, data_field, path, range_start, range_end]
+states:
+  Trace: "ingested -> queryable -> deleted | expired by retention"
+  Observation: "ingested -> enriched -> deleted | expired by retention"
+  TraceSession: "created -> bookmarked | deleted"
+permissions:
+  project_member: [create traces via ingestion, tag, bookmark, comment, delete own-scope traces]
+  project_viewer: [read traces, observations, sessions, comments]
+  project_owner: [publish traces publicly, delete traces, manage sessions]
+  api_client: [read traces/observations/sessions via public API within key scopes]
+  worker: [process trace-delete and retention jobs]
+rules:
+  TRC-R01: "A trace groups observations by traceId within a project and environment and carries name, timestamp, tags, release, version, userId, sessionId, input, output and metadata."
+  TRC-R02: "Observation types are SPAN, EVENT, GENERATION, AGENT, TOOL, CHAIN, RETRIEVER, EVALUATOR, EMBEDDING and GUARDRAIL; observations nest via parentObservationId under a traceId."
+  TRC-R03: "Observations carry level DEBUG, DEFAULT, WARNING or ERROR, statusMessage, latency, timeToFirstToken, usageDetails, costDetails, model parameters and prompt linkage (promptId, promptName, promptVersion)."
+  TRC-R04: "Generation-like types (GENERATION, AGENT, TOOL, CHAIN, RETRIEVER, EVALUATOR, EMBEDDING, GUARDRAIL) expose input/output and model fields used by evaluations and the UI."
+  TRC-R05: "Traces and sessions can be bookmarked and flagged public; a public trace is readable without authentication through its share URL."
+  TRC-R06: "When the org disables public sharing, public flags are ignored by access checks and publishing is rejected."
+  TRC-R07: "Comments attach to traces, observations, sessions or prompts and may carry inline positions: dataField, JSON path array and UTF-16 range offsets; users can add emoji reactions."
+  TRC-R08: "Deleting a trace enqueues a trace-delete job that removes the trace and its observations; bulk deletions are tracked in pending_deletions until processed."
+  TRC-R09: "Trace sessions group traces by sessionId for conversation views; TraceSession rows store bookmarked and public flags per project and environment."
+  TRC-R10: "Trace, observation and session reads are served from the ClickHouse events table with mandatory projectId scoping, filters, search and pagination."
+use_cases:
+  TRC-UC01:
+    priority: P1
+    story: Engineer inspects a trace tree after ingestion
+    rules: [TRC-R01, TRC-R02, TRC-R03, TRC-R10]
+    acceptance:
+      - "Given ingested events, when GET /api/public/traces/{id} is called, then the trace with its observations is returned"
+      - "Given a generation observation, when viewed, then model, usage, cost and prompt version are shown"
+  TRC-UC02:
+    priority: P1
+    story: Engineer shares a trace publicly and bookmarks a session
+    rules: [TRC-R05, TRC-R09]
+    acceptance:
+      - "Given a trace flagged public, when opened without auth, then the trace detail is visible"
+      - "Given a sessionId shared by traces, when listed, then the session groups them chronologically"
+  TRC-UC03:
+    priority: P2
+    story: Team annotates a trace with inline comments
+    rules: [TRC-R07]
+    acceptance:
+      - "Given a trace output field, when a comment is added with a JSON path and range, then it renders anchored to that text"
+edge_cases:
+  - "Observation without traceId -> TRC-R02"
+  - "Public flag while org sharing disabled -> TRC-R06"
+  - "Delete trace with many observations -> TRC-R08"
+  - "Session with mixed environments -> TRC-R09"
+  - "Comment on deleted object -> TRC-R07"

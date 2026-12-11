@@ -1,0 +1,129 @@
+# Technical plan for the QloApps hotel-domain extraction (PHP/PrestaShop-derived).
+stack:
+  backend: "PHP on the PrestaShop-derived QloApps core (classes/, controllers/, override/)"
+  frontend: "Smarty templates with jQuery for the hotel front office and back office"
+  database: "MySQL/MariaDB through the PrestaShop Db layer"
+  cache: "optional file/Redis page cache plus cron workers for scheduled tasks"
+  integrations: "channel managers, payment gateways and the webservice API stay external/out of scope"
+decisions:
+  D01:
+    decision: "Keep hotel booking logic inside the PrestaShop override layer (override/ + classes/) instead of forking the shop core."
+    because: "Upstream QloApps inherits the PrestaShop cart, order and customer model; constraints.infra_forbidden rules out replacing the relational store."
+    rejected: "A standalone booking engine decoupled from the shop core"
+    accepted_loss: "Hotel rules stay coupled to the cart/order schema and upgrade path."
+    revisit_when: "If upstream ever drops the PrestaShop base."
+  D02:
+    decision: "Model stay ranges as half-open date intervals [date_from, date_to) evaluated per night."
+    because: "NF01 fixes the interval semantics so a checkout day equals the next check-in day without overlap."
+    rejected: "Closed intervals or pure timestamp overlap checks"
+    accepted_loss: "Boundary-day cases must be handled explicitly in every availability query."
+    revisit_when: "If upstream moves to per-night inventory rows."
+  D03:
+    decision: "Resolve the nightly price per stay date and sum it, choosing the plan by configurable priority."
+    because: "NF03 and RAT-R04 require per-date price resolution across specific date, weekday and range selections."
+    rejected: "A single flat price per room type per booking"
+    accepted_loss: "Price computation cost grows linearly with stay length."
+    revisit_when: "If upstream simplifies to flat per-room-type pricing."
+data_model:
+  SearchResult:
+    fields: [room_type, available_count, "unavailable reasons per room"]
+    relations:
+      - {to: RoomType, kind: many-to-one, via: room_type}
+  CartBooking:
+    fields: [id_cart, id_product, id_room, date_from, date_to, adults, children, booking_type]
+    relations:
+      - {to: Room, kind: many-to-one, via: id_room}
+      - {to: RoomType, kind: many-to-one, via: id_product}
+  Booking:
+    fields: [id, id_order, id_order_detail, id_cart, id_room, id_hotel, id_customer, id_product, booking_type, id_status, date_from, date_to, check_in, check_out, adults, children, child_ages, total_price_tax_excl, total_price_tax_incl, total_paid_amount, is_back_order, comment]
+    relations:
+      - {to: Room, kind: many-to-one, via: id_room}
+      - {to: Hotel, kind: many-to-one, via: id_hotel}
+      - {to: RoomType, kind: many-to-one, via: id_product}
+      - {to: BookingStatus, kind: many-to-one, via: id_status}
+  BookingStatus:
+    fields: [id_status, name, color, is_terminal]
+  BookingStatusHistory:
+    fields: [id, id_booking, id_status, date_add]
+    relations:
+      - {to: Booking, kind: many-to-one, via: id_booking}
+      - {to: BookingStatus, kind: many-to-one, via: id_status}
+  GuestDetail:
+    fields: [id, "booking reference", "guest fields per configurable registry"]
+    relations:
+      - {to: Booking, kind: many-to-one, via: "booking reference"}
+  FeaturePrice:
+    fields: [id_feature_price, id_product, id_cart, id_guest, id_room, impact_way, impact_type, impact_value, active, feature_price_name]
+    relations:
+      - {to: RoomType, kind: many-to-one, via: id_product}
+      - {to: Room, kind: many-to-one, via: id_room}
+  PriceRestriction:
+    fields: [id, id_feature_price, date_from, date_to, date_selection_type, is_special_days_exists, special_days]
+    relations:
+      - {to: FeaturePrice, kind: many-to-one, via: id_feature_price}
+  OrderRestrictDate:
+    fields: [id_hotel, min_booking_offset, max_checkout_offset, use_global_min_booking_offset, use_global_max_checkout_offset]
+    relations:
+      - {to: Hotel, kind: many-to-one, via: id_hotel}
+  LosRestriction:
+    fields: [id, id_room_type, date_from, date_to, min_los, max_los]
+    relations:
+      - {to: RoomType, kind: many-to-one, via: id_room_type}
+  Hotel:
+    fields: [id_hotel, name, active, check_in_time, check_out_time]
+    relations:
+      - {to: RoomType, kind: one-to-many, via: id_hotel}
+      - {to: Room, kind: one-to-many, via: id_hotel}
+  RoomType:
+    fields: [id_product, id_hotel, name, max_adults, max_children, max_guests, active]
+    relations:
+      - {to: Hotel, kind: many-to-one, via: id_hotel}
+      - {to: Room, kind: one-to-many, via: id_product}
+      - {to: LosRestriction, kind: one-to-many, via: id_room_type}
+  Room:
+    fields: [id_room, id_hotel, id_product, room_num, id_status, comment]
+    relations:
+      - {to: Hotel, kind: many-to-one, via: id_hotel}
+      - {to: RoomType, kind: many-to-one, via: id_product}
+      - {to: RoomDisableDate, kind: one-to-many, via: id_room}
+  RoomDisableDate:
+    fields: [id, id_room, date_from, date_to]
+    relations:
+      - {to: Room, kind: many-to-one, via: id_room}
+  Amenity:
+    fields: [id, name, type]
+contracts:
+  availability-search:
+    kind: http
+    producer: availability
+    consumers: ["PrestaShop storefront"]
+    idempotency: "Search is read-only and results are cached per parameter set (AVL-R09)"
+    rules: [AVL-R01, AVL-R02, AVL-R03, AVL-R04, AVL-R05]
+  cart-pseudo-booking:
+    kind: http
+    producer: "PrestaShop cart"
+    consumers: [availability]
+    idempotency: "Cart lines re-validate on every cart update; pseudo-bookings expire with the cart (AVL-R08)"
+    rules: [AVL-R08, BKG-R11]
+  nightly-pricing:
+    kind: http
+    producer: rates
+    consumers: [bookings]
+    idempotency: "Price resolution is deterministic per (product, date, scope); recompute on cart change (RAT-R07)"
+    rules: [RAT-R01, RAT-R02, RAT-R03, RAT-R04, RAT-R06, RAT-R07]
+  checkout-validation:
+    kind: http
+    producer: bookings
+    consumers: [availability, restrictions]
+    idempotency: "Validation is re-run at payment time and blocks on any violation (RST-R07)"
+    rules: [BKG-R11, RST-R01, RST-R02, RST-R07]
+  booking-lifecycle:
+    kind: screen
+    producer: "Back office"
+    consumers: [bookings]
+    rules: [BKG-R02, BKG-R04, BKG-R09, BKG-R10]
+external:
+  - "PrestaShop storefront"
+  - "PrestaShop cart"
+  - "Back office"
+structure: "na: upstream PHP layout (classes/, controllers/, override/, modules/) already mirrors the domain split"

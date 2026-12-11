@@ -1,0 +1,181 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  runtime: "Meteor (Node.js) monolith server with DDP realtime"
+  api: "Meteor methods and REST endpoints validated by rest-typings"
+  frontend: "React client (Fuselage UI) served by the same Meteor app"
+  data: "MongoDB via packages/models named model methods (no ad-hoc queries)"
+  realtime: "per-room DDP subscription streams (NF04)"
+  federation: "Matrix protocol client mirroring remote rooms into local documents"
+decisions:
+  D01:
+    decision: "Run as a single Meteor/Node.js server with MongoDB as the only datastore"
+    because: "Chat UX needs live reactivity; NF01 counters-on-write fits the document store and constraints allow MongoDB replica sets for HA."
+    rejected: "Postgres backend plus a separate realtime service"
+    accepted_loss: "vertical scaling ceiling before sharding"
+    revisit_when: "horizontal sharding becomes mandatory for a deployment"
+  D02:
+    decision: "Make the Subscription the single membership record carrying room roles, read state and notification prefs"
+    because: "SUB-R01 merges membership, counters and per-room preferences so NF01 stays consistent on write."
+    rejected: "Separate membership, presence and read-state collections"
+    accepted_loss: "subscription documents grow wide over time"
+    revisit_when: "subscription documents exceed MongoDB document size limits"
+  D03:
+    decision: "Centralize every permission check in the Authorization service keyed by permission id and optional room scope"
+    because: "NF02 requires one evaluation point; PER-R02/PER-R03 define global plus room-scoped semantics."
+    rejected: "Per-feature ad-hoc role checks"
+    accepted_loss: "every call site depends on the authorization package"
+    revisit_when: "attribute-based policies replace static roles"
+  D04:
+    decision: "Mirror federated rooms locally with shadow users holding the restricted federated-external role"
+    because: "FED-R02/FED-R03 keep local semantics while remote members get a minimal permission set."
+    rejected: "Proxying all federated traffic without local state"
+    accepted_loss: "federated data is duplicated on each server"
+    revisit_when: "federation traffic volume makes mirroring costly"
+  D05:
+    decision: "Generate system messages server-side for membership, room setting and moderation events"
+    because: "NF03 keeps client timelines consistent without trusting clients to author system events."
+    rejected: "Letting clients synthesize system messages"
+    accepted_loss: "extra writes on every membership or moderation change"
+    revisit_when: "never: the invariant protects auditability"
+data_model:
+  Room:
+    fields: ["id: string", "t: enum(c,p,d,l)", "name: string", "fname: string", "u: user ref", "msgs: int", "usersCount: int", "broadcast: bool", "featured: bool", "announcement: string", "topic: string", "joinCodeRequired: bool", "encrypted: bool", "ro: bool", "archived: bool", "teamId: string", "prid: string", "pmid: string", "default: bool"]
+    relations:
+      - {to: Subscription, kind: one-to-many, via: rid}
+      - {to: Message, kind: one-to-many, via: rid}
+      - {to: FederatedRoom, kind: one-to-one, via: id}
+      - {to: LivechatInquiry, kind: one-to-many, via: rid}
+      - {to: Role, kind: many-to-many, via: roles}
+  Subscription:
+    fields: ["id: string", "rid: string", "u: user ref", "roles: list", "status: enum", "open: bool", "ls: timestamp", "lr: timestamp", "unread: int", "userMentions: int", "groupMentions: int", "tunread: int", "tunreadUser: int", "tunreadGroup: int", "alert: enum", "name: string", "fname: string", "notification_prefs: map", "blocked: bool", "blocker: bool"]
+    relations:
+      - {to: Room, kind: many-to-one, via: rid}
+      - {to: MessageReads, kind: one-to-many, via: userId}
+      - {to: Role, kind: many-to-many, via: roles}
+  Message:
+    fields: ["id: string", "rid: string", "u: user ref", "msg: string", "ts: timestamp", "t: enum", "tmid: string", "threads: map", "reactions: map", "pinned: bool", "editedAt: timestamp", "attachments: list", "mentions: list"]
+    relations:
+      - {to: Room, kind: many-to-one, via: rid}
+      - {to: Thread, kind: one-to-many, via: tmid}
+      - {to: ModerationReport, kind: one-to-many, via: message}
+      - {to: ModerationAudit, kind: one-to-many, via: msgId}
+  Thread:
+    fields: ["tmid: string", "count: int", "lastReply: timestamp"]
+    relations:
+      - {to: Message, kind: many-to-one, via: tmid}
+  MessageReads:
+    fields: ["tmid: string", "userId: string", "ls: timestamp"]
+    relations:
+      - {to: Subscription, kind: many-to-one, via: userId}
+  Role:
+    fields: ["id: string", "name: string", "description: string", "protected: bool", "requiredVersion: string", "scope: enum"]
+    relations:
+      - {to: Permission, kind: many-to-many, via: permissions}
+      - {to: Room, kind: many-to-many, via: roles}
+      - {to: Subscription, kind: many-to-many, via: roles}
+  Permission:
+    fields: ["id: string", "groupPermissionId: string", "level: enum", "roles: list"]
+    relations:
+      - {to: Role, kind: many-to-many, via: roles}
+  ModerationReport:
+    fields: ["id: string", "message: string", "room: map", "reportedUser: map", "description: string", "reportedBy: string", "ts: timestamp", "moderationInfo: map", "_hidden: bool"]
+    relations:
+      - {to: Message, kind: many-to-one, via: message}
+      - {to: Room, kind: many-to-one, via: room}
+  ModerationAudit:
+    fields: ["userId: string", "msgId: string", "roomIds: list", "action: string", "reason: string", "ts: timestamp"]
+    relations:
+      - {to: Message, kind: many-to-one, via: msgId}
+      - {to: Room, kind: many-to-many, via: roomIds}
+  LivechatInquiry:
+    fields: ["id: string", "rid: string", "status: enum", "department: string", "v: visitor ref", "defaultAgent: string", "priorityId: string", "estimatedWaitingTimeQueue: int", "locked: bool", "ts: timestamp"]
+    relations:
+      - {to: Room, kind: one-to-one, via: rid}
+      - {to: LivechatVisitor, kind: many-to-one, via: v}
+      - {to: LivechatDepartment, kind: many-to-one, via: department}
+  LivechatVisitor:
+    fields: ["id: string", "username: string", "token: string", "status: enum", "name: string", "phone: string"]
+    relations:
+      - {to: LivechatInquiry, kind: one-to-many, via: v}
+      - {to: LivechatContact, kind: many-to-one, via: contact}
+  LivechatDepartment:
+    fields: ["id: string", "name: string", "agents: list", "businessHours: map"]
+    relations:
+      - {to: LivechatInquiry, kind: one-to-many, via: department}
+  LivechatContact:
+    fields: ["id: string", "name: string", "emails: list", "phone: string"]
+    relations:
+      - {to: LivechatVisitor, kind: one-to-many, via: contact}
+  FederatedRoom:
+    fields: ["id: string", "t: string", "name: string", "federated: bool", "prid: string", "pmid: string", "xmppFederation: bool"]
+    relations:
+      - {to: Room, kind: one-to-one, via: id}
+      - {to: FederationKey, kind: many-to-one, via: serverName}
+  FederationKey:
+    fields: ["serverName: string", "keyId: string", "publicKey: string", "signatures: list"]
+    relations:
+      - {to: FederatedRoom, kind: one-to-many, via: serverName}
+contracts:
+  message-stream:
+    kind: event
+    producer: messages
+    consumers: [subscriptions, rooms, federation, moderation]
+    idempotency: "message ids are unique; clients resubscribe and replay missed events on reconnect (NF04)"
+    on_failure: "events are persisted documents; a disconnected client resyncs via subscription streams"
+    rules: [MSG-R05, MSG-R10, SUB-R02, FED-R04]
+  rest-api:
+    kind: http
+    producer: rooms
+    consumers: [messages, subscriptions, permissions, moderation, omnichannel, federation]
+    idempotency: "validated REST routes are idempotent where the verb requires it; mutations return structured errors"
+    rules: [RM-R01, PER-R02, MSG-R01, OMNI-R01, FED-R05]
+  federation-sync:
+    kind: event
+    producer: "Matrix homeservers"
+    consumers: [federation]
+    idempotency: "events verified against stored FederationKey signatures before applying (FED-R06)"
+    on_failure: "unverified or conflicting events are dropped; the local mirror stays authoritative"
+    rules: [FED-R04, FED-R06, FED-R11]
+  livechat-routing:
+    kind: job
+    producer: omnichannel
+    consumers: [rooms]
+    idempotency: "inquiry assignment is idempotent per inquiry id; defaultAgent is recorded on the inquiry"
+    on_failure: "inquiry remains queued until an online agent becomes available (OMNI-R03/R04)"
+    rules: [OMNI-R01, OMNI-R03, OMNI-R04, OMNI-R14]
+  upload-pipeline:
+    kind: http
+    producer: "upload clients"
+    consumers: [messages]
+    idempotency: "uploads are staged then embedded; attachment metadata references signed media URLs"
+    rules: [MSG-R13]
+  moderation-app-events:
+    kind: event
+    producer: moderation
+    consumers: ["Apps engine"]
+    idempotency: "report resolution records moderationInfo once; repeated hides are no-ops"
+    on_failure: "app notification failure does not block report resolution"
+    rules: [MOD-R09, MOD-R06]
+  notification-dispatch:
+    kind: event
+    producer: subscriptions
+    consumers: ["SMTP server", "push notification providers"]
+    idempotency: "per-subscription notification_prefs gate each dispatch (SUB-R06)"
+    on_failure: "notification failure is logged; message delivery itself is unaffected"
+    rules: [SUB-R06]
+external:
+  - "Matrix homeservers"
+  - "SMTP server"
+  - "S3-compatible object storage"
+  - "OAuth/OIDC/SAML identity providers"
+  - "LDAP directory"
+  - "Apps engine"
+  - "upload clients"
+  - "push notification providers"
+structure:
+  - "apps/meteor (Meteor server entrypoint and server-side code)"
+  - "apps/meteor/server (API routes, methods, services)"
+  - "apps/meteor/ee (enterprise omnichannel and moderation modules)"
+  - "packages/models (MongoDB model layer with named methods)"
+  - "packages/core-typings and packages/authorization"
+  - "apps/meteor/client (React UI with Fuselage components)"

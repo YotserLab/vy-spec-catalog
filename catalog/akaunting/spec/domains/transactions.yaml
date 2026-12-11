@@ -1,0 +1,182 @@
+domain: transactions
+prefix: TRX
+summary: Income and expense records linked to accounts, contacts, categories and documents; document payments,
+  matching, splits, inter-account transfers and recurring schedules.
+patterns: [observer, embedded-queue, polymorphic-relation, value-object, soft-delete]
+pattern_details:
+  observer:
+    roles:
+      subject: App\Models\Banking\Transaction
+      observer: App\Observers\Transaction
+      registered_by: App\Providers\Observer
+    evidence: ["app/Observers/Transaction.php", "app/Providers/Observer.php"]
+    note: "the deleted hook reverts the document to sent/received or partial and heals split parents"
+  embedded-queue:
+    roles:
+      jobs: [CreateTransaction, UpdateTransaction, DeleteTransaction, SplitTransaction, CreateTransfer, MatchBankingDocumentTransaction, UpdateBankingDocumentTransaction]
+      base: [App\Abstracts\Job, App\Abstracts\JobShouldQueue]
+    evidence: ["app/Jobs/Banking/", "app/Abstracts/JobShouldQueue.php"]
+  polymorphic-relation:
+    roles:
+      owners: [Transaction, Document]
+      target: App\Models\Common\Recurring
+      discriminator: recurable
+    evidence: ["app/Models/Banking/Transaction.php", "app/Models/Common/Recurring.php"]
+    note: "recurring transactions share the morphOne(recurable) schedule model with documents"
+  value-object:
+    roles:
+      type: Akaunting\Money\Money
+      factory: money()
+      used_by: [CreateBankingDocumentTransaction, SplitTransaction, MatchBankingDocumentTransaction]
+    evidence: ["composer.json", "app/Jobs/Banking/"]
+    note: "akaunting/laravel-money supplies immutable amount+currency values for conversion and comparisons"
+  soft-delete:
+    roles:
+      trait: Illuminate\Database\Eloquent\SoftDeletes
+      applied_by: App\Abstracts\Model
+      models: [Transaction, Transfer]
+    evidence: ["app/Abstracts/Model.php", "app/Models/Banking/Transaction.php"]
+entities:
+  Transaction:
+  - id
+  - company_id
+  - type
+  - number
+  - account_id
+  - paid_at
+  - amount
+  - currency_code
+  - currency_rate
+  - document_id
+  - contact_id
+  - category_id
+  - payment_method
+  - reference
+  - parent_id
+  - split_id
+  - reconciled
+  TransactionTax:
+  - id
+  - transaction_id
+  - tax_id
+  - name
+  - amount
+  Transfer:
+  - id
+  - expense_transaction_id
+  - income_transaction_id
+states: 'na: transactions have no status lifecycle; the reconciled flag and the -transfer and -split types mark their
+    state, and paid or partial live on the document, not on the transaction'
+permissions:
+  admin:
+  - create
+  - update
+  - delete
+  - split
+  - connect_document
+  - transfer
+  - duplicate
+  manager:
+  - create
+  - update
+  - delete
+  - split
+  - connect_document
+  - transfer
+  - duplicate
+  accountant:
+  - view
+  api_client:
+  - create
+  - update
+  - delete
+rules:
+  TRX-R01: Transaction types are income, expense, income-transfer, expense-transfer, income-split, expense-split,
+    income-recurring and expense-recurring; income payments apply to invoices and expense payments to bills.
+  TRX-R02: The transaction number is unique among live transactions of the company and is generated from the
+    per-company transaction number prefix and counter.
+  TRX-R03: A document payment defaults to the unpaid remainder and inherits the document company, contact, category
+    and default account and payment method; one above the remainder is rejected after currency conversion.
+  TRX-R04: Paying exactly the remaining amount sets the document to paid and paying less sets it to partial.
+  TRX-R05: A payment in a currency different from the document is converted with the transaction and document rates
+    before the remainder comparison.
+  TRX-R06: The payment method must be a key of the registered payment methods provided by the core or by installed
+    modules.
+  TRX-R07: The transaction amount must be positive for payments; standalone income or expense records accept zero
+    through the amount rule parameter.
+  TRX-R08: A transfer creates a pair of expense-transfer and income-transfer transactions on two different accounts
+    and converts the amount when the account currencies differ.
+  TRX-R09: A transaction that belongs to a transfer cannot be deleted directly; the transfer must be deleted, which
+    removes both paired transactions.
+  TRX-R10: Splitting a transaction clones it per target document, changes the original type to its split type and
+    requires the sum of the split amounts to equal the original amount.
+  TRX-R11: Matching an existing transaction to a document applies the same remaining-amount check and sets the
+    document to paid or partial.
+  TRX-R12: A reconciled transaction cannot be deleted and a document with any reconciled transaction cannot be
+    cancelled or deleted.
+  TRX-R13: Deleting a document payment reverts the invoice to sent or the bill to received, or to partial while other
+    payments remain.
+  TRX-R14: Recurring transactions use the same schedule model as recurring documents and the daily check clones them
+    on each due date.
+  TRX-R15: Changing the contact of a document propagates the new contact to its non-reconciled transactions.
+use_cases:
+  TRX-UC01:
+    priority: P1
+    story: Staff records a customer payment against an invoice
+    rules:
+    - TRX-R03
+    - TRX-R04
+    - TRX-R05
+    - TRX-R06
+    acceptance:
+    - Given an invoice of 100 with nothing paid, when a payment is added without an amount, then it defaults to 100
+      and the invoice becomes paid
+    - Given the same invoice, when a payment of 120 is submitted, then it is rejected as over-payment
+    - Given an invoice in USD paid from an EUR transaction, when the payment is recorded, then it is converted by the
+      two rates before being compared to the remainder
+  TRX-UC02:
+    priority: P1
+    story: Staff transfers money between two accounts with different currencies
+    rules:
+    - TRX-R08
+    - TRX-R09
+    acceptance:
+    - Given an EUR account and a USD account, when 100 EUR is transferred, then an expense-transfer of 100 EUR and an
+      income-transfer converted to USD are created as one pair
+    - Given a transfer transaction, when deleting only one side is attempted, then it is rejected
+  TRX-UC03:
+    priority: P2
+    story: Staff splits one bank credit across two invoices
+    rules:
+    - TRX-R10
+    - TRX-R11
+    acceptance:
+    - Given an income transaction of 150, when it is split into 100 for invoice A and 50 for invoice B, then the
+      original becomes income-split, two children are matched to the documents and each document gets paid or partial
+    - Given splits summing to 140 for a transaction of 150, when the split is submitted, then it is rejected because
+      the totals differ
+  TRX-UC04:
+    priority: P2
+    story: Staff deletes a wrongly recorded payment
+    rules:
+    - TRX-R12
+    - TRX-R13
+    acceptance:
+    - Given a paid invoice whose only payment is deleted, when the delete finishes, then the invoice status reverts
+      to sent
+    - Given a reconciled transaction, when deletion is attempted, then it is rejected
+  TRX-UC05:
+    priority: P3
+    story: Scheduler generates a monthly recurring expense
+    rules:
+    - TRX-R14
+    - CMP-R09
+    acceptance:
+    - Given an active expense-recurring template due today, when the recurring check runs for its enabled company,
+      then a new expense transaction is created from the template
+edge_cases:
+- Payment arrives in a different currency than the document -> TRX-R05
+- Bank credit covers several documents at once -> TRX-R10
+- Payment deleted after the invoice was marked paid -> TRX-R13
+- Contact changed on a document with earlier payments -> TRX-R15
+- A reconciled row blocks clean-up of the whole document -> TRX-R12

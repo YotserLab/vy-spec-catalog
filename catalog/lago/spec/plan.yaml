@@ -1,0 +1,177 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "Ruby on Rails API (lago-api submodule) exposing REST endpoints for billing resources"
+  frontend: "Vue.js single-page dashboard (lago-front) calling the API"
+  database: "PostgreSQL via ActiveRecord; advisory locks for sequential invoice numbering (INV-R05)"
+  queue: "Sidekiq workers on Redis for usage-event enrichment and invoice/payment jobs"
+  money: "integer cents columns plus decimal precise-cent fields; single final rounding (NF01)"
+  payments: "payment provider abstraction creating Payment rows per invoice"
+decisions:
+  D01:
+    decision: "Usage events are ingested synchronously then enriched asynchronously against subscriptions and metrics"
+    because: "ingestion must be fast and idempotent while matching requires subscription windows evaluated off the request path (MET-R06, MET-R10, MET-R13)"
+    rejected: "synchronous pricing during event ingestion"
+    accepted_loss: "events are visible before they are billed; failed enrichment requires client retry via transaction_id"
+    revisit_when: "real-time pricing latency becomes a hard requirement"
+  D02:
+    decision: "Money is stored as integer cents with separate decimal precise-cent intermediates and one final rounding"
+    because: "billing must avoid float drift while still supporting unrounded aggregation (NF01)"
+    rejected: "floating-point amounts or per-step integer rounding"
+    accepted_loss: "two representations of the same amount must be kept consistent"
+    revisit_when: "a decimal-native money type replaces the cents columns"
+  D03:
+    decision: "All tenant data carries organization_id and uniqueness constraints are organization-scoped"
+    because: "multi-tenant isolation must hold at the database level for codes, external ids and sequential numbering (NF02, MET-R01, SUB-R03, WAL-R03)"
+    rejected: "global uniqueness with application-level tenant filters"
+    accepted_loss: "every query must include the organization scope"
+    revisit_when: "row-level security replaces application scoping"
+  D04:
+    decision: "Billing period boundaries are computed in the customer timezone with organization then UTC fallback"
+    because: "customers expect invoices aligned to their local calendar (NF03)"
+    rejected: "a single UTC boundary for all customers"
+    accepted_loss: "period math is more complex and must handle DST edges"
+    revisit_when: "upstream simplifies to UTC-only billing"
+  D05:
+    decision: "Wallet credits are consumed in a deterministic order: priority, granted before purchased, then creation order"
+    because: "consumption order determines which grants are voided first and must be reproducible for audits (WAL-R02, WAL-R10)"
+    rejected: "arbitrary or LIFO consumption"
+    accepted_loss: "consumers cannot choose which grant to spend first"
+    revisit_when: "wallets gain explicit grant-selection APIs"
+data_model:
+  BillableMetric:
+    fields: [id, organization_id, name, code, description, aggregation_type, field_name, recurring, rounding_function, rounding_precision, weighted_interval, expression, deleted_at]
+    relations:
+    - {to: Charge, kind: one-to-many, via: attached_to_plan}
+    - {to: WalletTarget, kind: one-to-many, via: billable_metric_id}
+    - {to: EnrichedEvent, kind: one-to-many, via: billable_metric_id}
+  UsageEvent:
+    fields: [id, organization_id, transaction_id, code, external_subscription_id, properties, metadata, timestamp, precise_total_amount_cents, deleted_at]
+    relations:
+    - {to: EnrichedEvent, kind: one-to-many, via: event_id}
+    - {to: Subscription, kind: many-to-one, via: external_subscription_id}
+  EnrichedEvent:
+    fields: [id, event_id, organization_id, subscription_id, billable_metric_id, charge_id, charge_filter_id, timestamp, properties]
+    relations:
+    - {to: UsageEvent, kind: many-to-one, via: event_id}
+    - {to: Subscription, kind: many-to-one, via: subscription_id}
+    - {to: BillableMetric, kind: many-to-one, via: billable_metric_id}
+    - {to: Charge, kind: many-to-one, via: charge_id}
+  Plan:
+    fields: [id, organization_id, parent_id, name, code, description, interval, amount_cents, amount_currency, pay_in_advance, trial_period, bill_charges_monthly, bill_fixed_charges_monthly, pending_deletion, deleted_at]
+    relations:
+    - {to: Plan, kind: many-to-one, via: parent_id}
+    - {to: Charge, kind: one-to-many, via: plan_id}
+    - {to: MinimumCommitment, kind: one-to-many, via: plan_id}
+    - {to: UsageThreshold, kind: one-to-many, via: plan_id}
+    - {to: Subscription, kind: one-to-many, via: plan_id}
+  Charge:
+    fields: [id, organization_id, plan_id, billable_metric_id, parent_id, code, charge_model, properties, pay_in_advance, invoiceable, prorated, min_amount_cents, regroup_paid_fees, accepts_target_wallet, deleted_at]
+    relations:
+    - {to: Plan, kind: many-to-one, via: plan_id}
+    - {to: BillableMetric, kind: many-to-one, via: billable_metric_id}
+    - {to: Charge, kind: many-to-one, via: parent_id}
+    - {to: Fee, kind: one-to-many, via: charge_id}
+    - {to: EnrichedEvent, kind: one-to-many, via: charge_id}
+  MinimumCommitment:
+    fields: [id, organization_id, plan_id, amount_cents, invoice_display_name]
+    relations:
+    - {to: Plan, kind: many-to-one, via: plan_id}
+  UsageThreshold:
+    fields: [id, organization_id, plan_id, amount_cents, threshold_display_name, recurring]
+    relations:
+    - {to: Plan, kind: many-to-one, via: plan_id}
+  Subscription:
+    fields: [id, organization_id, customer_id, plan_id, previous_subscription_id, external_id, name, status, billing_time, subscription_at, started_at, activated_at, terminated_at, canceled_at, ending_at, trial_ended_at, on_termination_credit_note, on_termination_invoice, consolidate_invoice]
+    relations:
+    - {to: Plan, kind: many-to-one, via: plan_id}
+    - {to: Subscription, kind: many-to-one, via: previous_subscription_id}
+    - {to: ActivationRule, kind: one-to-many, via: subscription_id}
+    - {to: LifetimeUsage, kind: one-to-many, via: subscription_id}
+    - {to: InvoiceSubscription, kind: one-to-many, via: subscription_id}
+    - {to: Fee, kind: one-to-many, via: subscription_id}
+  ActivationRule:
+    fields: [id, subscription_id, type, status, expires_at]
+    relations:
+    - {to: Subscription, kind: many-to-one, via: subscription_id}
+  LifetimeUsage:
+    fields: [id, subscription_id, organization_id, total_usage_amount_cents, invoiced_usage_amount_cents, recalculate_invoiced_usage]
+    relations:
+    - {to: Subscription, kind: many-to-one, via: subscription_id}
+  Invoice:
+    fields: [id, organization_id, customer_id, billing_entity_id, invoice_type, status, payment_status, tax_status, number, sequential_id, billing_entity_sequential_id, issuing_date, payment_due_date, currency, fees_amount_cents, coupons_amount_cents, taxes_amount_cents, credit_notes_amount_cents, total_amount_cents, total_due_amount_cents, payment_attempts, payment_overdue, ready_for_payment_processing]
+    relations:
+    - {to: Fee, kind: one-to-many, via: invoice_id}
+    - {to: InvoiceSubscription, kind: one-to-many, via: invoice_id}
+    - {to: Payment, kind: one-to-many, via: payable_id}
+    - {to: WalletTransaction, kind: one-to-many, via: invoice_id}
+  Fee:
+    fields: [id, organization_id, invoice_id, subscription_id, charge_id, fee_type, payment_status, units, events_count, amount_cents, taxes_amount_cents, total_amount_cents, precise_amount_cents, pay_in_advance_event_transaction_id, properties]
+    relations:
+    - {to: Invoice, kind: many-to-one, via: invoice_id}
+    - {to: Subscription, kind: many-to-one, via: subscription_id}
+    - {to: Charge, kind: many-to-one, via: charge_id}
+  Payment:
+    fields: [id, organization_id, payable_type, payable_id, payment_provider_id, payment_method_id, amount_cents, amount_currency, status, payable_payment_status, provider_payment_id]
+    relations:
+    - {to: Invoice, kind: many-to-one, via: payable_id}
+  InvoiceSubscription:
+    fields: [id, invoice_id, subscription_id, timestamp, invoicing_reason, recurring]
+    relations:
+    - {to: Invoice, kind: many-to-one, via: invoice_id}
+    - {to: Subscription, kind: many-to-one, via: subscription_id}
+  Wallet:
+    fields: [id, organization_id, customer_id, name, code, status, currency, rate_amount, balance_cents, credits_balance, consumed_amount_cents, consumed_credits, ongoing_balance_cents, credits_ongoing_balance, expiration_at, priority, allowed_fee_types, traceable, invoice_requires_successful_payment, terminated_at]
+    relations:
+    - {to: WalletTransaction, kind: one-to-many, via: wallet_id}
+    - {to: RecurringTransactionRule, kind: one-to-many, via: wallet_id}
+    - {to: WalletTarget, kind: one-to-many, via: wallet_id}
+  WalletTransaction:
+    fields: [id, wallet_id, organization_id, invoice_id, credit_note_id, status, transaction_type, transaction_status, source, amount, credit_amount, remaining_amount_cents, priority, metadata, settled_at, failed_at]
+    relations:
+    - {to: Wallet, kind: many-to-one, via: wallet_id}
+    - {to: Invoice, kind: many-to-one, via: invoice_id}
+  RecurringTransactionRule:
+    fields: [id, wallet_id, trigger, interval, threshold_credits, paid_credits, granted_credits, status, invoice_requires_successful_payment]
+    relations:
+    - {to: Wallet, kind: many-to-one, via: wallet_id}
+  WalletTarget:
+    fields: [id, wallet_id, billable_metric_id, organization_id]
+    relations:
+    - {to: Wallet, kind: many-to-one, via: wallet_id}
+    - {to: BillableMetric, kind: many-to-one, via: billable_metric_id}
+contracts:
+  usage_event_ingest:
+    kind: http
+    producer: event_ingestion_clients
+    consumers: [metering]
+    idempotency: "transaction_id is unique per organization and external_subscription_id; duplicate submits are rejected (MET-R06)"
+    rules: [MET-R01, MET-R06, MET-R07, MET-R08, MET-R09]
+  usage_event_webhooks:
+    kind: event
+    producer: metering
+    consumers: [webhook_endpoints]
+    idempotency: "enriched events carry event ids so receivers can deduplicate deliveries"
+    on_failure: "a failed post-processing enqueue hard-deletes the stored event so the client can retry the same transaction_id (MET-R13); wallet misses emit event.error webhooks (MET-R12)"
+    rules: [MET-R10, MET-R11, MET-R12, MET-R13]
+  subscription_lifecycle:
+    kind: job
+    producer: subscriptions
+    consumers: [invoices, plans]
+    idempotency: "upgrade terminates the previous subscription and activates the successor in one transaction (SUB-R08); downgrade stays pending until the next billing date (SUB-R09)"
+    on_failure: "termination billing is generated in-arrears and can be skipped only via on_termination_invoice skip (SUB-R12, SUB-R13, SUB-R14)"
+    rules: [SUB-R05, SUB-R08, SUB-R09, SUB-R10, SUB-R12, SUB-R13, SUB-R14, SUB-R15]
+  invoice_payment:
+    kind: http
+    producer: invoices
+    consumers: [payment_providers]
+    idempotency: "one pending payment per invoice total due; a retry reuses it instead of duplicating (INV-R12)"
+    rules: [INV-R02, INV-R03, INV-R09, INV-R11, INV-R12, INV-R13, INV-R14, INV-R15]
+  wallet_settlement:
+    kind: job
+    producer: wallets
+    consumers: [invoices]
+    idempotency: "settling an already settled top-up is a no-op; consumption order is deterministic by priority and grant type (WAL-R10, WAL-R11)"
+    on_failure: "failed transactions move to failed status and can be retried; threshold top-ups enqueue a unique transaction (WAL-R05, WAL-R15)"
+    rules: [WAL-R05, WAL-R07, WAL-R10, WAL-R11, WAL-R12, WAL-R13, WAL-R14, WAL-R15]
+external: [payment_providers, webhook_endpoints, event_ingestion_clients, background_workers]
+structure: "monorepo (getlago/lago): lago-api/ (Rails API + workers, pinned submodule), lago-front/ (Vue dashboard), lago-js/ (JS client)"

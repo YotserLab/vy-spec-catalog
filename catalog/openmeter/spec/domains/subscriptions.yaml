@@ -1,0 +1,114 @@
+domain: subscriptions
+prefix: SUB
+summary: Subscription lifecycle state machine, creation from catalog or custom plans, changes, billing anchor and subscription-managed entitlements.
+patterns: [state-machine, observer]
+pattern_details:
+  state-machine:
+    roles:
+      context: SubscriptionStateMachine
+      states: [inactive, active, canceled, scheduled]
+      actions: [create, update, cancel, continue, change_addons, delete]
+    evidence: ["openmeter/subscription/state.go"]
+    note: "qmuntal/stateless machine permits guarded transitions per SubscriptionStatus"
+  observer:
+    roles:
+      subject: subscription service lifecycle
+      listeners: [SubscriptionCommandHook impls registered via RegisterHook]
+    evidence: ["openmeter/subscription/hook.go", "openmeter/subscription/service/service.go"]
+    note: "Before*/After* command hooks fan out to annotations and other subscribers on each lifecycle action"
+entities:
+  Subscription:
+  - id
+  - customer_id
+  - plan_key
+  - plan_version
+  - status
+  - billing_anchor
+  - settlement_mode
+  - starting_phase
+  - deleted_at
+  SubscriptionAddon:
+  - id
+  - subscription_id
+  - addon_key
+  - quantity
+  SubscriptionSyncState:
+  - subscription_id
+  - revision
+  - synced_at
+states:
+  Subscription: scheduled -> active -> canceled -> active | inactive -> active -> deleted
+permissions:
+  api_integrator:
+  - create_subscription
+  - change_subscription
+  - cancel_subscription
+  - continue_subscription
+  - delete_scheduled_subscription
+  - change_addons
+  billing_admin:
+  - synchronize_subscriptions
+rules:
+  SUB-R01: Subscription statuses are scheduled, active, canceled and inactive.
+  SUB-R02: Transitions are limited to create from inactive to active, reentrant update and change_addons on active, cancel from active to canceled, continue from canceled to active, and delete on scheduled; every other transition is rejected.
+  SUB-R03: A canceled subscription remains active and billed until its cancellation takes effect; continue restores it to active.
+  SUB-R04: Creation accepts a plan reference that must be ACTIVE at the current time, or an inline custom plan validated with the same catalog rules.
+  SUB-R05: Tax codes of an inline custom plan are validated against the tax code resolver and failures reject creation.
+  SUB-R06: A startingPhase option zeroes all phases before the chosen phase when materializing the subscription.
+  SUB-R07: Settlement mode may be overridden per subscription at creation or change with credit_then_invoice or credit_only.
+  SUB-R08: A subscription change validates the new plan or custom plan exactly like creation before applying.
+  SUB-R09: Each subscription carries a billing anchor time used to align billing cadences.
+  SUB-R10: Subscription-managed entitlements are materialized and superseded by the subscription schedule rather than edited directly.
+  SUB-R11: The billing worker synchronizes subscription revisions into gathering invoices and records sync state per revision.
+  SUB-R12: Deleting a scheduled subscription removes it entirely; deleting is not allowed from other states.
+use_cases:
+  SUB-UC01:
+    priority: P1
+    story: Integrator creates a subscription from an active plan
+    rules:
+    - SUB-R02
+    - SUB-R04
+    - SUB-R09
+    acceptance:
+    - Given an active catalog plan, when the integrator creates a subscription, then it becomes active with a billing anchor
+    - Given a draft or deleted plan, when creation is attempted, then it is rejected
+  SUB-UC02:
+    priority: P1
+    story: Integrator cancels and later continues a subscription
+    rules:
+    - SUB-R02
+    - SUB-R03
+    acceptance:
+    - Given an active subscription, when the integrator cancels it, then its status becomes canceled while billing continues to the cancellation date
+    - Given a canceled subscription, when the integrator continues it, then its status returns to active
+    - Given an inactive subscription, when the integrator tries to cancel, then the transition is rejected
+  SUB-UC03:
+    priority: P2
+    story: Integrator changes a subscription to a different plan
+    rules:
+    - SUB-R04
+    - SUB-R08
+    acceptance:
+    - Given an active subscription, when the integrator changes to another active plan, then the change is validated and applied with a reentrant update
+    - Given a change to a non-active plan, when it is validated, then the change is rejected
+  SUB-UC04:
+    priority: P2
+    story: Integrator schedules a subscription for future start
+    rules:
+    - SUB-R01
+    - SUB-R12
+    acceptance:
+    - Given a future-dated subscription, when created, then its status is scheduled
+    - Given a scheduled subscription, when the integrator deletes it, then it is removed entirely
+  SUB-UC05:
+    priority: P3
+    story: Billing worker reconciles subscription changes into invoices
+    rules:
+    - SUB-R10
+    - SUB-R11
+    acceptance:
+    - Given a subscription plan change, when the sync worker runs, then gathering invoice lines are regenerated for affected periods and the sync revision is acknowledged
+edge_cases:
+- Update on non-active subscription -> SUB-R02
+- Change with inline plan failing tax validation -> SUB-R05
+- Cancel then immediate continue -> SUB-R03

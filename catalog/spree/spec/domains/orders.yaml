@@ -1,0 +1,143 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: orders
+prefix: ORD
+summary: Placed-order lifecycle - status, derived payment/fulfillment rollups, totals, line items, cancellation and post-sale records.
+patterns: [state-machine]
+pattern_details:
+  state-machine:
+    roles:
+      context: "Spree::Order"
+      states: checkout and order statuses
+      machine: "Spree::HasStatus state machine concern"
+    evidence: [spree/core/app/models/concerns/spree/has_status.rb, spree/core/app/models/spree/order.rb]
+    note: order and shipment lifecycles advance through declared state machine transitions
+entities:                   # Entity: [fields]
+  Order:
+    - id
+    - number
+    - status
+    - payment_status
+    - fulfillment_status
+    - currency
+    - email
+    - customer_id
+    - cart_id
+    - order_group_id
+    - seller_id
+    - market_id
+    - total
+    - item_total
+    - delivery_total
+    - discount_total
+    - fee_total
+    - tax_total
+    - completed_at
+    - canceled_at
+  LineItem:
+    - id
+    - order_id
+    - variant_id
+    - quantity
+    - price
+    - price_source
+    - amount
+    - discount_total
+    - tax_total
+  OrderGroup:
+    - id
+    - cart_id
+  Return:
+    - id
+    - order_id
+    - status
+    - reason_id
+    - stock_location_id
+  Exchange:
+    - id
+    - order_id
+    - status
+  Claim:
+    - id
+    - order_id
+    - status
+    - reason_id
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Order: "draft -> placed -> canceled"
+  Return: "requested -> approved -> received -> refunded | canceled"
+  Exchange: "requested -> approved -> received -> fulfilled | canceled"
+  Claim: "open -> approved -> resolved | denied | canceled"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  shopper:
+    - view_own_orders
+    - request_return
+  merchant_staff:
+    - view_orders
+    - cancel_order
+    - create_return
+    - create_exchange
+    - create_claim
+  seller:
+    - view_own_orders
+rules:
+  ORD-R01: An order's status is draft, placed or canceled; placement stamps completed_at and retains the source cart with its own completed_at marker.
+  ORD-R02: Once an order is placed its typed adjustment rows (discounts, tax lines, fees) are frozen - totals recalculation only re-sums them and never regenerates them.
+  ORD-R03: Order completion is idempotent - the unique orders.cart_id plus a replay path return the already-created order instead of duplicating it.
+  ORD-R04: payment_status and fulfillment_status are derived columns written only by the order status updater from payment, refund, store-credit and fulfillment records.
+  ORD-R05: payment_status resolves to none, authorized, partially_paid, paid, partially_refunded, refunded, overcharged or voided by comparing quantized captured, authorized and refunded money against the payable total.
+  ORD-R06: fulfillment_status resolves to backorder, canceled, unfulfilled, partial, fulfilled, delivered, pending, ready or shipped from the order's live fulfillment statuses.
+  ORD-R07: An order whose net captured money exceeds its payable total reads overcharged; a canceled order whose captures were all voided reads voided.
+  ORD-R08: Refunded money is subtracted from the comparison target, and store-credit refunds count toward refunded even though they write no refund row.
+  ORD-R09: Money columns are validated within plus/minus 10^15 and may carry no more decimals than the currency precision, never fewer than two.
+  ORD-R10: A line item's unit price is snapshotted when the line is added and is recalculated on totals recalculation unless its price source marks a staff-negotiated price.
+  ORD-R11: Line item quantity must be an integer within database bounds and pass the stock availability validator, which pools sibling lines of the same variant.
+  ORD-R12: Canceling an order always releases payment authorizations and cancels fulfillments so stock returns; captured money is refunded only when refund_payments is requested.
+  ORD-R13: Cancellation is refused while a payment capture is in flight, and the in-flight check plus status flip happen under the order row lock.
+  ORD-R14: Cancellation requires a reason belonging to the order's store when one is given, and never resurrects - there is no transition back from canceled.
+  ORD-R15: A checkout spanning several sellers splits into one placed order per seller under an order group, with payment splits recording each child's share of the money.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  ORD-UC01:
+    priority: P1
+    story: Shopper completes checkout and the cart becomes a placed, immutable order
+    rules: [ORD-R01, ORD-R02, ORD-R03]
+    acceptance:
+      - "Given a validated cart with covered payment, when completion finalizes, then an order with status placed and completed_at exists and the cart keeps completed_at"
+      - "Given a completion retried after success, when it runs again, then the same order is returned and no second order is created"
+      - "Given a placed order, when totals are recalculated, then existing discount and tax rows are re-summed, not regenerated"
+  ORD-UC02:
+    priority: P1
+    story: System derives payment and fulfillment rollups after money or parcels move
+    rules: [ORD-R04, ORD-R05, ORD-R06, ORD-R07, ORD-R08]
+    acceptance:
+      - "Given a placed order fully captured for its total, when statuses update, then payment_status is paid"
+      - "Given a paid order partially refunded, when statuses update, then payment_status is partially_refunded"
+      - "Given an order with one fulfilled and one unfulfilled fulfillment, when statuses update, then fulfillment_status is partial"
+      - "Given a canceled order whose captures were all voided, when statuses update, then payment_status is voided"
+  ORD-UC03:
+    priority: P1
+    story: Merchant staff cancels an order, optionally refunding captured money
+    rules: [ORD-R12, ORD-R13, ORD-R14]
+    acceptance:
+      - "Given a placed order with an authorized payment, when it is canceled without refund_payments, then the authorization is voided and stock is released"
+      - "Given a placed order with captured payment and refund_payments true, when it is canceled, then a refund is issued for the paid amount"
+      - "Given an order with a capture in flight, when cancellation is requested, then it is refused until the capture settles"
+  ORD-UC04:
+    priority: P2
+    story: Marketplace checkout splits one basket into per-seller orders
+    rules: [ORD-R15]
+    acceptance:
+      - "Given a cart containing goods from two sellers, when checkout completes, then an order group holds one placed order per seller"
+      - "Given a split checkout, when payment statuses update, then each child order derives its status from its recorded payment split share"
+  ORD-UC05:
+    priority: P2
+    story: Customer requests a return, exchange or claim against a placed order
+    rules: [ORD-R06]
+    acceptance:
+      - "Given a placed order, when a return is requested, then it enters status requested and can progress to approved, received and refunded"
+      - "Given a placed order, when an exchange is approved and received, then replacement units are sent through a fulfillment owned by the exchange"
+edge_cases:                 # "situation -> ORD-R01" (each one points to a rule)
+  - "completion retried after a crash mid-pipeline -> ORD-R03"
+  - "capture webhook lands while staff cancels -> ORD-R13"
+  - "refund paid as store credit instead of gateway -> ORD-R08"
+  - "order total exceeds what was captured after a manual discount -> ORD-R05"
+  - "basket with sellers' goods mixed -> ORD-R15"

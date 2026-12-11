@@ -1,0 +1,98 @@
+domain: queue
+prefix: QUE
+summary: Outbound delivery queue - submission, per-domain grouping, route selection, retries, DSN, suppression list and webhook events.
+patterns: [embedded-queue, chain-of-responsibility]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: queue.Msg
+      producers: [smtpserver submission, queue/submit.go]
+      consumers: [queue/direct.go, queue/localserve.go]
+    evidence: ["queue/queue.go", "queue/submit.go", "queue/direct.go", "queue/localserve.go"]
+    note: "outbound messages persist as queue.Msg rows processed by in-process delivery loops with retries"
+  chain-of-responsibility:
+    roles:
+      handler: findRoute
+      chain: [routesAccount, routesDomain, routesGlobal]
+    evidence: ["queue/queue.go"]
+    note: "route selection tries account, then domain, then global route lists; first match wins"
+entities:
+  QueueMessage:
+  - id
+  - sender_account
+  - recipients
+  - next_attempt
+  - attempts
+  - base_id
+  RetiredMessage:
+  - event
+  - delivered
+  - keep_until
+  Suppression:
+  - address
+  - account
+  OutgoingWebhook:
+  - url
+  - events
+  - authorization
+states:
+  QueueMessage: queued -> delivering -> delivered | failed | suppressed | canceled
+permissions:
+  mail_admin:
+  - fail_deliveries
+  - configure_routes
+  - configure_webhooks
+  api_client:
+  - submit_messages
+  - receive_delivery_events
+rules:
+  QUE-R01: Outbound messages are queued per recipient domain so deliveries to the same domain can share one SMTP transaction.
+  QUE-R02: Each delivery attempt evaluates account routes, then domain routes, then global routes; the first matching route's transport is used.
+  QUE-R03: Route matching considers envelope From/To domains (dot-prefixed domains match subdomains) and MinimumAttempts for smarthost fallback after direct failures.
+  QUE-R04: Delivery outcomes are classified as ok, okpartial, timeout, canceled, temperror, permerror or error and drive retry scheduling.
+  QUE-R05: Permanently failed deliveries generate a DSN back to the sender account, and repeated failures add addresses to the suppression list.
+  QUE-R06: Retired messages are kept for KeepRetiredMessagePeriod (e.g. 168h) for DSN matching, suppression and debugging, then removed.
+  QUE-R07: Webhook events emitted are delivered, suppressed, delayed, failed, relayed, expanded, canceled and unrecognized, filtered by the configured event list.
+  QUE-R08: An admin cancel marks matching messages failed, sends a DSN and emits canceled or failed webhook events.
+  QUE-R09: Suppressed addresses are skipped on later delivery attempts without generating new DSNs.
+  QUE-R10: Messages matching the same BaseID across recipients are delivered in a single SMTP transaction when the remote accepts grouping.
+use_cases:
+  QUE-UC01:
+    priority: P1
+    story: Submitted mail is queued and delivered with retries
+    rules:
+    - QUE-R01
+    - QUE-R02
+    - QUE-R04
+    acceptance:
+    - Given a submission to two recipients at different domains, when queued, then each domain group is delivered in its own SMTP transaction
+    - Given a temporary remote failure, when the attempt ends, then the message is rescheduled for a later attempt
+  QUE-UC02:
+    priority: P1
+    story: Permanent failure produces DSN and suppression
+    rules:
+    - QUE-R05
+    - QUE-R09
+    acceptance:
+    - Given a remote 5xx rejection, when delivery fails permanently, then a DSN is delivered to the sender account and repeat sends to that address are suppressed
+  QUE-UC03:
+    priority: P2
+    story: Admin routes mail through a smarthost after direct failures
+    rules:
+    - QUE-R03
+    acceptance:
+    - Given a route with MinimumAttempts 3 and a smarthost transport, when direct delivery has failed 3 times, then the next attempt uses the smarthost
+  QUE-UC04:
+    priority: P2
+    story: Delivery events reach configured webhooks
+    rules:
+    - QUE-R07
+    - QUE-R08
+    acceptance:
+    - Given an outgoing webhook subscribed to 'failed', when a delivery permanently fails, then a webhook POST with the failed event is queued
+    - Given an admin cancels a queued delivery, when processed, then a canceled event is emitted and a DSN sent
+edge_cases:
+- Mixed permanent and temporary recipient failures -> QUE-R04 okpartial
+- All recipients suppressed -> QUE-R09 no SMTP connection attempted
+- Retired message cleanup -> QUE-R06 keep period expiry
+- Webhook URL unreachable -> QUE-R07

@@ -1,0 +1,76 @@
+domain: recipients
+prefix: RCP
+summary: Recipient roles, per-recipient tokens, signing order, expiration windows and automated reminders.
+patterns: [state-machine, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      context: Recipient
+      states: [NOT_SENT, SENT, NOT_OPENED, OPENED, NOT_SIGNED, SIGNED, REJECTED]
+      fields: [sendStatus, readStatus, signingStatus]
+    evidence: ["packages/prisma/schema.prisma", "packages/lib/server-only/recipient/"]
+    note: "three orthogonal status enums per recipient drive the signing journey"
+  embedded-queue:
+    roles:
+      producer: JobClient
+      jobs: [PROCESS_SIGNING_REMINDER, EXPIRE_RECIPIENTS_SWEEP, SEND_SIGNING_REMINDERS_SWEEP]
+      handlers: [jobs/definitions/internal/process-signing-reminder.handler.ts, jobs/definitions/internal/send-signing-reminders-sweep.handler.ts, jobs/definitions/internal/expire-recipients-sweep.handler.ts]
+    evidence: ["packages/lib/jobs/client.ts", "packages/lib/jobs/definitions/internal/"]
+    note: "BullMQ-backed job definitions drive reminder chains and expiration sweeps"
+entities:
+  Recipient: [id, envelopeId, email, name, token, role, signingOrder, readStatus, signingStatus, sendStatus, sentAt, signedAt, expiresAt, lastReminderSentAt, nextReminderAt, reminderCount, rejectionReason]
+states:
+  Recipient: "not_sent -> sent -> opened -> signed | rejected ; recipient expires when expiresAt passes without signing"
+permissions:
+  signer: [open, sign, reject, view]
+  sender: [add, edit, remove, resend]
+rules:
+  RCP-R01: Recipient role is one of CC, SIGNER, VIEWER, APPROVER or ASSISTANT, defaulting to SIGNER; CC recipients receive a copy but do not sign.
+  RCP-R02: Each recipient has an opaque token that authorizes their signing link; signing actions are scoped to the recipient bearing that token.
+  RCP-R03: Signing order is PARALLEL by default; in SEQUENTIAL mode a recipient may only complete when all recipients in earlier steps have completed, otherwise rejected with status 400.
+  RCP-R04: Recipients sharing the same numeric signingOrder form one step and may act in parallel; recipients without a signing order sort after all numbered recipients and among themselves by id.
+  RCP-R05: The signing window expiration defaults to 3 months from sending when not configured; it can be set in days, weeks, months or years, or disabled entirely which means never expires.
+  RCP-R06: Any signing or rejection attempt after expiresAt is rejected with RECIPIENT_EXPIRED.
+  RCP-R07: Automated reminders default to a first reminder 5 days after sending, repeating every 2 days.
+  RCP-R08: Automated reminders stop after 5 reminders or 30 days from the original send, whichever comes first; a manual resend resets the reminder count and re-arms the chain.
+  RCP-R09: CC recipients are automatically marked as signed during sealing so they never block completion.
+  RCP-R10: The ASSISTANT role may prefill fields on behalf of other recipients but does not produce signatures of their own.
+use_cases:
+  RCP-UC01:
+    priority: P1
+    story: Signer opens the email link and signs within the window
+    rules: [RCP-R02, RCP-R05, RCP-R06]
+    acceptance:
+      - "Given a valid token and an unexpired window, when the signer completes, then the recipient is marked signed"
+      - "Given expiresAt in the past, when the signer tries to sign, then it is rejected with RECIPIENT_EXPIRED"
+  RCP-UC02:
+    priority: P1
+    story: Sequential signers act strictly in turn
+    rules: [RCP-R03, RCP-R04]
+    acceptance:
+      - "Given a sequential document, when the second signer tries before the first completes, then completion is rejected with 400"
+      - "Given two recipients sharing signingOrder 1, when one completes, then the other may still complete in parallel"
+  RCP-UC03:
+    priority: P2
+    story: Signer receives automated reminders until they sign
+    rules: [RCP-R07, RCP-R08]
+    acceptance:
+      - "Given default settings, when 5 days pass without signing, then the first reminder is sent"
+      - "Given 5 reminders already sent, when the next reminder is due, then no further reminder is sent"
+      - "Given a manual resend after reminders stopped, when the resend happens, then the reminder count resets"
+  RCP-UC04:
+    priority: P2
+    story: CC recipient receives the final copy without signing
+    rules: [RCP-R01, RCP-R09]
+    acceptance:
+      - "Given a document with only one signer and one CC, when the signer completes, then sealing treats the CC recipient as signed"
+  RCP-UC05:
+    priority: P3
+    story: Assistant prepares fields for executives
+    rules: [RCP-R10]
+    acceptance:
+      - "Given an assistant recipient, when they prefill fields, then the document records prefilled fields without an assistant signature"
+edge_cases:
+  - "Recipient without signing order in a sequential document always sorts after numbered recipients -> RCP-R04"
+  - "Expiration configured as disabled means expiresAt is null and the window never closes -> RCP-R05"
+  - "Reminder chain for a recipient who never signs dies after 30 days even without resend -> RCP-R08"

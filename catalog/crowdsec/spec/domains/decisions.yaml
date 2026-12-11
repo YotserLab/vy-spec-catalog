@@ -1,0 +1,108 @@
+domain: decisions
+prefix: DEC
+summary: 'Decision lifecycle from creation through alert profiles or manual import, expiration by until timestamp, filtering, manual deletion and streaming to bouncers.'
+patterns: [iterator]
+pattern_details:
+  iterator:
+    roles:
+      iterator: Controller.StreamDecision
+      cursor: Bouncer.StreamCursor
+      page_size: DecisionsStreamPageSize
+      collection: QueryAllDecisionsWithFilters
+    evidence: ["pkg/apiserver/controllers/v1/decisions.go", "pkg/database/bouncers.go"]
+    note: "decisions stream in cursor-paginated pages; each bouncer's StreamCursor records how far it consumed"
+entities:
+  Decision:
+  - id
+  - uuid
+  - scenario
+  - scope
+  - value
+  - type
+  - origin
+  - duration
+  - until
+  - simulated
+  - start_ip
+  - end_ip
+  - ip_size
+  AlertDecisionLink:
+  - alert_id
+  - decision_id
+states:
+  Decision: active -> expired -> deleted
+permissions:
+  operator:
+  - read_decisions
+  - expire_decisions
+  - simulate_decisions
+  bouncer:
+  - pull_decisions
+  - stream_decisions
+rules:
+  DEC-R01: A decision carries scenario, scope, value, type, origin, a Go duration and an absolute until timestamp computed at insert time.
+  DEC-R02: Decision scope is normalized; IP and range scopes are stored as integer start/end addresses plus an IP size for containment queries.
+  DEC-R03: Decisions expire when the current time passes until; expired decisions remain stored until flushed or explicitly deleted.
+  DEC-R04: Deleting decisions by ID or filter sets their until to now rather than removing rows, and the deletion is forwarded to the console sync channel.
+  DEC-R05: Decisions can be added manually through cscli as a synthetic alert carrying the decision, with origin crowdsec-cscli.
+  DEC-R06: Bulk decision imports accept JSON or CSV, apply per-item defaults for missing duration, scope, reason and type, and run in batches.
+  DEC-R07: Manual decision adds on IP or range scopes are refused when the value is allowlisted unless the bypass flag is set.
+  DEC-R08: Bouncers pull active decisions filtered by their query parameters; a HEAD request answers status only without side effects.
+  DEC-R09: The decisions stream returns new decisions by id cursor plus expired decisions keyed on until, paginated by a configured page size.
+  DEC-R10: The stream limits concurrent connections and queued requests, answering 503 when a request cannot get a slot in time.
+  DEC-R11: Decision filters support scenario, scope, type, origin, value containment, ip and range lookups, simulated flag and time bounds.
+  DEC-R12: Simulated decisions and alerts are flagged end to end so dashboards can separate test traffic from real enforcement.
+use_cases:
+  DEC-UC01:
+    priority: P1
+    story: Bouncer pulls and streams the active decision set
+    rules:
+    - DEC-R08
+    - DEC-R09
+    - DEC-R10
+    acceptance:
+    - Given an authenticated bouncer, when it queries decisions, then active decisions are returned with durations computed relative to now
+    - Given a streaming request, when new and expired decisions exist, then the stream emits both sections paginated by id and until
+    - Given more concurrent streams than the configured limit, when a request waits beyond max queue wait, then it is refused with 503
+  DEC-UC02:
+    priority: P1
+    story: Decisions expire naturally and can be force-expired
+    rules:
+    - DEC-R03
+    - DEC-R04
+    acceptance:
+    - Given a decision whose until has passed, when a bouncer pulls, then it is reported in the expired section or filtered out of active results
+    - Given a DELETE on a decision, when it matches, then its until is set to now and the deletion propagates to console sync
+  DEC-UC03:
+    priority: P2
+    story: Operator adds and imports manual decisions
+    rules:
+    - DEC-R05
+    - DEC-R06
+    - DEC-R07
+    acceptance:
+    - Given an operator adding a ban for an IP, when the value is not allowlisted, then a synthetic alert with a cscli-origin decision is stored
+    - Given an allowlisted IP without the bypass flag, when adding a decision, then the command refuses
+    - Given a CSV or JSON decision list, when importing with defaults, then missing fields are filled and decisions are created in batches
+  DEC-UC04:
+    priority: P2
+    story: Operator inspects decisions with filters and simulation support
+    rules:
+    - DEC-R11
+    - DEC-R12
+    acceptance:
+    - Given stored decisions, when filtering by scenario, scope, ip containment or simulated, then matching decisions are returned
+    - Given simulated decisions, when listed, then they are marked simulated and distinguishable from real ones
+  DEC-UC05:
+    priority: P3
+    story: Community blocklist decisions replace older entries atomically
+    rules:
+    - DEC-R02
+    - DEC-R04
+    acceptance:
+    - Given a community blocklist update, when new decisions arrive for a value, then older decisions of the same origin and value are deleted and new ones inserted in one transaction
+edge_cases:
+- Deleting decisions is an expiration, not a row removal, so bouncers learn about it through the expired section of the stream -> DEC-R04
+- A decision duration that fails to parse is skipped with a warning instead of aborting the alert -> DEC-R01
+- Stream expired lookups use a two-second overlap on last pull to avoid missing decisions expiring between pulls -> DEC-R09
+- IP and range values that cannot be parsed as addresses are rejected at insert time -> DEC-R02

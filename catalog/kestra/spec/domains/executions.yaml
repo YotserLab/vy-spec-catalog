@@ -1,0 +1,82 @@
+domain: executions
+prefix: EXE
+summary: Execution state machine, termination classes, kill and restart rules, child cascading and concurrency limits.
+patterns: [state-machine, embedded-queue, repository]
+pattern_details:
+  state-machine:
+    roles:
+      entity: io.kestra.core.models.executions.Execution
+      states: io.kestra.core.models.flows.State.Type
+      history: io.kestra.core.models.flows.State
+    evidence: ["core/src/main/java/io/kestra/core/models/flows/State.java", "core/src/main/java/io/kestra/core/models/executions/Execution.java"]
+    note: "17 named states with isTerminated/isTerminatedInError/isCreated classifiers; every transition appends a State history entry"
+  embedded-queue:
+    roles:
+      queues: [io.kestra.queue.AbstractDispatchQueue, io.kestra.queue.AbstractKeyedDispatchQueue, io.kestra.queue.AbstractBroadcastQueue]
+      consumers: [io.kestra.executor.ExecutorService, io.kestra.executor.handler.ExecutionEventMessageHandler, io.kestra.executor.handler.ExecutionKilledExecutionMessageHandler]
+    evidence: ["queue/src/main/java/io/kestra/queue/", "worker/src/main/java/io/kestra/worker/queues/"]
+    note: "executions, task runs and kill events move through in-process keyed/broadcast queues between scheduler, executor and workers"
+  repository:
+    roles:
+      repository: io.kestra.core.repositories.ExecutionRepositoryInterface
+      impls: [io.kestra.jdbc.repository.AbstractJdbcExecutionRepository]
+    evidence: ["core/src/main/java/io/kestra/core/repositories/ExecutionRepositoryInterface.java", "jdbc/src/main/java/io/kestra/jdbc/repository/"]
+entities:
+  Execution: [id, flow_id, namespace, tenant_id, state, task_runs, labels, inputs, trigger, kind]
+  TaskRun: [id, execution_id, task_id, state, attempts, outputs]
+  ConcurrencyLimit: [flow_id, limit, behavior, queue_limit, running_count]
+states:
+  Execution: "created -> submitted | queued -> running -> success | warning | failed | killed | cancelled | retried | skipped, with pausing/paused, killing and breakpoint intermediate states"
+permissions:
+  operator: [execute, kill, restart, pause, resume, replay]
+  api_client: [manage_scoped]
+  scheduler: [create_execution]
+  worker: [transition_task_runs]
+rules:
+  EXE-R01: Terminal states are exactly FAILED, WARNING, SUCCESS, KILLED, CANCELLED, RETRIED, SKIPPED and RESUBMITTED.
+  EXE-R02: Terminal-in-error states are FAILED, KILLED and CANCELLED; WARNING and SUCCESS are terminal without failure.
+  EXE-R03: An execution can only be restarted when it is terminated and not killed.
+  EXE-R04: Killing an execution cascades a kill event to every child execution not already killed.
+  EXE-R05: A task run state change cascades state to parent task runs, updating attempts when needed.
+  EXE-R06: The state of a task run can only be force-changed on a terminated non-killed execution.
+  EXE-R07: Every state transition appends a timestamped entry to the history list; transitioning to the current state is a logged no-op.
+  EXE-R08: Non-terminated executions have no stored duration; duration is computed from start date to end date only when the end exists.
+  EXE-R09: Flow concurrency limit behavior is QUEUE, CANCEL or FAIL with QUEUE as the default.
+  EXE-R10: A queue limit is only valid when the concurrency behavior is QUEUE; setting it otherwise fails validation.
+  EXE-R11: Under concurrency behavior QUEUE excess executions wait in QUEUED state; CANCEL moves excess executions to CANCELLED and FAIL moves them to FAILED.
+  EXE-R12: The concurrency limit minimum is 1.
+  EXE-R13: Queued executions admit only CANCELLED or FAILED as possible direct transitions when purging concurrency slots.
+use_cases:
+  EXE-UC01:
+    priority: P1
+    story: Operator kills a runaway execution tree
+    rules: [EXE-R04, EXE-R01]
+    acceptance:
+      - "Given a running execution with two running child executions, when killed, then each child receives a kill event"
+      - "Given a child already terminated, when the parent is killed, then no event is sent to the terminated child"
+  EXE-UC02:
+    priority: P1
+    story: Operator restarts a failed execution
+    rules: [EXE-R03, EXE-R07]
+    acceptance:
+      - "Given a FAILED execution, when restarted, then a new RESTARTED history entry is appended"
+      - "Given a KILLED execution, when restart is attempted, then it is rejected"
+      - "Given a RUNNING execution, when restart is attempted, then it is rejected"
+  EXE-UC03:
+    priority: P1
+    story: Platform enforces a flow concurrency limit
+    rules: [EXE-R09, EXE-R10, EXE-R11, EXE-R12]
+    acceptance:
+      - "Given a limit of 2 with QUEUE behavior, when three executions are submitted, then the third waits in QUEUED"
+      - "Given a limit with CANCEL behavior, when an excess execution arrives, then it ends CANCELLED"
+      - "Given a queueLimit set with FAIL behavior, when validated, then the flow is invalid"
+  EXE-UC04:
+    priority: P2
+    story: Reporting computes durations correctly
+    rules: [EXE-R08, EXE-R01]
+    acceptance:
+      - "Given a running execution, when duration is requested, then it is absent rather than zero"
+edge_cases:
+  - "Same-state transition is attempted by a duplicate queue message -> EXE-R07"
+  - "Kill arrives after all children already terminated -> EXE-R04"
+  - "Force state change on a killed execution is refused -> EXE-R06"

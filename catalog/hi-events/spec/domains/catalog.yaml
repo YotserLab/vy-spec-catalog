@@ -1,0 +1,136 @@
+domain: catalog
+prefix: CAT
+summary: Event catalog with dated occurrences, ticket and general products, price types, sale windows, shared capacity pools and derived sold-out state.
+patterns: [repository, state-machine, observer, embedded-queue, soft-delete]
+pattern_details:
+  repository:
+    roles:
+      ports: [EventRepositoryInterface, EventOccurrenceRepositoryInterface, ProductRepositoryInterface, CapacityAssignmentRepositoryInterface]
+      impls: [EventRepository, EventOccurrenceRepository, ProductRepository, CapacityAssignmentRepository]
+      binder: RepositoryServiceProvider
+    evidence: ["backend/app/Repository/Interfaces/", "backend/app/Repository/Eloquent/", "backend/app/Providers/RepositoryServiceProvider.php"]
+  state-machine:
+    roles:
+      entities: [Event, EventOccurrence]
+      enums: [EventStatus, EventOccurrenceStatus]
+      stored_states: [ACTIVE, CANCELLED]
+      derived_states: [SOLD_OUT]
+    evidence: ["backend/app/DomainObjects/Status/EventStatus.php", "backend/app/DomainObjects/Status/EventOccurrenceStatus.php"]
+    note: "sold-out is derived from quantities, not stored"
+  observer:
+    roles:
+      subject: [OccurrenceCancelledEvent, EventUpdateEvent, OccurrenceEvent, ProductEvent]
+      listeners: [RefundOccurrenceOrdersListener, CancelWaitlistEntriesOnOccurrenceCancelledListener, WebhookEventListener]
+    evidence: ["backend/app/Events/OccurrenceCancelledEvent.php", "backend/app/Events/EventUpdateEvent.php", "backend/app/Listeners/Occurrence/RefundOccurrenceOrdersListener.php", "backend/app/Providers/EventServiceProvider.php"]
+    note: "wired via EventServiceProvider.domainEventMap"
+  embedded-queue:
+    roles:
+      jobs: [GenerateOccurrencesJob, UpdateEventStatisticsJob, RefundOccurrenceOrdersJob, SendOccurrenceCancellationEmailJob, DispatchOccurrenceWebhookJob]
+      queue: laravel-queue
+    evidence: ["backend/app/Jobs/Occurrence/", "backend/app/Jobs/Event/"]
+  soft-delete:
+    roles:
+      entities: [Event, EventOccurrence, Product, CapacityAssignment]
+      trait: SoftDeletes
+    evidence: ["backend/app/Models/Event.php", "backend/app/Models/Product.php", "backend/app/Models/EventOccurrence.php", "backend/app/Models/CapacityAssignment.php"]
+entities:
+  Event:
+  - id
+  - organizer_id
+  - status
+  - currency
+  - title
+  - starts_at
+  - ends_at
+  EventOccurrence:
+  - id
+  - event_id
+  - starts_at
+  - ends_at
+  - status
+  - capacity
+  Product:
+  - id
+  - event_id
+  - type
+  - title
+  - is_hidden
+  - is_hidden_without_promo_code
+  - sale_start_date
+  - sale_end_date
+  - waitlist_enabled
+  - min_per_order
+  - max_per_order
+  - quantity_available
+  - initial_quantity_available
+  - quantity_applies_to
+  ProductPrice:
+  - id
+  - product_id
+  - type
+  - price
+  - quantity_available
+  - sale_start_date
+  - sale_end_date
+  CapacityAssignment:
+  - id
+  - event_id
+  - capacity
+  - product_ids
+states:
+  Event: 'draft -> live | archived; pending_manual_review also exists and rejects orders'
+  EventOccurrence: 'active -> cancelled (sold_out is derived at read time, never stored)'
+  Product: 'active -> inactive'
+permissions:
+  organizer:
+  - create
+  - update
+  - delete
+  - manage_products
+  - manage_occurrences
+  - manage_capacity
+  buyer:
+  - browse
+  - purchase
+rules:
+  CAT-R01: An event starts as draft, can be published to live and later archived; orders are only accepted while the event is live unless the caller is authorized to order unpublished events.
+  CAT-R02: An event holds one or more dated occurrences; each occurrence can be independently cancelled and a cancelled occurrence rejects new purchases and waitlist offers.
+  CAT-R03: A product belongs to exactly one event, has type ticket or general, can be hidden or hidden-unless-a-promo-code-applies, and can define sale start and end dates.
+  CAT-R04: A product is on public sale only when it is not hidden, the current time is inside its sale window, and it is not hidden-without-promo-code unless the supplied promo code lists the product.
+  CAT-R05: A product price has type paid, free, donation, tiered or registration; donation prices may accept a buyer-supplied amount within configured bounds.
+  CAT-R06: A product can enforce minimum and maximum quantities per order; a tiered product must have at least one price to be purchasable.
+  CAT-R07: Available quantity equals the configured quantity minus sold units minus unexpired reserved orders minus live waitlist-offer holds, plus any listed resale stock.
+  CAT-R08: A product quantity applies either to the whole event or to each occurrence independently; per-occurrence products track sold and reserved units per date.
+  CAT-R09: A product reports sold out when its computed available quantity reaches zero; sold-out is derived, never stored, and a capacity pool can make a product sold out while its own stock remains.
+  CAT-R10: Capacity assignments group products into a shared pool so combined sales across member products cannot exceed the pool capacity.
+  CAT-R11: Occurrences can override product price and availability for a specific date without changing the product defaults.
+  CAT-R12: Products can be restricted to specific occurrences through occurrence visibility rules.
+use_cases:
+  CAT-UC01:
+    priority: P1
+    story: Organizer publishes an event with two dated occurrences and ticket products
+    rules: [CAT-R01, CAT-R02, CAT-R03, CAT-R06]
+    acceptance:
+    - Given a draft event with two occurrences, when the organizer publishes it, then buyers can place orders for either occurrence
+    - Given a cancelled occurrence, when a buyer tries to buy its product, then the purchase is rejected
+  CAT-UC02:
+    priority: P1
+    story: Buyer sees real-time availability and sold-out state
+    rules: [CAT-R07, CAT-R08, CAT-R09]
+    acceptance:
+    - Given a product with quantity 10 and 7 sold plus 2 reserved, when the buyer views it, then 1 unit is available
+    - Given an occurrence-scoped product sold out on one date, when the buyer views another date, then stock is computed independently
+  CAT-UC03:
+    priority: P2
+    story: Organizer shares one capacity pool across VIP and GA products
+    rules: [CAT-R10]
+    acceptance:
+    - Given a pool of 100 shared by two products with 80 sold combined, when a buyer orders 25 more, then only 20 are available
+  CAT-UC04:
+    priority: P2
+    story: Organizer hides a product behind a promo code
+    rules: [CAT-R03, CAT-R04]
+    acceptance:
+    - Given a product marked hidden-without-promo-code, when a buyer browses without a valid code, then the product is not purchasable
+
+edge_cases: []

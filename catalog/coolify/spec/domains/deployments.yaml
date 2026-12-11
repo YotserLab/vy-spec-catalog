@@ -1,0 +1,130 @@
+domain: deployments
+prefix: DPL
+summary: Deployment queue admission and lifecycle, per-application and per-server concurrency, supersede and cancellation semantics, restart, rollback and git webhook triggers.
+patterns: [state-machine, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      states: ApplicationDeploymentStatus
+      entity: ApplicationDeploymentQueue
+    evidence: ["app/Enums/ApplicationDeploymentStatus.php", "app/Models/ApplicationDeploymentQueue.php"]
+    note: "queued -> in_progress -> finished|failed|cancelled-by-user|skipped; isFinal() marks terminal states"
+  embedded-queue:
+    roles:
+      queue: ApplicationDeploymentQueue
+      jobs: [ApplicationDeploymentJob, ProcessGithubPullRequestWebhook, CancelSupersededDeploymentJob]
+      admission: queue_application_deployment
+    evidence: ["bootstrap/helpers/applications.php", "app/Jobs/ApplicationDeploymentJob.php", "app/Http/Controllers/Webhook/Github.php"]
+    note: "DB-persisted queue rows admitted under row locks with per-server queue_limit; Laravel jobs execute deployments"
+entities:
+  Deployment:
+  - id
+  - application_id
+  - application_name
+  - server_id
+  - server_name
+  - destination_id
+  - deployment_uuid
+  - deployment_url
+  - pull_request_id
+  - docker_registry_image_tag
+  - commit
+  - force_rebuild
+  - status
+  - is_webhook
+  - is_api
+  - is_mcp
+  - restart_only
+  - rollback
+  - git_type
+  - build_server_id
+  - deploy_started_at
+  - finished_at
+  - logs
+states:
+  Deployment: queued -> in_progress -> finished | failed | cancelled-by-user | skipped
+permissions:
+  member:
+  - view_deployments
+  admin:
+  - deploy
+  - cancel_deployment
+  - rollback
+  - force_start
+  api_client:
+  - deploy
+  - cancel_deployment
+  - list_running_deployments
+rules:
+  DPL-R01: A deployment moves from queued to in_progress, then to a final state of finished, failed, cancelled-by-user or skipped.
+  DPL-R02: Queueing deduplicates on application, commit, pull request and docker image tag; an identical queued or in-progress deployment answers skipped with the existing deployment uuid unless the request forces a rebuild, a rollback or an explicit override.
+  DPL-R03: A server holds at most deployment_queue_limit queued deployments (default 25); beyond that the request is rejected as queue_full.
+  DPL-R04: At most one deployment per application and pull request pair runs at a time, so a branch deployment and a pull request preview can run concurrently.
+  DPL-R05: A queued deployment starts only when a build slot is free on the least-busy candidate build server under its concurrent_builds limit.
+  DPL-R06: Admission runs in one transaction locking the application and server rows, so two concurrent requests cannot both observe an idle queue and start.
+  DPL-R07: cancel_previous accepts none, queued or building; queued cancels waiting deployments and building also stops builds in progress, limited to the same application, pull request and server.
+  DPL-R08: Cancellation applies only to webhook, API and MCP deployments; manual, restart and rollback deployments never cancel others and are never cancelled by them.
+  DPL-R09: A deployment that recorded deploy_started_at has started replacing containers and always runs to completion; cancellation is a conditional update that only wins before that point.
+  DPL-R10: Webhook deployments auto-cancel queued or building predecessors only when the application enables the matching auto-cancel setting; API and MCP deployments follow the explicit cancel_previous parameter.
+  DPL-R11: A restart redeploys the commit of the last successful deployment without pulling newer commits of the branch.
+  DPL-R12: A rollback redeploys a previously built image selected by its commit SHA tag instead of rebuilding from source.
+  DPL-R13: During a run the worker rechecks the queue row between remote commands and aborts when the status became cancelled-by-user.
+  DPL-R14: Deployment logs redact secret values, and commands that inline secrets run hidden so their output is not recorded.
+  DPL-R15: 'Git provider webhooks verify the configured secret before queueing a deployment: GitHub uses an HMAC SHA-256 signature over the body and GitLab compares its token in constant time.'
+use_cases:
+  DPL-UC01:
+    priority: P1
+    story: A git push webhook queues a deployment
+    rules:
+    - DPL-R01
+    - DPL-R02
+    - DPL-R15
+    acceptance:
+    - Given a push event with a valid signature, when the webhook is processed, then a queued deployment is created for the pushed commit
+    - Given the same commit already queued for the application, when the webhook repeats, then it answers skipped with the existing deployment uuid
+    - Given an invalid signature, when the webhook arrives, then the request is rejected and audit-logged
+  DPL-UC02:
+    priority: P1
+    story: API client deploys applications by uuid or tag
+    rules:
+    - DPL-R02
+    - DPL-R04
+    - DPL-R05
+    acceptance:
+    - Given an application uuid and the deploy ability, when the client deploys with force, then a new deployment uuid is returned and the build skips the cache
+    - Given one in-progress deployment for the application branch, when another is queued for the same pull request id, then it waits for a free build slot
+  DPL-UC03:
+    priority: P1
+    story: User cancels a superseded deployment
+    rules:
+    - DPL-R07
+    - DPL-R08
+    - DPL-R09
+    - DPL-R13
+    acceptance:
+    - Given a newer deployment with cancel_previous queued, when the older one still waits, then it is marked cancelled-by-user
+    - Given cancel_previous building on a build that already recorded deploy_started_at, when cancellation is attempted, then the build finishes anyway
+    - Given a cancelled deployment, when the worker reaches the next remote command, then it aborts the run
+  DPL-UC04:
+    priority: P2
+    story: Operator rolls back to a previous image
+    rules:
+    - DPL-R11
+    - DPL-R12
+    acceptance:
+    - Given a previous deployment with a stored image tag, when rollback is requested, then that image is redeployed without a rebuild
+    - Given a branch that moved forward, when a restart is requested, then the last deployed commit runs again instead of HEAD
+  DPL-UC05:
+    priority: P2
+    story: A burst of pushes collapses into the newest deployment
+    rules:
+    - DPL-R10
+    - DPL-R07
+    acceptance:
+    - Given auto-cancel building enabled and a build in progress, when a newer push arrives, then the older build is cancelled and the newer one starts after it stops
+edge_cases:
+- A webhook repeats for the same commit -> DPL-R02
+- The 26th queued deployment on a server -> DPL-R03
+- Cancellation arrives after container replacement began -> DPL-R09
+- A restart must not silently deploy newer commits -> DPL-R11
+- A queued deployment on a deleted server -> SRV-R12

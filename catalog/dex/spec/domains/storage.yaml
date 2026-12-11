@@ -1,0 +1,167 @@
+domain: storage
+prefix: STR
+summary: Storage backend contract, supported engines, entity catalog, atomic update semantics, garbage collection, static overlays and the gRPC admin API.
+patterns: [repository, ports-and-adapters]
+pattern_details:
+  repository:
+    roles:
+      repository: Storage
+      aggregates: [AuthRequest, AuthCode, Client, RefreshToken, DeviceRequest, DeviceToken, AuthSession, Keys, Password, OfflineSession]
+      update: "updater func compare-and-swap"
+    evidence: ["storage/storage.go"]
+    note: "one Storage interface exposes create/get/list/update/delete per entity plus GarbageCollect"
+  ports-and-adapters:
+    roles:
+      port: Storage
+      adapters: [etcd, kubernetes, sql, memory, ent]
+      sql_engines: [mysql, postgres, sqlite3]
+    evidence: ["storage/storage.go", "storage/etcd/", "storage/kubernetes/", "storage/sql/", "storage/memory/", "storage/ent/"]
+    note: "persistence engines sit behind the same Storage contract, selected via storage config"
+entities:
+  AuthRequest:
+  - id
+  - client_id
+  - response_types
+  - scopes
+  - redirect_uri
+  - nonce
+  - state
+  - expiry
+  - logged_in
+  - claims
+  - connector_id
+  - pkce
+  - hmac_key
+  AuthCode:
+  - id
+  - client_id
+  - redirect_uri
+  - scopes
+  - connector_id
+  - claims
+  - expiry
+  - session_id
+  Client:
+  - id
+  - secret
+  - redirect_uris
+  - public
+  RefreshToken:
+  - id
+  - token
+  - obsolete_token
+  - client_id
+  - connector_id
+  - claims
+  - scopes
+  Password:
+  - email
+  - hash
+  - user_id
+  - groups
+  OfflineSessions:
+  - user_id
+  - conn_id
+  - refresh
+  - connector_data
+  UserIdentity:
+  - user_id
+  - connector_id
+  - claims
+  - consents
+  - blocked_until
+  AuthSession:
+  - id
+  - secret
+  - user_id
+  - connector_id
+  - client_states
+  - absolute_expiry
+  - idle_expiry
+  Connector:
+  - id
+  - type
+  - name
+  - resource_version
+  - config
+  - grant_types
+  DeviceRequest:
+  - user_code
+  - device_code
+  - client_id
+  - scopes
+  - expiry
+  DeviceToken:
+  - device_code
+  - status
+  - token
+  - expiry
+  - poll_interval_seconds
+  Keys:
+  - signing_key
+  - verification_keys
+  - next_rotation
+states: 'na: entity lifecycles are specified in the domain that owns each entity'
+permissions:
+  connector_admin:
+  - manage_clients
+  - manage_passwords
+  - manage_connectors
+  - manage_auth_sessions
+  - manage_user_identities
+  - manage_refresh_tokens
+  system:
+  - storage_backend_implementations
+rules:
+  STR-R01: Supported storage backends are memory, sqlite3, postgres, mysql, etcd and kubernetes CRDs, with two SQL ORM stacks selectable by feature flag, and every backend must pass the same conformance suite.
+  STR-R02: The storage contract requires atomic compare-and-swap updates through updater functions that may be retried and must not read storage inside the updater.
+  STR-R03: Updaters must modify fields on the old object rather than construct new structs, so fields added in later versions survive updates.
+  STR-R04: Garbage collection deletes expired auth requests, auth codes, device requests, device tokens and auth sessions on a configurable interval defaulting to 5 minutes.
+  STR-R05: Object IDs are 16-character lowercase base32 random strings beginning with a letter for Kubernetes-name safety; device codes are 32 characters and user codes 8 vowel-free characters.
+  STR-R06: Static config entries for clients, passwords and connectors are read-only overlays - reads prefer them over stored duplicates and writes targeting them fail.
+  STR-R07: MFA secrets and WebAuthn credentials are stored without application-level encryption; encryption at rest is delegated to the storage backend or disk.
+  STR-R08: Signing keys rotate on schedule and retired keys remain as verification keys until their expiry so previously issued tokens still verify.
+  STR-R09: Offline sessions, user identities and auth sessions are keyed by user and connector pairs so the same upstream user under different connectors stays distinct.
+  STR-R10: Every backend exposes a health check that writes and deletes a short-lived auth request to prove the store is usable.
+  STR-R11: The gRPC admin API exposes CRUD for clients, passwords, connectors, auth sessions, user identities, refresh tokens and MFA devices, plus consent revocation and password verification.
+use_cases:
+  STR-UC01:
+    priority: P1
+    story: A storage backend proves conformance before deployment
+    rules:
+    - STR-R01
+    - STR-R02
+    - STR-R03
+    acceptance:
+    - Given any supported backend, when the conformance suite runs, then CRUD, atomic updates, timezone handling, keys rotation data and garbage collection behave identically
+    - Given an updater retried by the backend on conflict, when it runs twice, then it produces the same result because it never reads storage
+  STR-UC02:
+    priority: P2
+    story: Expired flow artifacts are collected automatically
+    rules:
+    - STR-R04
+    - STR-R10
+    acceptance:
+    - Given auth requests, codes, device entries and sessions past expiry, when the collector runs, then they are deleted and a health check confirms the backend still works
+  STR-UC03:
+    priority: P2
+    story: Operator pins resources through static config
+    rules:
+    - STR-R06
+    acceptance:
+    - Given a static client whose ID also exists in storage, when a client is read, then the static definition wins and updates to it fail
+    - Given a dynamic client not in static config, when the admin API updates it, then the change persists
+  STR-UC04:
+    priority: P3
+    story: Operator inspects and revokes credentials through the admin API
+    rules:
+    - STR-R09
+    - STR-R11
+    acceptance:
+    - Given two connectors returning the same upstream user ID, when identities are listed, then they appear as separate user+connector records
+    - Given an admin revokes consent for a user and client, when the user next authorizes, then the approval screen is shown again
+edge_cases:
+- Updater constructs a fresh struct instead of mutating old -> new fields lost -> prohibited by STR-R03
+- Static password email collides case-insensitively -> static entry wins, duplicate logged -> STR-R06
+- Backend health check fails mid-write -> readiness reports unhealthy -> STR-R10
+- Refresh token rotation claim retried by kubernetes backend on conflict -> updater must be idempotent -> STR-R02

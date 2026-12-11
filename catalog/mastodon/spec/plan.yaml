@@ -1,0 +1,234 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Ruby on Rails monolith (Puma) with Sidekiq workers on Redis"
+  database: "PostgreSQL for all domain state"
+  cache_queue: "Redis for cache, rate limits and Sidekiq job queues"
+  realtime: "separate Node.js streaming server pushing updates over websockets"
+  federation: "ActivityPub over HTTP with per-actor RSA keypair signatures"
+  storage: "local filesystem for media; S3-compatible storage supported"
+  mail: "SMTP via ActionMailer with preview/tracking through Sidekiq"
+decisions:
+  D01:
+    decision: "Federation uses ActivityPub activities delivered to remote inbox URLs, signed with per-actor RSA keypairs."
+    because: "FED-R09 and FED-R12 require signed deliveries and fetches; the open protocol avoids vendor lock-in between instances."
+    rejected: "A proprietary federation protocol or a central relay as the only path."
+    accepted_loss: "Delivery is asynchronous and eventually consistent (NF05)."
+    revisit_when: "Federation reliability targets demand synchronous delivery semantics."
+  D02:
+    decision: "One Rails monolith serves API, federation, moderation and streaming-adjacent logic, with Sidekiq for async work."
+    because: "A single deployable keeps account, status and federation state transactional and simple to operate."
+    rejected: "Splitting domains into separately deployed services."
+    accepted_loss: "Horizontal scaling is vertical-first; hot paths rely on denormalized counters (NF03, NF04)."
+    revisit_when: "Instance scale exceeds what a single Rails deployment can serve."
+  D03:
+    decision: "Home timelines are materialized by fan-out-on-write into per-account feeds."
+    because: "NF03 keeps timeline reads cheap at the cost of write amplification on popular posts."
+    rejected: "Computing timelines per request from raw statuses."
+    accepted_loss: "Every post writes feed rows for all followers."
+    revisit_when: "Write load makes fan-out cost exceed read savings."
+  D04:
+    decision: "A separate Node.js streaming server holds websocket connections and receives fan-out notifications from Rails."
+    because: "The Rails request cycle cannot efficiently hold thousands of long-lived connections."
+    rejected: "Serving websockets directly from Puma workers."
+    accepted_loss: "One extra process to deploy and monitor."
+    revisit_when: "A Rails-native streaming path becomes production-viable."
+data_model:
+  Account:
+    fields: [id, username, domain, display_name, note, uri, url, inbox_url, locked, bot, silenced_at, suspended_at, suspension_origin, moved_to_account_id, protocol, memorial]
+    relations:
+      - {to: Account, kind: many-to-one, via: moved_to_account_id}
+  User:
+    fields: [id, account_id, email, confirmed_at, unconfirmed_email, approved, disabled, role_id, invite_id, otp_required_for_login, webauthn_id]
+    relations:
+      - {to: Account, kind: one-to-one, via: account_id}
+      - {to: UserRole, kind: many-to-one, via: role_id}
+      - {to: Invite, kind: many-to-one, via: invite_id}
+  UserRole:
+    fields: [id, name, permissions, position, highlighted]
+    relations: []
+  AccountDeletionRequest:
+    fields: [id, account_id, created_at]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+  AccountMigration:
+    fields: [id, account_id, target_account_id, followers_count, created_at]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Account, kind: many-to-one, via: target_account_id}
+  Invite:
+    fields: [id, user_id, code, uses, max_uses, expires_at, disabled]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Keypair:
+    fields: [id, actor_id, actor_type, private_key, public_key]
+    relations:
+      - {to: Account, kind: many-to-one, via: actor_id}
+  DomainAllow:
+    fields: [id, domain]
+    relations: []
+  UnavailableDomain:
+    fields: [id, domain, created_at]
+    relations: []
+  Relay:
+    fields: [id, inbox_url, follow_activity_id, state, direction]
+    relations: []
+  Instance:
+    fields: [id, domain, accounts_count, statuses_count]
+    relations: []
+  Report:
+    fields: [id, account_id, target_account_id, status_ids, comment, category, rule_ids, action_taken_at, action_taken_by_account_id, assigned_account_id, uri, forwarded]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Account, kind: many-to-one, via: target_account_id}
+      - {to: Account, kind: many-to-one, via: assigned_account_id}
+      - {to: Account, kind: many-to-one, via: action_taken_by_account_id}
+  ReportNote:
+    fields: [id, report_id, account_id, content]
+    relations:
+      - {to: Report, kind: many-to-one, via: report_id}
+      - {to: Account, kind: many-to-one, via: account_id}
+  AccountWarning:
+    fields: [id, account_id, target_account_id, report_id, action, text, status_ids, overruled_at]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Account, kind: many-to-one, via: target_account_id}
+      - {to: Report, kind: many-to-one, via: report_id}
+  Appeal:
+    fields: [id, account_id, account_warning_id, text, approved_at, approved_by_account_id, rejected_at, rejected_by_account_id]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: AccountWarning, kind: many-to-one, via: account_warning_id}
+      - {to: Account, kind: many-to-one, via: approved_by_account_id}
+      - {to: Account, kind: many-to-one, via: rejected_by_account_id}
+  DomainBlock:
+    fields: [id, domain, severity, reject_media, reject_reports, obfuscate, public_comment, private_comment]
+    relations: []
+  AdminActionLog:
+    fields: [id, account_id, action, target_type, target_id, recorded_changes, created_at]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+  Follow:
+    fields: [id, account_id, target_account_id, show_reblogs, notify, languages, uri]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Account, kind: many-to-one, via: target_account_id}
+  FollowRequest:
+    fields: [id, account_id, target_account_id, show_reblogs, notify, languages, uri]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Account, kind: many-to-one, via: target_account_id}
+  Block:
+    fields: [id, account_id, target_account_id, uri]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Account, kind: many-to-one, via: target_account_id}
+  Mute:
+    fields: [id, account_id, target_account_id, hide_notifications, expires_at]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Account, kind: many-to-one, via: target_account_id}
+  AccountDomainBlock:
+    fields: [id, account_id, domain]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+  List:
+    fields: [id, account_id, title, replies_policy]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+  ListAccount:
+    fields: [id, list_id, account_id, follow_id, follow_request_id]
+    relations:
+      - {to: List, kind: many-to-one, via: list_id}
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Follow, kind: many-to-one, via: follow_id}
+      - {to: FollowRequest, kind: many-to-one, via: follow_request_id}
+  AccountPin:
+    fields: [id, account_id, target_account_id]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Account, kind: many-to-one, via: target_account_id}
+  Status:
+    fields: [id, account_id, text, spoiler_text, sensitive, visibility, language, reply, in_reply_to_id, in_reply_to_account_id, reblog_of_id, poll_id, conversation_id, uri, local, edited_at, deleted_at, ordered_media_attachment_ids, quote_approval_policy]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Account, kind: many-to-one, via: in_reply_to_account_id}
+      - {to: Status, kind: many-to-one, via: in_reply_to_id}
+      - {to: Status, kind: many-to-one, via: reblog_of_id}
+      - {to: Status, kind: many-to-one, via: conversation_id}
+      - {to: Poll, kind: many-to-one, via: poll_id}
+  StatusEdit:
+    fields: [id, status_id, account_id, text, spoiler_text, sensitive, poll_options, ordered_media_attachment_ids, media_descriptions, created_at]
+    relations:
+      - {to: Status, kind: many-to-one, via: status_id}
+      - {to: Account, kind: many-to-one, via: account_id}
+  MediaAttachment:
+    fields: [id, account_id, status_id, type, file, thumbnail, remote_url, description, blurhash]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Status, kind: many-to-one, via: status_id}
+  Poll:
+    fields: [id, account_id, status_id, options, cached_tallies, multiple, hide_totals, expires_at, votes_count, voters_count]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Status, kind: many-to-one, via: status_id}
+  PollVote:
+    fields: [id, poll_id, account_id, choice]
+    relations:
+      - {to: Poll, kind: many-to-one, via: poll_id}
+      - {to: Account, kind: many-to-one, via: account_id}
+  ScheduledStatus:
+    fields: [id, account_id, scheduled_at, params]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+  StatusPin:
+    fields: [id, account_id, status_id]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Status, kind: many-to-one, via: status_id}
+contracts:
+  activitypub_inbox:
+    kind: http
+    producer: "Remote Mastodon instance"
+    consumers: [federation]
+    idempotency: "inbound activities are deduplicated by their ActivityPub URI before processing"
+    rules: [ACC-R12, FED-R07, FED-R08]
+  outbound_delivery:
+    kind: job
+    producer: federation
+    consumers: ["Remote Mastodon instance"]
+    idempotency: "deliveries are queued per inbox URL so retries never duplicate an activity in-flight"
+    on_failure: "a retrying worker makes bounded attempts; hosts failing on 7 distinct days become unavailable domains"
+    rules: [FED-R05, FED-R06, FED-R14]
+  status_fanout:
+    kind: job
+    producer: statuses
+    consumers: [federation, relationships]
+    idempotency: "fan-out writes are keyed by status id so reposts do not duplicate feed entries"
+    on_failure: "delivery failures retry per inbox URL and never roll back the locally committed status"
+    rules: [STS-R14, STS-R15, REL-R06]
+  scheduled_status_publish:
+    kind: job
+    producer: statuses
+    consumers: [statuses]
+    idempotency: "each scheduled status publishes once at its scheduled_at instant"
+    on_failure: "missed schedules are skipped; failures are logged per scheduled status record"
+    rules: [STS-R15]
+  report_flag_forward:
+    kind: job
+    producer: moderation
+    consumers: ["Remote Mastodon instance"]
+    idempotency: "a flagged report is forwarded once per target inbox and tracked by the forwarded flag"
+    on_failure: "forwarding retries until resolved; unresolved failures keep the report open for staff"
+    rules: [MOD-R05, MOD-R06]
+  domain_block_fetch:
+    kind: http
+    producer: federation
+    consumers: ["Remote Mastodon instance"]
+    idempotency: "fetches are cached per actor URI within their freshness window"
+    rules: [FED-R08, FED-R12]
+external:
+  - "Remote Mastodon instance"
+  - "Web Push service"
+  - "SMTP relay"
+  - "Elasticsearch"
+structure: "na: spec describes the upstream mastodon codebase layout, not a new greenfield structure"

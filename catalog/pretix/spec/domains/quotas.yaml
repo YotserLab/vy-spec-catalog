@@ -1,0 +1,153 @@
+domain: quotas
+prefix: QUA
+summary: Capacity pools linked to products, their five-consumer availability computation, and the waiting list that
+  releases single-use vouchers when capacity frees.
+patterns: [cache]
+pattern_details:
+  cache:
+    roles:
+      cache: Quota cached availability
+      source: Quota availability computation
+      key: quota_availability
+    evidence: ["src/pretix/base/models/items.py"]
+    note: "Quota keeps a cached availability value refreshed on calculation and by cron when newer log entries exist"
+entities:
+  Quota:
+  - id
+  - event_id
+  - subevent_id
+  - name
+  - size
+  - items
+  - variations
+  - ignore_for_event_availability
+  - close_when_sold_out
+  - closed
+  - release_after_exit
+  - cached_availability_paid_orders
+  AvailabilityResult:
+  - code
+  - number_left
+  WaitingListEntry:
+  - id
+  - event_id
+  - subevent_id
+  - email
+  - name_parts
+  - item_id
+  - variation_id
+  - voucher_id
+  - priority
+  - created
+  - locale
+states:
+  Quota: 'open -> closed | unlimited; availability ranks OK(100) > RESERVED(20) > ORDERED(10) > GONE(0)'
+  WaitingListEntry: 'waiting -> voucher_assigned (one-way); anonymized entries can no longer receive vouchers'
+permissions:
+  organizer:
+  - create
+  - update
+  - delete
+  - close_quota
+  - send_waitinglist_voucher
+  api_client:
+  - create
+  - update
+  - delete
+  buyer:
+  - join_waitinglist
+rules:
+  QUA-R01: A quota is a named capacity pool bound to one event and optionally one subevent, linked to any number of
+    items and variations; a null size means unlimited capacity.
+  QUA-R02: A product's availability is the worst result across all linked quotas, and the remaining number is the
+    smallest quota remainder divided by the units the product consumes per sale.
+  QUA-R03: Quota consumption counts non-canceled positions of orders in status paid or pending; canceled, expired and
+    refunded orders release their consumption.
+  QUA-R04: A quota with release_after_exit stops counting positions whose latest scan on a non-re-entry check-in list
+    is an exit.
+  QUA-R05: Unexpired vouchers with block_quota consume max_usages minus redeemed per affected quota.
+  QUA-R06: Unexpired cart positions consume quota, except positions whose voucher blocks quota and is still valid.
+  QUA-R07: Waiting list entries without an assigned voucher consume quota whenever the waiting list is counted.
+  QUA-R08: "Availability degrades in fixed order: exhausted by paid orders yields GONE, by pending orders, blocking
+    vouchers or waiting list yields ORDERED, by carts yields RESERVED; any leftover yields OK, while null size
+    short-circuits to OK and size 0 to GONE without counting."
+  QUA-R09: A closed quota always reports sold out, and close_when_sold_out automatically closes the quota permanently
+    the first time its computed availability reaches ORDERED or worse.
+  QUA-R11: Quota-affecting writes lock the affected quota rows plus the event so concurrent checkouts cannot
+    oversell, and while read-side availability may come from a per-event cache up to 120 seconds old, the order-time
+    check always recomputes under locks.
+  QUA-R12: A waiting list entry is unique per event, item, variation, subevent and case-insensitive email while no
+    voucher is assigned, up to waiting_list_limit_per_user entries per user.
+  QUA-R13: Sending a waiting-list voucher creates a single-use voucher with block_quota valid for waiting_list_hours,
+    and fails when the product is unavailable without counting the waiting list, the entry already has a voucher, or
+    the email was anonymized.
+  QUA-R14: Automatic waiting-list assignment processes entries ordered by priority descending then creation time,
+    locks all touched quotas, and skips entries whose presale is not running, whose auto-disable deadline passed or
+    whose item is inactive or outside its sales window.
+  QUA-R15: For products mapped to seat categories, waiting-list vouchers are only sent when free seats for that
+    product exceed the already-issued unexpired waiting-list vouchers, since quota alone cannot prove a seat exists.
+use_cases:
+  QUA-UC01:
+    priority: P1
+    story: Buyer sees whether a product can still be bought
+    rules:
+    - QUA-R02
+    - QUA-R03
+    - QUA-R08
+    acceptance:
+    - Given a quota of 10 with 10 paid positions, when availability is computed, then the product reports GONE
+    - Given a quota of 10 with 9 paid and 1 unexpired cart position, when availability is computed, then it reports
+      RESERVED
+  QUA-UC02:
+    priority: P1
+    story: Two buyers race for the last remaining ticket
+    rules:
+    - QUA-R11
+    - QUA-R12
+    acceptance:
+    - Given one seat of quota left, when two checkouts run concurrently, then the quota rows are locked and only one
+      order is created
+  QUA-UC03:
+    priority: P1
+    story: Buyer joins the waiting list of a sold-out product
+    rules:
+    - QUA-R07
+    - QUA-R12
+    acceptance:
+    - Given a sold-out variation, when the buyer submits their email, then a waiting list entry is created
+    - Given an existing voucher-less entry for the same email and product, when the buyer joins again, then the
+      entry is rejected as duplicate
+  QUA-UC04:
+    priority: P1
+    story: Waiting list entry receives a time-limited voucher when capacity frees
+    rules:
+    - QUA-R13
+    - QUA-R14
+    acceptance:
+    - Given a waiting entry and freed quota, when assignment runs, then a single-use quota-blocking voucher valid
+      for the configured hours is created and mailed
+    - Given an entry that already has a voucher, when assignment runs again, then no second voucher is issued
+  QUA-UC05:
+    priority: P2
+    story: Organizer permanently closes a quota once it sold out
+    rules:
+    - QUA-R09
+    acceptance:
+    - Given a quota with close_when_sold_out, when availability first reaches ORDERED, then closed is set and later
+      cancellations do not reopen sales
+  QUA-UC06:
+    priority: P2
+    story: Seated event sends waiting-list vouchers only when seats exist
+    rules:
+    - QUA-R14
+    - QUA-R15
+    acceptance:
+    - Given a product mapped to seat categories with free quota but no free seat, when assignment runs, then no
+      voucher is issued
+edge_cases:
+- Expired cart positions no longer block quota -> QUA-R06
+- Order expires, releasing its pending consumption back to the quota -> QUA-R03
+- Waiting list voucher expires unused, returning its blocked unit to the quota -> QUA-R05
+- Attendee exits and quota with release_after_exit frees the spot -> QUA-R04
+- Waiting-list voucher sent for a product that has no free seat -> QUA-R15
+- Waiting-list assignment runs while the item is inactive -> QUA-R14

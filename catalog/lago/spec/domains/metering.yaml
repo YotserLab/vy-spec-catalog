@@ -1,0 +1,145 @@
+domain: metering
+prefix: MET
+summary: Definition of billable metrics and ingestion, validation, deduplication and routing of usage events.
+patterns: [cache, repository]
+pattern_details:
+  cache:
+    roles:
+      cache: cache.Cache
+      backend: BadgerDB in-memory KV
+      source: Postgres via CDC (Debezium)
+      key: organization_id + metric/charge/subscription code
+    evidence: ["events-processor/cache/cache.go", "events-processor/cache/billable_metrics.go", "events-processor/cache/charges.go", "events-processor/cache/subscriptions.go"]
+    note: "in-memory cache fed by CDC keeps enrichment lookups off the API database"
+  repository:
+    roles:
+      repository: models.ApiStore
+      collaborators: [models.FlagStore, cache per-table stores]
+      storage: Postgres (GORM) and Redis sorted sets
+    evidence: ["events-processor/models/stores.go", "events-processor/models/billable_metrics.go"]
+    note: "ApiStore/FlagStore hide DB and Redis access behind collection-like fetch/flag methods"
+entities:
+  BillableMetric:
+  - id
+  - organization_id
+  - name
+  - code
+  - description
+  - aggregation_type
+  - field_name
+  - recurring
+  - rounding_function
+  - rounding_precision
+  - weighted_interval
+  - expression
+  - deleted_at
+  UsageEvent:
+  - id
+  - organization_id
+  - transaction_id
+  - code
+  - external_subscription_id
+  - properties
+  - metadata
+  - timestamp
+  - precise_total_amount_cents
+  - deleted_at
+  EnrichedEvent:
+  - id
+  - event_id
+  - organization_id
+  - subscription_id
+  - billable_metric_id
+  - charge_id
+  - charge_filter_id
+  - timestamp
+  - properties
+states:
+  UsageEvent: received -> validated -> persisted -> enriched -> billed | rejected | error_webhooked
+  BillableMetric: active -> attached_to_plan -> soft_deleted
+permissions:
+  admin:
+  - create_metric
+  - update_metric
+  - delete_metric
+  - view_events
+  api_client:
+  - ingest_event
+  - ingest_batch
+  - estimate_fees
+rules:
+  MET-R01: A billable metric code is required and unique per organization among metrics whose deleted_at is empty.
+  MET-R02: Supported aggregation types are exactly count, sum, max, unique_count, weighted_sum, latest and legacy custom.
+  MET-R03: Count aggregation stores no field_name; every non-count and non-custom aggregation requires field_name.
+  MET-R04: A recurring billable metric is incompatible with count, max and latest aggregation types.
+  MET-R05: Once a metric is attached to a plan, only name, description and filters remain editable; changing code, aggregation, field, recurrence,
+    rounding or expression is locked or rejected.
+  MET-R06: transaction_id is required for an event and is unique per organization and external_subscription_id; duplicates fail with value_already_exist.
+  MET-R07: A batch event ingest rejects an empty events list and rejects more than 100 events by default, with the limit configurable by LAGO_EVENTS_BATCH_MAX_LENGTH.
+  MET-R08: Event timestamps are finite numbers of seconds, must be at least 1970-01-01T00:00:00Z and before 2300-01-01T00:00:00Z, and optional
+    LAGO_EVENTS_MAX_PAST_DAYS and LAGO_EVENTS_MAX_FUTURE_HOURS windows further restrict them.
+  MET-R09: For sum, max and latest metrics, the configured field_name in event properties must parse as a number or ingestion returns value_is_not_valid_number.
+  MET-R10: An event is matched to subscriptions of the same external id only when started_at truncated to milliseconds is at or before the event
+    timestamp and terminated_at is empty or at or after it.
+  MET-R11: When a backdated recurring-metric event matches no subscription in its timestamp window, it falls back to the currently active subscription
+    with the same external id.
+  MET-R12: If event properties target a wallet code that no active customer wallet has, ingestion emits an event.error webhook with target_wallet_code_not_found
+    instead of rejecting the event.
+  MET-R13: A failed enqueue of post-processing hard-deletes the newly stored event so the client can retry the same transaction_id.
+use_cases:
+  MET-UC01:
+    priority: P1
+    story: API client ingests a usage event for an active subscription
+    rules:
+    - MET-R06
+    - MET-R08
+    - MET-R09
+    - MET-R10
+    acceptance:
+    - Given an active subscription and a sum metric, when the client sends a unique transaction_id with a numeric metered property, then the event
+      is accepted for billing
+    - Given the same organization, subscription and transaction_id already exists, when the client retries ingestion, then the retry is rejected
+      as a duplicate
+    - Given a timestamp before 1970 or after the start of 2300, when the client sends the event, then validation rejects it as out of range
+  MET-UC02:
+    priority: P1
+    story: Admin defines a billable metric used by plans
+    rules:
+    - MET-R01
+    - MET-R02
+    - MET-R03
+    - MET-R04
+    acceptance:
+    - Given a count metric, when the admin saves it, then no aggregation field is stored
+    - Given a sum metric without field_name, when the admin saves it, then validation rejects the metric
+    - Given a recurring count metric, when the admin saves it, then validation rejects the incompatible recurrence
+  MET-UC03:
+    priority: P2
+    story: Admin corrects metric metadata after the metric is attached to a plan
+    rules:
+    - MET-R05
+    acceptance:
+    - Given an attached metric, when the admin edits only its description, then the update succeeds
+    - Given an attached metric, when a strict update changes its aggregation type, then validation rejects the locked field
+  MET-UC04:
+    priority: P2
+    story: API client sends a batch of usage events atomically
+    rules:
+    - MET-R06
+    - MET-R07
+    acceptance:
+    - Given 101 events with the default configuration, when the client posts the batch, then the batch is rejected as too_many_events
+    - Given a duplicate transaction_id inside a valid batch, when events are bulk inserted, then the duplicate is reported and the batch transaction
+      rolls back
+  MET-UC05:
+    priority: P2
+    story: Operations team diagnoses targeted wallet events
+    rules:
+    - MET-R12
+    acceptance:
+    - Given an event targeted at a missing active wallet code, when post-processing runs, then an event.error webhook names target_wallet_code_not_found
+edge_cases:
+- Client retry after a post-process enqueue failure can reuse the same transaction id -> MET-R13
+- Backdated recurring usage outside every subscription period still bills the active subscription -> MET-R11
+- Two events share transaction id but different subscriptions and both are accepted -> MET-R06
+- NaN or infinite numeric timestamp is rejected rather than crashing ingestion -> MET-R08

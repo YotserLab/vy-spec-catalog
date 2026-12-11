@@ -1,0 +1,78 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: operations
+prefix: OPS
+summary: "Background tasks, transcoding and HLS streaming, backups, cache, notifications and file-system tools."
+patterns: [embedded-queue, command, observer, cache]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: [TaskManager.tasks, PodcastManager.downloadQueue]
+      jobs: [Task, PodcastEpisodeDownload]
+      scheduler: CronManager
+    evidence: ["server/managers/TaskManager.js", "server/managers/PodcastManager.js", "server/managers/CronManager.js"]
+    note: "long ops run as in-process tasks; podcast episode downloads sit in an in-app downloadQueue; cron jobs run inside the server"
+  command:
+    roles:
+      command: Task
+      invoker: TaskManager
+      payload: [action, data]
+    evidence: ["server/objects/Task.js", "server/managers/TaskManager.js"]
+    note: "operations created as Task objects via createAndAddTask(action, title, description, showSuccess, data)"
+  observer:
+    roles:
+      subject: SocketAuthority
+      events: [task_started, task_finished, episode_download_queued, episode_download_queue_cleared]
+      listeners: [socket clients, Logger socket listeners]
+    evidence: ["server/SocketAuthority.js", "server/managers/TaskManager.js", "server/managers/PodcastManager.js"]
+    note: "emitter() broadcasts state changes to subscribed socket clients"
+  cache:
+    roles:
+      cache: [CacheManager, ApiCacheManager]
+      keys: [cover image resize, API response]
+      invalidation: ApiCacheManager model hooks
+    evidence: ["server/managers/CacheManager.js", "server/managers/ApiCacheManager.js"]
+    note: "filesystem cover/image cache plus LRU API cache invalidated on model change hooks"
+entities:                   # Entity: [fields]
+  Task: [id, type, data, progress, status]
+  Backup: [id, fullPath, createdAt, size]
+  Stream: [id, sessionId, ffmpeg, playlistPath, segmentLength]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Task: "queued -> running -> done | failed"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  admin: [run-tasks, create-restore-backups, manage-cache, manage-providers, manage-notifications]
+  user: [stream-audio, download-if-permitted]
+rules:
+  OPS-R01: Long operations (scans, merges, metadata writes, cover fetches) run as background tasks with progress tracking; clients poll task status.
+  OPS-R02: Audio playback streams progressively; HLS transcoding via ffmpeg produces segmented output on demand per playback session.
+  OPS-R03: Transcoding forces AAC for incompatible sources such as FLAC when the client requires it; seek uses input seeking for fast start.
+  OPS-R04: Direct file streaming concatenates multi-file books into a single logical stream without re-encoding when possible.
+  OPS-R05: Backups are admin-only, produced as zip archives of server data and restorable through the backup controller.
+  OPS-R06: Cache can be inspected and purged by admins; API metadata responses are cached to reduce provider and DB load.
+  OPS-R07: Notifications (email and in-app) are sent through pluggable managers with per-user settings; failures are logged without breaking the triggering action.
+  OPS-R08: File system endpoints let admins browse server folders for library configuration, restricted to admin-or-up.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  OPS-UC01:
+    priority: P1
+    story: User plays an audiobook that must be transcoded for their browser
+    rules: [OPS-R02, OPS-R03]
+    acceptance:
+      - "Given a FLAC book and a client requiring AAC, when playback starts, then an HLS stream with AAC segments is produced"
+      - "Given a compatible MP3 book, when playback starts, then direct streaming is used without transcoding"
+  OPS-UC02:
+    priority: P1
+    story: Admin creates a backup before upgrading the server
+    rules: [OPS-R05]
+    acceptance:
+      - "Given admin session, when backup is requested, then a zip archive is generated and listed"
+      - "Given a non-admin user, when backup endpoints are called, then access is forbidden"
+  OPS-UC03:
+    priority: P2
+    story: Admin merges books and watches task progress
+    rules: [OPS-R01]
+    acceptance:
+      - "Given a merge request, when the task runs, then progress is reported and completion emits updated item events"
+edge_cases:                 # "situation -> OPS-R01" (each one points to a rule)
+  - "ffmpeg process must be killed on task cancel -> OPS-R01"
+  - "transcode of unsupported codec fails -> OPS-R02"
+  - "backup disk full mid-write -> OPS-R05"

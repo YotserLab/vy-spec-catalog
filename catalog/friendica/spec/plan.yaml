@@ -1,0 +1,83 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  web: "Friendica modular PHP 8.2+ application on Apache or nginx with PHP runtime"
+  orm: "Friendica DB layer over PDO or mysqli against MySQL/MariaDB or PostgreSQL with database.sql schema"
+  jobs: "cron-driven background worker (bin/console) processing federation delivery, retries and maintenance"
+  cache: "optional Redis for locking and caching; file-based fallbacks otherwise"
+  federation: "ActivityPub and diaspora* protocol endpoints signing per-recipient deliveries"
+  frontend: "PHP templates with minimal client-side JavaScript"
+decisions:
+  D01:
+    decision: "Keep all content and contacts in one relational database with soft-delete flags instead of splitting federation state"
+    because: "NF03 relies on URI/URI-ID deduplication and CNT/POST rules need transactional visibility and circle checks in one store"
+    rejected: "separate federation store or graph database for social graph"
+    accepted_loss: "large pods carry federation, messaging and posts in a single schema"
+    revisit_when: "write volume makes the single database a bottleneck"
+  D02:
+    decision: "Queue outbound federation deliveries and retry with backoff instead of delivering synchronously"
+    because: "NF01 requires failed remote deliveries to not block local writes; FED rules describe Delivery records with status and queue"
+    rejected: "synchronous HTTP delivery inside the request path"
+    accepted_loss: "delivery latency adds seconds to minutes depending on the worker interval"
+    revisit_when: "real-time federation expectations require faster delivery"
+  D03:
+    decision: "Sign each outbound activity per recipient inbox and verify inbound signatures before processing"
+    because: "NF02 forbids exposing private posts to unauthorized inboxes; FED-R02 and FED-R05 require per-recipient signatures"
+    rejected: "one shared signature for all recipients or unsigned public-only delivery"
+    accepted_loss: "signature key management adds operational complexity for pod admins"
+    revisit_when: "a federation protocol replaces per-recipient signing"
+  D04:
+    decision: "Deduplicate inbound activities by URI so re-deliveries and relay copies do not create duplicates"
+    because: "NF03 and FED-R04/FED-R07 require idempotent processing of replayed activities"
+    rejected: "processing every delivery independently"
+    accepted_loss: "activity URIs must be globally unique; collisions drop legitimate items"
+    revisit_when: "protocols move to content-addressed IDs"
+data_model:
+  Account: {fields: [id, nickname, account_type, email, verified, deleted, suspended]}
+  Profile: {fields: [id, uid, name, about, location, gender, birthday, photo, header, pubkey], relations: [{to: Account, kind: many-to-one, via: uid}]}
+  Contact: {fields: [id, uid, nurl, type, following, followers, contact_type, blocked, pending, profile_id], relations: [{to: Account, kind: many-to-one, via: uid}, {to: Profile, kind: many-to-one, via: profile_id}, {to: Introduction, kind: one-to-many, via: contact_id}]}
+  Introduction: {fields: [id, uid, cid, sid, contact_id, status, dupe], relations: [{to: Account, kind: many-to-one, via: uid}, {to: Contact, kind: many-to-one, via: contact_id}]}
+  Circle: {fields: [id, uid, name, public, updated], relations: [{to: Account, kind: many-to-one, via: uid}]}
+  RemoteContact: {fields: [url, inbox, sharedinbox, public_key]}
+  Delivery: {fields: [id, item_uri_id, contact_id, status, queue], relations: [{to: Contact, kind: many-to-one, via: contact_id}, {to: Post, kind: many-to-one, via: item_uri_id}]}
+  InboxActivity: {fields: [id, id_uri, type, signature_valid]}
+  Group: {fields: [contact_id, name, profile_id, owner_uid, public], relations: [{to: Contact, kind: one-to-one, via: contact_id}, {to: Profile, kind: many-to-one, via: profile_id}, {to: Account, kind: many-to-one, via: owner_uid}]}
+  Member: {fields: [group_contact_id, user_contact_id, role, pending], relations: [{to: Contact, kind: many-to-one, via: group_contact_id}, {to: Contact, kind: many-to-one, via: user_contact_id}]}
+  Conversation: {fields: [id, uid, contact_id, group_contact_id, unread, unread_reply], relations: [{to: Account, kind: many-to-one, via: uid}, {to: Contact, kind: many-to-one, via: contact_id}, {to: Contact, kind: many-to-one, via: group_contact_id}, {to: Message, kind: one-to-many, via: conversation_id}]}
+  Message: {fields: [id, conversation_id, uid, body, created, edited], relations: [{to: Conversation, kind: many-to-one, via: conversation_id}, {to: Account, kind: many-to-one, via: uid}]}
+  Post: {fields: [uri_id, uid, author_contact_id, post_type, visibility, parent_uri_id, conversation_id, deleted, private, visible, edited, created, attach], relations: [{to: Account, kind: many-to-one, via: uid}, {to: Contact, kind: many-to-one, via: author_contact_id}, {to: Post, kind: many-to-one, via: parent_uri_id}, {to: Conversation, kind: many-to-one, via: conversation_id}]}
+  Poll: {fields: [uri_id, question, ends, multiple_choice], relations: [{to: PollOption, kind: one-to-many, via: poll_id}]}
+  PollOption: {fields: [poll_id, text, votes], relations: [{to: Poll, kind: many-to-one, via: poll_id}]}
+  Report: {fields: [id, reporter_uid, target_type, target_id, reason, status, created], relations: [{to: Account, kind: many-to-one, via: reporter_uid}]}
+  BlocklistEntry: {fields: [domain_or_ip, reason, until]}
+contracts:
+  federation_inbound:
+    kind: event
+    producer: federation
+    consumers: [posts, contacts, groups, messaging, moderation]
+    on_failure: "invalid signatures are rejected before processing; malformed activities are logged and deduplicated retries do not create duplicates"
+    rules: [FED-R04, FED-R05, FED-R06, FED-R07, CNT-R02, POST-R04]
+  federation_outbound:
+    kind: queue
+    producer: posts
+    consumers: [contacts, groups, messaging, federation]
+    on_failure: "failed deliveries are retried with backoff and eventually marked failed without duplicating already-processed activities"
+    rules: [FED-R01, FED-R02, FED-R03, FED-R09, FED-R10, POST-R04]
+  private_messaging:
+    kind: http
+    producer: messaging
+    consumers: [contacts, groups]
+    rules: [MSG-R01, MSG-R02, MSG-R03, MSG-R04, MSG-R05, GRP-R05]
+  moderation_review:
+    kind: screen
+    producer: moderation
+    consumers: [posts, profiles]
+    rules: [MOD-R01, MOD-R02, MOD-R03, MOD-R04, MOD-R05]
+external:
+  - "remote Friendica pods and federated servers (ActivityPub, diaspora*)"
+  - "relay actors redistributing public activities"
+  - "openid/OIDC and other configured login providers"
+structure:
+  - "src/: modular Friendica PHP codebase (App, Module, Core directories)"
+  - "mod/, mods/: bundled and optional addons"
+  - "view/, template/: presentation layer"
+  - "database.sql, bin/console, cron tasks: schema and background workers"

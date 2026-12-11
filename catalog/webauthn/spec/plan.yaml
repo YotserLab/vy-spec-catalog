@@ -1,0 +1,159 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go library (module github.com/go-webauthn/webauthn), go 1.26+"
+  protocol: "WebAuthn/FIDO2 registration and authentication ceremonies; CBOR payloads via fxamacker/cbor"
+  crypto: "crypto/* stdlib + go-webauthn/x; JWT helpers via golang-jwt/jwt; TPM attestation via go-tpm"
+  attestation: "format registry (packed, tpm, android-key, android-safetynet, apple, fido-u2f, none, compound); FIDO MDS behind the metadata.Provider interface"
+  persistence: "none in-library; the relying party stores SessionData between Begin and Finish and Credential records"
+decisions:
+  D01:
+    decision: "Ship as an embeddable Go library, not a service"
+    because: "WebAuthn is relying-party-agnostic protocol logic; a library lets each RP own HTTP transport, sessions and user storage"
+    rejected: "A bundled web server with its own user store"
+    accepted_loss: "Every relying party must implement SessionData persistence, CSRF/origin checks and credential storage"
+    revisit_when: "A maintained reference deployment is requested upstream"
+  D02:
+    decision: "Require server-side SessionData between Begin and Finish, never client-carried state"
+    because: "NF03 and CER-R11: the challenge, origin and allowed-credential binding must be stored atomically and unmodified"
+    rejected: "Stateless signed session blobs returned to the client"
+    accepted_loss: "The relying party needs durable session storage"
+    revisit_when: "A spec-sanctioned stateless ceremony mode is standardized"
+  D03:
+    decision: "Attestation trust is policy-driven via AttestationPolicy plus an optional MDS metadata provider"
+    because: "ATT-R08 and ATT-R09: the zero policy selects the most restrictive behavior and MDS availability varies by authenticator vendor"
+    rejected: "A hardcoded trust anchor list inside the library"
+    accepted_loss: "The relying party must configure the policy correctly for its authenticator fleet"
+    revisit_when: "MDS coverage gaps appear for enterprise authenticators"
+  D04:
+    decision: "A non-increasing authenticator sign counter sets cloneWarning instead of failing the login"
+    because: "AUT-R08: counter resets happen on synced passkeys; hard-failing would lock legitimate users out"
+    rejected: "Rejecting any login whose counter does not advance"
+    accepted_loss: "Cloned authenticators are flagged for the RP rather than blocked by the library"
+    revisit_when: "A relying party requires strict clone rejection as policy"
+data_model:
+  Config:
+    fields:
+      - "rpid: string"
+      - "rpOrigins: list"
+      - "rpOpaqueOrigins: list"
+      - "rpTopOrigins: list"
+      - "timeouts: duration"
+      - "mediation defaults: enum"
+    relations:
+      - {to: WebAuthn, kind: one-to-one, via: config}
+  SessionData:
+    fields:
+      - "challenge: bytes"
+      - "relyingPartyID: string"
+      - "origin: string"
+      - "userID: string"
+      - "allowedCredentialIDs: list"
+      - "expires: timestamp"
+      - "userVerification: enum"
+      - "extensions: json"
+    relations:
+      - {to: Credential, kind: many-to-many, via: allowedCredentialIDs}
+  WebAuthn:
+    fields:
+      - "config: Config"
+    relations: []
+  CredentialCreation:
+    fields:
+      - "response options: PublicKeyCredentialCreationOptions"
+      - "mediation: enum"
+    relations: []
+  Credential:
+    fields:
+      - "id: bytes"
+      - "publicKey: COSE_Key"
+      - "attestationType: string"
+      - "attestationFormat: string"
+      - "transport: list"
+      - "flags: CredentialFlags"
+      - "authenticator: Authenticator"
+      - "attestation: AttestationStatement"
+      - "extensions: json"
+    relations:
+      - {to: Authenticator, kind: many-to-one, via: authenticator}
+      - {to: CredentialFlags, kind: one-to-one, via: flags}
+      - {to: AttestationStatement, kind: one-to-one, via: attestation}
+  AttestationObject:
+    fields:
+      - "fmt: string"
+      - "attStmt: json"
+      - "authData: bytes"
+    relations:
+      - {to: AttestationStatement, kind: one-to-one, via: attStmt}
+  AttestationStatement:
+    fields:
+      - "fmt: string"
+      - "attStmt: json"
+      - "x5c: list"
+      - "sig: bytes"
+      - "certInfo: bytes"
+    relations: []
+  AttestationPolicy:
+    fields:
+      - "required formats: list"
+      - "self attestation rules: enum"
+    relations: []
+  MetadataProvider:
+    fields:
+      - "aaguid lookup: function"
+      - "status: enum"
+    relations: []
+  CredentialAssertion:
+    fields:
+      - "response options: PublicKeyCredentialRequestOptions"
+      - "mediation: enum"
+    relations: []
+  Authenticator:
+    fields:
+      - "aaguid: uuid"
+      - "signCount: integer"
+      - "cloneWarning: boolean"
+      - "attachment: enum"
+    relations: []
+  CredentialFlags:
+    fields:
+      - "userPresent: boolean"
+      - "userVerified: boolean"
+      - "backupEligible: boolean"
+      - "backupState: boolean"
+    relations: []
+contracts:
+  registration-options-endpoint:
+    kind: http
+    producer: ceremonies
+    consumers: [relying-party-app]
+    idempotency: "Every Begin call mints a fresh challenge and produces no persisted side effects (CER-R02, CER-R10)"
+    rules: [CER-R01, CER-R02, REG-R01, REG-R02]
+  registration-finish-endpoint:
+    kind: http
+    producer: registration
+    consumers: [ceremonies, attestation, relying-party-app]
+    idempotency: "Finish consumes the session challenge once; replayed, expired or mismatched sessions fail (CER-R03, REG-R04)"
+    rules: [REG-R04, REG-R05, REG-R08, ATT-R02, ATT-R08, CER-R03]
+  authentication-options-endpoint:
+    kind: http
+    producer: ceremonies
+    consumers: [relying-party-app]
+    idempotency: "BeginLogin and BeginDiscoverableLogin issue fresh challenges per call (CER-R02, AUT-R01, AUT-R02)"
+    rules: [AUT-R01, AUT-R02, CER-R02]
+  authentication-finish-endpoint:
+    kind: http
+    producer: authentication
+    consumers: [ceremonies, attestation, relying-party-app]
+    idempotency: "Assertion verification is single-use per challenge; unknown credential IDs return ErrorUnknownCredential (AUT-R10)"
+    rules: [AUT-R04, AUT-R06, AUT-R08, AUT-R10, CER-R03]
+  mds-metadata-lookup:
+    kind: http
+    producer: attestation
+    consumers: [fido-mds]
+    idempotency: "AAGUID lookups are read-only; the provider caches metadata externally (ATT-R09)"
+    rules: [ATT-R09, ATT-R05]
+external:
+- relying-party-app
+- fido-authenticator
+- fido-mds
+structure: "na: single-module Go library; layout is webauthn/, protocol/, testing/ per the upstream repo"

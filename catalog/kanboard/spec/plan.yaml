@@ -1,0 +1,89 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "PHP application with an MVC-style controller/action dispatch"
+  database: "Driver-agnostic SQL over SQLite, MySQL, PostgreSQL or SQL Server; all dates are unix timestamp integers (NF01)"
+  web: "Apache or Nginx serving the board UI and JSON API actions"
+  board: "Columns and swimlanes scoped per project with integer positions inside each column-swimlane cell"
+  tasks: "Tasks with open/closed flag, recurrence duplication and per-cell position rewriting inside one transaction (NF02)"
+  events: "Typed in-process events fired on every task mutation for listeners and plugins"
+decisions:
+  D01:
+    decision: "Plain integer positions scoped to each column-swimlane cell, fully rewritten on every move inside a single transaction."
+    because: "Simple and correct at Kanboard's scale; every affected cell position is rewritten atomically (BRD-R03, BRD-R05, NF02)."
+    rejected: "Fractional indexing or a gap-based ordering scheme."
+    accepted_loss: "Every move rewrites positions of all open tasks in both source and destination cells."
+    revisit_when: "Boards grow large enough that position rewrites become a measurable bottleneck."
+  D02:
+    decision: "Silent rejection of invalid moves by returning false instead of raising errors."
+    because: "Move validation is project-scoped and invalid input is treated as a no-op for UI robustness (BRD-R04)."
+    rejected: "Exceptions or error pages on invalid move requests."
+    accepted_loss: "Callers cannot distinguish a rejected move from a successful no-op without checking state."
+    revisit_when: "API consumers need explicit error codes for rejected moves."
+  D03:
+    decision: "Recurrence implemented by duplicating the task and linking parent and child in both directions."
+    because: "Each recurrence is an independent task with its own lifecycle; two due-date semantics (from due date vs from completion) are preserved by one flag (TSK-R04, TSK-R05)."
+    rejected: "A scheduler that mutates the same task row in place."
+    accepted_loss: "Recurring series accumulate one row per occurrence with no series-level grouping beyond the parent link."
+    revisit_when: "Users need series-level edit or cancellation semantics."
+data_model:
+  Project:
+    fields: [id, name, is_active, task_limit, per_swimlane_task_limits, owner_id]
+    relations:
+      - {to: Column, kind: one-to-many, via: columns}
+      - {to: Swimlane, kind: one-to-many, via: swimlanes}
+      - {to: Task, kind: one-to-many, via: tasks}
+  Column:
+    fields: [id, title, position, project_id, task_limit, description, hide_in_dashboard]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: Task, kind: one-to-many, via: tasks}
+  Swimlane:
+    fields: [id, name, position, is_active, project_id, description]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: Task, kind: one-to-many, via: tasks}
+  Task:
+    fields: [id, title, description, date_creation, date_completed, date_due, date_started, date_moved, date_modification, color_id, project_id, column_id, swimlane_id, owner_id, creator_id, position, score, is_active, priority, time_spent, time_estimated, reference, recurrence_status, recurrence_trigger, recurrence_factor, recurrence_timeframe, recurrence_basedate, recurrence_parent, recurrence_child]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: Column, kind: many-to-one, via: column_id}
+      - {to: Swimlane, kind: many-to-one, via: swimlane_id}
+      - {to: Task, kind: many-to-one, via: recurrence_parent}
+      - {to: Task, kind: one-to-many, via: recurrence_child}
+contracts:
+  task_move:
+    kind: http
+    producer: tasks
+    consumers: [boards]
+    idempotency: "A move validates task, column and swimlane belong to the same project, then rewrites positions of all open tasks in both cells inside one transaction; repeating the same move is a no-op (BRD-R04, BRD-R05, NF02)."
+    on_failure: "na: synchronous request; invalid moves return false and leave state unchanged (BRD-R04)."
+    rules: [BRD-R04, BRD-R05, BRD-R06, BRD-R07, BRD-R10, TSK-R09]
+  task_events:
+    kind: event
+    producer: tasks
+    consumers: ["Kanboard event listeners and plugins"]
+    idempotency: "Every mutation fires exactly one typed event (create, update, close, open, move_column, move_swimlane, move_position) per change (TSK-R08)."
+    on_failure: "na: in-process event dispatch; a failing listener does not roll back the committed task change."
+    rules: [TSK-R08]
+  recurrence:
+    kind: job
+    producer: tasks
+    consumers: [tasks]
+    idempotency: "Each trigger fires once per matching move; the duplicated child links back via recurrence_parent/recurrence_child so it cannot retrigger the same rule (TSK-R03, TSK-R04)."
+    on_failure: "The duplicate is created synchronously inside the triggering move; a failure aborts the move rather than leaving a half-created recurrence (TSK-R04)."
+    rules: [TSK-R03, TSK-R04, TSK-R05]
+  column_restriction:
+    kind: http
+    producer: boards
+    consumers: [tasks]
+    idempotency: "Restrictions are evaluated per project role and source/destination column pair; the same evaluation yields the same verdict for the same role (BRD-R08)."
+    on_failure: "na: synchronous check; a restricted move is rejected like any other invalid move (BRD-R04)."
+    rules: [BRD-R08, BRD-R09]
+external:
+  - "Kanboard event listeners and plugins"
+  - "Relational database (SQLite, MySQL, PostgreSQL or SQL Server)"
+structure:
+  app/: "Core classes: board, column, swimlane, task and controller actions"
+  assets/: "CSS/JS frontend assets for the board UI"
+  plugins/: "Plugin directory loaded at runtime"
+  doc/: "API and plugin documentation"

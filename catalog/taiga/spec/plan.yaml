@@ -1,0 +1,170 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Python 3 with Django 3.2 and Django REST Framework"
+  db: "PostgreSQL via psycopg2; MySQL supported through the Django ORM"
+  api: "DRF REST API under taiga/apps with routers per app"
+  jobs: "Celery workers on an AMQP broker (RabbitMQ) with a Redis result backend"
+  frontend: "separate Angular SPA (taiga-front) consuming the REST API"
+  ordering: "big-integer timestamp ordering fields and a per-project ref sequence (NF01, NF03)"
+decisions:
+  D01:
+    decision: "One per-project integer sequence allocates refs shared by epics, user stories, tasks and issues"
+    because: "refs must be unique across all four entity types within a project and stable for external references (NF01, USR-R01)"
+    rejected: "per-entity-type sequences or UUID refs"
+    accepted_loss: "a single hot sequence row per project under heavy concurrent creation"
+    revisit_when: "ref allocation contention shows up in large projects or bulk imports"
+  D02:
+    decision: "List ordering uses timestamp-based big integers defaulting to now"
+    because: "append-at-end semantics need no reindexing of siblings on every move (NF03)"
+    rejected: "dense integer positions that shift on every reorder"
+    accepted_loss: "ordering depends on clock granularity and leaves gaps"
+    revisit_when: "sub-millisecond ordering precision or dense ranks become requirements"
+  D03:
+    decision: "Effective permissions are computed as the union of role, public and anonymous permission lists with is_admin override"
+    because: "one project serves members, authenticated non-members and anonymous visitors under a single model (PRJ-R03)"
+    rejected: "per-object ACL tables"
+    accepted_loss: "permissions are coarse-grained lists, not per-entity grants"
+    revisit_when: "per-entity or per-field permissions become necessary"
+  D04:
+    decision: "Sprints are milestones with date ranges plus bulk-move endpoints, not a separate entity"
+    because: "milestone semantics already cover grouping, closure rules and statistics (A02, SPR-R01, SPR-R03)"
+    rejected: "a dedicated sprint table duplicating milestone fields"
+    accepted_loss: "sprint-specific concerns must fit the milestone schema"
+    revisit_when: "sprint planning needs fields milestones cannot hold"
+data_model:
+  Project:
+    fields: [id, name, slug, description, logo, owner_id, is_private, anon_permissions, public_permissions, is_epics_activated, is_backlog_activated, is_kanban_activated, is_wiki_activated, is_issues_activated, is_contact_activated, default_epic_status_id, default_us_status_id, default_points_id, default_task_status_id, default_priority_id, default_severity_id, default_issue_status_id, default_issue_type_id, default_swimlane_id, creation_template_id, blocked_code, archived_code, total_milestones, total_story_points]
+    relations:
+    - {to: Membership, kind: one-to-many, via: project_id}
+    - {to: UserStory, kind: one-to-many, via: project_id}
+    - {to: Task, kind: one-to-many, via: project_id}
+    - {to: Milestone, kind: one-to-many, via: project_id}
+    - {to: Issue, kind: one-to-many, via: project_id}
+    - {to: Epic, kind: one-to-many, via: project_id}
+    - {to: ProjectTemplate, kind: many-to-one, via: creation_template_id}
+  ProjectTemplate:
+    fields: [id, name, description]
+    relations:
+    - {to: Project, kind: one-to-many, via: creation_template_id}
+  Membership:
+    fields: [id, user_id, project_id, role_id, is_admin, email, token, token_expires_at, invited_by_id, invitation_extra_text, user_order, created_at]
+    relations:
+    - {to: Project, kind: many-to-one, via: project_id}
+    - {to: Role, kind: many-to-one, via: role_id}
+  Role:
+    fields: [id, name, slug, permissions, order, computable]
+    relations:
+    - {to: Membership, kind: one-to-many, via: role_id}
+    - {to: RolePoints, kind: one-to-many, via: role_id}
+  UserStory:
+    fields: [id, ref, project_id, milestone_id, owner_id, status_id, is_closed, subject, description, assigned_to_id, assigned_users, points, backlog_order, sprint_order, kanban_order, finish_date, swimlane_id, client_requirement, team_requirement, generated_from_issue_id, generated_from_task_id]
+    relations:
+    - {to: Project, kind: many-to-one, via: project_id}
+    - {to: Milestone, kind: many-to-one, via: milestone_id}
+    - {to: UserStoryStatus, kind: many-to-one, via: status_id}
+    - {to: Task, kind: one-to-many, via: user_story_id}
+    - {to: RolePoints, kind: one-to-many, via: user_story_id}
+    - {to: SprintContent, kind: one-to-many, via: user_story_id}
+    - {to: Epic, kind: many-to-many, via: RelatedUserStory}
+  Task:
+    fields: [id, ref, user_story_id, project_id, milestone_id, owner_id, status_id, subject, us_order, taskboard_order, finished_date, assigned_to_id, is_iocaine]
+    relations:
+    - {to: UserStory, kind: many-to-one, via: user_story_id}
+    - {to: Project, kind: many-to-one, via: project_id}
+    - {to: Milestone, kind: many-to-one, via: milestone_id}
+    - {to: SprintContent, kind: one-to-many, via: task_id}
+  RolePoints:
+    fields: [user_story_id, role_id, points_id]
+    relations:
+    - {to: UserStory, kind: many-to-one, via: user_story_id}
+    - {to: Role, kind: many-to-one, via: role_id}
+    - {to: Points, kind: many-to-one, via: points_id}
+  UserStoryStatus:
+    fields: [id, name, slug, order, is_closed, is_archived, wip_limit]
+    relations:
+    - {to: UserStory, kind: one-to-many, via: status_id}
+  Points:
+    fields: [id, name, value]
+    relations:
+    - {to: RolePoints, kind: one-to-many, via: points_id}
+  Milestone:
+    fields: [id, name, slug, project_id, owner_id, estimated_start, estimated_finish, closed, disponibility, order]
+    relations:
+    - {to: Project, kind: many-to-one, via: project_id}
+    - {to: UserStory, kind: one-to-many, via: milestone_id}
+    - {to: Task, kind: one-to-many, via: milestone_id}
+    - {to: Issue, kind: one-to-many, via: milestone_id}
+    - {to: SprintContent, kind: one-to-many, via: milestone_id}
+  SprintContent:
+    fields: [user_story_id, task_id, issue_id, milestone_id]
+    relations:
+    - {to: Milestone, kind: many-to-one, via: milestone_id}
+    - {to: UserStory, kind: many-to-one, via: user_story_id}
+    - {to: Task, kind: many-to-one, via: task_id}
+    - {to: Issue, kind: many-to-one, via: issue_id}
+  Issue:
+    fields: [id, ref, project_id, milestone_id, owner_id, status_id, type_id, severity_id, priority_id, subject, description, assigned_to_id, finished_date, client_requirement, team_requirement]
+    relations:
+    - {to: Project, kind: many-to-one, via: project_id}
+    - {to: Milestone, kind: many-to-one, via: milestone_id}
+    - {to: IssueStatus, kind: many-to-one, via: status_id}
+    - {to: IssueType, kind: many-to-one, via: type_id}
+    - {to: Severity, kind: many-to-one, via: severity_id}
+    - {to: Priority, kind: many-to-one, via: priority_id}
+    - {to: SprintContent, kind: one-to-many, via: issue_id}
+  IssueStatus:
+    fields: [id, name, slug, order, is_closed]
+    relations:
+    - {to: Issue, kind: one-to-many, via: status_id}
+  IssueType:
+    fields: [id, name, order]
+    relations:
+    - {to: Issue, kind: one-to-many, via: type_id}
+  Severity:
+    fields: [id, name, order]
+    relations:
+    - {to: Issue, kind: one-to-many, via: severity_id}
+  Priority:
+    fields: [id, name, order]
+    relations:
+    - {to: Issue, kind: one-to-many, via: priority_id}
+  Epic:
+    fields: [id, ref, project_id, owner_id, status_id, subject, description, color, epics_order, assigned_to_id, client_requirement, team_requirement]
+    relations:
+    - {to: Project, kind: many-to-one, via: project_id}
+    - {to: RelatedUserStory, kind: one-to-many, via: epic_id}
+  RelatedUserStory:
+    fields: [user_story_id, epic_id, order]
+    relations:
+    - {to: Epic, kind: many-to-one, via: epic_id}
+    - {to: UserStory, kind: many-to-one, via: user_story_id}
+contracts:
+  project-rest-api:
+    kind: http
+    producer: projects
+    consumers: [Angular frontend, third-party API clients]
+    idempotency: "entity refs come from the per-project sequence so retried creates cannot duplicate work items; ordering fields are append-at-end (NF01, NF03)"
+    rules: [PRJ-R01, PRJ-R03, PRJ-R04, PRJ-R06, MBR-R01, MBR-R02]
+  work-tracking-api:
+    kind: http
+    producer: userstories
+    consumers: [Angular frontend]
+    idempotency: "bulk moves and reorders rewrite order fields sequentially in one operation and report updated orders to the client (USR-R09)"
+    rules: [USR-R01, USR-R03, USR-R04, USR-R05, USR-R07, USR-R08, SPR-R05, ISS-R02, EPC-R05]
+  totals-job:
+    kind: job
+    producer: projects
+    consumers: [projects]
+    idempotency: "the totals job recomputes cached counters from current entity state, so repeated runs converge (PRJ-R10)"
+    on_failure: "a failed run leaves previously cached counters in place until the next scheduled execution"
+    rules: [PRJ-R05, PRJ-R10, SPR-R08]
+external:
+- Angular frontend
+- third-party API clients
+- RabbitMQ/AMQP broker
+- Redis result backend
+structure:
+- taiga/apps/: Django apps for projects, userstories, tasks, issues, epics, sprints and members
+- taiga/routers.py: DRF router registration for all apps
+- taiga/celery.py: Celery app wiring the AMQP broker
+- settings/: Django settings modules per environment

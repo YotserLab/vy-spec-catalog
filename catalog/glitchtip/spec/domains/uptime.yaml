@@ -1,0 +1,69 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per line, no repeating another rule.
+domain: uptime
+prefix: UPT
+summary: Uptime monitors that probe HTTP/TCP/SSL/heartbeat endpoints on an interval and debounce state transitions before alerting.
+patterns: [state-machine, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      states: [up, down]
+      entity: Monitor
+      transitions: [_next_state]
+    evidence: ["apps/uptime/tasks.py", "apps/uptime/models.py"]
+    note: "cached_is_up only flips to down after confirmation_threshold consecutive failures; recovery is immediate; every raw result is stored as MonitorCheck"
+  embedded-queue:
+    roles:
+      jobs: [dispatch_checks, perform_checks, send_monitor_notification]
+      scheduler: uptime_counter
+    evidence: ["apps/uptime/tasks.py"]
+    note: "django.tasks @task workers; a Valkey tick counter spreads monitor_ids across interval windows via modulus"
+entities:
+  Monitor: [id, projectId, organizationId, environmentId, name, url, monitorType, interval, timeout, expectedStatus, expectedBody, confirmationThreshold, endpointId, cachedIsUp, cachedLastChange, cachedConsecutiveDown]
+  MonitorCheck: [id, monitorId, organizationId, isUp, isChange, reason, responseTime, data]
+  StatusPage: [id, organizationId, name, isPublic, monitors]
+states:
+  Monitor: "unknown -> up -> down -> up ; down requires confirmation_threshold consecutive failures, recovery is immediate"
+permissions:
+  member: [read, write]
+  admin: [read, write, admin]
+  manager: [read, write, admin]
+  owner: [read, write, admin]
+rules:
+  UPT-R01: A monitor has a type of Ping, GET, POST, TCP Port, SSL or Heartbeat; HTTP types require a valid URL while a Heartbeat monitor has no URL.
+  UPT-R02: Monitor interval is 1-86400 seconds (default 60), timeout is 1-60 seconds (default 20 when unset) and expected_status defaults to 200.
+  UPT-R03: confirmation_threshold (1-100, default 1) is the number of consecutive failed checks before the monitor is officially down; recovery to up happens on the first successful check.
+  UPT-R04: Every probe result is stored as a MonitorCheck with is_up, is_change, reason, response_time and optional failure facts; the raw result is kept even when the official state does not change.
+  UPT-R05: The consecutive-down counter is capped at the confirmation threshold so a long outage cannot overflow the column, and resets to 0 on any successful check.
+  UPT-R06: A monitor state change is recorded as is_change on the check and updates cached_last_change; notifications fire only when the official up/down state actually flips.
+  UPT-R07: A Heartbeat monitor generates an endpoint_id UUID on save that external services ping to signal liveness instead of being probed.
+  UPT-R08: A monitor's URL may omit the scheme; HTTP monitor types are validated as URLs while other types only require a non-empty value.
+  UPT-R09: Failure reasons are enumerated (timeout, wrong status, missing expected body, SSL error, network error, blocked private address) and human-readable text is assembled at read time, not stored.
+  UPT-R10: URL credentials in failure text are redacted before storage or display so secrets never leak into check data.
+  UPT-R11: Status pages are per-organization, optionally public, and list a chosen subset of monitors with their current state.
+  UPT-R12: The number of monitors per organization is capped (default 100 when billing is enabled without a plan override).
+use_cases:
+  UPT-UC01:
+    priority: P1
+    story: Member creates an HTTP monitor and receives a down alert after N failed checks
+    rules: [UPT-R01, UPT-R02, UPT-R03, UPT-R04]
+    acceptance:
+      - "Given a GET monitor with confirmation_threshold 3, when two consecutive checks fail, then the monitor stays up and no notification is sent"
+      - "Given the third consecutive failure, when the check is saved, then the monitor becomes down and a state change is recorded"
+  UPT-UC02:
+    priority: P1
+    story: Heartbeat monitor tracks a cron job via its endpoint
+    rules: [UPT-R07]
+    acceptance:
+      - "Given a Heartbeat monitor, when it is saved, then an endpoint_id exists that can be pinged to mark the job alive"
+  UPT-UC03:
+    priority: P2
+    story: Org publishes a public status page for selected monitors
+    rules: [UPT-R11]
+    acceptance:
+      - "Given a public status page with two monitors, when a visitor opens it without login, then they see both monitors and their current up/down state"
+edge_cases:
+  - "Single failed check with threshold 1 -> UPT-R03"
+  - "Flapping monitor alternating up/down -> UPT-R06"
+  - "Private/reserved target address -> UPT-R09"
+  - "Monitor count above org cap -> UPT-R12"

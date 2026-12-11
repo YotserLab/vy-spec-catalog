@@ -1,0 +1,86 @@
+domain: delivery
+prefix: DLV
+summary: Per-recipient message lifecycle, template rendering, sender adapters, rate limiting, sender verification and transactional messages.
+patterns: [ports-and-adapters, state-machine, embedded-queue, strategy, cache]
+pattern_details:
+  ports-and-adapters:
+    roles:
+      port: Keila.Mailings.SenderAdapters.Adapter
+      registry: Keila.Mailings.SenderAdapters
+      adapters: [Keila.Mailings.SenderAdapters.SMTP, Keila.Mailings.SenderAdapters.SES, Keila.Mailings.SenderAdapters.Mailgun, Keila.Mailings.SenderAdapters.Postmark, Keila.Mailings.SenderAdapters.SendGrid, Keila.Mailings.SenderAdapters.Local]
+    evidence: ["lib/keila/mailings/sender_adapters/adapter.ex", "lib/keila/mailings/sender_adapters.ex", "lib/keila/mailings/sender_adapters/"]
+    note: "behaviour converts sender config to Swoosh config; adapters registered via app env and resolved by name"
+  state-machine:
+    roles:
+      entity: Keila.Mailings.Message
+      drivers: [Keila.Mailings.CampaignRenderWorker, Keila.Mailings.DeliveryWorker]
+    evidence: ["lib/keila/mailings/schemas/message.ex", "lib/keila/mailings/delivery_worker.ex"]
+    note: "status Ecto.Enum unrendered/ready/queued/sent/failed; workers pick rows by status and advance or fail them"
+  embedded-queue:
+    roles:
+      queues: [mailer, campaign_renderer, system]
+      jobs: [Keila.Mailings.DeliveryWorker, Keila.Mailings.CampaignRenderWorker, Keila.Mailings.CampaignRenderRescueWorker, Keila.Mailings.MessagePruner]
+    evidence: ["lib/keila/mailings/delivery_worker.ex", "lib/keila/mailings/campaign_render_worker.ex", "config/config.exs"]
+    note: "Oban unique jobs deliver per-message; rescue worker recovers failed renders, pruner bounds storage"
+  strategy:
+    roles:
+      context: Keila.Mailings.Renderer
+      strategy: Keila.Mailings.Renderer.BodyRenderer
+      impls: [Keila.Mailings.Renderer.BodyRenderer.Mjml, Keila.Mailings.Renderer.BodyRenderer.Html, Keila.Mailings.Renderer.BodyRenderer.Text, Keila.Mailings.Renderer.BodyRenderer.Block, Keila.Mailings.Renderer.BodyRenderer.Markdown]
+    evidence: ["lib/keila/mailings/renderer.ex", "lib/keila/mailings/renderer/body_renderer.ex", "lib/keila/mailings/renderer/body_renderer/"]
+    note: "render_body dispatches on input.type to a BodyRenderer module behind a shared @callback"
+  cache:
+    roles:
+      cache: Keila.Mailings.Renderer.LiquidCache
+      source: Keila.Mailings.Renderer.BodyRenderer
+      key: sha256
+    evidence: ["lib/keila/mailings/renderer/liquid_cache.ex"]
+    note: "GenServer memoizes Solid-parsed Liquid templates with 10-minute TTL and 500-entry cap"
+entities:
+  Message: [recipient_email, subject, html_body, text_body, status, priority, render_attempt, sent_at, receipt]
+  Sender: [name, from_email, from_name, reply_to, verified_from_email, config]
+  SharedSender: [name, adapter, config]
+  RateLimiterState: [sender_id, tokens, updated_at]
+states:
+  Message: unrendered -> ready -> queued -> sent | failed
+permissions:
+  user:
+  - manage_senders
+  - verify_sender
+  - test_delivery
+  subscriber: [na: subscribers never touch delivery configuration]
+  admin: [na: shared senders are instance config, not per-admin runtime actions]
+rules:
+  DLV-R01: Each recipient gets a message in unrendered state; the render worker personalizes template assigns and advances it to ready then queued.
+  DLV-R02: Delivery picks the sender adapter from sender configuration; supported adapters include SMTP, SES, Mailgun, Postmark, SendGrid and a local test adapter.
+  DLV-R03: Changing a sender from_email clears its verified_from_email until re-verified.
+  DLV-R04: Sender verification sends a token email; only the token link marks from_email as verified.
+  DLV-R05: Per-sender and per-adapter rate limits use a token bucket persisted in the database and shared across restarts.
+  DLV-R06: Transactional messages (double opt-in, welcome, sender verification) are delivered outside campaigns.
+  DLV-R07: Delivery and rendering run as background jobs with rescue workers for failed renders.
+  DLV-R08: Old messages are pruned periodically to bound storage growth.
+use_cases:
+  DLV-UC01:
+    priority: P1
+    story: Campaign messages are rendered and delivered
+    rules: [DLV-R01, DLV-R02, DLV-R05, DLV-R07]
+    acceptance:
+    - Given unrendered messages, when the render job runs, then each message gets personalized bodies and moves to ready/queued
+    - Given a rate-limited sender, when the bucket empties, then delivery pauses until tokens refill
+  DLV-UC02:
+    priority: P1
+    story: User configures and verifies a sender
+    rules: [DLV-R03, DLV-R04, DLV-R06]
+    acceptance:
+    - Given a sender with from_email, when changed, then verification is reset
+    - Given the verification email link, when opened, then from_email becomes verified_from_email
+  DLV-UC03:
+    priority: P2
+    story: System sends a transactional message
+    rules: [DLV-R06]
+    acceptance:
+    - Given a double opt-in or welcome event, when triggered, then a transactional message is queued without a campaign
+edge_cases:
+  - "Render failure -> DLV-R07 rescue worker retries"
+  - "Adapter credentials missing -> DLV-R02 delivery fails per message"
+  - "Shared sender used by instance -> DLV-R02 instance-level adapter config"

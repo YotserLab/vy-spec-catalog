@@ -1,0 +1,99 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: consumer
+prefix: CONS
+summary: "Consumer client behavior: long-polling fetches, offset commits and resets, poll-time bounds and transaction isolation."
+patterns: [observer, value-object]
+pattern_details:
+  observer:
+    roles:
+      subject: [KafkaConsumer, ConsumerCoordinator]
+      listeners: [ConsumerRebalanceListener, ConsumerInterceptor, OffsetCommitCallback]
+    evidence: ["clients/src/main/java/org/apache/kafka/clients/consumer/ConsumerRebalanceListener.java", "clients/src/main/java/org/apache/kafka/clients/consumer/ConsumerInterceptor.java", "clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerInterceptors.java"]
+    note: "rebalance, record-consumption and commit events invoke registered listener/interceptor callbacks"
+  value-object:
+    roles:
+      values: [TopicPartition, OffsetAndMetadata, ConsumerRecord]
+    evidence: ["clients/src/main/java/org/apache/kafka/common/TopicPartition.java", "clients/src/main/java/org/apache/kafka/clients/consumer/OffsetAndMetadata.java"]
+    note: "offsets and partitions are immutable attribute-defined types shared across the client API"
+entities:                   # Entity: [fields]
+  TopicPartition:
+  - topic
+  - partition
+  FetchedRecord:
+  - offset
+  - key
+  - value
+  - timestamp
+  CommittedOffset:
+  - group
+  - topic_partition
+  - offset
+  - metadata
+  - commit_timestamp
+  ConsumerFetchOffset:
+  - topic_partition
+  - next_offset
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  CommittedOffset: "committed -> expired -> reset"
+  ConsumerFetchOffset: "fetched -> committed | reset"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  consumer_app:
+  - fetch
+  - commit_offsets
+  - describe_group
+rules:
+  CONS-R01: Consumers fetch from the partition leader using long-polling fetch requests bounded by fetch.max.wait.ms default 500 ms.
+  CONS-R02: fetch.min.bytes default 1 makes the broker answer as soon as any data exists, while larger values trade latency for throughput.
+  CONS-R03: Fetch responses are capped by fetch.max.bytes default 52428800 bytes and max.partition.fetch.bytes default 1048576 bytes per partition.
+  CONS-R04: poll returns at most max.poll.records default 500 records per call.
+  CONS-R05: Records are consumed in offset order within each partition, with no ordering guarantee across partitions.
+  CONS-R06: Committed offsets are stored per group, topic and partition; they are written explicitly or automatically every auto.commit.interval.ms default 5000 ms.
+  CONS-R07: Auto-commit is enabled by default and commits the offsets of the last returned poll, which can skip or duplicate records on rebalance or crash.
+  CONS-R08: A group member must heartbeat within session.timeout.ms default 45000 ms or it is treated as dead and a rebalance starts.
+  CONS-R09: Consumers must call poll within max.poll.interval.ms default 300000 ms; exceeding it removes the member from the group.
+  CONS-R10: auto.offset.reset default latest starts at the log end offset when no valid committed offset exists; earliest resets to the log start.
+  CONS-R11: isolation.level read_committed hides records from aborted transactions; read_uncommitted, the default, returns them.
+  CONS-R12: A committed offset below the current log start offset is invalid and the consumer applies auto.offset.reset.
+  CONS-R13: Seek and position control the fetch offset independently of committed offsets, which only track progress for the group.
+  CONS-R14: Fetch requests carry the current group generation; after a rebalance, stale-generation requests are rejected.
+  CONS-R15: Subscriptions by explicit topic list or regex pattern both resolve to a partition assignment owned by the group protocol.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  CONS-UC01:
+    priority: P1
+    story: Consumer group reads a topic partition by partition
+    rules: [CONS-R01, CONS-R03, CONS-R04, CONS-R05]
+    acceptance:
+    - "Given a partition with data, when the consumer polls, then it receives records in offset order up to max.poll.records"
+    - "Given no new data, when fetch.max.wait.ms elapses, then the fetch returns empty rather than blocking forever"
+  CONS-UC02:
+    priority: P1
+    story: Consumer resumes from committed offsets
+    rules: [CONS-R06, CONS-R07, CONS-R10]
+    acceptance:
+    - "Given a committed offset, when the consumer restarts, then it resumes fetching from that offset"
+    - "Given no committed offset, when auto.offset.reset is latest, then it starts at the log end offset"
+  CONS-UC03:
+    priority: P1
+    story: Group member failure triggers rebalance and reassignment
+    rules: [CONS-R08, CONS-R09, CONS-R14]
+    acceptance:
+    - "Given a member that stops heartbeating past session.timeout.ms, when the coordinator detects it, then a new generation starts and partitions are reassigned"
+    - "Given a rebalance completed, when the old member sends a fetch, then it is rejected for the stale generation"
+  CONS-UC04:
+    priority: P2
+    story: Consumer skips aborted transaction records
+    rules: [CONS-R11]
+    acceptance:
+    - "Given isolation.level read_committed, when a transaction aborts, then its records are never returned to the consumer"
+    - "Given the default read_uncommitted, when aborted records exist, then they are returned"
+  CONS-UC05:
+    priority: P2
+    story: Retention deletes data the consumer had not read
+    rules: [CONS-R12, CONS-R10]
+    acceptance:
+    - "Given the committed offset falls below log start offset, when the consumer fetches, then it resets per auto.offset.reset instead of failing"
+edge_cases:
+- "Committed offset below log start offset after retention -> CONS-R12"
+- "Long processing between polls exceeding max.poll.interval.ms -> CONS-R09"
+- "Fetch response larger than fetch.max.bytes -> CONS-R03"

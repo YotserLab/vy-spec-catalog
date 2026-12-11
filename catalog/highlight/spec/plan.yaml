@@ -1,0 +1,352 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  ingestion_api: "Go public GraphQL service receiving SDK telemetry"
+  dashboard_api: "Go private GraphQL service for the authenticated dashboard"
+  workers: "Go background workers consuming Kafka queues (sessions, errors, logs, traces, metrics)"
+  streaming: "Kafka topics between ingestion API and workers (justified by NF01 and constraints.infra_allowed)"
+  analytics_db: "ClickHouse for session/error/log/trace/metric analytics queries"
+  primary_db: "PostgreSQL for projects, workspaces, auth, alerts and dashboards metadata"
+  object_storage: "S3-compatible object storage for compressed replay payloads (NF02)"
+  frontend: "React SPA dashboard"
+  deployment: "AWS ECS/Fargate task definitions under deploy/ (constraints.infra_allowed)"
+decisions:
+  D01:
+    decision: "Buffer all SDK telemetry on Kafka topics before persistence."
+    because: "Ingestion must absorb high-volume bursts without blocking SDKs (NF01, ING-R01, ING-R03); justified by NF01 and constraints.infra_allowed."
+    rejected: "Synchronous write-through to ClickHouse/Postgres on the ingest request."
+    accepted_loss: "End-to-end visibility is delayed by queue processing; workers must handle dedup and drops (ING-R12)."
+    revisit_when: "Kafka operational cost outweighs ingest volume for self-hosters."
+  D02:
+    decision: "Split the API into a public ingestion graph and a private dashboard graph sharing the model package."
+    because: "Ingestion is unauthenticated and high-volume while the dashboard is authenticated and query-heavy; separate schemas limit blast radius (AUT-R10)."
+    rejected: "Single GraphQL schema for both audiences."
+    accepted_loss: "Two services to deploy and keep schema-compatible."
+    revisit_when: "Federation or a unified schema becomes practical."
+  D03:
+    decision: "Offload large replay payloads to object storage and keep only references in Postgres."
+    because: "Replay blobs are large and rarely queried relationally (NF02, ING-R04)."
+    rejected: "Storing full replay payloads in Postgres."
+    accepted_loss: "Replay reads require an object-storage fetch; payload moves are asynchronous."
+    revisit_when: "Object storage costs or fetch latency dominate."
+  D04:
+    decision: "Group errors by stack-trace fingerprint with optional embedding similarity."
+    because: "Fingerprinting is deterministic and cheap; embeddings catch semantic duplicates when enabled per workspace (ERR-R01, ERR-R07, ERR-R08, WSK-R13)."
+    rejected: "Time-window-only grouping or LLM-based clustering for every error."
+    accepted_loss: "Embedding matching adds model dependency and tuning (similarity threshold)."
+    revisit_when: "Grouping accuracy complaints outweigh embedding cost."
+  D05:
+    decision: "Enforce billing quotas at ingestion time per workspace per product."
+    because: "Metered usage must be bounded before storage cost is incurred (NF03, ING-R02, WSK-R06)."
+    rejected: "Post-hoc quota enforcement or soft deletion only."
+    accepted_loss: "SDKs see quota errors during initialize; over-quota telemetry is dropped (SES-R04)."
+    revisit_when: "Usage-based pricing requires finer-grained metering."
+data_model:
+  Alert:
+    fields: ["id: string", "projectId: ref Project", "metricId: string", "name: string", "productType: enum", "functionType: enum", "functionColumn: string", "query: string", "groupByKey: string", "disabled: bool", "belowThreshold: bool", "thresholdValue: float", "thresholdWindow: int", "thresholdCooldown: int", "thresholdType: enum", "thresholdCondition: enum", "destinations: list"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+      - {to: AlertDestination, kind: one-to-many, via: alertId}
+      - {to: AlertEvent, kind: one-to-many, via: alertId}
+  AlertDestination:
+    fields: ["id: string", "alertId: ref Alert", "destinationType: enum", "typeId: string", "typeName: string", "authorization: json"]
+    relations:
+      - {to: Alert, kind: many-to-one, via: alertId}
+  ErrorAlert:
+    fields: ["id: string", "projectId: ref Project", "query: string", "countThreshold: int", "thresholdWindow: int", "frequency: enum", "disabled: bool", "excludedEnvironments: list", "regexGroups: list"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+  SessionAlert:
+    fields: ["id: string", "projectId: ref Project", "query: string", "countThreshold: int", "thresholdWindow: int", "trackProperties: json", "userProperties: json", "excludeRules: json"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+  LogAlert:
+    fields: ["id: string", "projectId: ref Project", "query: string", "countThreshold: int", "thresholdWindow: int", "belowThreshold: bool"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+  AlertEvent:
+    fields: ["id: string", "alertId: ref Alert", "targetId: string", "sentAt: datetime"]
+    relations:
+      - {to: Alert, kind: many-to-one, via: alertId}
+  Admin:
+    fields: ["id: string", "email: string", "name: string", "firebaseUid: string", "verified: bool", "createdAt: datetime"]
+    relations:
+      - {to: EmailOptOut, kind: one-to-many, via: adminId}
+      - {to: WorkspaceAdmin, kind: one-to-many, via: adminId}
+      - {to: WorkspaceAccessRequest, kind: one-to-many, via: adminId}
+      - {to: SessionComment, kind: one-to-many, via: adminId}
+      - {to: ErrorGroupActivityLog, kind: one-to-many, via: adminId}
+  SSOClient:
+    fields: ["id: string", "clientId: string", "workspaceId: ref Workspace", "config: json"]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+  OAuthClientStore:
+    fields: ["id: string", "clientId: string", "clientSecret: string", "redirectUris: list"]
+  OAuthOperation:
+    fields: ["id: string", "type: enum", "args: json", "sessionId: string"]
+  EmailOptOut:
+    fields: ["id: string", "adminId: ref Admin", "category: enum"]
+    relations:
+      - {to: Admin, kind: many-to-one, via: adminId}
+  RegistrationData:
+    fields: ["id: string", "email: string", "source: string", "createdAt: datetime"]
+  Dashboard:
+    fields: ["id: string", "projectId: ref Project", "name: string", "layout: json", "isDefault: bool", "metrics: list"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+      - {to: DashboardMetric, kind: one-to-many, via: dashboardId}
+  DashboardMetric:
+    fields: ["id: string", "dashboardId: ref Dashboard", "name: string", "description: string", "componentType: enum", "chartType: enum", "aggregator: enum", "thresholds: json", "units: string", "filters: json", "groups: list"]
+    relations:
+      - {to: Dashboard, kind: many-to-one, via: dashboardId}
+      - {to: DashboardMetricFilter, kind: one-to-many, via: metricId}
+  DashboardMetricFilter:
+    fields: ["id: string", "metricId: ref DashboardMetric", "tag: string", "op: enum", "value: string"]
+    relations:
+      - {to: DashboardMetric, kind: many-to-one, via: metricId}
+  SavedSegment:
+    fields: ["id: string", "projectId: ref Project", "name: string", "entityType: enum", "params: json"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+  Graph:
+    fields: ["id: string", "projectId: ref Project", "name: string", "query: string", "chartConfig: json"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+      - {to: Visualization, kind: one-to-many, via: graphId}
+  Visualization:
+    fields: ["id: string", "graphId: ref Graph", "type: enum", "config: json"]
+    relations:
+      - {to: Graph, kind: many-to-one, via: graphId}
+  ErrorObject:
+    fields: ["id: string", "projectId: ref Project", "sessionSecureId: string", "event: string", "type: string", "url: string", "source: string", "stackTrace: string", "timestamp: datetime", "environment: string", "serviceName: string", "serviceVersion: string", "fingerprint: string"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+      - {to: Session, kind: many-to-one, via: sessionSecureId}
+      - {to: ErrorGroup, kind: many-to-one, via: fingerprint}
+  ErrorGroup:
+    fields: ["id: string", "secureId: string", "projectId: ref Project", "event: string", "type: string", "stackTrace: string", "mappedStackTrace: string", "state: enum", "snoozedUntil: datetime", "environments: list", "serviceName: string", "isPublic: bool"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+      - {to: ErrorFingerprint, kind: one-to-many, via: errorGroupId}
+      - {to: ErrorGroupActivityLog, kind: one-to-many, via: errorGroupId}
+  ErrorFingerprint:
+    fields: ["id: string", "errorGroupId: ref ErrorGroup", "fingerprint: string", "score: float"]
+    relations:
+      - {to: ErrorGroup, kind: many-to-one, via: errorGroupId}
+  ErrorTag:
+    fields: ["id: string", "title: string", "description: string", "embedding: vector"]
+  ErrorGroupActivityLog:
+    fields: ["id: string", "errorGroupId: ref ErrorGroup", "adminId: ref Admin", "eventType: enum", "eventData: json"]
+    relations:
+      - {to: ErrorGroup, kind: many-to-one, via: errorGroupId}
+      - {to: Admin, kind: many-to-one, via: adminId}
+  TelemetryPayload:
+    fields: ["id: string", "projectId: ref Project", "sessionSecureId: string", "type: enum", "compressed: bool", "storageKey: string", "processedAt: datetime"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+      - {to: Session, kind: many-to-one, via: sessionSecureId}
+  ReplayEvent:
+    fields: ["id: string", "sessionId: ref Session", "type: enum", "timestamp: datetime", "data: json"]
+    relations:
+      - {to: Session, kind: many-to-one, via: sessionId}
+  MetricPoint:
+    fields: ["id: string", "projectId: ref Project", "sessionSecureId: string", "name: string", "value: float", "timestamp: datetime", "tags: json", "traceId: string"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+      - {to: Session, kind: many-to-one, via: sessionSecureId}
+  LogRecord:
+    fields: ["id: string", "projectId: ref Project", "sessionSecureId: string", "body: string", "level: enum", "timestamp: datetime", "traceId: string"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+      - {to: Session, kind: many-to-one, via: sessionSecureId}
+  ResthookSubscription:
+    fields: ["id: string", "projectId: ref Project", "url: string", "events: list", "secret: string"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+  VercelIntegrationConfig:
+    fields: ["id: string", "workspaceId: ref Workspace", "accessToken: string", "teamId: string"]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+  IntegrationProjectMapping:
+    fields: ["id: string", "integrationId: string", "projectId: ref Project", "externalId: string"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+  IntegrationWorkspaceMapping:
+    fields: ["id: string", "integrationId: string", "workspaceId: ref Workspace", "externalId: string"]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+  SlackChannel:
+    fields: ["id: string", "workspaceId: ref Workspace", "channelId: string", "name: string", "alertMapping: json"]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+  Service:
+    fields: ["id: string", "projectId: ref Project", "name: string", "status: enum", "githubRepoPath: string", "processName: string", "processVersion: string"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+  Project:
+    fields: ["id: string", "name: string", "secret: string", "workspaceId: ref Workspace", "freeTier: bool", "excludedUsers: list", "errorFilters: json", "errorJsonPaths: list", "platforms: list", "rageClickWindowSeconds: int", "rageClickRadiusPixels: int", "rageClickCount: int", "filterChromeExtension: bool"]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+      - {to: ProjectFilterSettings, kind: one-to-one, via: projectId}
+      - {to: ProjectClientSamplingSettings, kind: one-to-many, via: projectId}
+      - {to: SetupEvent, kind: one-to-many, via: projectId}
+      - {to: Session, kind: one-to-many, via: projectId}
+      - {to: ErrorGroup, kind: one-to-many, via: projectId}
+      - {to: Dashboard, kind: one-to-many, via: projectId}
+      - {to: SavedSegment, kind: one-to-many, via: projectId}
+      - {to: Graph, kind: one-to-many, via: projectId}
+      - {to: Alert, kind: one-to-many, via: projectId}
+      - {to: ResthookSubscription, kind: one-to-many, via: projectId}
+      - {to: Service, kind: one-to-many, via: projectId}
+  ProjectFilterSettings:
+    fields: ["id: string", "projectId: ref Project", "sessionSamplingRate: float", "errorSamplingRate: float", "logSamplingRate: float", "traceSamplingRate: float", "metricSamplingRate: float", "perMinuteRateLimits: json", "exclusionQueries: list", "autoResolveStaleErrorsDayInterval: int", "filterSessionsWithoutError: bool"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+  ProjectClientSamplingSettings:
+    fields: ["id: string", "projectId: ref Project", "spanSamplingConfigs: json", "logSamplingConfigs: json"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+  SetupEvent:
+    fields: ["id: string", "projectId: ref Project", "type: enum", "createdAt: datetime"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+  Session:
+    fields: ["id: string", "secureId: string", "projectId: ref Project", "clientId: string", "identified: bool", "identifier: string", "email: string", "ip: string", "city: string", "country: string", "browserName: string", "osName: string", "length: int", "activeLength: int", "hasErrors: bool", "hasRageClicks: bool", "hasComments: bool", "viewed: bool", "starred: bool", "isPublic: bool", "withinBillingQuota: bool", "excluded: bool", "excludedReason: string", "privacySetting: enum", "eventCounts: json", "pagesVisited: int"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+      - {to: ReplayEvent, kind: one-to-many, via: sessionId}
+      - {to: SessionComment, kind: one-to-many, via: sessionId}
+      - {to: SessionExport, kind: one-to-many, via: sessionId}
+      - {to: SessionInsight, kind: one-to-many, via: sessionId}
+  SessionComment:
+    fields: ["id: string", "sessionId: ref Session", "adminId: ref Admin", "type: enum", "body: string", "createdAt: datetime"]
+    relations:
+      - {to: Session, kind: many-to-one, via: sessionId}
+      - {to: Admin, kind: many-to-one, via: adminId}
+      - {to: CommentReply, kind: one-to-many, via: commentId}
+  CommentReply:
+    fields: ["id: string", "commentId: ref SessionComment", "authorId: string", "body: string"]
+    relations:
+      - {to: SessionComment, kind: many-to-one, via: commentId}
+  SessionExport:
+    fields: ["id: string", "sessionId: ref Session", "type: enum", "url: string", "error: string", "targetEmails: list"]
+    relations:
+      - {to: Session, kind: many-to-one, via: sessionId}
+  SessionInsight:
+    fields: ["id: string", "sessionId: ref Session", "insight: string"]
+    relations:
+      - {to: Session, kind: many-to-one, via: sessionId}
+  Organization:
+    fields: ["id: string", "name: string", "billingEmail: string", "admins: list", "trialEndDate: datetime", "planTier: enum", "monthlySessionLimit: int"]
+  Workspace:
+    fields: ["id: string", "name: string", "admins: list", "projects: list", "planTier: enum", "retentionPeriod: int", "errorsRetentionPeriod: int", "logsRetentionPeriod: int", "tracesRetentionPeriod: int", "metricsRetentionPeriod: int", "monthlyLimits: json", "maxCostCents: int", "trialEndDate: datetime", "allowMeterOverage: bool", "stripeCustomerId: string", "enableBillingLimits: bool"]
+    relations:
+      - {to: Project, kind: one-to-many, via: workspaceId}
+      - {to: WorkspaceAdmin, kind: one-to-many, via: workspaceId}
+      - {to: WorkspaceInviteLink, kind: one-to-many, via: workspaceId}
+      - {to: AllWorkspaceSettings, kind: one-to-one, via: workspaceId}
+      - {to: SSOClient, kind: one-to-many, via: workspaceId}
+      - {to: SlackChannel, kind: one-to-many, via: workspaceId}
+      - {to: VercelIntegrationConfig, kind: one-to-many, via: workspaceId}
+      - {to: IntegrationWorkspaceMapping, kind: one-to-many, via: workspaceId}
+  WorkspaceAdmin:
+    fields: ["adminId: ref Admin", "workspaceId: ref Workspace", "role: enum", "projectIds: list"]
+    relations:
+      - {to: Admin, kind: many-to-one, via: adminId}
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+  WorkspaceInviteLink:
+    fields: ["id: string", "workspaceId: ref Workspace", "inviteeEmail: string", "inviteeRole: enum", "expirationDate: datetime", "secret: string", "projectIds: list"]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+  WorkspaceAccessRequest:
+    fields: ["id: string", "adminId: ref Admin", "lastRequestedWorkspace: string"]
+    relations:
+      - {to: Admin, kind: many-to-one, via: adminId}
+  AllWorkspaceSettings:
+    fields: ["id: string", "workspaceId: ref Workspace", "aiApplication: bool", "aiInsights: bool", "aiQueryBuilder: bool", "errorEmbeddingsGroup: bool", "enableBillingLimits: bool"]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+contracts:
+  sdk-ingestion:
+    kind: http
+    producer: Highlight SDK
+    consumers: [ingest]
+    idempotency: "initialize_session returns client sampling config; beacon flag cleared by next non-beacon payload (ING-R07, ING-R11)"
+    rules: "ING-R01, ING-R02, ING-R05, ING-R07, ING-R09, ING-R10, ING-R11"
+  telemetry-pipeline:
+    kind: queue
+    producer: ingest
+    consumers: [sessions, errors, integrations]
+    idempotency: "payloads carry type and session references; dropped before persistence when excluded (ING-R12, ING-R13)"
+    on_failure: "large payloads spill to object storage keeping only a reference (ING-R04, NF02)"
+    rules: "ING-R03, ING-R04, ING-R06, ING-R08, ING-R12, ING-R13, ING-R14"
+  error-grouping:
+    kind: job
+    producer: ingest
+    consumers: [errors]
+    idempotency: "each error matched to a group by fingerprint or embedding before creating a new group (ERR-R01, ERR-R02)"
+    on_failure: "errors without session still ingest by service/environment (ING-R05)"
+    rules: "ERR-R01, ERR-R02, ERR-R06, ERR-R07, ERR-R08, ERR-R11, ERR-R13"
+  alert-dispatch:
+    kind: job
+    producer: alerts
+    consumers: [Slack, Discord, Microsoft Teams, webhook endpoints, SMTP mail service]
+    idempotency: "cooldown prevents notification spam; each firing records an alert event (ALT-R04, ALT-R09)"
+    on_failure: "disabled alerts stop evaluating; failed sends surface as alert events (ALT-R10)"
+    rules: "ALT-R02, ALT-R04, ALT-R05, ALT-R06, ALT-R07, ALT-R08, ALT-R09, ALT-R10"
+  resthook-events:
+    kind: event
+    producer: integrations
+    consumers: [webhook endpoints]
+    idempotency: "subscriptions register per project for configured event types with a signing secret (INT-R03)"
+    on_failure: "disconnecting an integration removes tokens without deleting telemetry (INT-R10)"
+    rules: "INT-R03, INT-R09, INT-R10"
+  session-export:
+    kind: job
+    producer: sessions
+    consumers: [SMTP mail service]
+    idempotency: "export stores a URL or error on the SessionExport record (SES-R07)"
+    on_failure: "export record keeps error field for retry/inspection (SES-R07)"
+    rules: "SES-R07"
+  stripe-billing:
+    kind: http
+    producer: Stripe
+    consumers: [workspaces]
+    idempotency: "stripe customer id links usage meters to billing; invalid billing blocks metered products (WSK-R08, INT-R07)"
+    rules: "WSK-R06, WSK-R07, WSK-R08, WSK-R09, WSK-R12, INT-R07"
+  dashboard-analytics:
+    kind: http
+    producer: dashboards
+    consumers: [ClickHouse]
+    idempotency: "dashboards, alerts and search share one filter language (DSH-R09, ALT-R12)"
+    rules: "DSH-R01, DSH-R06, DSH-R07, DSH-R08, DSH-R09, DSH-R10"
+  admin-auth:
+    kind: http
+    producer: auth
+    consumers: [Firebase, SSO identity provider]
+    idempotency: "provider session tokens exchanged once for a dashboard session; unverified platform emails rejected (AUT-R02, AUT-R03, AUT-R06)"
+    rules: "AUT-R01, AUT-R02, AUT-R03, AUT-R04, AUT-R05, AUT-R06, AUT-R10"
+  vercel-integration:
+    kind: http
+    producer: Vercel
+    consumers: [integrations]
+    idempotency: "access token and team id stored server-side, never exposed via public API (INT-R04, INT-R09)"
+    rules: "INT-R04, INT-R09"
+external:
+  - Highlight SDK
+  - ClickHouse
+  - S3-compatible object storage
+  - Stripe
+  - Slack
+  - Discord
+  - Microsoft Teams
+  - webhook endpoints
+  - SMTP mail service
+  - Firebase
+  - SSO identity provider
+  - Vercel
+  - Jira
+  - Linear
+  - ClickUp
+  - HubSpot
+  - Zapier
+structure: "Go services under backend/ (public-graph, private-graph, workers), frontend/ React SPA, deploy/ AWS task definitions, infra/cloudformation"

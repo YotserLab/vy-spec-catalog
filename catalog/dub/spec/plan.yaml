@@ -1,0 +1,119 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  frontend: "Next.js 15 + React 19 monorepo (turbo/pnpm) under apps/web with Tailwind"
+  backend: "Next.js API routes and server actions; no separate backend service"
+  database: "PlanetScale MySQL via Prisma ORM with schema split under apps/web/prisma/schema (NF03)"
+  cache: "Upstash Redis for edge-cached link resolution and click deduplication (NF01, ANA-R01)"
+  analytics: "Tinybird (ClickHouse) columnar store fed by click events; relational counters on the link row (ANA-R07)"
+  jobs: "Upstash QStash for durable outbound webhook delivery and scheduled work"
+decisions:
+  D01:
+    decision: "Link resolution is served from an edge-cached copy of the link data"
+    because: "the redirect hot path must not hit the primary database at click volume (NF01, RED-R12)"
+    rejected: "resolving every redirect through a relational database query"
+    accepted_loss: "link edits propagate to the edge cache with a delay"
+    revisit_when: "cache invalidation latency becomes user-visible"
+  D02:
+    decision: "Click analytics go to Tinybird while transactional state stays in PlanetScale MySQL"
+    because: "click volume and query shape differ fundamentally from workspace/link CRUD"
+    rejected: "storing every click row in the relational database"
+    accepted_loss: "two datastores to keep consistent; stats counters denormalized onto Link"
+    revisit_when: "analytics queries need transactional joins with link state"
+  D03:
+    decision: "Outbound webhooks are delivered through QStash with a consecutive-failure counter that auto-disables dead endpoints"
+    because: "webhook delivery needs durable retries without running in-process workers (WHK-R04, WHK-R06)"
+    rejected: "fire-and-forget HTTP posts from the request path"
+    accepted_loss: "delivery latency is queue-bound, not synchronous"
+    revisit_when: "customers demand synchronous webhook confirmation"
+  D04:
+    decision: "Every tenant-scoped row carries projectId and uniqueness is enforced per workspace (domain+key, workspace+externalId)"
+    because: "multi-tenant isolation must hold at the database level, not only in application filters (LNK-R02, LNK-R12, NF03)"
+    rejected: "relying on application-level workspace checks alone"
+    accepted_loss: "every query must remember the workspace scope"
+    revisit_when: "row-level security replaces application scoping"
+data_model:
+  ClickEvent:
+    fields: [click_id, link_id, workspace_id, domain, key, url, timestamp, ip, identity_hash, continent, country, region, city, latitude, longitude, ua, referer, qr, trigger]
+    relations:
+    - {to: Link, kind: many-to-one, via: link_id}
+  LinkStats:
+    fields: [clicks, leads, conversions, sales, saleAmount, lastClicked, lastLeadAt, lastConversionAt]
+    relations:
+    - {to: Link, kind: one-to-one, via: id}
+  Domain:
+    fields: [id, slug, verified, primary, archived, placeholder, expiredUrl, notFoundUrl, linkRetentionDays, lastChecked, projectId, createdAt]
+    relations:
+    - {to: RegisteredDomain, kind: one-to-many, via: domainId}
+    - {to: DefaultDomains, kind: one-to-many, via: projectId}
+    - {to: Link, kind: one-to-many, via: domain}
+  RegisteredDomain:
+    fields: [id, slug, projectId, domainId, renewalFee, expiresAt, autoRenewalDisabledAt]
+    relations:
+    - {to: Domain, kind: many-to-one, via: domainId}
+  DefaultDomains:
+    fields: [id, projectId, dubsh, chatgpt, sptifi, gitnew]
+    relations: []
+  Link:
+    fields: [id, domain, key, url, shortLink, archived, expiresAt, expiredUrl, disabledAt, password, trackConversion, proxy, rewrite, ios, android, geo, testVariants, testStartedAt, testCompletedAt, externalId, tenantId, publicStats, doIndex, clicks, leads, conversions, sales, saleAmount, projectId, userId, folderId, createdAt, updatedAt]
+    relations:
+    - {to: Domain, kind: many-to-one, via: domain}
+    - {to: LinkTag, kind: one-to-many, via: id}
+    - {to: LinkWebhook, kind: one-to-many, via: id}
+    - {to: ClickEvent, kind: one-to-many, via: id}
+    - {to: LinkResolution, kind: one-to-many, via: id}
+  Tag:
+    fields: [id, name, color, projectId]
+    relations:
+    - {to: LinkTag, kind: one-to-many, via: id}
+  LinkTag:
+    fields: [id, linkId, tagId]
+    relations:
+    - {to: Link, kind: many-to-one, via: linkId}
+    - {to: Tag, kind: many-to-one, via: tagId}
+  LinkResolution:
+    fields: [domain, key, clickId, ip, country, region, city, userAgent, referer, trigger, timestamp]
+    relations:
+    - {to: Link, kind: many-to-one, via: clickId}
+  Webhook:
+    fields: [id, projectId, installationId, receiver, name, url, secret, triggers, linkScope, consecutiveFailures, lastFailedAt, disabledAt, createdAt]
+    relations:
+    - {to: LinkWebhook, kind: one-to-many, via: id}
+    - {to: FolderWebhook, kind: one-to-many, via: id}
+  LinkWebhook:
+    fields: [id, linkId, webhookId]
+    relations:
+    - {to: Link, kind: many-to-one, via: linkId}
+    - {to: Webhook, kind: many-to-one, via: webhookId}
+  FolderWebhook:
+    fields: [id, folderId, webhookId]
+    relations:
+    - {to: Webhook, kind: many-to-one, via: webhookId}
+contracts:
+  link_resolution:
+    kind: http
+    producer: redirection
+    consumers: [links, analytics]
+    idempotency: "redirects are safe to retry; clicks deduplicate per identity hash per domain+key per hour (ANA-R01, RED-R12)"
+    rules: [RED-R01, RED-R03, RED-R07, RED-R08, RED-R12, ANA-R01, ANA-R03]
+  outbound_webhooks:
+    kind: event
+    producer: webhooks
+    consumers: [webhook_receivers]
+    idempotency: "each event carries a unique evt_ id so receivers deduplicate (WHK-R03)"
+    on_failure: "failed deliveries increment consecutiveFailures; at 20 failures the webhook is auto-disabled and owners notified (WHK-R04, WHK-R06)"
+    rules: [WHK-R01, WHK-R02, WHK-R04, WHK-R06, WHK-R09]
+  analytics_pipeline:
+    kind: event
+    producer: analytics
+    consumers: [tinybird]
+    idempotency: "click events carry unique click_id; aggregation recomputes counters idempotently (ANA-R07)"
+    on_failure: "on cache-backend failure the click is dropped rather than risking pipeline overload (ANA-R09)"
+    rules: [ANA-R01, ANA-R05, ANA-R07, ANA-R09]
+  domain_verification:
+    kind: http
+    producer: domains
+    consumers: [domain_registrar]
+    idempotency: "verification is retried up to 3 attempts spaced 2.5s before reporting failure (DOM-R02)"
+    rules: [DOM-R01, DOM-R02, DOM-R07]
+external: [tinybird, webhook_receivers, domain_registrar]
+structure: "pnpm/turbo monorepo: apps/web (Next.js app + prisma + ui), packages/{utils,ui,email,workers,tailwind-config}"

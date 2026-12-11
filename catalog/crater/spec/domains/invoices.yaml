@@ -1,0 +1,201 @@
+domain: invoices
+prefix: INV
+summary: Invoice lifecycle with independent status and paid_status fields, due amount tracking, overdue flagging,
+  retrospective edit control, public PDF links and recurring invoices that generate invoices on a cron schedule.
+patterns: [state-machine, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      states: [STATUS_DRAFT, STATUS_SENT, STATUS_VIEWED, STATUS_COMPLETED]
+      paid_states: [STATUS_UNPAID, STATUS_PARTIALLY_PAID, STATUS_PAID]
+      entity: Invoice
+    evidence: ["app/Models/Invoice.php"]
+    note: "two parallel status fields: lifecycle status and paid_status; check:invoices:status cron flags overdue"
+  embedded-queue:
+    roles:
+      jobs: [GenerateInvoicePdfJob]
+      scheduler: Console\Kernel
+      recurring: RecurringInvoice.generateInvoice
+    evidence: ["app/Jobs/GenerateInvoicePdfJob.php", "app/Console/Kernel.php", "app/Models/RecurringInvoice.php"]
+    note: "PDF regeneration is queued on create/update; ACTIVE recurring invoices each register a cron schedule that generates a DRAFT invoice"
+entities:
+  Invoice:
+  - id
+  - company_id
+  - customer_id
+  - creator_id
+  - recurring_invoice_id
+  - invoice_date
+  - due_date
+  - invoice_number
+  - status
+  - paid_status
+  - overdue
+  - sent
+  - viewed
+  - due_amount
+  - template_name
+  - discount
+  - discount_type
+  - discount_val
+  - sub_total
+  - tax
+  - total
+  - currency_id
+  - exchange_rate
+  - base_sub_total
+  - base_discount_val
+  - base_tax
+  - base_total
+  - base_due_amount
+  - unique_hash
+  InvoicePaidStatus:
+  - invoice_id
+  - value
+  InvoiceItem:
+  - id
+  - invoice_id
+  - item_id
+  - name
+  - description
+  - quantity
+  - price
+  - discount_type
+  - discount_val
+  - total
+  - tax
+  InvoiceTax:
+  - id
+  - invoice_id
+  - invoice_item_id
+  - tax_type_id
+  - percent
+  - amount
+  RecurringInvoice:
+  - id
+  - company_id
+  - customer_id
+  - creator_id
+  - starts_at
+  - frequency
+  - next_invoice_at
+  - limit_by
+  - limit_count
+  - limit_date
+  - status
+  - send_automatically
+  - sub_total
+  - tax
+  - total
+  - currency_id
+  - exchange_rate
+  - due_amount
+states:
+  Invoice: DRAFT -> SENT | SENT -> VIEWED | VIEWED -> COMPLETED | DRAFT -> COMPLETED | SENT -> COMPLETED
+  InvoicePaidStatus: UNPAID -> PARTIALLY_PAID | UNPAID -> PAID | PARTIALLY_PAID -> PAID | PARTIALLY_PAID -> UNPAID
+    | PAID -> PARTIALLY_PAID | PAID -> UNPAID
+  RecurringInvoice: ACTIVE -> ON_HOLD | ACTIVE -> COMPLETED | ON_HOLD -> ACTIVE | ON_HOLD -> COMPLETED
+permissions:
+  admin:
+  - create_invoice
+  - update_invoice
+  - delete_invoice
+  - send_invoice
+  - manage_recurring_invoices
+  member:
+  - view_invoice
+  - create_invoice
+  - update_invoice
+  customer:
+  - view_own_invoices
+  api_client:
+  - use_token_abilities
+rules:
+  INV-R01: Creating an invoice requires invoice_date, customer_id, a non-empty items array, a template_name and an
+    invoice_number unique within the company; due_date is nullable and defaults to invoice_due_date_days after the
+    invoice date when invoice_set_due_date_automatically is YES.
+  INV-R02: 'An invoice tracks two independent fields: status (DRAFT, SENT, VIEWED, COMPLETED) and paid_status
+    (UNPAID, PARTIALLY_PAID, PAID); new invoices start DRAFT or SENT and always UNPAID.'
+  INV-R03: due_amount starts equal to total; recomputation looks at the remainder after a payment - zero marks the
+    invoice COMPLETED and PAID, a remainder equal to total marks it UNPAID and any other remainder marks it
+    PARTIALLY_PAID while keeping the pre-payment status via the sent and viewed flags.
+  INV-R04: Marking an invoice SENT through the status endpoint sets the sent flag; marking it COMPLETED forces
+    paid_status PAID and due_amount zero even without a payment.
+  INV-R05: Totals are trusted as sent in integer cents; the server derives base_sub_total, base_discount_val,
+    base_tax, base_total and base_due_amount by multiplying each by the exchange rate.
+  INV-R06: When the customer currency differs from the company currency the request must carry exchange_rate; when
+    both match, exchange_rate is forced to 1.
+  INV-R07: 'The retrospective_edits setting gates invoice editing: allow permits any change,
+    disable_on_invoice_sent blocks edits after SENT, disable_on_invoice_partial_paid after PARTIALLY_PAID and
+    disable_on_invoice_paid after PAID.'
+  INV-R08: Deleting an invoice is rejected when payments are linked to it; allowed deletions are done in bulk
+    through a delete endpoint and also remove the invoice transactions.
+  INV-R09: A daily job flags overdue on invoices whose due_date passed and whose status is not COMPLETED or DRAFT;
+    overdue is a boolean flag, not a status value.
+  INV-R10: Each invoice carries a unique_hash powering the public PDF route /invoices/pdf/{hash} subject to the
+    public-link expiry settings.
+  INV-R11: Invoice numbers come from the per-company invoice template and are validated unique per company on both
+    create and update.
+  INV-R12: A recurring invoice stores a raw cron expression as frequency and a starts_at; next_invoice_at is
+    computed from both whenever the recurring invoice is saved.
+  INV-R13: 'Recurring invoice status is ACTIVE, ON_HOLD or COMPLETED; limit_by is NONE, COUNT or DATE and
+    limit_count is required only for COUNT while limit_date is required only for DATE.'
+  INV-R14: The scheduler registers one cron job per ACTIVE recurring invoice in the company's timezone;
+    generateInvoice creates a full DRAFT UNPAID invoice copying items, taxes, totals and custom fields, and when
+    send_automatically is set the invoice is emailed to the customer.
+  INV-R15: Deleting a recurring invoice only detaches the children by nulling their recurring_invoice_id; the
+    generated invoices survive.
+use_cases:
+  INV-UC01:
+    priority: P1
+    story: Invoice goes from draft to paid through payments
+    rules:
+    - INV-R01
+    - INV-R02
+    - INV-R03
+    - INV-R04
+    acceptance:
+    - Given a new invoice of total 100, when it is created, then status is DRAFT, paid_status UNPAID and due_amount
+      100
+    - Given a SENT invoice, when a payment of 40 is applied, then paid_status becomes PARTIALLY_PAID, due_amount 60
+      and status stays SENT
+    - Given the same invoice, when a payment of 60 is applied, then status becomes COMPLETED and paid_status PAID
+  INV-UC02:
+    priority: P1
+    story: Retrospective edits setting blocks editing a paid invoice
+    rules:
+    - INV-R07
+    - INV-R08
+    acceptance:
+    - Given retrospective_edits disable_on_invoice_paid, when an update targets a PAID invoice, then the update is
+      rejected
+    - Given an invoice with a recorded payment, when bulk delete includes it, then deletion is rejected for that
+      invoice
+  INV-UC03:
+    priority: P1
+    story: Recurring invoice generates and emails an invoice
+    rules:
+    - INV-R12
+    - INV-R13
+    - INV-R14
+    acceptance:
+    - Given an ACTIVE recurring invoice with frequency '0 9 * * 1' and starts_at next Monday, when it is saved, then
+      next_invoice_at equals the next Monday 09:00 in the company timezone
+    - Given that recurring invoice with send_automatically true, when the scheduler fires, then a DRAFT UNPAID
+      invoice copying items and totals is created and emailed to the customer
+  INV-UC04:
+    priority: P2
+    story: Past-due invoice is flagged overdue
+    rules:
+    - INV-R09
+    acceptance:
+    - Given a SENT invoice with due_date yesterday, when the daily check runs, then overdue becomes true while
+      status stays SENT
+    - Given a DRAFT invoice with due_date yesterday, when the daily check runs, then overdue stays false
+edge_cases:
+- Payment deleted after invoice reached PAID -> INV-R03
+- Status endpoint sends COMPLETED on an unpaid invoice -> INV-R04
+- Update changes invoice_number to one already used in the company -> INV-R11
+- Recurring invoice limit_by COUNT without limit_count -> INV-R13
+- Scheduler runs while a recurring invoice is ON_HOLD -> INV-R13, INV-R14
+- Recurring invoice is deleted after generating children -> INV-R15

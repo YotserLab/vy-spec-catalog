@@ -1,0 +1,83 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Next.js application with API routes and Prisma ORM"
+  database: "PostgreSQL for relational data; ClickHouse as the analytics event store (treated as one logical store)"
+  tracker: "Lightweight client tracker script posting events to the collection endpoint"
+  hosting: "Docker Compose self-hosted image (ghcr.io/umami-software/umami)"
+decisions:
+  D01:
+    decision: "Sessions and visits are derived, not stored per visitor: ids are hashes of website id, IP, user agent, rotating salt and distinct id"
+    because: "Privacy-by-design requires that no cookie or raw IP is persisted; hashing keeps sessions linkable only ephemerally (NF01, SES-R01)"
+    rejected: "Server-set tracking cookies or storing raw IPs"
+    accepted_loss: "Fingerprint rotation (VPN, IP changes) splits one human into several sessions"
+    revisit_when: "Accuracy requirements force a consent-gated identity mechanism"
+  D02:
+    decision: "Event analytics live in ClickHouse while configuration stays in PostgreSQL behind a single logical store"
+    because: "High-volume event writes need columnar storage while websites and teams stay relational; both backends are interchangeable at the spec level (A02)"
+    rejected: "Writing all analytics events into PostgreSQL only"
+    accepted_loss: "Two storage systems must be migrated and backed up together"
+    revisit_when: "ClickHouse operational cost exceeds its write-throughput benefit"
+  D03:
+    decision: "Bot traffic is discarded at collection time with a deceptive success payload"
+    because: "Fake success prevents bots from retrying or fingerprinting the filter while keeping dashboards clean (NF02, CLT-R01)"
+    rejected: "Returning an error status for detected bots"
+    accepted_loss: "Bot detection false positives silently drop legitimate events"
+    revisit_when: "False-positive reports justify a sampling or quarantine path"
+data_model:
+  WebsiteEvent:
+    fields: [id, websiteId, sessionId, visitId, createdAt, urlPath, urlQuery, pageTitle, hostname, referrerPath, referrerQuery, referrerDomain, eventType, eventName, tag, utmSource, utmMedium, utmCampaign, utmContent, utmTerm, gclid, fbclid, msclkid, ttclid, lifatid, twclid, lcp, inp, cls, fcp, ttfb]
+    relations:
+      - {to: Website, kind: many-to-one, via: websiteId}
+      - {to: Session, kind: many-to-one, via: sessionId}
+      - {to: Visit, kind: many-to-one, via: visitId}
+  Session:
+    fields: [id, websiteId, browser, os, device, screen, language, country, region, city, distinctId, createdAt]
+    relations:
+      - {to: Website, kind: many-to-one, via: websiteId}
+      - {to: Visit, kind: one-to-many, via: sessionId}
+  Visit:
+    fields: [id, sessionId, startedAt]
+    relations:
+      - {to: Session, kind: many-to-one, via: sessionId}
+  SessionLink:
+    fields: [websiteId, sessionId, distinctId, createdAt]
+    relations:
+      - {to: Website, kind: many-to-one, via: websiteId}
+      - {to: Session, kind: many-to-one, via: sessionId}
+  Website:
+    fields: [id, name, domain, resetAt, userId, teamId, createdBy, shareId, deletedAt, createdAt]
+    relations:
+      - {to: WebsiteEvent, kind: one-to-many, via: websiteId}
+      - {to: Session, kind: one-to-many, via: websiteId}
+      - {to: ShareLink, kind: one-to-many, via: websiteId}
+  ShareLink:
+    fields: [id, websiteId, token, createdAt]
+    relations:
+      - {to: Website, kind: many-to-one, via: websiteId}
+contracts:
+  tracker_endpoint:
+    kind: http
+    producer: Umami Tracker Script
+    consumers: [collection]
+    idempotency: "Each request appends its events; a signed collection cache token lets repeat calls skip the website lookup (CLT-R09)"
+    on_failure: "na: synchronous http; bots get a fake success payload and malformed payloads are rejected or sanitized (CLT-R01, CLT-R11)"
+    rules: "Bot traffic is discarded with a deceptive success -> CLT-R01; unknown website ids are rejected before tracking -> CLT-R10"
+  dashboard_api:
+    kind: http
+    producer: Umami Dashboard
+    consumers: [websites, sessions]
+    idempotency: "Stats reads are pure queries over stored events; reset only filters by resetAt without deleting rows (WEB-R01)"
+    on_failure: "na: synchronous http; unauthorized reads return forbidden"
+    rules: "Website ownership is either user or team, never both -> WEB-R04; deleting a website is a soft delete -> WEB-R02"
+  share_link_stats:
+    kind: http
+    producer: Share Link Visitor
+    consumers: [websites]
+    idempotency: "Read-only stats query keyed by the share token; no state is mutated"
+    on_failure: "na: synchronous http; invalid or revoked tokens are rejected"
+    rules: "A share link exposes read-only stats of exactly one website without login -> WEB-R03"
+external:
+  - Umami Tracker Script
+  - Umami Dashboard
+  - Share Link Visitor
+structure: "Next.js app directory, prisma/ schema, db/ analytics store definitions, docker/ deployment assets"

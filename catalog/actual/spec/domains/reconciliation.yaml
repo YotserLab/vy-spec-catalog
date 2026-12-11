@@ -1,0 +1,62 @@
+domain: reconciliation
+prefix: REC
+summary: Import and bank-sync reconciliation that matches incoming transactions to existing rows by imported id then fuzzy criteria, and merges or inserts accordingly.
+patterns: [chain-of-responsibility]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      handler: matchTransactions
+      handlers: ["exact imported_id lookup", "fuzzy match by payee", "first candidate within a date window"]
+      request: "incoming imported transaction"
+    evidence: ["packages/loot-core/src/server/accounts/sync.ts"]
+    note: "each incoming transaction passes through ordered matchers until one claims it; unmatched rows are inserted"
+entities:
+  Transaction: [id, account, amount, date, payee, imported_id, imported_payee, category, notes, cleared, reconciled, is_parent, parent_id, raw_synced_data]
+  ImportedTransaction: [amount, date, payee_name, notes, imported_id, cleared, raw, subtransactions]
+states:
+  Transaction: "unmatched -> matched(merged) | inserted(new); matched rows stay live or tombstoned"
+permissions:
+  owner: [import, reconcile, preview]
+  shared_user: [import, reconcile]
+  api_client: [import]
+rules:
+  REC-R01: "Bank-sync normalization derives cleared from the provider booked flag, requires date and payee name, converts amount to integer cents and stores the raw payload as JSON."
+  REC-R02: "Imported transactions carry an imported_id from the provider; cleared rows without one fall back to an account-prefixed internal id."
+  REC-R03: "Matching precedence is exact imported_id within the same account first, then fuzzy candidates within plus or minus 7 days with equal amount in the same account."
+  REC-R04: "Fuzzy matching runs in two passes: first preferring candidates with the same payee, then taking the first still-unmatched candidate; candidates are ranked by date distance with rows lacking imported_id preferred on ties."
+  REC-R05: "Strict id checking skips fuzzy candidates when both the incoming and existing transaction carry different imported_ids."
+  REC-R06: "A matched transaction updates only fields that are empty on the existing row; existing payee, category and notes always win over imported values."
+  REC-R07: "Already reconciled (locked) transactions are never modified by reconciliation; they appear as ignored in previews."
+  REC-R08: "Cleared or date changes on a matched parent propagate to all its split children."
+  REC-R09: "Unmatched transactions insert as new rows, or as split parents with children when subtransactions are supplied; cleared defaults to the reconciliation option, normally true."
+  REC-R10: "Tombstoned transactions are excluded from matching unless the per-account reimport-deleted preference allows reimport, which defaults to true."
+  REC-R11: "Preview mode returns added ids, updated ids and per-transaction preview entries without writing any changes."
+  REC-R12: "New payees referenced only by actually used transactions are created during reconciliation; unused candidate payees are dropped."
+  REC-R13: "Transactions flagged skipTransaction still consume their position in match ordering but are neither imported nor merged."
+use_cases:
+  REC-UC01:
+    priority: P1
+    story: Owner imports a bank statement file
+    rules: [REC-R03, REC-R04, REC-R09]
+    acceptance:
+      - "Given a transaction with an imported_id matching an existing row, when reconcile runs, then the existing row is updated instead of duplicated"
+      - "Given no id match but same amount within 7 days, when reconcile runs, then the nearest-date candidate is merged"
+      - "Given no candidate, when reconcile runs, then a new transaction is inserted with cleared true"
+  REC-UC02:
+    priority: P1
+    story: Owner previews an import before committing
+    rules: [REC-R07, REC-R11]
+    acceptance:
+      - "Given isPreview true, when reconcile runs, then added/updated ids and preview details are returned and no rows change"
+      - "Given a matched reconciled transaction, when preview runs, then it is reported as ignored"
+  REC-UC03:
+    priority: P2
+    story: Bank sync feeds transactions continuously
+    rules: [REC-R01, REC-R02, REC-R05, REC-R12]
+    acceptance:
+      - "Given provider payloads, when normalization runs, then cleared follows booked, amounts are integer cents and raw data is preserved"
+      - "Given two rows with conflicting imported_ids, when strict checking applies, then fuzzy matching is skipped for that pair"
+edge_cases:
+  - "Tombstoned match with reimport enabled -> REC-R10 transaction reinserted"
+  - "Parent match with cleared change -> REC-R08 children inherit cleared and date"
+  - "Skipped transaction flag -> REC-R13 excluded from import but still consumed in matching order"

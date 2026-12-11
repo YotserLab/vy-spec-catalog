@@ -1,0 +1,239 @@
+stack:
+  server: Go single binary exposing gRPC plus grpc-gateway HTTP/JSON, OFREP and OpenFeature endpoints
+  storage: 'pluggable backends: git (primary for v2), filesystem, SQL databases, DynamoDB'
+  schema: versioned CUE schemas validating flag YAML documents at ingestion
+  authz: Rego (OPA) authorization policies evaluated per request
+  frontend: React admin UI (out of scope)
+decisions:
+  D01:
+    decision: Use git as the primary storage backend for v2, with filesystem and SQL as alternatives
+    because: ENV-R05 documents git as primary; versioned YAML gives reviewable, auditable flag changes
+    rejected: database-only storage for flag definitions
+    accepted_loss: git operations on the read path are mitigated by built evaluation snapshots
+    revisit_when: evaluation latency requires a dedicated cache layer
+  D02:
+    decision: Serve whole-namespace evaluation snapshots to client-side evaluators
+    because: EVL-R08 lets clients fetch all flags and segments in one payload instead of per-flag calls
+    rejected: per-flag remote evaluation from every client
+    accepted_loss: clients can run stale snapshots between polls
+    revisit_when: snapshot size or freshness becomes an issue
+  D03:
+    decision: Evaluate rank-ordered first-match rules with normalized rollout weights and crc32 entity bucketing
+    because: RUL-R01..RUL-R09 give deterministic, allocation-free evaluation
+    rejected: random or stateful per-request allocation
+    accepted_loss: authors must keep rule ranks non-decreasing
+    revisit_when: rulesets grow beyond comfortable rank management
+  D04:
+    decision: Evaluate authorization with Rego policies through an interceptor
+    because: ACC-R07 needs a flexible policy engine beyond fixed roles
+    rejected: hard-coded RBAC role checks
+    accepted_loss: operators must author and maintain Rego policies
+    revisit_when: simple RBAC suffices for most deployments
+data_model:
+  Authentication:
+    fields:
+    - subject
+    - method
+    - provider
+    - metadata
+    - expires_at
+    - created_at
+    relations:
+    - to: AuthenticationMethod
+      kind: many-to-one
+      via: method
+  AuthenticationMethod:
+    fields:
+    - method
+    - enabled
+  AuthorizationPolicy:
+    fields:
+    - name
+    - rego_source
+  Environment:
+    fields:
+    - name
+    - default
+    - storage
+    - directory
+    - scm
+  Namespace:
+    fields:
+    - key
+    - name
+    - description
+    - labels
+  EnvironmentStorage:
+    fields:
+    - type
+    - repository
+    - branch
+    - path
+  EvaluationRequest:
+    fields:
+    - namespace_key
+    - flag_key
+    - entity_id
+    - request_id
+    - context
+    - reference
+    relations:
+    - to: Namespace
+      kind: many-to-one
+      via: namespace_key
+  EvaluationResponse:
+    fields:
+    - flag_key
+    - request_id
+    - match
+    - reason
+    - variant_key
+    - variant_attachment
+    - enabled
+    - segment_keys
+    relations:
+    - to: Namespace
+      kind: many-to-one
+      via: namespace_key
+  EvaluationSnapshot:
+    fields:
+    - namespace_key
+    - flags
+    - segments
+    relations:
+    - to: Namespace
+      kind: many-to-one
+      via: namespace_key
+  Flag:
+    fields:
+    - key
+    - type
+    - name
+    - description
+    - enabled
+    - default_variant
+    - metadata
+    - created_at
+    - updated_at
+  Variant:
+    fields:
+    - key
+    - name
+    - description
+    - attachment
+    - default
+    relations:
+    - to: Flag
+      kind: many-to-one
+      via: flag_key
+  Rule:
+    fields:
+    - id
+    - flag_key
+    - rank
+    - segment_operator
+    - segments
+    - distributions
+    relations:
+    - to: Flag
+      kind: many-to-one
+      via: flag_key
+    - to: Segment
+      kind: many-to-one
+      via: segments
+  Distribution:
+    fields:
+    - variant
+    - rollout
+    relations:
+    - to: Variant
+      kind: many-to-one
+      via: variant
+  Rollout:
+    fields:
+    - rank
+    - type
+    - description
+    - segment
+    - threshold
+    relations:
+    - to: Segment
+      kind: many-to-one
+      via: segment
+  Segment:
+    fields:
+    - key
+    - name
+    - description
+    - match_type
+    - constraints
+  Constraint:
+    fields:
+    - type
+    - property
+    - operator
+    - value
+    - description
+contracts:
+  flag_evaluation_api:
+    kind: http
+    producer: evaluation
+    consumers:
+    - Flipt SDK clients and applications
+    idempotency: evaluation is a pure read; request_id is echoed for correlation
+    rules:
+    - EVL-R01
+    - EVL-R02
+    - EVL-R03
+    - EVL-R04
+    - EVL-R05
+    - EVL-R09
+    - EVL-R10
+  evaluation_snapshot:
+    kind: http
+    producer: evaluation
+    consumers:
+    - Client-side evaluators
+    idempotency: snapshot is a consistent point-in-time read of a namespace at a reference
+    rules:
+    - EVL-R08
+    - ENV-R07
+  scm_sync:
+    kind: event
+    producer: environments
+    consumers:
+    - SCM providers (GitHub/GitLab/Gitea/Azure/Bitbucket)
+    idempotency: webhook sync converges to the committed revision; duplicate deliveries are harmless
+    on_failure: a failed sync leaves the last good snapshot in place; a manual reconcile re-triggers sync (ENV-R06)
+    rules:
+    - ENV-R02
+    - ENV-R03
+    - ENV-R06
+  authentication_flows:
+    kind: http
+    producer: access
+    consumers:
+    - Identity providers (OIDC/GitHub/JWT/Kubernetes)
+    idempotency: authorize/callback exchanges are single-use; issued authentications carry expiry
+    rules:
+    - ACC-R01
+    - ACC-R02
+    - ACC-R05
+    - ACC-R06
+  analytics_events:
+    kind: event
+    producer: evaluation
+    consumers:
+    - Analytics sinks
+    idempotency: each evaluation emits at most one analytics event
+    on_failure: analytics emission is best-effort and must never fail the evaluation response (EVL-R06)
+    rules:
+    - EVL-R06
+    - EVL-R07
+external:
+- Flipt SDK clients and applications
+- Client-side evaluators
+- SCM providers (GitHub/GitLab/Gitea/Azure/Bitbucket)
+- Identity providers (OIDC/GitHub/JWT/Kubernetes)
+- Analytics sinks
+structure: 'na: upstream repository layout is out of scope; the spec describes the product surface only'

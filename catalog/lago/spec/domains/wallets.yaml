@@ -1,0 +1,165 @@
+domain: wallets
+prefix: WAL
+summary: Prepaid customer wallets, credit top-ups, restrictions, consumption ordering and automatic threshold refills.
+entities:
+  Wallet:
+  - id
+  - organization_id
+  - customer_id
+  - name
+  - code
+  - status
+  - currency
+  - rate_amount
+  - balance_cents
+  - credits_balance
+  - consumed_amount_cents
+  - consumed_credits
+  - ongoing_balance_cents
+  - credits_ongoing_balance
+  - expiration_at
+  - priority
+  - allowed_fee_types
+  - traceable
+  - invoice_requires_successful_payment
+  - terminated_at
+  WalletTransaction:
+  - id
+  - wallet_id
+  - organization_id
+  - invoice_id
+  - credit_note_id
+  - status
+  - transaction_type
+  - transaction_status
+  - source
+  - amount
+  - credit_amount
+  - remaining_amount_cents
+  - priority
+  - metadata
+  - settled_at
+  - failed_at
+  RecurringTransactionRule:
+  - id
+  - wallet_id
+  - trigger
+  - interval
+  - threshold_credits
+  - paid_credits
+  - granted_credits
+  - status
+  - invoice_requires_successful_payment
+  WalletTarget:
+  - id
+  - wallet_id
+  - billable_metric_id
+  - organization_id
+states:
+  Wallet: active -> terminated
+  WalletTransaction: pending -> settled | failed
+permissions:
+  admin:
+  - create_wallet
+  - update_wallet
+  - terminate_wallet
+  - top_up
+  - void_credits
+  finance_operator:
+  - view_balance
+  - top_up
+  - void_credits
+  api_client:
+  - create_wallet
+  - top_up
+  - void_credits
+rules:
+  WAL-R01: Wallet rate_amount must be greater than zero and currency must be a supported ISO currency.
+  WAL-R02: Wallet priority is an integer from 1 to 50, defaults to 50, and wallets apply in priority, expiration ascending with empty expiration
+    last, then creation order.
+  WAL-R03: An active wallet code is unique per customer; when omitted it is generated from the parameterized wallet name or default, with an epoch
+    suffix if already taken.
+  WAL-R04: Paid top-up minimum and maximum amounts must be positive when set, and maximum cannot be lower than minimum.
+  WAL-R05: Wallet transaction status is pending, settled or failed; transaction type is inbound or outbound; transaction status is purchased,
+    granted, voided or invoiced; source is manual, interval, threshold or x402.
+  WAL-R06: Top-up credit amounts must be decimal values from 0 through 10^25 - 1, and transaction metadata accepts at most 15 keys.
+  WAL-R07: A top-up on a terminated wallet is rejected, and a credit amount that converts to zero monetary cents at the wallet rate is rejected
+    as amount_rounds_to_zero.
+  WAL-R08: Voided credits cannot exceed the wallet credits_balance; targeting a specific inbound grant requires a traceable wallet and remaining_amount_cents
+    greater than zero.
+  WAL-R09: Only traceable inbound granted transactions initialize remaining_amount_cents, while outbound transactions must never have remaining_amount_cents.
+  WAL-R10: Available inbound transactions are consumed in priority order, granted before purchased, voided or invoiced, then creation order.
+  WAL-R11: Applying a settled paid top-up is idempotent for an already settled transaction and otherwise settles it and increases balance_cents
+    and credits_balance atomically.
+  WAL-R12: Consuming a wallet transaction decreases balance_cents and credits_balance and increases consumed_credits and consumed_amount_cents
+    by the same transaction amounts.
+  WAL-R13: Wallet fee applicability first requires matching currency; targeted usage applies only to the wallet code, otherwise the wallet must
+    target the metric, allow the fee type or be unrestricted.
+  WAL-R14: Ongoing usage is allocated to larger positive fee amounts first; a threshold-rule wallet absorbs all remaining applicable usage and
+    may go negative, while other wallets stop at their real balance except the final overflow wallet.
+  WAL-R15: Threshold top-ups are skipped when ongoing balance plus pending top-ups is above threshold, enqueue a unique transaction after 2 seconds,
+    report bursts of at least 3 top-ups in 10 minutes, and back off for 1 hour after a failed paid top-up until one settles.
+use_cases:
+  WAL-UC01:
+    priority: P1
+    story: Admin creates a prepaid wallet and grants initial credits
+    rules:
+    - WAL-R01
+    - WAL-R03
+    - WAL-R07
+    - WAL-R11
+    acceptance:
+    - Given a customer without an active wallet of the same code, when the admin creates a wallet with positive rate and granted credits, then
+      the wallet becomes active and the top-up is scheduled
+    - Given credits that round to zero cents at the wallet rate, when creation is attempted, then validation rejects amount_rounds_to_zero
+  WAL-UC02:
+    priority: P1
+    story: API client tops up an active wallet
+    rules:
+    - WAL-R05
+    - WAL-R06
+    - WAL-R07
+    - WAL-R09
+    - WAL-R11
+    acceptance:
+    - Given an active wallet, when the client sends valid paid credits, then a pending inbound transaction is created and settlement increases
+      the balance
+    - Given a terminated wallet, when the client sends a top-up, then it is rejected as wallet_is_terminated
+    - Given a settled transaction is applied twice, when the second application runs, then it is a no-op
+  WAL-UC03:
+    priority: P1
+    story: Billing consumes prepaid credits for usage
+    rules:
+    - WAL-R10
+    - WAL-R12
+    - WAL-R13
+    - WAL-R14
+    acceptance:
+    - Given two applicable wallets with different priorities, when usage is allocated, then the lower numeric priority wallet is used first
+    - Given usage in a different currency, when allocation runs, then the wallet is not applicable
+    - Given a wallet with an active threshold rule, when usage exceeds its balance, then it absorbs the overflow and may go negative
+  WAL-UC04:
+    priority: P2
+    story: Finance operator voids unused granted credits
+    rules:
+    - WAL-R08
+    - WAL-R09
+    acceptance:
+    - Given voided credits above credits_balance, when the operator submits the transaction, then validation rejects insufficient_credits
+    - Given a traceable grant with remaining amount, when the operator targets it, then the void can proceed
+    - Given an untraceable wallet, when the operator targets a transaction, then validation rejects wallet_not_traceable
+  WAL-UC05:
+    priority: P2
+    story: Wallet automatically refills when usage crosses its threshold
+    rules:
+    - WAL-R15
+    acceptance:
+    - Given ongoing balance plus pending top-ups above the threshold, when the threshold check runs, then no new top-up is enqueued
+    - Given a failed automatic paid top-up 30 minutes ago and none settled since, when the threshold check runs, then another paid top-up is skipped
+      during backoff
+edge_cases:
+- Two active wallets for the same customer collide on generated code -> WAL-R03
+- Paid top-up minimum is configured above maximum -> WAL-R04
+- Granted credits are consumed before purchased credits at the same priority -> WAL-R10
+- Threshold wallet rule fires repeatedly during a usage burst -> WAL-R15
+- Targeted event usage bypasses unrestricted wallets and applies only to the named wallet -> WAL-R13

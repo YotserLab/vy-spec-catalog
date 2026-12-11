@@ -1,0 +1,85 @@
+domain: orders
+prefix: ORD
+summary: Order status lifecycle, draft editability, cancellation, fulfillment, returns and derived event side effects.
+patterns: [observer, embedded-queue]
+pattern_details:
+  observer:
+    roles:
+      subject: order and checkout lifecycle
+      listeners: webhook event types
+    evidence: [saleor/webhook/event_types.py]
+    note: domain events are emitted as webhook event types delivered to subscribed apps
+  embedded-queue:
+    roles:
+      queue: celery
+      workers: saleor celery workers
+    evidence: [saleor/celeryconf.py]
+    note: asynchronous work such as webhook delivery runs as celery tasks inside the project
+entities:
+  Order: [id, number, status, origin, channel_id, user_id, total, authorize_status, charge_status, checkout_token]
+  OrderLine: [id, order_id, variant_id, quantity, quantity_fulfilled, unit_price, is_shipping_required]
+  Fulfillment: [id, order_id, status, tracking_number, fulfillment_order]
+  FulfillmentLine: [id, fulfillment_id, order_line_id, quantity, stock_id]
+states:
+  Order: "draft -> unconfirmed -> unfulfilled -> partially fulfilled -> fulfilled; unfulfilled or partially fulfilled -> canceled; fulfilled -> partially returned -> returned; unconfirmed -> expired"
+  Fulfillment: "waiting for approval -> fulfilled -> returned | refunded | replaced | canceled"
+permissions:
+  customer: [read_own]
+  staff: [create_draft, update_draft, confirm, cancel, fulfill, approve, refund, return]
+  app: [read, update, cancel, fulfill]
+  system: [expire, update_status]
+rules:
+  ORD-R01: "Order status values are draft, unconfirmed, unfulfilled, partially fulfilled, fulfilled, partially returned, returned, canceled and expired."
+  ORD-R02: "Only draft and unconfirmed orders are editable through draft-order modification flows."
+  ORD-R03: "Checkout-created orders have origin checkout; staff-created editable orders have origin draft, replacement drafts use reissue, and imports may use bulk create."
+  ORD-R04: "Cancellation is atomic with creation of the cancellation event, deallocation of unfulfilled stock, status update, webhook emission and customer notification scheduling."
+  ORD-R05: "Cancelling an order sets status canceled and releases allocations for unfulfilled lines rather than deleting the order."
+  ORD-R06: "Fulfillment status values include waiting for approval, fulfilled, refunded, returned, refunded and returned, replaced, and canceled."
+  ORD-R07: "Fulfillment creation or approval updates stock allocations, creates fulfillment events, recalculates order status and emits order update webhooks in the same successful flow."
+  ORD-R08: "When site auto-approval is disabled, new fulfillments remain waiting for approval until a staff user or app approves them."
+  ORD-R09: "Order status becomes fulfilled only when all fulfillable quantities are fulfilled; partial quantities produce partially fulfilled."
+  ORD-R10: "Returned quantities move the order to partially returned until all relevant lines are returned, then returned."
+  ORD-R11: "Automatic confirmation settings can move newly created non-draft orders out of unconfirmed status, while draft orders remain staff-controlled."
+  ORD-R12: "Non-shippable gift-card lines can be fulfilled automatically after payment when the channel enables automatic fulfillment for them."
+  ORD-R13: "Order authorize and charge statuses are derived aggregates rather than independent fulfillment states."
+  ORD-R14: "Order events and asynchronous order webhooks are emitted only after the database transaction that creates the state change commits."
+  ORD-R15: "Order confirmation, cancellation, fulfillment, refund and return operations create auditable order events identifying user or app actors when present."
+use_cases:
+  ORD-UC01:
+    priority: P1
+    story: Staff fulfills part of an order
+    rules: [ORD-R06, ORD-R07, ORD-R08, ORD-R09]
+    acceptance:
+      - "Given two unfulfilled units and a fulfillment for one, when fulfillment succeeds, then the order is partially fulfilled"
+      - "Given auto-approval disabled, when fulfillment is created, then it waits for approval before final fulfillment effects"
+  ORD-UC02:
+    priority: P1
+    story: Staff cancels an unfulfilled order
+    rules: [ORD-R04, ORD-R05, ORD-R15]
+    acceptance:
+      - "Given allocated stock and no fulfillment, when cancellation succeeds, then stock is deallocated and status is canceled"
+      - "Given cancellation occurs, when events are inspected, then an order cancellation event exists"
+  ORD-UC03:
+    priority: P1
+    story: Customer returns all items
+    rules: [ORD-R06, ORD-R10]
+    acceptance:
+      - "Given a fulfilled order with all lines returned, when return processing finishes, then order status is returned"
+  ORD-UC04:
+    priority: P2
+    story: Automatic gift-card fulfillment runs after payment
+    rules: [ORD-R12]
+    acceptance:
+      - "Given a channel with automatic non-shippable gift-card fulfillment, when payment completes, then gift-card lines are fulfilled without warehouse shipment"
+  ORD-UC05:
+    priority: P2
+    story: Staff edits a draft order
+    rules: [ORD-R02, ORD-R03]
+    acceptance:
+      - "Given status draft, when staff updates lines, then editing is allowed"
+      - "Given status unfulfilled, when the same edit is attempted, then it is rejected"
+edge_cases:
+  - "Cancellation event succeeds but webhook worker restarts -> ORD-R04, ORD-R14"
+  - "Partially fulfilled order canceled -> ORD-R05"
+  - "One line replaced rather than returned -> ORD-R06"
+  - "Automatic status update after refund -> ORD-R13"

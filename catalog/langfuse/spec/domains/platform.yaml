@@ -1,0 +1,89 @@
+domain: platform
+prefix: PLT
+summary: "Cross-cutting platform concerns: plans and entitlements, media, batch exports, audit logs, retention, encryption, model pricing and saved views."
+patterns: [state-machine, embedded-queue, ports-and-adapters, factory, outbox]
+pattern_details:
+  state-machine:
+    roles:
+      entity: BatchExport
+      states: "QUEUED -> PROCESSING -> COMPLETED | FAILED | CANCELLED"
+      guards: "5-minute heartbeat; 15-minute abandonment window before a new export is allowed"
+    evidence: ["web/src/features/batch-exports/server/batchExport.ts", "worker/src/queues/batchExportQueue.ts", "worker/src/features/batchExport/"]
+  embedded-queue:
+    roles:
+      queues: [BatchExport, DataRetentionProcessingQueue, CloudSpendAlertQueue]
+      workers: [batchExportQueue]
+    evidence: ["packages/shared/src/server/queues.ts", "worker/src/queues/batchExportQueue.ts"]
+  ports-and-adapters:
+    roles:
+      port: StorageService
+      adapters: [S3StorageService, AzureBlobStorageService, GoogleCloudStorageService, OCIObjectStorageService]
+    evidence: ["packages/shared/src/server/services/StorageService.ts"]
+    note: "media, batch exports and ingestion blobs sit behind one StorageService interface across four providers"
+  factory:
+    roles:
+      factory: StorageServiceFactory
+      products: [S3StorageService, AzureBlobStorageService, GoogleCloudStorageService, OCIObjectStorageService]
+    evidence: ["packages/shared/src/server/services/StorageService.ts"]
+    note: "getInstance selects the provider implementation from the credentials type or env defaults"
+  outbox:
+    roles:
+      outbox: audit_log_staging
+      relay: audit-log-relay
+      destination: "ClickHouse audit_logs"
+    evidence: ["worker/src/features/audit-log-relay/index.ts"]
+    note: "web stages audit rows in Postgres; the worker relays them to ClickHouse and deletes staging only after insert acknowledgement"
+entities:
+  Plan: [id, name, entitlements, entitlement_limits]
+  Media: [id, project_id, entity_type, entity_id, field, content_type, bucket_path]
+  BatchExport: [id, project_id, status, table_name, query, file_format, file_url, heartbeat]
+  AuditLog: [id, org_id, project_id, api_key_id, user_id, resource_type, resource_id, action, before, after]
+  EncryptionKey: [id, org_id, status, encrypted_data_key]
+  Model: [id, scope, project_id, organization_id, model_name, match_pattern, input_price, output_price, unit]
+  Dashboard: [id, project_id, name, definition, widgets]
+states:
+  BatchExport: "queued -> processing -> completed | failed | cancelled"
+  EncryptionKey: "active -> rotated | revoked"
+permissions:
+  org_owner: [view and change plan, manage org-level entitlements]
+  project_admin: [create batch exports, manage dashboards, media, integrations]
+  project_member: [create batch exports, dashboards, comments-driven notifications]
+  project_viewer: [read dashboards, metrics, audit logs where permitted]
+  worker: [run export, retention, audit-relay and deletion jobs]
+rules:
+  PLT-R01: "Each org resolves a plan (cloud hobby/core/pro/team/enterprise or self-hosted oss/pro/enterprise/gov) that maps to a fixed table of entitlements and numeric limits."
+  PLT-R02: "Entitlements gate features such as rbac-project-roles, audit-logs, data-retention, prompt-protected-labels, admin-api, external-media-storage, scheduled-blob-exports and public-sharing-controls; limits cap annotation queues, org members, data access days, monitors, prompts and model-based evaluators."
+  PLT-R03: "Media files attach to traces, observations or dataset items, are stored in S3 or external media storage, and downloads go through signed URLs that force attachment for content types outside a safe-inline allowlist."
+  PLT-R04: "Batch exports write traces, observations, scores, sessions or dataset run items to JSON, CSV or JSONL; they run asynchronously with statuses QUEUED, PROCESSING, COMPLETED, FAILED or CANCELLED, a 5-minute heartbeat and abandonment after 15 minutes."
+  PLT-R05: "Audit logs are append-only rows recording actor, org/project roles, resource, action and before/after JSON; they are staged in an outbox table and relayed to ClickHouse."
+  PLT-R06: "Project retentionDays drives scheduled data-retention jobs that delete traces, observations and scores older than the configured window."
+  PLT-R07: "Secrets such as Slack bot tokens, remote experiment keys and webhook headers are encrypted at rest via EncryptionKey rows with a status lifecycle."
+  PLT-R08: "Model definitions scoped to project, organization or Langfuse map incoming model names via matchPattern to price tiers; generation usage and cost details are computed from those prices."
+  PLT-R09: "Project and org deletion run through queue jobs that purge Postgres and ClickHouse data; the append-only billable_events ledger is excluded from every deletion and retention path."
+  PLT-R10: "Dashboards, widgets, table view presets, session views and default views are project-scoped saved configurations managed through tRPC and the unstable dashboards API."
+use_cases:
+  PLT-UC01:
+    priority: P1
+    story: Org upgrades plan and gains features
+    rules: [PLT-R01, PLT-R02]
+    acceptance:
+      - "Given a cloud hobby org, when upgraded to enterprise, then audit logs, data retention and unlimited monitors become available"
+  PLT-UC02:
+    priority: P1
+    story: User exports traces to CSV
+    rules: [PLT-R04]
+    acceptance:
+      - "Given a filter on traces, when a CSV export is requested, then a BatchExport job runs and produces a downloadable file"
+      - "Given an export stuck in PROCESSING, when 15 minutes pass without heartbeat, then it no longer blocks the next export"
+  PLT-UC03:
+    priority: P2
+    story: Admin reviews who changed a prompt
+    rules: [PLT-R05, PLT-R07]
+    acceptance:
+      - "Given a prompt update, when audit logs are queried, then the actor, action and before/after snapshots are listed"
+edge_cases:
+  - "Export of huge dataset -> PLT-R04"
+  - "Retention of zero days -> PLT-R06"
+  - "Media with unsafe content type -> PLT-R03"
+  - "Model name matching multiple definitions -> PLT-R08"
+  - "Delete org with billable history -> PLT-R09"

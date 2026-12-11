@@ -1,0 +1,147 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Node.js TypeScript on Koa; Strapi DI container with register/bootstrap lifecycle"
+  admin_panel: "React 18 + Redux admin app (packages/core/admin), dual strapi-server/strapi-admin entries"
+  database: "Knex query layer over better-sqlite3 (default), PostgreSQL, MySQL or MariaDB"
+  content_api: "REST Content API generated from content-type schemas; GraphQL via plugin"
+  auth: "JWT for admin panel and users-permissions plugin; bcrypt password hashing; HMAC-SHA512 API token secrets"
+  media: "Upload provider plugins (local filesystem default, S3-compatible alternatives)"
+  events: "In-process lifecycle events feeding webhook deliveries on a concurrency-5 worker queue"
+  deployment: "Single Node.js process (`strapi start`) or Docker container"
+decisions:
+  D01:
+    decision: "Document service as the single canonical write path for content, keyed by documentId + locale + draft/published marker (NF01)"
+    because: "Draft and published rows coexist so publish never mutates in place; one write path keeps validations consistent"
+    rejected: "Direct entity-service writes per caller; version columns on a single row"
+    accepted_loss: "Duplicate storage for draft and published copies of every localized entry"
+    revisit_when: "Storage cost of dual rows becomes material at scale"
+  D02:
+    decision: "Schema-driven content types stored as JSON schema.json with auto-generated tables, no hand-written migrations"
+    because: "constraints.team includes community contributors; declarative schemas remove migration toil for plugin and user content types"
+    rejected: "Hand-maintained SQL migrations per content type"
+    accepted_loss: "Schema changes are constrained by what the sync layer can express"
+    revisit_when: "A content type needs DDL the schema sync cannot generate"
+  D03:
+    decision: "RBAC permission engine evaluated at query level with field/locale/condition narrowing, capped by the requester's own permissions (NF04)"
+    because: "Single-tenant instances still need role, API-token and front-end-user isolation without separate schemas"
+    rejected: "Row-level security in the database; per-tenant schemas"
+    accepted_loss: "Permission checks run in application code on every query"
+    revisit_when: "Query-level enforcement proves too costly for large permission matrices"
+  D04:
+    decision: "Webhooks delivered asynchronously on an in-process worker queue instead of an external broker"
+    because: "Deliveries are fire-and-forget HTTP POSTs; constraints.infra_forbidden rules out mandatory brokers for the default deployment"
+    rejected: "Kafka or RabbitMQ backed event bus"
+    accepted_loss: "Webhook deliveries are lost on process restart and capped at concurrency 5"
+    revisit_when: "Delivery durability guarantees are required by integrations"
+data_model:
+  AdminUser:
+    fields: ["id: int", "email: string unique lowercase", "firstname: string", "lastname: string", "password: bcrypt hash", "isActive: bool", "registrationToken: string", "roles: list of Role"]
+    relations:
+      - {to: Role, kind: many-to-many, via: roles}
+  Role:
+    fields: ["id: int", "name: string unique", "code: string immutable", "description: string"]
+    relations: []
+  Permission:
+    fields: ["id: int", "action: string", "subject: string", "fields: list", "locales: list", "conditions: list", "role: Role ref", "apiToken: ApiToken ref"]
+    relations:
+      - {to: Role, kind: many-to-one, via: role}
+      - {to: ApiToken, kind: many-to-one, via: apiToken}
+  ApiToken:
+    fields: ["id: int", "kind: enum(content-api,admin)", "name: string", "type: enum(read-only,full-access,custom)", "accessKey: HMAC hash + encrypted copy", "lifespan: enum(unlimited,7d,30d,90d)", "expiresAt: timestamp", "lastUsedAt: timestamp", "permissions: list", "adminUserOwner: AdminUser ref"]
+    relations:
+      - {to: Permission, kind: one-to-many, via: permissions}
+      - {to: AdminUser, kind: many-to-one, via: adminUserOwner}
+  ContentType:
+    fields: ["uid: string", "kind: enum(collection-type,single-type)", "singularName: string", "pluralName: string", "displayName: string", "description: string", "attributes: map of Field", "draftAndPublish: bool", "pluginOptions: map"]
+    relations:
+      - {to: Field, kind: one-to-many, via: attributes}
+  Component:
+    fields: ["uid: string", "category: string", "displayName: string", "icon: string", "attributes: map of Field"]
+    relations: []
+  Field:
+    fields: ["name: string", "type: string", "required: bool", "unique: bool", "private: bool", "minLength: int", "maxLength: int", "min: number", "max: number", "default: any", "enum: list", "targetField: string", "component: uid", "repeatable: bool", "relation: string", "target: uid", "mappedBy: string", "inversedBy: string"]
+    relations:
+      - {to: ContentType, kind: many-to-one, via: attributes}
+  Document:
+    fields: ["documentId: string", "locale: string BCP-47", "publishedAt: timestamp", "firstPublishedAt: timestamp", "createdBy: ref", "updatedBy: ref", "fields: map"]
+    relations:
+      - {to: Locale, kind: many-to-one, via: locale}
+  Locale:
+    fields: ["id: int", "code: string BCP-47 unique", "name: string", "isDefault: bool"]
+    relations: []
+  File:
+    fields: ["id: int", "name: string", "alternativeText: string", "caption: string", "focalPoint: object", "hash: string", "ext: string", "mime: string", "size: string", "sizeInBytes: int", "width: int", "height: int", "formats: map", "url: string", "provider: string", "folder: Folder ref", "folderPath: string", "related: morph ref"]
+    relations:
+      - {to: Folder, kind: many-to-one, via: folder}
+  Folder:
+    fields: ["id: int", "name: string", "pathId: int", "path: string", "parent: Folder ref"]
+    relations:
+      - {to: Folder, kind: many-to-one, via: parent}
+  EndUser:
+    fields: ["id: int", "username: string", "email: string", "password: bcrypt hash", "provider: string", "confirmed: bool", "blocked: bool", "confirmationToken: string", "resetPasswordToken: string", "role: UserRole ref"]
+    relations:
+      - {to: UserRole, kind: many-to-one, via: role}
+  UserRole:
+    fields: ["id: int", "name: string", "type: string", "description: string", "permissions: list of Permission", "users: list of EndUser"]
+    relations:
+      - {to: Permission, kind: one-to-many, via: permissions}
+  UPSettings:
+    fields: ["unique_email: bool", "allow_register: bool", "email_confirmation: bool", "email_reset_password: bool", "email_confirmation_redirection: string", "default_role: UserRole ref"]
+    relations:
+      - {to: UserRole, kind: many-to-one, via: default_role}
+  Webhook:
+    fields: ["id: int", "name: string", "url: url", "headers: map", "events: list", "contentTypeEvents: map", "isEnabled: bool"]
+    relations: []
+  WebhookDelivery:
+    fields: ["event: string", "createdAt: timestamp", "payload: object", "statusCode: int", "message: string"]
+    relations: []
+contracts:
+  content_api:
+    kind: http
+    producer: documents
+    consumers: ["Content API clients"]
+    idempotency: "Draft/published rows keyed by documentId+locale make repeated reads consistent; writes are validated per DOC rules"
+    rules: "DOC-R01 DOC-R02 DOC-R03 DOC-R05 DOC-R15"
+  admin_api:
+    kind: http
+    producer: access
+    consumers: ["Strapi admin panel"]
+    idempotency: "Admin CRUD endpoints are idempotent per resource id; permission grants are capped by requester permissions"
+    rules: "ACC-R02 ACC-R08 ACC-R09 ACC-R13"
+  users_permissions_api:
+    kind: http
+    producer: users
+    consumers: ["Strapi front-end applications"]
+    idempotency: "JWT-authenticated endpoints are idempotent per HTTP method semantics"
+    rules: "USR-R01 USR-R05 USR-R08"
+  media_library:
+    kind: http
+    producer: media
+    consumers: ["Strapi admin panel", "Content API clients"]
+    idempotency: "Uploads create a new File row per call; reads and deletes are idempotent"
+    rules: "MED-R01 MED-R05 MED-R08"
+  webhook_delivery:
+    kind: event
+    producer: webhooks
+    consumers: ["Webhook subscribers"]
+    idempotency: "na: each lifecycle event produces one delivery record; manual trigger sends a test event"
+    on_failure: "Failed deliveries record statusCode plus message and are not retried (failed_no_retry); delivery concurrency is capped at 5"
+    rules: "WHK-R03 WHK-R05 WHK-R06 WHK-R07"
+  content_type_builder:
+    kind: screen
+    producer: content-model
+    consumers: ["Strapi admin panel"]
+    idempotency: "Schema edits apply idempotently through schema sync; uid conflicts are rejected"
+    rules: "MOD-R01 MOD-R04 MOD-R08"
+external:
+  - "Content API clients"
+  - "Strapi admin panel"
+  - "Strapi front-end applications"
+  - "Webhook subscribers"
+  - "SMTP email provider"
+  - "S3-compatible upload provider"
+structure:
+  - "packages/core: framework, database, admin, content-manager, types"
+  - "packages/plugins: users-permissions, i18n, graphql, documentation"
+  - "packages/providers: email and upload provider implementations"
+  - "packages/cli: create-strapi-app and cloud-cli"

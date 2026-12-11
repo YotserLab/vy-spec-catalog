@@ -1,0 +1,251 @@
+stack:
+  server: Go HTTP API (server/fleet) with osquery TLS enrollment and result endpoints
+  database: MySQL, PostgreSQL or SQLite via ent/sql; Redis for caching and live queries
+  agents: osquery/orbit agents reporting inventory; MDM channels (Apple MDM, Windows, Android AMAPI)
+  frontend: React SPA console (out of scope)
+decisions:
+  D01:
+    decision: Queue MDM commands per host and deliver them on device check-in instead of pushing
+    because: devices are intermittently connected; the pending/ran/failed status machine (MDM-R02) fits check-in delivery
+    rejected: persistent push sockets to every enrolled device
+    accepted_loss: command latency is bounded by the device check-in interval
+    revisit_when: check-in latency becomes the dominant complaint
+  D02:
+    decision: Store policy results per host and recompute counts on detail refresh
+    because: POL-R04 keeps pass/fail results queryable per host and per policy
+    rejected: recomputing results on every read
+    accepted_loss: results can be briefly stale between refreshes
+    revisit_when: staleness causes incorrect automation triggers
+  D03:
+    decision: Derive host online status from seen_time and check-in timestamps with platform-specific windows
+    because: HST-R04/HST-R05 handle desktop and mobile connectivity models differently without heartbeats
+    rejected: a dedicated heartbeat protocol
+    accepted_loss: status is approximate near window boundaries
+    revisit_when: false offline/online flapping is reported
+  D04:
+    decision: Enforce authorization server-side through authz policies scoped by team
+    because: ACC-R04 requires server-side enforcement; UI hiding is not the enforcement point
+    rejected: frontend-only role checks
+    accepted_loss: every endpoint must declare its policy
+    revisit_when: policy coverage gaps appear in audits
+data_model:
+  User:
+    fields:
+    - id
+    - name
+    - email
+    - global_role
+    - api_only
+    - sso_enabled
+    - team_roles
+  TeamUser:
+    fields:
+    - user_id
+    - team_id
+    - role
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: Team
+      kind: many-to-one
+      via: team_id
+  Session:
+    fields:
+    - user_id
+    - token
+    - expires_at
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+  Host:
+    fields:
+    - id
+    - uuid
+    - osquery_host_id
+    - hostname
+    - platform
+    - os_name
+    - os_version
+    - build
+    - team_id
+    - seen_time
+    - detail_updated_at
+    - label_updated_at
+    - policy_updated_at
+    - last_enrolled_at
+    - last_mdm_checked_in_at
+    - refetch_requested
+    - primary_ip
+    - public_ip
+    - memory
+    - uptime
+    - software
+    - users
+    relations:
+    - to: Team
+      kind: many-to-one
+      via: team_id
+  EnrollSecret:
+    fields:
+    - secret
+    - team_id
+    - created_at
+    relations:
+    - to: Team
+      kind: many-to-one
+      via: team_id
+  Label:
+    fields:
+    - id
+    - name
+    - description
+    - query
+    - criteria
+    - platform
+    - label_type
+    - label_membership_type
+    - host_count
+    - team_id
+    - author_id
+    relations:
+    - to: Team
+      kind: many-to-one
+      via: team_id
+    - to: User
+      kind: many-to-one
+      via: author_id
+  MDMCommand:
+    fields:
+    - host_uuid
+    - command_uuid
+    - request_type
+    - status
+    - hostname
+    - command_status
+    - updated_at
+    - team_id
+    - name
+    relations:
+    - to: Host
+      kind: many-to-one
+      via: host_uuid
+  Policy:
+    fields:
+    - id
+    - name
+    - query
+    - description
+    - resolution
+    - critical
+    - platform
+    - type
+    - team_id
+    - passing_host_count
+    - failing_host_count
+    - host_count_updated_at
+    - install_software_id
+    - run_script_id
+    - patch_software_title_id
+    - resend_profile_uuid
+    - automation_type
+    relations:
+    - to: Team
+      kind: many-to-one
+      via: team_id
+  PolicyResult:
+    fields:
+    - host_id
+    - policy_id
+    - passes
+    relations:
+    - to: Host
+      kind: many-to-one
+      via: host_id
+    - to: Policy
+      kind: many-to-one
+      via: policy_id
+  Team:
+    fields:
+    - id
+    - name
+    - description
+    - config
+    - created_at
+    - user_count
+    - host_count
+contracts:
+  agent_enrollment:
+    kind: http
+    producer: hosts
+    consumers:
+    - Fleet agents (osquery/orbit/Fleet Desktop)
+    idempotency: enroll secrets are single-purpose tokens; re-enrollment updates the same host UUID
+    rules:
+    - HST-R01
+    - HST-R02
+    - HST-R03
+    - TEM-R06
+  osquery_results_ingest:
+    kind: http
+    producer: hosts
+    consumers:
+    - policies
+    - labels
+    idempotency: query results are keyed by host and request ID; refetch_requested triggers re-collection
+    rules:
+    - HST-R08
+    - HST-R09
+    - LBL-R04
+    - POL-R04
+  mdm_command_queue:
+    kind: queue
+    producer: mdm-commands
+    consumers:
+    - Apple MDM
+    - Windows management
+    - Android AMAPI
+    idempotency: each command carries a unique command UUID; device reports acknowledged/error/not_now once
+    on_failure: device-reported error/not_now statuses are stored; results retained per retention class and cleaned up (MDM-R07)
+    rules:
+    - MDM-R01
+    - MDM-R02
+    - MDM-R03
+    - MDM-R04
+    - MDM-R08
+  policy_automation:
+    kind: job
+    producer: policies
+    consumers:
+    - mdm-commands
+    - Fleet script/software runners
+    idempotency: each failing host triggers at most one automation per policy evaluation
+    on_failure: automation failures are logged; policy pass/fail counts are still updated
+    rules:
+    - POL-R04
+    - POL-R05
+    - POL-R06
+    - POL-R09
+  policy_notifications:
+    kind: event
+    producer: policies
+    consumers:
+    - Webhook receivers
+    - Ticketing systems
+    idempotency: notifications fire on failing-policy transitions, not per evaluation
+    on_failure: webhook delivery is retried by the notifier; failure does not roll back the stored policy result (POL-R09)
+    rules:
+    - POL-R07
+    - POL-R09
+    - POL-R10
+external:
+- Fleet agents (osquery/orbit/Fleet Desktop)
+- Apple MDM
+- Windows management
+- Android AMAPI
+- Webhook receivers
+- Ticketing systems
+- SCIM identity provider
+- Fleet script/software runners
+structure: 'na: upstream repository layout is out of scope; the spec describes the product surface only'

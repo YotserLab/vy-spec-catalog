@@ -1,0 +1,147 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Java 21, Maven multi-module build (graylog2-server)"
+  web: "React + TypeScript web interface (graylog2-web-interface)"
+  config_store: "MongoDB for streams, inputs, pipelines, users and cluster state"
+  message_store: "Elasticsearch/OpenSearch indices grouped by index sets"
+  transport: "Netty-based inputs (beats, gelf, syslog) plus a REST API"
+  clustering: "cluster change events published through the shared store so every node rebuilds its routers"
+decisions:
+  D01:
+    decision: "Keep configuration entities in MongoDB and messages in Elasticsearch/OpenSearch indices"
+    because: "NF01 reflects the split: config is document-shaped while log search needs an inverted index per index set"
+    rejected: "storing messages in MongoDB or config in the search engine"
+    accepted_loss: "two stores to operate and keep consistent"
+    revisit_when: "when a single-store deployment becomes a supported topology"
+  D02:
+    decision: "Embed extractors as documents inside their input instead of standalone entities"
+    because: "EXT-R09 fixes the model: extractors are always input-scoped, so embedding avoids orphan lifecycle handling"
+    rejected: "a standalone extractor collection referenced by inputs"
+    accepted_loss: "extractor queries must traverse the parent input document"
+    revisit_when: "na: extraction model settled upstream"
+  D03:
+    decision: "Publish cluster events (StreamsChangedEvent, StreamRenamedEvent, ExtractorUpdated) so every node rebuilds its router with a new fingerprint"
+    because: "NF02 requires all nodes to converge on the same routing configuration after any stream, input or pipeline change"
+    rejected: "each node polling or diffing configuration independently"
+    accepted_loss: "event delivery depends on the shared cluster store being healthy"
+    revisit_when: "na: convergence mechanism is the shipped design"
+  D04:
+    decision: "Rotate and retain indices per index set with explicit index_lifetime_min/max bounds and optional hot/warm/cold tiering"
+    because: "NF03 makes retention predictable per stream group instead of global, and tiering bounds storage cost"
+    rejected: "one global index with a single retention policy"
+    accepted_loss: "operators must plan index sets before routing streams"
+    revisit_when: "when tiered storage backends beyond hot/warm/cold are required"
+data_model:
+  Stream:
+    fields: [id, title, description, disabled, matching_type, stream_rules, output_ids, index_set_id, creator_user_id, created_at, is_default, remove_matches_from_default_stream, content_pack, categories, is_editable, is_paused]
+    relations:
+      - {to: StreamRule, kind: one-to-many, via: stream_rules}
+      - {to: IndexSet, kind: many-to-one, via: index_set_id}
+      - {to: StreamOutput, kind: one-to-many, via: output_ids}
+      - {to: AlertCondition, kind: one-to-many, via: stream_id}
+      - {to: AlarmCallback, kind: one-to-many, via: stream_id}
+  StreamRule:
+    fields: [id, type, field, value, stream_id]
+    relations:
+      - {to: Stream, kind: many-to-one, via: stream_id}
+  IndexSet:
+    fields: [id, title, index_prefix, rotation_strategy, retention_strategy]
+    relations:
+      - {to: Index, kind: one-to-many, via: index_set_id}
+      - {to: Stream, kind: one-to-many, via: index_set_id}
+  StreamOutput:
+    fields: [id, output_id]
+  Input:
+    fields: [id, title, type, name, configuration, node_id, global, extractors, static_fields, desired_state, creator_user_id, created_at, attributes, content_pack]
+    relations:
+      - {to: Extractor, kind: one-to-many, via: extractors}
+  Codec:
+    fields: [name, config]
+  Transport:
+    fields: [type, config]
+  Extractor:
+    fields: [id, title, type, target_field, source_field, cursor_strategy, condition_type, condition_value, extractor_config, converters, order, creator_user_id]
+  Pipeline:
+    fields: [id, title, description, stages, creator_user_id, created_at, content_pack]
+    relations:
+      - {to: PipelineRule, kind: one-to-many, via: stages}
+  PipelineRule:
+    fields: [id, title, description, pipeline_id, source, condition, actions, priority]
+    relations:
+      - {to: Pipeline, kind: many-to-one, via: pipeline_id}
+  Stage:
+    fields: [stage_number]
+  Message:
+    fields: [id, timestamp, source, message, level, hostname, stream_ids, fields, index]
+    relations:
+      - {to: Stream, kind: many-to-many, via: stream_ids}
+      - {to: Index, kind: many-to-one, via: index}
+  Index:
+    fields: [name, index_set_id, state]
+    relations:
+      - {to: IndexSet, kind: many-to-one, via: index_set_id}
+  AlertCondition:
+    fields: [id, type, config, stream_id, creator_user_id, created_at]
+    relations:
+      - {to: Stream, kind: many-to-one, via: stream_id}
+      - {to: Alarm, kind: one-to-many, via: condition_id}
+  Alarm:
+    fields: [id, condition_id, virtual_status, historical_states]
+    relations:
+      - {to: AlertCondition, kind: many-to-one, via: condition_id}
+  AlarmCallback:
+    fields: [id, title, type, configuration, disabled, stream_id]
+    relations:
+      - {to: Stream, kind: many-to-one, via: stream_id}
+contracts:
+  log_ingestion:
+    kind: http
+    producer: inputs
+    consumers: [messages]
+    idempotency: "codec decoding and static field merge are deterministic per payload; extractor failures increment counters without dropping the message"
+    rules: [INP-R01, INP-R03, MSG-R01, EXT-R07]
+  stream_routing:
+    kind: job
+    producer: streams
+    consumers: [messages]
+    idempotency: "routing re-evaluates every enabled stream rule set; unmatched messages fall back to the default stream deterministically"
+    on_failure: "messages that fail processing are collected into the failures system stream"
+    rules: [STR-R02, STR-R05, STR-R06, MSG-R02, MSG-R03, MSG-R11]
+  index_lifecycle:
+    kind: job
+    producer: messages
+    consumers: [Elasticsearch/OpenSearch]
+    idempotency: "index names derive from the index set prefix plus rotation strategy, so reruns target the same indices"
+    on_failure: "retention deletion failures are retried by the next retention job run"
+    rules: [MSG-R04, MSG-R05, MSG-R06, MSG-R07, MSG-R12]
+  pipeline_evaluation:
+    kind: job
+    producer: pipelines
+    consumers: [messages]
+    idempotency: "stage and rule ordering by stage number and priority makes evaluation deterministic per message"
+    on_failure: "a failing rule increments its failure metric without dropping the message; dropped messages skip remaining stages"
+    rules: [PLN-R01, PLN-R02, PLN-R06, PLN-R07, PLN-R08, PLN-R09]
+  alarm_notification:
+    kind: http
+    producer: alerts
+    consumers: [email receiver, HTTP webhook endpoint]
+    idempotency: "callbacks fire only while the alarm is triggered and honor per-receiver stream filters"
+    rules: [ALT-R03, ALT-R06, ALT-R07, ALT-R10]
+  cluster_state_sync:
+    kind: event
+    producer: streams
+    consumers: [Graylog cluster nodes]
+    idempotency: "each published event forces nodes to rebuild routers with a new fingerprint, converging on identical state"
+    on_failure: "a node that misses an event rebuilds on the next fingerprint comparison"
+    rules: [STR-R11, STR-R12, STR-R13, NF02]
+external:
+  - MongoDB
+  - Elasticsearch/OpenSearch
+  - email receiver
+  - HTTP webhook endpoint
+  - Graylog cluster nodes
+structure:
+  - "graylog2-server/ (Java backend modules)"
+  - "graylog2-web-interface/ (React frontend)"
+  - "graylog-storage-elasticsearch7/ and graylog-storage-opensearch*/ (storage modules)"
+  - "distribution/ (server packaging)"

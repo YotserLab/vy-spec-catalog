@@ -1,0 +1,187 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Python 3 services (st2api, st2rulesengine, st2sensorcontainer, st2workflowengine, st2garbagecollector, st2timersengine, st2notifiers)"
+  api: "st2api REST API plus st2client CLI and chatops"
+  data: "MongoDB for content persistence (pymongo/mongoengine)"
+  queue: "RabbitMQ via kombu for inter-service messaging"
+  cache: "Redis for coordination and caching"
+  workflows: "Orquesta and action-chain workflow runners executing task graphs"
+  auth: "RBAC engine with local grants plus remote auth backends (LDAP, Keystone)"
+  packaging: "Packs (pack.yaml metadata) distributing actions, rules, sensors and workflows"
+decisions:
+  D01:
+    decision: "Decouple producers from actions: sensors and external systems emit trigger instances that the rules engine matches against enabled rules, gated by policies"
+    because: "Automation sources and actions evolve independently; criteria matching and enforcement are centralized (RUL-R02, RUL-R08, POL-R02)."
+    rejected: "Direct action invocation by sensors and webhooks without a rule layer"
+    accepted_loss: "Every automation path pays the trigger-instance and enforcement-record overhead"
+    revisit_when: "Trigger volume makes the indirection a measurable bottleneck"
+  D02:
+    decision: "Execute actions through pluggable runner types and model workflows as task graphs (Orquesta/action-chain) over action executions"
+    because: "Runners isolate execution environments (local, remote, http-request) and workflows reuse the same execution lifecycle (ACT-R02, WFL-R01)."
+    rejected: "A single built-in executor for all automation steps"
+    accepted_loss: "Runner contract must be versioned and each runner duplicates lifecycle handling"
+    revisit_when: "A new execution substrate cannot be expressed by the runner contract"
+  D03:
+    decision: "Use pack.name as the content identity for actions, rules, sensors and policies, with RBAC grants scoped per pack"
+    because: "Packs are the distribution unit; scoping permissions and references by pack keeps multi-source content unambiguous (ACT-R01, RUL-R06, RBA-R05)."
+    rejected: "Globally unique flat names without pack namespaces"
+    accepted_loss: "Every content reference carries pack qualification and pack tooling is mandatory"
+    revisit_when: "Pack distribution model is replaced upstream"
+  D04:
+    decision: "Keep the datastore as an encrypted-at-rest key-value store with system/user scopes and TTL expiry"
+    because: "Actions need shared and per-user state without a schema; secrets are masked outside authorized reads (KVS-R01, KVS-R02, KVS-R05)."
+    rejected: "Per-action database schemas or unencrypted shared state"
+    accepted_loss: "No relational queries or transactions across keys"
+    revisit_when: "Workflows need cross-key atomic updates"
+data_model:
+  Role:
+    fields: [name, description, system, permission_grants]
+    relations:
+      - {to: PermissionGrant, kind: one-to-many, via: permission_grants}
+      - {to: UserRoleAssignment, kind: one-to-many, via: role}
+      - {to: GroupToRoleMapping, kind: one-to-many, via: roles}
+  PermissionGrant:
+    fields: [resource_uid, resource_type, permission_types]
+    relations: []
+  UserRoleAssignment:
+    fields: [user, role, source, is_remote]
+    relations:
+      - {to: Role, kind: many-to-one, via: role}
+  GroupToRoleMapping:
+    fields: [group, roles, enabled]
+    relations:
+      - {to: Role, kind: many-to-many, via: roles}
+  Action:
+    fields: [name, ref, pack, enabled, entry_point, runner_type, parameters, output_schema]
+    relations:
+      - {to: RunnerType, kind: many-to-one, via: runner_type}
+      - {to: LiveAction, kind: one-to-many, via: action}
+      - {to: ActionExecution, kind: one-to-many, via: action}
+      - {to: Policy, kind: one-to-many, via: resource_ref}
+  RunnerType:
+    fields: [name, enabled, runner_module]
+    relations:
+      - {to: Action, kind: one-to-many, via: runner_type}
+  LiveAction:
+    fields: [status, action, parameters, context, delay]
+    relations:
+      - {to: Action, kind: many-to-one, via: action}
+      - {to: ActionExecution, kind: one-to-one, via: status}
+      - {to: Inquiry, kind: one-to-many, via: liveaction}
+  ActionExecution:
+    fields: [status, action, parameters, result, runner, trigger, rule, parent, children, web_url]
+    relations:
+      - {to: Action, kind: many-to-one, via: action}
+      - {to: Rule, kind: many-to-one, via: rule}
+      - {to: ActionExecution, kind: one-to-many, via: parent}
+      - {to: ActionExecution, kind: many-to-many, via: children}
+      - {to: ActionExecutionOutput, kind: one-to-many, via: execution_id}
+      - {to: RuleEnforcement, kind: one-to-many, via: execution}
+      - {to: WorkflowExecution, kind: one-to-one, via: action_execution}
+  ActionExecutionOutput:
+    fields: [execution_id, output_type, timestamp, data]
+    relations:
+      - {to: ActionExecution, kind: many-to-one, via: execution_id}
+  KeyValuePair:
+    fields: [scope, name, value, secret, expire_timestamp]
+    relations: []
+  Inquiry:
+    fields: [liveaction, status, schema, response, context]
+    relations:
+      - {to: LiveAction, kind: many-to-one, via: liveaction}
+  PolicyType:
+    fields: [resource_type, name, module, parameters, enabled]
+    relations:
+      - {to: Policy, kind: one-to-many, via: policy_type}
+  Policy:
+    fields: [name, ref, pack, resource_ref, policy_type, parameters, enabled]
+    relations:
+      - {to: PolicyType, kind: many-to-one, via: policy_type}
+  Rule:
+    fields: [name, ref, pack, type, trigger, criteria, action, enabled]
+    relations:
+      - {to: Trigger, kind: many-to-one, via: trigger}
+      - {to: RuleEnforcement, kind: one-to-many, via: rule}
+      - {to: ActionExecution, kind: one-to-many, via: rule}
+  TriggerType:
+    fields: [name, pack, payload_schema, parameters_schema]
+    relations:
+      - {to: Trigger, kind: one-to-many, via: type}
+      - {to: SensorType, kind: many-to-many, via: trigger_types}
+  Trigger:
+    fields: [name, pack, type, parameters]
+    relations:
+      - {to: TriggerType, kind: many-to-one, via: type}
+      - {to: TriggerInstance, kind: one-to-many, via: trigger}
+      - {to: Rule, kind: one-to-many, via: trigger}
+  TriggerInstance:
+    fields: [trigger, payload]
+    relations:
+      - {to: Trigger, kind: many-to-one, via: trigger}
+      - {to: RuleEnforcement, kind: one-to-many, via: trigger_instance}
+  RuleEnforcement:
+    fields: [trigger_instance, rule, status, execution]
+    relations:
+      - {to: TriggerInstance, kind: many-to-one, via: trigger_instance}
+      - {to: Rule, kind: many-to-one, via: rule}
+      - {to: ActionExecution, kind: many-to-one, via: execution}
+  SensorType:
+    fields: [name, ref, pack, artifact_uri, entry_point, trigger_types, poll_interval, enabled]
+    relations:
+      - {to: TriggerType, kind: many-to-many, via: trigger_types}
+  WorkflowExecution:
+    fields: [action_execution, spec, graph, input, status, output, errors, start_timestamp, end_timestamp]
+    relations:
+      - {to: ActionExecution, kind: many-to-one, via: action_execution}
+      - {to: TaskExecution, kind: one-to-many, via: workflow_execution}
+  TaskExecution:
+    fields: [workflow_execution, task_name, task_id, task_route, task_spec, status, result, delay, itemized, items_count, items_concurrency]
+    relations:
+      - {to: WorkflowExecution, kind: many-to-one, via: workflow_execution}
+contracts:
+  trigger-dispatch:
+    kind: event
+    producer: sensors
+    consumers: [rules]
+    idempotency: "Trigger instances are persisted before dispatch; rules match only enabled standard-type rules (RUL-R02, SEN-R04)"
+    on_failure: "Undelivered instances remain queued; enforcement records persist the evaluation outcome (RUL-R09)"
+    rules: "sensors publish only declared trigger types -> SEN-R04, SEN-R05; rule match creates execution -> RUL-R08"
+  external-trigger-ingest:
+    kind: http
+    producer: external-systems
+    consumers: [rules]
+    idempotency: "Webhook and timer producers create trigger instances for registered triggers; duplicate instances evaluate idempotently (RUL-R13)"
+    rules: "external producers -> RUL-R13; trigger identity by pack.name + parameter hash -> RUL-R06"
+  action-execution-api:
+    kind: http
+    producer: actions
+    consumers: [api-client]
+    idempotency: "Execution requests are validated against action ref, runner and delay; retries create new executions but cancellation is state-guarded (ACT-R04, ACT-R11)"
+    rules: "execution lifecycle and terminal statuses -> ACT-R06; secret parameter masking -> ACT-R08; output chunks -> ACT-R10"
+  workflow-orchestration:
+    kind: job
+    producer: workflows
+    consumers: [actions]
+    idempotency: "Workflow executions mirror their action execution; task retries and itemized fan-out are tracked per task (WFL-R06, WFL-R09)"
+    on_failure: "Failed or timed-out workflows reach a terminal status and cancel active children (WFL-R04, WFL-R07)"
+    rules: "workflow status derived from task statuses -> WFL-R07; pause/resume/cancel -> WFL-R03, WFL-R04"
+  inquiry-response:
+    kind: http
+    producer: inquiry
+    consumers: [api-client]
+    idempotency: "Only one valid response is accepted; terminal inquires reject further responses (INQ-R03)"
+    rules: "response validated against schema -> INQ-R04; timeout reaches terminal status -> INQ-R06; secret fields masked -> INQ-R07"
+  rbac-enforcement:
+    kind: http
+    producer: access
+    consumers: [api-client, actions]
+    idempotency: "Permission checks are pure evaluations per user, resource and permission type (RBA-R01, RBA-R02)"
+    rules: "union of assigned role grants -> RBA-R02; pack-scoped permission types -> RBA-R05; remote group mappings -> RBA-R08"
+external:
+  - api-client
+  - cli
+  - chatops
+  - auth-backend
+  - external-systems
+  - runner-hosts
+structure: "st2api, st2auth, st2stream, st2rulesengine, st2sensorcontainer, st2workflowengine, st2notifiers, st2timersengine, st2garbagecollector, contrib/runners, contrib/packs"

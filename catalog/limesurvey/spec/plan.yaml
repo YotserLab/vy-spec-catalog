@@ -1,0 +1,164 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "PHP on Yii 1.x (yiisoft/yii pinned dev-master for PHP 8.5), classic MVC under application/"
+  db: "MySQL/MariaDB or PostgreSQL; per-survey responses/timings tables created at activation (NF01)"
+  frontend: "server-rendered admin and public survey pages; plugins/themes extend via event hooks"
+  api: "RemoteControl session-key API and REST facade enforcing the same permission checks (PER-R10)"
+  background: "CLI/cron scheduler for token reminders, exports, quotas and plugin tasks"
+decisions:
+  D01:
+    decision: "Each survey gets physically separate response/timing tables created at activation instead of one shared responses table"
+    because: "NF01 isolates survey data physically; per-survey tables keep large installations fast and make export/drop per survey trivial"
+    rejected: "single normalized responses table for all surveys (rejected: NF01 mandates per-survey isolation; shared tables would need survey_id indexes on every query)"
+    accepted_loss: "schema operations per activation/deactivation; hundreds of surveys mean hundreds of tables"
+    revisit_when: "survey counts or DBs make table count or migration time prohibitive"
+  D02:
+    decision: "Token personal data is stored encrypted at rest and decrypted only for display/export"
+    because: "NF02 requires protecting participant PII; tokens are bearer credentials that can be emailed and forwarded"
+    rejected: "plaintext storage with access controls only (rejected: NF02 mandates encryption; a DB dump would otherwise leak participant identities)"
+    accepted_loss: "encrypted fields complicate SQL-level filtering and reporting on participant data"
+    revisit_when: "a requirement emerges for querying encrypted participant fields directly"
+  D03:
+    decision: "Permissions are per-entity/per-action flags evaluated server-side, with superadmin as an un-delegatable special permission"
+    because: "PER-R01..R10 require granular admin control and both admin UI and API facades share one check path"
+    rejected: "role-only or UI-only authorization (rejected: PER-R06 forbids UI enforcement; PER-R07 needs templates on top of flags)"
+    accepted_loss: "permission model is flag-heavy; users accumulate many boolean grants"
+    revisit_when: "permission administration becomes unmanageable at scale for operators"
+  D04:
+    decision: "Quota evaluation counts only completed responses matching all members, runs once per response, and skips inactive or memberless quotas"
+    because: "NF04 and QTA-R02..R04 define exactly this semantics; cached per-request evaluation avoids recounting on every page"
+    rejected: "live counting of in-progress responses or per-page re-evaluation (rejected: NF04 counts completed only; QTA-R08 caches per response)"
+    accepted_loss: "quota exits are decided at submit time, not mid-survey page by page"
+    revisit_when: "product needs mid-survey quota enforcement instead of exit-on-submit"
+data_model:
+  Survey:
+    fields: [id, sid, gsid, active, language, additional_languages, format, access_mode, usetokens, allowregister, allowsave, allowprev, alloweditaftercompletion, tokenanswerspersistence, anonymized, datestamp, ipanonymize, startdate, expires]
+    relations:
+      - {to: SurveyLanguageSetting, kind: one-to-many, via: surveyls_survey_id}
+      - {to: QuestionGroup, kind: one-to-many, via: sid}
+      - {to: Question, kind: one-to-many, via: sid}
+      - {to: Response, kind: one-to-many, via: sid}
+  SurveyLanguageSetting:
+    fields: [id, surveyls_survey_id, language, title, introdutext, endtext]
+    relations:
+      - {to: Survey, kind: many-to-one, via: surveyls_survey_id}
+  QuestionGroup:
+    fields: [id, sid, group_order, grelevance]
+    relations:
+      - {to: Survey, kind: many-to-one, via: sid}
+  Question:
+    fields: [id, sid, gid, type, title, question, mandatory, relevancesession, same_survey_relevance]
+    relations:
+      - {to: Survey, kind: many-to-one, via: sid}
+      - {to: QuestionGroup, kind: many-to-one, via: gid}
+      - {to: Answer, kind: one-to-many, via: qid}
+  Answer:
+    fields: [id, sid, gid, qid, code, answer, response_id, fieldname, value]
+    relations:
+      - {to: Survey, kind: many-to-one, via: sid}
+      - {to: Question, kind: many-to-one, via: qid}
+      - {to: Response, kind: many-to-one, via: response_id}
+  Condition:
+    fields: [id, cid, sid, type, cquestion, canswer]
+    relations:
+      - {to: Survey, kind: many-to-one, via: sid}
+      - {to: QuestionGroup, kind: many-to-one, via: cid}
+      - {to: Question, kind: many-to-one, via: cquestion}
+  Assessment:
+    fields: [id, sid, grelevance, gname, gtype, sc0, dvg]
+    relations:
+      - {to: Survey, kind: many-to-one, via: sid}
+  Participant:
+    fields: [id, participant_id, owner_uid, firstname, lastname, email, blacklisted, language]
+    relations:
+      - {to: ParticipantAttribute, kind: one-to-many, via: participant_id}
+      - {to: Token, kind: one-to-many, via: participant_id}
+      - {to: SurveyLink, kind: one-to-many, via: participant_id}
+  ParticipantAttribute:
+    fields: [id, participant_id, attribute, value]
+    relations:
+      - {to: Participant, kind: many-to-one, via: participant_id}
+  Token:
+    fields: [id, tid, participant_id, token, firstname, lastname, email, emailstatus, language, blacklisted, sent, remindersent, completed, usesleft, validfrom, validuntil]
+    relations:
+      - {to: Participant, kind: many-to-one, via: participant_id}
+      - {to: Survey, kind: many-to-one, via: tid}
+      - {to: SurveyLink, kind: one-to-many, via: token_id}
+  SurveyLink:
+    fields: [id, survey_id, participant_id, token_id, date_created, date_completed]
+    relations:
+      - {to: Survey, kind: many-to-one, via: survey_id}
+      - {to: Participant, kind: many-to-one, via: participant_id}
+      - {to: Token, kind: many-to-one, via: token_id}
+  Permission:
+    fields: [id, uid, entity, permission, create_p, read_p, update_p, delete_p, import_p, export_p]
+    relations: []
+  PermissionTemplate:
+    fields: [id, name, permissions]
+    relations: []
+  Quota:
+    fields: [id, sid, name, qlimit, action, active]
+    relations:
+      - {to: Survey, kind: many-to-one, via: sid}
+      - {to: QuotaMember, kind: one-to-many, via: quota_id}
+      - {to: QuotaLanguageSetting, kind: one-to-many, via: quotals_quota_id}
+  QuotaMember:
+    fields: [id, quota_id, question, answer]
+    relations:
+      - {to: Quota, kind: many-to-one, via: quota_id}
+  QuotaLanguageSetting:
+    fields: [id, quotals_quota_id, quotals_message, quotals_url]
+    relations:
+      - {to: Quota, kind: many-to-one, via: quotals_quota_id}
+  Response:
+    fields: [id, sid, token, submitdate, lastpage, startdate, ip, saved]
+    relations:
+      - {to: Survey, kind: many-to-one, via: sid}
+      - {to: Answer, kind: one-to-many, via: response_id}
+      - {to: AssessmentResult, kind: one-to-many, via: token}
+  AssessmentResult:
+    fields: [id, sid, token, score]
+    relations:
+      - {to: Survey, kind: many-to-one, via: sid}
+contracts:
+  survey_runtime:
+    kind: screen
+    producer: surveys
+    consumers: [responses, "participant respondent", "anonymous visitor"]
+    idempotency: "page progression keyed by sid+response; save-and-resume persists partial response flagged saved (RSP-R04, RSP-R05)"
+    rules: [SRV-R02, SRV-R03, SRV-R04, RSP-R02, RSP-R03, RSP-R04, RSP-R09, RSP-R11]
+  survey_activation:
+    kind: job
+    producer: surveys
+    consumers: [responses, questions]
+    idempotency: "activation is re-runnable; simulation mode returns DDL without side effects (SRV-R07)"
+    on_failure: "activation dispatches plugin events, creates per-survey tables and flips active atomically; a failure leaves the survey inactive (SRV-R06, RSP-R01)"
+    rules: [SRV-R06, SRV-R07, SRV-R09, RSP-R01]
+  quota_evaluation:
+    kind: job
+    producer: quotas
+    consumers: [responses]
+    idempotency: "matched quotas are cached per response evaluation (QTA-R08); only completed responses count (QTA-R03)"
+    on_failure: "inactive or memberless quotas are skipped (QTA-R04); a quota miss never blocks response saving"
+    rules: [QTA-R02, QTA-R03, QTA-R04, QTA-R05, QTA-R08]
+  token_messaging:
+    kind: job
+    producer: participants
+    consumers: ["SMTP relay"]
+    idempotency: "sent/remindersent flags prevent duplicate sends; invitations target only usable tokens (PRT-R09)"
+    on_failure: "bounced emails set emailstatus and block further sends; failed sends leave flags unset for retry (PRT-R08, PRT-R09)"
+    rules: [PRT-R04, PRT-R08, PRT-R09, PRT-R12]
+  admin_api:
+    kind: http
+    producer: permissions
+    consumers: ["LimeSurvey admin UI", "RemoteControl clients", "REST clients"]
+    idempotency: "permission checks are read-only per request; superadmin grants only via create flag path (PER-R04, PER-R08)"
+    rules: [PER-R01, PER-R03, PER-R06, PER-R08, PER-R10]
+  response_submit:
+    kind: http
+    producer: responses
+    consumers: [quotas, participants]
+    idempotency: "token usesleft decrement and completion recording happen once per final submit (RSP-R07, PRT-R06)"
+    rules: [RSP-R05, RSP-R06, RSP-R07, RSP-R08, RSP-R10, RSP-R14]
+external: ["participant respondent", "anonymous visitor", "LimeSurvey admin UI", "RemoteControl clients", "REST clients", "SMTP relay", "plugin/theme packages", "LDAP/SSO providers"]
+structure: "na: cataloged spec, not a source tree; upstream is a PHP Yii1 app (application/, admin/, plugins/, themes/)"

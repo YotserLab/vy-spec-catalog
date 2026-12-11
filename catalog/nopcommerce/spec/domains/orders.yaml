@@ -1,0 +1,129 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: orders
+prefix: ORD
+summary: Shopping cart, checkout and order lifecycle - statuses, totals, payment capture/refund/void, cancel and reorder.
+patterns: [observer, plugin-architecture, repository]
+pattern_details:
+  observer:
+    roles:
+      subject: OrderProcessingService
+      listeners: [IConsumer, CustomerEventConsumer, CacheEventConsumer]
+    evidence: ["src/Libraries/Nop.Core/Events/IEventPublisher.cs", "src/Libraries/Nop.Services/Events/", "src/Libraries/Nop.Services/Orders/OrderProcessingService.cs"]
+    note: "OrderPlacedEvent, OrderStatusChangedEvent, OrderPaidEvent etc. published on lifecycle changes and consumed asynchronously"
+  plugin-architecture:
+    roles:
+      registry: PaymentPluginManager
+      plugins: [IPaymentMethod]
+    evidence: ["src/Libraries/Nop.Services/Payments/PaymentPluginManager.cs", "src/Libraries/Nop.Services/Payments/IPaymentMethod.cs"]
+    note: "payment capture/refund/void dispatch to the active payment method plugin"
+  repository:
+    roles:
+      repository: IRepository
+      entity: BaseEntity
+    evidence: ["src/Libraries/Nop.Data/IRepository.cs"]
+    note: "generic repository abstraction over EF Core for all order/cart entities"
+entities:                   # Entity: [fields]
+  Order:
+    - id
+    - custom_order_number
+    - order_guid
+    - order_status
+    - payment_status
+    - shipping_status
+    - order_total
+    - refunded_amount
+    - customer_id
+    - store_id
+    - payment_method_system_name
+    - customer_ip
+    - paid_date_utc
+    - completed_date_utc
+    - canceled_date_utc
+  OrderItem:
+    - id
+    - order_id
+    - product_id
+    - quantity
+    - unit_price
+    - price_includes_tax
+    - discount_amount
+    - attributes_xml
+  ShoppingCartItem:
+    - id
+    - customer_id
+    - product_id
+    - quantity
+    - attributes_xml
+    - shopping_cart_type
+    - store_id
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Order: "pending -> processing -> complete | cancelled"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  customer:
+    - manage_own_cart
+    - place_order
+    - view_own_orders
+    - request_return
+  admin_staff:
+    - view_orders
+    - change_order_status
+    - capture_payment
+    - refund_order
+    - partially_refund_order
+    - void_order
+    - cancel_order
+    - reorder
+  payment_plugin:
+    - report_payment_status
+rules:
+  ORD-R01: Placing an order requires a non-empty OrderGuid and moves every ShoppingCart row of type ShoppingCart into OrderItem rows, then clears coupon codes and checkout attributes.
+  ORD-R02: Order placement is serialized per customer by a mutex plus a minimum-placement-interval cache key, so rapid double submits return an interval error instead of a second order.
+  ORD-R03: "Order status derives from payment and shipping: pending becomes processing once payment is authorized/paid or goods ship; complete requires paid plus delivered (or shipped) unless shipping is not required."
+  ORD-R04: PaymentStatus transitions are pending -> authorized -> paid -> partially_refunded -> refunded, or -> voided; Paid stamps PaidDateUtc once.
+  ORD-R05: Capture is allowed only on non-cancelled, non-pending orders whose payment is authorized and whose method supports capture; success sets payment status and may complete the order.
+  ORD-R06: Full refund requires paid status, zero prior refunded amount, a non-zero total and a method supporting refund; partial refund is a separate path with an amount cap.
+  ORD-R07: After a successful refund the RefundedAmount accumulates and payment status moves to partially_refunded or refunded depending on the provider result; notes and emails record the action.
+  ORD-R08: Void is the cancel-payment counterpart allowed only when the provider supports it and the payment is not already captured.
+  ORD-R09: Canceling an order is blocked only when already cancelled; it returns reward points, deletes gift-card usage history per settings, cancels recurring payments, and returns stock.
+  ORD-R10: "Order totals are recalculated on every update: subtotal minus discounts plus shipping plus payment fee plus tax, with tax rates stored per rate bucket."
+  ORD-R11: Minimum order subtotal and minimum order total settings can block checkout before payment is attempted.
+  ORD-R12: Re-order copies an existing order's items back into a new cart for the same customer.
+  ORD-R13: Cart add/update validates quantity, stock, attributes and required products before persisting; the same product+attributes merges quantities into one row.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  ORD-UC01:
+    priority: P1
+    story: Customer completes checkout and cart items become a placed order
+    rules: [ORD-R01, ORD-R02, ORD-R10, ORD-R11]
+    acceptance:
+      - "Given a cart meeting minimum totals and a successful payment, when PlaceOrder runs, then an order exists with items copied, totals set and checkout data cleared"
+      - "Given a second PlaceOrder within the minimum interval, when submitted, then it fails with the interval error and no new order is created"
+  ORD-UC02:
+    priority: P1
+    story: Payment lifecycle drives order status transitions
+    rules: [ORD-R03, ORD-R04, ORD-R05]
+    acceptance:
+      - "Given a pending order with authorized payment, when status is checked, then order status becomes processing"
+      - "Given a paid order fully shipped with shipping required, when delivered, then order status becomes complete"
+      - "Given a paid order with shipping not required, when payment completes, then order status becomes complete immediately"
+  ORD-UC03:
+    priority: P1
+    story: Admin captures, refunds, voids and cancels orders
+    rules: [ORD-R05, ORD-R06, ORD-R07, ORD-R08, ORD-R09]
+    acceptance:
+      - "Given an authorized order, when admin captures, then payment status becomes paid and the order may complete"
+      - "Given a paid order, when admin refunds fully, then RefundedAmount equals the total and payment status becomes refunded"
+      - "Given a cancelled order, when admin cancels again, then the operation is refused"
+  ORD-UC04:
+    priority: P2
+    story: Customer manages the cart before checkout
+    rules: [ORD-R13, ORD-R12]
+    acceptance:
+      - "Given a cart item already present, when the same product+attributes is added again, then quantities merge into one row"
+      - "Given a past order, when reorder runs, then its items return to the customer's cart"
+edge_cases:                 # "situation -> ORD-R01" (each one points to a rule)
+  - "payment plugin reports paid twice -> ORD-R04"
+  - "order total below configured minimum -> ORD-R11"
+  - "capture attempted on pending order -> ORD-R05"
+  - "full refund after a partial refund already exists -> ORD-R06"
+  - "cart item for product that went out of stock -> ORD-R13"

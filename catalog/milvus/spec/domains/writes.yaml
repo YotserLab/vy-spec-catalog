@@ -1,0 +1,90 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: writes
+prefix: WRT
+summary: "Write-path semantics: insert, upsert (full and partial/JSON-path) and delete, duplicate primary-key handling, auto-ID generation, idempotency keys and write acknowledgement."
+patterns: [command]
+pattern_details:
+  command:
+    roles:
+      invoker: proxy
+      command: [InsertTask, UpsertTask, DeleteTask]
+      receiver: datanode/streamingnode
+    evidence: ["internal/proxy/dml/task_insert.go", "internal/proxy/dml/task_upsert.go", "internal/proxy/dml/task_delete.go", "internal/proxy/dml/task_insert_idempotency.go"]
+    note: "DML requests become task objects carrying the idempotency key before streaming to data nodes"
+entities:
+  InsertRequest:
+    - collection
+    - fields_data
+    - idempotency_key
+    - partition
+  UpsertRequest:
+    - collection
+    - fields_data
+    - update_fields
+    - json_paths
+  DeleteRequest:
+    - collection
+    - primary_keys
+    - filter_expr
+    - partition
+  WriteResult:
+    - insert_count
+    - delete_count
+    - upserted_count
+    - timestamp
+states:
+  WriteResult: accepted -> persisted -> acknowledged
+permissions:
+  api_client:
+    - insert
+    - upsert
+    - delete
+rules:
+  WRT-R01: Insert appends rows to a collection; the server returns the number of inserted rows and a timestamp used for session consistency.
+  WRT-R02: Duplicate primary keys inside a single insert or upsert request are rejected as invalid parameters.
+  WRT-R03: Upsert inserts rows whose primary key does not exist and updates rows whose primary key already exists, keyed on the collection's primary key field.
+  WRT-R04: Partial upsert updates only the specified fields or JSON paths of existing entities; PATH_REPLACE-style operations require every primary key in the request to already exist.
+  WRT-R05: Delete removes rows matching primary keys or a filter expression within a collection/partition scope and returns the number of deleted rows.
+  WRT-R06: When the primary key field has autoID enabled, omitted primary key values are generated server-side and returned in the result.
+  WRT-R07: Insert and upsert accept an idempotency key; retried requests with the same key are deduplicated within a bounded idempotency window.
+  WRT-R08: Unknown fields in a write are accepted only when the collection has dynamic fields enabled; otherwise they are rejected or dropped per schema rules.
+  WRT-R09: Writes are routed by partition — explicit partition name, partition key hash, or the default partition — and acknowledged after persistence to the write-ahead log.
+  WRT-R10: A write to a collection that does not exist or a partition that does not exist is rejected with a parameter or not-found error.
+  WRT-R11: Field values are validated against the declared field data type and dimension before persistence; mismatched vector dimensions or scalar types are rejected.
+  WRT-R12: Struct and array fields accept nested field data that must match the declared sub-field schema; duplicate sub-field names in one row are rejected.
+  WRT-R13: Writes can be issued with a consistency level that is recorded on the result timestamp; session consistency uses the returned timestamp to bound later reads.
+  WRT-R14: Batch writes exceeding configured limits (rows per request, message size) are rejected or chunked per deployment limits rather than partially applied silently.
+  WRT-R15: Function-generated fields (embedding/BM25 function outputs) are computed from other fields during the write when declared in the schema.
+use_cases:
+  WRT-UC01:
+    priority: P1
+    story: Client inserts entities with an auto-ID primary key
+    rules: [WRT-R01, WRT-R06]
+    acceptance:
+      - "Given a collection with autoID primary key, when inserting rows without the key, then server-generated IDs are returned"
+      - "Given two rows in one request with the same PK, when inserting, then the request is rejected"
+  WRT-UC02:
+    priority: P1
+    story: Client upserts entities to insert-or-update by primary key
+    rules: [WRT-R03, WRT-R04]
+    acceptance:
+      - "Given an existing PK, when upserting new field values, then the entity is updated"
+      - "Given a new PK, when upserting, then the entity is inserted"
+  WRT-UC03:
+    priority: P2
+    story: Client retries a write safely using an idempotency key
+    rules: [WRT-R07]
+    acceptance:
+      - "Given an insert that timed out, when retried with the same idempotency key, then the duplicate is not applied twice"
+  WRT-UC04:
+    priority: P2
+    story: Client deletes entities by filter or primary key
+    rules: [WRT-R05]
+    acceptance:
+      - "Given a filter matching 10 rows, when deleting, then the delete count reflects removed rows"
+      - "Given a delete on a non-existent collection, when submitted, then it errors"
+edge_cases:
+  - "Duplicate PK within one batch -> WRT-R02"
+  - "Partial upsert on non-existent PK -> WRT-R04"
+  - "Write to unloaded collection -> COL-R10"

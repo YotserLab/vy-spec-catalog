@@ -1,0 +1,420 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: Rust (tokio async) single binary covering API, ingester, querier and compactor roles
+  storage: local WAL + object storage (S3/GCS/Azure) holding compressed Parquet columnar files partitioned by stream and time
+  query: custom SQL engine (DataFusion-based) with full-text search over inverted index files
+  ingest: HTTP bulk/JSON, OTLP, Prometheus remote-write and Loki endpoints fronted by a write-ahead log
+  frontend: Vue 3 single-page app served by the same binary
+  tenancy: organization-scoped rows with relation-based stream-level authorization
+decisions:
+  D01:
+    decision: Store stream data as immutable compressed Parquet files in object storage instead of a mutable database
+    because: NF03 and STM rules require time-partitioned, pruneable files; object storage keeps retention and compaction cheap at petabyte scale
+    rejected: mutable row store with updates/deletes
+    accepted_loss: ingest must buffer through a WAL and queries pay file-open overhead
+    revisit_when: sub-second freshness requirements exceed what WAL-to-file flush provides
+  D02:
+    decision: Acknowledge ingestion after WAL persistence to get at-least-once semantics
+    because: NF01 and ING rules require clients to retry safely; acking before flush would lose data on crash
+    rejected: ack before durable write for lower latency
+    accepted_loss: clients may send duplicates that must be deduplicated downstream
+    revisit_when: duplicate volume makes dedup cost exceed the durability benefit
+  D03:
+    decision: Scope every resource by organization id plus relation-based stream grants
+    because: NF02 and ACC/STM rules require tenant isolation and per-stream authorization without a separate policy engine
+    rejected: row-level security inside the storage layer only
+    accepted_loss: every query path must carry org filters and stream checks
+    revisit_when: cross-org analytics or fine-grained per-field ACLs are needed
+  D04:
+    decision: Run pipelines as VRL transformation steps producing derived streams instead of in-query joins
+    because: PIP rules require enrichment tables, derived streams and backfills that persist transformed data once
+    rejected: runtime-only transformations during search
+    accepted_loss: pipeline changes require backfill jobs and versioned function sets
+    revisit_when: transformation logic becomes too complex for VRL and needs a general compute layer
+data_model:
+  User:
+    fields:
+    - id
+    - email
+    - name
+    - role
+    - orgs
+    - status
+    relations:
+    - to: Organization
+      kind: many-to-many
+      via: orgs
+  Organization:
+    fields:
+    - identifier
+    - name
+    - identifier_case
+  Invite:
+    fields:
+    - email
+    - role
+    - status
+  ServiceAccount:
+    fields:
+    - name
+    - token
+    - role
+    - org_id
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: org_id
+  IngestionToken:
+    fields:
+    - name
+    - value
+    - org_id
+    - status
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: org_id
+  Alert:
+    fields:
+    - name
+    - org_id
+    - stream_name
+    - query_condition
+    - trigger_condition
+    - destinations
+    - enabled
+    - creates_incident
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: org_id
+    - to: Stream
+      kind: many-to-one
+      via: stream_name
+    - to: Destination
+      kind: many-to-many
+      via: destinations
+    - to: Incident
+      kind: one-to-many
+      via: alert_id
+  Incident:
+    fields:
+    - alert_id
+    - state
+    - timeline
+    - assignee
+    relations:
+    - to: Alert
+      kind: many-to-one
+      via: alert_id
+  Downtime:
+    fields:
+    - scope
+    - schedule
+    - status
+  Destination:
+    fields:
+    - type
+    - config
+    - credentials
+  Dashboard:
+    fields:
+    - name
+    - org_id
+    - panels
+    - variables
+    - folder_id
+    - owner
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: org_id
+    - to: Panel
+      kind: many-to-many
+      via: panels
+  Panel:
+    fields:
+    - title
+    - query
+    - visualization
+    - time_range
+  Variable:
+    fields:
+    - name
+    - source
+    - default
+  PublicDashboard:
+    fields:
+    - slug
+    - dashboard_id
+    - enabled
+    relations:
+    - to: Dashboard
+      kind: one-to-one
+      via: dashboard_id
+  IngestBatch:
+    fields:
+    - org_id
+    - stream_name
+    - records
+    - auth
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: org_id
+    - to: Stream
+      kind: many-to-one
+      via: stream_name
+  IngestRecord:
+    fields:
+    - fields
+    - _timestamp
+    - _stream
+    relations:
+    - to: Stream
+      kind: many-to-one
+      via: _stream
+  Pipeline:
+    fields:
+    - id
+    - org
+    - name
+    - stream
+    - functions
+    - enabled
+    - version
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: org
+    - to: Stream
+      kind: many-to-one
+      via: stream
+  EnrichmentTable:
+    fields:
+    - name
+    - org_id
+    - data
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: org_id
+  DerivedStream:
+    fields:
+    - name
+    - source_pipeline
+    - target_stream
+    relations:
+    - to: Pipeline
+      kind: many-to-one
+      via: source_pipeline
+    - to: Stream
+      kind: many-to-one
+      via: target_stream
+  SearchQuery:
+    fields:
+    - sql
+    - org_id
+    - streams
+    - time_range
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: org_id
+    - to: Stream
+      kind: many-to-many
+      via: streams
+  SearchResult:
+    fields:
+    - hits
+    - sql_columns
+    - total
+    - took_ms
+  Histogram:
+    fields:
+    - field
+    - interval
+    - buckets
+  Stream:
+    fields:
+    - name
+    - stream_type
+    - org_id
+    - stats
+    - settings
+    relations:
+    - to: Organization
+      kind: many-to-one
+      via: org_id
+  StreamSettings:
+    fields:
+    - partition_keys
+    - full_text_search_keys
+    - index_fields
+    - bloom_filter_fields
+    - storage_type
+    - data_retention
+    - extended_retention_days
+    - partition_time_level
+    - max_query_range
+contracts:
+  ingest_api:
+    kind: http
+    producer: ingestion
+    consumers:
+    - streams
+    - pipelines
+    rules:
+    - ING-R01
+    - ING-R02
+    - ING-R03
+    - ING-R04
+    - ING-R05
+    - ING-R06
+    - ING-R07
+    - ING-R08
+    - ING-R09
+    - ING-R10
+    - ING-R11
+    - ING-R12
+    - STM-R01
+    - STM-R02
+    - STM-R03
+    - STM-R04
+    - STM-R05
+    - STM-R06
+    - STM-R07
+    - STM-R08
+    - STM-R09
+    - STM-R10
+  wal_flush:
+    kind: job
+    producer: ingestion
+    consumers:
+    - streams
+    idempotency: flushed files are immutable; replayed WAL segments dedupe by record offset
+    on_failure: flush failure keeps WAL segments on local disk and retries on restart; data is never acked-lost
+    rules:
+    - ING-R01
+    - ING-R02
+    - ING-R03
+    - ING-R04
+    - ING-R05
+    - ING-R06
+    - STM-R01
+    - STM-R02
+    - STM-R03
+    - STM-R04
+    - STM-R05
+  pipeline_transform:
+    kind: job
+    producer: pipelines
+    consumers:
+    - streams
+    idempotency: pipeline runs are versioned; a batch processes each input offset once per pipeline version
+    on_failure: failed batches retry from the last committed offset; poison records are logged per stream
+    rules:
+    - PIP-R01
+    - PIP-R02
+    - PIP-R03
+    - PIP-R04
+    - PIP-R05
+    - PIP-R06
+    - PIP-R07
+    - PIP-R08
+    - PIP-R09
+    - PIP-R10
+    - STM-R06
+    - STM-R07
+    - STM-R08
+    - STM-R09
+    - STM-R10
+  alert_evaluation:
+    kind: job
+    producer: alerts
+    consumers:
+    - search
+    - streams
+    idempotency: trigger evaluation is keyed by alert+window; duplicate firings dedupe via incident state
+    on_failure: evaluation errors are retried on the next interval; downtime/muting windows suppress firing per ALT rules
+    rules:
+    - ALT-R01
+    - ALT-R02
+    - ALT-R03
+    - ALT-R04
+    - ALT-R05
+    - ALT-R06
+    - ALT-R07
+    - ALT-R08
+    - ALT-R09
+    - ALT-R10
+    - ALT-R11
+    - SRCH-R01
+    - SRCH-R02
+    - SRCH-R03
+    - SRCH-R04
+    - SRCH-R05
+    - SRCH-R06
+    - SRCH-R07
+    - SRCH-R08
+    - SRCH-R09
+    - SRCH-R10
+    - SRCH-R11
+    - SRCH-R12
+  dashboard_query:
+    kind: http
+    producer: dashboards
+    consumers:
+    - search
+    rules:
+    - DSH-R01
+    - DSH-R02
+    - DSH-R03
+    - DSH-R04
+    - DSH-R05
+    - DSH-R06
+    - DSH-R07
+    - DSH-R08
+    - DSH-R09
+    - SRCH-R01
+    - SRCH-R02
+    - SRCH-R03
+    - SRCH-R04
+    - SRCH-R05
+  org_provisioning:
+    kind: http
+    producer: access
+    consumers:
+    - streams
+    - alerts
+    - dashboards
+    - pipelines
+    rules:
+    - ACC-R01
+    - ACC-R02
+    - ACC-R03
+    - ACC-R04
+    - ACC-R05
+    - ACC-R06
+    - ACC-R07
+    - ACC-R08
+    - ACC-R09
+    - ACC-R10
+    - ACC-R11
+    - ACC-R12
+    - STM-R01
+    - ALT-R01
+    - DSH-R01
+    - PIP-R01
+external:
+- object storage (S3/GCS/Azure compatible)
+- OTLP collectors and instrumented applications
+- Prometheus remote-write and Loki-compatible sources
+- alert destinations (email, Slack, webhooks, PagerDuty)
+- enrichment table CSV/API uploads
+structure:
+- 'src/service: API, ingester, querier services'
+- 'src/cluster: multi-node coordination'
+- 'src/config: configuration and tenants'
+- 'web: Vue 3 frontend'
+- 'config: deployment manifests'

@@ -1,0 +1,93 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: scheduler
+prefix: SCH
+summary: "Scheduler loop: Dag file parsing and publication, Dag run creation from timetables, task instance scheduling with parallelism and pool limits, executor queueing, heartbeat and zombie recovery."
+patterns: [command, strategy, embedded-queue]
+pattern_details:
+  command:
+    roles:
+      commands: [ExecuteTask, RunTrigger, ExecutorCallback, ConnectionTestRequest]
+      invoker: SchedulerJobRunner
+      executor: BaseExecutor
+      keys: WorkloadKey
+    evidence: ["airflow-core/src/airflow/executors/workloads/", "airflow-core/src/airflow/executors/workloads/types.py"]
+    note: "schedulable work is serialized as workload objects queued on the executor"
+  strategy:
+    roles:
+      strategy: BaseExecutor
+      loader: ExecutorLoader
+      impls: [LocalExecutor, "provider executors e.g. CeleryExecutor, KubernetesExecutor"]
+    evidence: ["airflow-core/src/airflow/executors/base_executor.py", "airflow-core/src/airflow/executors/executor_loader.py"]
+    note: "the executor backend is loaded by class path from config"
+  embedded-queue:
+    roles:
+      queues: [DbCallbackRequest, DagProcessorWorkClaim]
+      consumers: [DagProcessorJobRunner, TriggererJobRunner, SchedulerJobRunner]
+    evidence: ["airflow-core/src/airflow/models/db_callback_request.py", "airflow-core/src/airflow/models/dag_processor_work_claim.py", "airflow-core/src/airflow/jobs/"]
+    note: "callback and parse work is persisted as DB rows claimed and drained by job runners"
+entities:
+  SchedulerJob:
+  - job_id
+  - hostname
+  - latest_heartbeat
+  - state
+  ExecutorQueue:
+  - executor_name
+  - queued_count
+  - running_count
+  DagFileProcessor:
+  - fileloc
+  - last_processed
+  - bundle_name
+  - bundle_version
+states:
+  SchedulerJob: starting -> running -> failed
+  DagFileProcessor: idle -> parsing -> publishing -> idle
+permissions:
+  scheduler: [schedule_dags, queue_tasks, detect_zombies]
+  worker: [execute_task, send_heartbeat]
+  triggerer: [evaluate_triggers]
+rules:
+  SCH-R01: Each scheduler iteration parses due Dag files, creates due Dag runs, schedules eligible task instances and runs housekeeping in bounded steps.
+  SCH-R02: The scheduler consumes only serialized Dag documents produced by Dag file processors and never executes user Dag code.
+  SCH-R03: Dag file processors run Dag parsing in isolated processes and publish results to the metastore, keeping parse failures away from the scheduler loop.
+  SCH-R04: At most the configured parallelism, defaulting to 32, task instances may be in the running state per scheduler.
+  SCH-R05: The scheduler marks a task instance scheduled only when its dependencies, trigger rule, pool capacity and Dag concurrency limits allow it.
+  SCH-R06: Scheduled task instances are handed to the configured executor, which transitions them to queued and dispatches them to workers.
+  SCH-R07: Local task jobs heartbeat while running; a task instance whose heartbeat exceeds the timeout, default 300 seconds, is failed and rescheduled.
+  SCH-R08: Scheduler and worker jobs publish heartbeats, and a job whose heartbeat goes stale is considered dead and cleaned up.
+  SCH-R09: Task instances in up_for_retry, up_for_reschedule or deferred wait until their due timestamp before the scheduler considers them again.
+  SCH-R10: Schedulers coordinate through row locking on the metastore so concurrent schedulers do not schedule the same task instance twice.
+  SCH-R11: Dag runs in a terminal state are never rescheduled, and task instances removed from the Dag definition are marked removed.
+  SCH-R12: The scheduler exposes self-monitoring metrics covering Dag runs, task instances by state, executor queue depth and pool occupancy.
+use_cases:
+  SCH-UC01:
+    priority: P1
+    story: Scheduler turns a due timetable into queued task instances
+    rules:
+    - SCH-R01
+    - SCH-R02
+    - SCH-R06
+    acceptance:
+    - Given an unpaused Dag with a due timetable, when the scheduler iterates, then a Dag run is created and its ready task instances reach queued
+  SCH-UC02:
+    priority: P1
+    story: Scheduler recovers work from a dead worker
+    rules:
+    - SCH-R07
+    - SCH-R08
+    acceptance:
+    - Given a running task whose worker stopped heartbeating, when the timeout passes, then the task instance is failed and eligible for rescheduling
+  SCH-UC03:
+    priority: P2
+    story: Multiple schedulers share scheduling safely
+    rules:
+    - SCH-R10
+    acceptance:
+    - Given two scheduler processes, when they evaluate the same eligible task instance, then row locking ensures only one schedules it
+edge_cases:
+- Dag file parsing crashes -> SCH-R03
+- Executor queue is full -> SCH-R04
+- A Dag is deleted while runs are queued -> SCH-R11
+- Triggerer evaluates deferred sensors separately from the scheduler -> SCH-R09

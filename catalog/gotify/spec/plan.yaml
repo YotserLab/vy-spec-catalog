@@ -1,0 +1,65 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go single binary (net/http REST API + gorilla/websocket stream) built with GORM"
+  database: "GORM drivers for SQLite (default), MySQL and PostgreSQL selected by config"
+  realtime: "per-user websocket broadcast with ping/pong keepalive and write deadlines"
+  plugins: "in-process Go plugins via gotify/plugin-api loaded from a configured directory"
+decisions:
+  D01:
+    decision: "Run user plugins in-process through the Go plugin ABI with per-user PluginConf instances"
+    because: "PLU-R01 to PLU-R08 give each user an isolated plugin configuration and internal application without shipping a separate plugin runtime; keeps deployment to one binary (constraints.infra_allowed)"
+    rejected: "external plugin processes or a WASM sandbox runtime"
+    accepted_loss: "a crashing or misbehaving plugin can destabilize the whole server; isolation is per-config, not per-process"
+    revisit_when: "plugin trust boundaries require sandboxing or multi-tenant plugin hosting"
+  D02:
+    decision: "Persist all state through GORM with SQLite as the zero-config default and MySQL/PostgreSQL as alternatives"
+    because: "self-hosted single-node installs (constraints.infra_allowed) need a working out-of-box database; GORM abstracts the three supported drivers"
+    rejected: "requiring PostgreSQL or an external datastore"
+    accepted_loss: "driver-specific SQL differences must be handled per dialect; SQLite limits concurrent writers"
+    revisit_when: "a deployment target demands a database GORM does not support"
+  D03:
+    decision: "Deliver messages to clients over one websocket stream per user with a write buffer of 1 and a 2 s write deadline"
+    because: "NF02 and NF03 require bounded memory and prompt disconnect of stalled consumers; MES-R09 to MES-R12 define the lifecycle"
+    rejected: "unbounded per-connection queues or HTTP polling for new messages"
+    accepted_loss: "a temporarily slow client loses messages instead of buffering them"
+    revisit_when: "delivery guarantees beyond at-most-fast-push are required"
+  D04:
+    decision: "Authenticate with separate token types (user session, application token, client token, plugin token) plus a timed elevation window for sensitive endpoints"
+    because: "ACC rules and MES-R02/PLU-R04 let each identity class carry exactly the capabilities it needs; elevation gates admin operations"
+    rejected: "a single shared API key or OAuth-only model"
+    accepted_loss: "token leakage grants the issuing identity's full scope until expiry"
+    revisit_when: "fine-grained scopes or short-lived delegated tokens are needed"
+data_model:
+  User: {fields: [id, name, pass, admin, createdAt, oidc_id]}
+  Client: {fields: [id, name, token, user_id, elevated_until, expires_after_inactivity_seconds, expires_at, last_used, created_at], relations: [{to: User, kind: many-to-one, via: user_id}]}
+  Application: {fields: [id, name, description, token, user_id, internal, image, defaultPriority, sortKey, createdAt, lastUsed], relations: [{to: User, kind: many-to-one, via: user_id}]}
+  Message: {fields: [id, application_id, message, title, priority, extras, date], relations: [{to: Application, kind: many-to-one, via: application_id}]}
+  PluginConf: {fields: [id, user_id, module_path, token, application_id, enabled, config, storage, created_at], relations: [{to: User, kind: many-to-one, via: user_id}, {to: Application, kind: many-to-one, via: application_id}]}
+contracts:
+  application_message_ingest:
+    kind: http
+    producer: applications
+    consumers: [messaging]
+    idempotency: "na: each POST creates a new message; duplicates are the caller's responsibility"
+    rules: [MES-R01, MES-R02, MES-R03, MES-R04, MES-R05]
+  websocket_message_delivery:
+    kind: event
+    producer: messaging
+    consumers: [clients]
+    idempotency: "at-least-once per open connection; reconnecting clients re-page history via the since cursor (MES-R06)"
+    on_failure: "stalled consumers are disconnected by the 2 s write deadline (NF03); missed messages are recovered by paging"
+    rules: [MES-R09, MES-R10, MES-R11, MES-R12]
+  plugin_message_ingest:
+    kind: http
+    producer: plugins
+    consumers: [messaging]
+    idempotency: "na: plugin posts behave like application posts; no dedup"
+    rules: [PLU-R04, PLU-R06, PLU-R07, MES-R02]
+external:
+  - "plugin binaries implementing gotify/plugin-api"
+structure:
+  - "app.go: server wiring and lifecycle"
+  - "api/: REST endpoints and message/websocket handlers"
+  - "auth/: session and token authentication"
+  - "database/: GORM models and migrations"
+  - "plugin/: plugin loading and dispatch"

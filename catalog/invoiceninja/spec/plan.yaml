@@ -1,0 +1,115 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP 8.2+ Laravel 12 (Eloquent ORM, Livewire, Blade + Tailwind/Vite frontend)"
+  database: "MySQL default; PostgreSQL and SQLite supported via config/database.php"
+  queue: "Laravel queue workers (sync/database/redis via predis); cron scheduler for recurring and reminder jobs"
+  frontend: "Laravel Blade + Livewire components served by Vite"
+  deployment: "Single PHP app behind a web server; queue worker and cron required for scheduled jobs"
+decisions:
+  D01:
+    decision: "Wrap client balance, invoice balance and payment mutations in database transactions with row locks on the affected records"
+    because: "Concurrent payment application, refund and deletion can race on the same client or invoice rows (NF01, CLI-R10, INV-R11, PAY-R02, PAY-R13)"
+    rejected: "Optimistic locking or application-level counters"
+    accepted_loss: "Lock contention serializes hot financial rows under burst traffic"
+    revisit_when: "Deadlock or lock-timeout rates on financial endpoints become measurable"
+  D02:
+    decision: "Run recurring invoice generation, reminders and auto-bill dispatch through the Laravel cron scheduler with hourly, non-overlapping jobs"
+    because: "Upstream schedules RecurringInvoicesCron hourly with withoutOverlapping so generation cannot overlap itself (REC-R04, REC-R10, REC-R12)"
+    rejected: "Per-record timers or a dedicated always-on scheduler service"
+    accepted_loss: "Generation latency is bounded by the hourly schedule tick"
+    revisit_when: "Customers require sub-hourly recurring granularity"
+  D03:
+    decision: "Recompute invoice and client totals server-side; never trust client-supplied amounts"
+    because: "Invoice amount and balance are recalculated from line items, discounts, taxes and surcharges after forcing input totals to zero (INV-R03..INV-R10, CLI-R07..CLI-R09)"
+    rejected: "Persisting caller-provided totals with later correction"
+    accepted_loss: "Every save pays the cost of a full recalculation pass"
+    revisit_when: "Large invoices make recalculation measurably slow"
+  D04:
+    decision: "Attach payments to any payable entity through a polymorphic paymentables table"
+    because: "Payments must link to invoices today and other billable entities without schema changes (PAY-R04, PAY-R09)"
+    rejected: "A dedicated payment_invoice join table per payable type"
+    accepted_loss: "Polymorphic relations bypass some foreign-key guarantees"
+    revisit_when: "A second payable type needs referential integrity the polymorphic table cannot give"
+data_model:
+  Client:
+    fields: ["id: uuid", "company_id: fk", "user_id: fk", "assigned_user_id: fk", "number: string unique per company", "id_number: string unique per company", "name: string", "classification: enum", "country_id: fk", "shipping_country_id: fk", "group_settings_id: fk", "settings: json", "balance: decimal", "paid_to_date: decimal", "payment_balance: decimal", "credit_balance: decimal", "is_deleted: bool", "deleted_at: datetime"]
+    relations:
+      - {to: ClientContact, kind: one-to-many, via: client_id}
+      - {to: Invoice, kind: one-to-many, via: client_id}
+      - {to: Payment, kind: one-to-many, via: client_id}
+      - {to: RecurringInvoice, kind: one-to-many, via: client_id}
+  ClientContact:
+    fields: ["id: uuid", "client_id: fk Client", "company_id: fk", "first_name: string", "last_name: string", "email: email", "phone: string", "is_primary: bool", "send_email: bool", "cc_only: bool", "can_sign: bool", "contact_key: string", "is_locked: bool", "deleted_at: datetime"]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+      - {to: InvoiceInvitation, kind: one-to-many, via: client_contact_id}
+  Invoice:
+    fields: ["id: uuid", "client_id: fk Client", "company_id: fk", "user_id: fk", "status_id: enum", "number: string unique per company", "discount: decimal", "is_amount_discount: bool", "date: date", "due_date: date", "partial: decimal", "partial_due_date: date", "line_items: json", "tax_name1..3: string", "tax_rate1..3: decimal", "uses_inclusive_taxes: bool", "custom_surcharge1..4: decimal", "amount: decimal", "balance: decimal", "paid_to_date: decimal", "total_taxes: decimal", "exchange_rate: decimal", "auto_bill_enabled: bool", "is_deleted: bool", "deleted_at: datetime"]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+      - {to: InvoiceInvitation, kind: one-to-many, via: invoice_id}
+      - {to: Paymentable, kind: one-to-many, via: paymentable_id}
+  InvoiceInvitation:
+    fields: ["id: uuid", "invoice_id: fk Invoice", "client_contact_id: fk ClientContact", "key: string", "sent_date: datetime", "viewed_date: datetime", "opened_date: datetime", "can_sign: bool"]
+    relations:
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+      - {to: ClientContact, kind: many-to-one, via: client_contact_id}
+  Payment:
+    fields: ["id: uuid", "company_id: fk", "client_id: fk Client", "user_id: fk", "number: string", "status_id: enum", "amount: decimal", "applied: decimal", "refunded: decimal", "currency_id: fk", "exchange_rate: decimal", "exchange_currency_id: fk", "transaction_reference: string", "date: date", "type_id: enum", "is_manual: bool", "is_deleted: bool", "deleted_at: datetime"]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+      - {to: Paymentable, kind: one-to-many, via: payment_id}
+  Paymentable:
+    fields: ["id: uuid", "payment_id: fk Payment", "paymentable_type: string polymorphic", "paymentable_id: uuid", "amount: decimal", "refunded: decimal", "created_at: datetime", "deleted_at: datetime"]
+    relations:
+      - {to: Payment, kind: many-to-one, via: payment_id}
+      - {to: Invoice, kind: many-to-one, via: paymentable_id}
+  RecurringInvoice:
+    fields: ["id: uuid", "client_id: fk Client", "company_id: fk", "status_id: enum", "frequency_id: enum", "next_send_date: date", "next_send_date_client: date", "last_sent_date: date", "remaining_cycles: int", "auto_bill: enum", "line_items: json", "amount: decimal", "balance: decimal", "is_deleted: bool", "deleted_at: datetime"]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+      - {to: Invoice, kind: one-to-many, via: recurring_id}
+      - {to: GeneratedInvoiceLink, kind: one-to-many, via: recurring_id}
+  GeneratedInvoiceLink:
+    fields: ["recurring_id: fk RecurringInvoice", "invoice_id: fk Invoice"]
+    relations:
+      - {to: RecurringInvoice, kind: many-to-one, via: recurring_id}
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+contracts:
+  recurring_cron:
+    kind: job
+    producer: [recurring-invoices]
+    consumers: [invoices]
+    idempotency: "Hourly withoutOverlapping schedule plus status guards prevent double generation; generated invoices link back via recurring_id (REC-R04, REC-R10)"
+    on_failure: "A failed run leaves next_send_date unchanged so the next cron tick retries the same due schedule"
+    rules: "Scheduler selects due schedules, generates invoices, advances dates and decrements cycles -> REC-R04, REC-R06, REC-R07, REC-R10"
+  invoice_rest_api:
+    kind: http
+    producer: [clients, invoices, payments, recurring-invoices]
+    consumers: ["REST API clients"]
+    idempotency: "Create requests carrying an identical payload hash are rejected inside a one-second atomic lock window (INV-R02); mark-paid is idempotent on paid invoices (PAY-R02)"
+    rules: "Company-scoped CRUD and transitions for clients, invoices, payments and recurring schedules -> INV-R01, PAY-R02, REC-R02"
+  manual_payment_application:
+    kind: http
+    producer: [payments]
+    consumers: [invoices, clients]
+    idempotency: "Application is capped at invoice balance and mark-paid is a no-op on already paid invoices (PAY-R02, PAY-R05)"
+    rules: "Manual payment application updates invoice balance/status and client totals -> PAY-R04, PAY-R05, PAY-R06, INV-R13"
+  client_portal_payment:
+    kind: http
+    producer: ["client portal"]
+    consumers: [payments, invoices]
+    idempotency: "Gateway transaction references and payment status transitions prevent double application of the same portal payment (PAY-R01, PAY-R08)"
+    rules: "Portal payments complete invoices through paymentables allocation -> PAY-R01, PAY-R05, PAY-R08"
+  auto_bill_dispatch:
+    kind: event
+    producer: [recurring-invoices]
+    consumers: ["payment gateways"]
+    idempotency: "Dispatch only occurs once per generated non-draft invoice and is disabled again by refund side effects (REC-R12, PAY-R11)"
+    on_failure: "na: gateway rejection surfaces as PaymentRefundFailed/failed payment status for manual handling (PAY-R12)"
+    rules: "Auto-billing follows recurring auto_bill and on_send_date/on_due_date settings -> REC-R08, REC-R12, PAY-R11"
+external: ["REST API clients", "client portal", "payment gateways", "Peppol e-invoicing"]
+structure:
+  backend: "app/ (Laravel modules: Models, Services, Jobs, Http, Modules)"
+  frontend: "resources/js + Livewire components, built by Vite"
+  scheduler: "app/Console/Kernel.php cron schedule"

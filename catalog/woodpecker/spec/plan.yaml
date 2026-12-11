@@ -1,0 +1,123 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go (server) with a Vue 3 web frontend"
+  server: "single Go process exposing REST API, webhook receivers, scheduler and UI static assets"
+  storage: "SQL datastore (SQLite default, PostgreSQL/MySQL supported) for repos, perms, pipelines, steps, secrets"
+  queue: "pluggable task queue (SQL or Redis driver) distributing compiled steps to agents"
+  execution: "agents run each step as a container image; the server stores configs, statuses and logs only"
+  integration: "forge webhooks in, commit statuses and SCM API calls out"
+decisions:
+  D01:
+    decision: "Server/agent split with a pluggable queue instead of executing steps in-process"
+    because: "PIP-R10 keeps only pending/running pipelines in queue capacity and STP-R07 delegates container execution to agents, so the server scales by adding agents rather than running workloads itself"
+    rejected: "Monolithic server that also executes pipeline steps"
+    accepted_loss: "Queue driver internals and agent-side runtime are out of scope; task distribution is a contract, not a guarantee"
+    revisit_when: "Queue semantics need stronger ordering or exactly-once guarantees than the drivers provide"
+  D02:
+    decision: "Approval gating is a four-mode repository enum applied only to external events"
+    because: "REP-R07..R10 and PIP-R03..PIP-R07 gate forks, pull requests or all events while cron/manual pipelines bypass approval entirely, matching trust boundaries of external code"
+    rejected: "Per-pipeline approval flags or instance-wide approval policy"
+    accepted_loss: "Fork pipelines block queue capacity until a repo admin acts (mitigated by NF03: blocked runs hold no slots)"
+    revisit_when: "Organizations need finer approval granularity than the four repo-level modes"
+  D03:
+    decision: "Secrets resolve by strict precedence repository > organization > global with write-only storage and log masking"
+    because: "SEC-R02..SEC-R07 and STP-R04/STP-R05 make secrets unexposed via API, shadowed deterministically and redacted in persisted logs before storage"
+    rejected: "Single global secret namespace or plaintext-readable secrets"
+    accepted_loss: "Operators cannot audit secret usage history beyond mask metadata"
+    revisit_when: "An external vault extension (SEC-R09) becomes the default backend"
+  D04:
+    decision: "Pipeline YAML compiles server-side into a step DAG validated before scheduling"
+    because: "STP-R01/STP-R09 reject cyclic or unknown depends_on at compile time and STP-R03/R06 filter by event, platform and labels so agents receive only runnable steps"
+    rejected: "Agents parsing raw YAML independently per step"
+    accepted_loss: "Compilation is a server bottleneck for very large workflow files"
+    revisit_when: "Workflow count per pipeline makes server-side compilation measurably slow"
+data_model:
+  Pipeline:
+    fields: [id, number, repo_id, forge_id, event, status, message, commit, branch, ref, author, from_fork, pull_request_id]
+    relations:
+      - {to: Repo, kind: many-to-one, via: repo_id}
+      - {to: Workflow, kind: one-to-many, via: pipeline_id}
+  Workflow:
+    fields: [id, pipeline_id, name, state, platform]
+    relations:
+      - {to: Pipeline, kind: many-to-one, via: pipeline_id}
+      - {to: Step, kind: one-to-many, via: workflow_id}
+  Step:
+    fields: [id, workflow_id, name, state, exit_code, started, finished]
+    relations:
+      - {to: Workflow, kind: many-to-one, via: workflow_id}
+  Repo:
+    fields: [id, forge_id, full_name, owner, name, visibility, visibility_sync, active, require_approval, approval_allowed_users, default_branch, allow_prune]
+    relations:
+      - {to: Perm, kind: one-to-many, via: repo_id}
+      - {to: Pipeline, kind: one-to-many, via: repo_id}
+      - {to: Secret, kind: one-to-many, via: repo_id}
+  Perm:
+    fields: [user_id, repo_id, pull, push, admin, synced]
+    relations:
+      - {to: Repo, kind: many-to-one, via: repo_id}
+  Org:
+    fields: [id, name, visibility]
+    relations:
+      - {to: Repo, kind: one-to-many, via: org_id}
+      - {to: Secret, kind: one-to-many, via: org_id}
+  Secret:
+    fields: [id, org_id, repo_id, name, value, images, events, note, created, updated]
+    relations:
+      - {to: Repo, kind: many-to-one, via: repo_id}
+      - {to: Org, kind: many-to-one, via: org_id}
+  WorkflowConfig:
+    fields: [name, when, depends_on, platform, labels, steps]
+    relations:
+      - {to: StepConfig, kind: one-to-many, via: steps}
+      - {to: Pipeline, kind: one-to-many, via: pipeline}
+  StepConfig:
+    fields: [name, image, commands, depends_on, when, failure, detached, privileged, volumes, environment]
+    relations:
+      - {to: WorkflowConfig, kind: many-to-one, via: workflow}
+      - {to: Secret, kind: many-to-many, via: environment}
+contracts:
+  forge_webhook:
+    kind: http
+    producer: forges
+    consumers: pipelines
+    idempotency: "one pipeline per qualifying webhook event; skip-ci directives abort creation before any pipeline row exists (PIP-R01, PIP-R02)"
+    on_failure: "webhook verification or parsing failures reject the event; no partial pipeline is persisted (PIP-R01)"
+    rules: [PIP-R01, PIP-R02, PIP-R11, PIP-R13]
+  approval_gate:
+    kind: http
+    producer: developers
+    consumers: pipelines
+    idempotency: "approve transitions blocked -> pending once; decline is terminal; only repo admins may act (PIP-R04, PIP-R05)"
+    rules: [PIP-R03, PIP-R04, PIP-R05, PIP-R07, REP-R07, REP-R08, REP-R09, REP-R10]
+  agent_task_queue:
+    kind: queue
+    producer: pipelines
+    consumers: ci_agents
+    idempotency: "blocked/declined/canceled pipelines occupy no queue slots; only pending/running work is scheduled (PIP-R03, PIP-R10, NF03)"
+    on_failure: "agent loss requeues pending steps through the queue driver; killed steps end the run via PIP-R12"
+    rules: [PIP-R08, PIP-R10, PIP-R12, PIP-R14, STP-R11]
+  secret_injection:
+    kind: job
+    producer: secrets
+    consumers: steps
+    idempotency: "resolution order repo > org > global is deterministic per pipeline; values are masked in logs before persistence (SEC-R03, SEC-R07, NF02)"
+    on_failure: "filtered secrets are rejected for normal steps; only plugin images may consume them (STP-R04, STP-R05)"
+    rules: [SEC-R01, SEC-R02, SEC-R03, SEC-R05, SEC-R06, SEC-R07, STP-R04, STP-R05, STP-R10]
+  forge_status_sync:
+    kind: http
+    producer: pipelines
+    consumers: forges
+    idempotency: "commit statuses reflect computed pipeline state from child step/workflow terminals (PIP-R08, NF01)"
+    rules: [PIP-R08, PIP-R09, REP-R03, REP-R04]
+external:
+  - forges
+  - developers
+  - ci_agents
+  - secret_extensions
+structure:
+  - "server/: Go API, webhook handlers, pipeline compiler, scheduler, queue drivers"
+  - "cli/: Woodpecker CLI client"
+  - "web/: Vue 3 UI (contract level only)"
+  - "shared/: types shared between server and agents"
+  - "agent/: agent-side runtime consuming queue tasks (contract level only)"

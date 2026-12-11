@@ -1,0 +1,95 @@
+domain: fulfillments
+prefix: FUL
+summary: Shipping topology, rule-filtered shipping options and provider-backed fulfillment creation, cancellation and deletion.
+patterns: [composite, strategy, state-machine]
+pattern_details:
+  composite:
+    roles:
+      composite: FulfillmentSet
+      component: ServiceZone
+      leaf: GeoZone
+    evidence: ["packages/modules/fulfillment/src/models/fulfillment-set.ts", "packages/modules/fulfillment/src/models/service-zone.ts", "packages/modules/fulfillment/src/models/geo-zone.ts"]
+    note: "fulfillment sets contain service zones which contain geo zones treated uniformly in nested updates"
+  strategy:
+    roles:
+      context: FulfillmentModuleService
+      strategy: IFulfillmentProviderService
+      impls: [ManualFulfillmentService]
+    evidence: ["packages/core/types/src/fulfillment/provider.ts", "packages/modules/fulfillment/src/services/fulfillment-provider.ts", "packages/modules/providers/fulfillment-manual/src/services/manual-fulfillment.ts"]
+    note: "provider resolved by provider_id for create/cancel/calculate operations"
+  state-machine:
+    roles:
+      context: Fulfillment
+      states: [created, packed, shipped, delivered, canceled]
+    evidence: ["packages/modules/fulfillment/src/services/fulfillment-module-service.ts"]
+    note: "lifecycle timestamps gate transitions; shipped/delivered cannot be canceled"
+entities:
+  FulfillmentSet: [id, name, type, metadata]
+  ServiceZone: [id, name, fulfillment_set_id, geo_zones]
+  GeoZone: [id, type, country_code, province_code, city, postal_expression, service_zone_id, metadata]
+  ShippingOption: [id, name, price_type, data, metadata, service_zone_id, shipping_profile_id, provider_id, type_id, rules]
+  Fulfillment: [id, location_id, shipping_option_id, provider_id, packed_at, shipped_at, delivered_at, canceled_at, data, requires_shipping, items, labels, delivery_address, metadata, marked_shipped_by, created_by]
+states:
+  Fulfillment: "created -> packed -> shipped -> delivered; created or packed may become canceled, while shipped and delivered cannot be canceled"
+permissions:
+  admin: [configure_shipping, create_fulfillment, mark_packed, mark_shipped, mark_delivered, cancel, delete]
+  fulfillment_operator: [create_fulfillment, mark_packed, mark_shipped, mark_delivered, cancel]
+  api_client: [list_options, calculate_prices, create_fulfillment, cancel]
+rules:
+  FUL-R01: Shipping topology is hierarchical - fulfillment sets contain service zones, service zones contain geo zones, and shipping options belong to a service zone.
+  FUL-R02: Geo zone granularity is country, province, city or postal expression; country code is mandatory for every geo zone.
+  FUL-R03: A shipping option with no rules is valid for every context; an option with rules is available only when its rule set matches the supplied address or context.
+  FUL-R04: Shipping options default to flat price type unless explicitly created as calculated.
+  FUL-R05: Provider price calculation accepts only calculated shipping options; submitting any non-calculated option rejects the whole validation batch.
+  FUL-R06: Fulfillment creation first persists the fulfillment, then invokes the provider, then stores provider-returned data and labels; if the provider call fails, the newly created fulfillment row is deleted and the error propagates.
+  FUL-R07: Return fulfillment creation follows the same provider-error compensation as outbound fulfillment creation and passes the related shipping option data to the provider.
+  FUL-R08: A fulfillment cannot be canceled after shipped_at or delivered_at is set.
+  FUL-R09: Canceling a fulfillment is idempotent - if canceled_at is already set, the provider cancellation is not invoked again and the existing canceled state is returned.
+  FUL-R10: A fulfillment cannot be deleted unless it has been canceled first.
+  FUL-R11: Deleting a fulfillment cascades its delivery address, items and labels.
+  FUL-R12: A shipping profile cannot be deleted or soft-deleted while shipping options still reference it.
+  FUL-R13: Nested updates of fulfillment sets, service zones and shipping-option rules replace omitted children by deleting them rather than merging only supplied children.
+  FUL-R14: Fulfillment provider rows are synchronized from configuration - newly configured providers are inserted, configured providers are enabled, and providers removed from configuration are disabled rather than deleted.
+use_cases:
+  FUL-UC01:
+    priority: P1
+    story: Customer-facing integration lists shipping options valid for a destination context
+    rules: [FUL-R01, FUL-R02, FUL-R03]
+    acceptance:
+      - "Given an option without rules, when any valid context is evaluated, then the option remains available"
+      - "Given a country rule that does not match the address, when options are listed, then the option is excluded"
+  FUL-UC02:
+    priority: P1
+    story: Operator creates a provider-backed fulfillment
+    rules: [FUL-R06]
+    acceptance:
+      - "Given the provider accepts creation, when fulfillment creation finishes, then provider data and labels are stored on the fulfillment"
+      - "Given the provider rejects creation, when the workflow finishes, then no new fulfillment row remains and the caller receives the provider error"
+  FUL-UC03:
+    priority: P1
+    story: Operator cancels an unshipped fulfillment exactly once
+    rules: [FUL-R08, FUL-R09]
+    acceptance:
+      - "Given no shipped or delivered timestamp, when cancel is called, then provider cancellation is invoked and canceled_at is set"
+      - "Given canceled_at is already set, when cancel is called again, then provider cancellation is not invoked again"
+  FUL-UC04:
+    priority: P2
+    story: Admin calculates a calculated shipping price
+    rules: [FUL-R04, FUL-R05]
+    acceptance:
+      - "Given a flat-rate option in the batch, when price calculation validation runs, then the batch is rejected"
+      - "Given only calculated options supported by providers, when calculation runs, then provider prices are returned"
+  FUL-UC05:
+    priority: P2
+    story: Admin cleans up shipping configuration safely
+    rules: [FUL-R10, FUL-R11, FUL-R12, FUL-R13]
+    acceptance:
+      - "Given a shipping profile referenced by options, when deletion is attempted, then it is rejected"
+      - "Given an active fulfillment, when deletion is attempted before cancellation, then it is rejected"
+      - "Given a canceled fulfillment, when deletion succeeds, then its items, labels and delivery address are removed"
+edge_cases:
+  - "Provider succeeds but returns no labels or data -> FUL-R06"
+  - "Cancel requested after shipment but before delivery -> FUL-R08"
+  - "Repeated cancellation due to client retry -> FUL-R09"
+  - "Nested update omits an existing geo zone or rule -> FUL-R13"
+  - "Provider removed from configuration but historical fulfillments still reference it -> FUL-R14"

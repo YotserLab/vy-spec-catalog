@@ -1,0 +1,102 @@
+domain: conversations
+prefix: CON
+summary: Conversation identity, lifecycle, statuses, priorities, folder placement, assignment, moving, merging, forwarding, restoration and permanent deletion.
+patterns: [state-machine, observer, plugin-architecture]
+pattern_details:
+  state-machine:
+    roles:
+      entity: Conversation
+      states: [draft, published, deleted]
+      status: [active, pending, closed, spam]
+      transitions: ["Conversation::changeState", "Conversation::changeStatus"]
+    evidence: ["app/Conversation.php"]
+    note: "state and status are orthogonal named lifecycles; changeStatus also writes a line-item thread"
+  observer:
+    roles:
+      subject: Conversation
+      listeners: [ConversationObserver, RefreshConversations, UpdateMailboxCounters, SendReplyToCustomer]
+    evidence: ["app/Observers/ConversationObserver.php", "app/Events/", "app/Listeners/"]
+    note: "Eloquent observer plus events ConversationStatusChanged, ConversationUserChanged, UserReplied, CustomerReplied, UserMovedConversation keep counters, views and outgoing replies in sync"
+  plugin-architecture:
+    roles:
+      hooks: Eventy
+      hook_points: [conversation.state_changed, conversation.deleting, conversation.created_by_customer, conversation.customer_replied, conversation.view.focus]
+      plugins: ["Modules/*"]
+    evidence: ["app/Conversation.php", "app/Observers/ConversationObserver.php", "composer.json"]
+    note: "tormjens/eventy actions and filters let modules hook every conversation lifecycle step"
+entities:
+  Conversation: [id, number, type, mailbox_id, folder_id, user_id, customer_id, customer_email, subject, preview, status, state, priority, first, threads_count, has_attachments, cc, bcc, source_via, source_type, created_by_user_id, created_by_customer_id, last_reply_at, last_reply_from, user_updated_at, closed_at, closed_by_user_id, read_by_user, imported, channel, channel_id, meta, created_at, updated_at]
+  ConversationFolder: [conversation_id, folder_id]
+  Priority: [key, name, color]
+  Customer: [id, first_name, last_name, status]
+states:
+  Conversation: "draft -> published -> deleted; deleted -> published when restored or when a customer reply arrives; status active | pending | closed | spam independently controls work state"
+  Priority: "unset or unknown configured level -> effective default priority level"
+permissions:
+  admin: [create, view, update, move, merge, delete, restore, forward]
+  agent: [create, view_permitted, update_permitted, move, merge, delete_with_permission, restore, forward]
+  customer: [create_by_email, reply_by_email]
+  system: [number, place_in_folder, maintain_counters]
+rules:
+  CON-R01: "Conversation number exposure depends on configuration: with custom numbering enabled the stored number is used, otherwise the conversation id is presented as its number; a pending next_ticket option is consumed once and is used only when it is at least the current maximum plus one and does not already exist, otherwise the number is current maximum plus one."
+  CON-R03: "Conversation subjects are truncated to 998 characters on creation and update, and previews are capped at 255 characters."
+  CON-R04: "Standard statuses are active, pending, closed and spam with codes 1 through 4; custom statuses of 10 or greater normalize to their first digit for main-status behavior."
+  CON-R05: "Changing to an unknown status has no effect; when a user closes a conversation, closed_by_user_id and closed_at are recorded."
+  CON-R06: "Primary folder selection is deterministic: draft state selects Drafts, deleted state selects Deleted, spam selects Spam, closed selects Closed, an assigned user selects Assigned, and otherwise the conversation is Unassigned."
+  CON-R07: "Drafts and Starred are indirect folders linked through conversation_folder, while the primary folder field holds the lifecycle folder returned by folder selection."
+  CON-R08: "Assigning user id -1 means unassigned; assigning a non-null user removes that user from the conversation followers if present, updates user_updated_at and recalculates the primary folder."
+  CON-R09: "Every user-initiated status or assignee change creates a published line-item thread with the corresponding action type, using status nochange for assignee-only changes."
+  CON-R10: "Priority levels come from configured key:name:color entries whose keys are integers 1 through 255 and whose colors must be six hexadecimal digits; invalid entries are ignored, fallback levels are Low, Normal, High and Urgent, a null or unknown stored priority behaves as the configured default or first configured priority, and changing to an unknown level fails without saving."
+  CON-R12: "Moving to another mailbox unassigns the conversation when the current assignee cannot view the destination, removes indirect folder memberships, stores the original mailbox in metadata, changes mailbox_id, recreates equivalent indirect memberships only for users who can access the destination mailbox, and writes assignee-change plus moved-from-mailbox line items storing the previous mailbox id."
+  CON-R14: "A conversation cannot merge into itself and drafts cannot participate as source or target; a successful merge moves all source threads, preserves their previous conversation metadata, transfers stars, writes merge line items to both conversations, propagates has_attachments and soft-deletes the source."
+  CON-R15: "Deleting to folder sets state deleted, updates the Deleted primary folder, removes the conversation from Drafts and writes a deleted-ticket line item; restoring sets state published, recalculates the folder and writes a restore-ticket line item, while permanent deletion hard-deletes attachments, threads, followers, conversations and indirect folder links in chunks and recalculates affected folder counters."
+  CON-R17: "Forwarding copies the conversation into a new email conversation addressed to the forward recipient, prefixes the subject with Fwd:, creates linked forward metadata in both conversations and optionally copies non-embedded attachments from prior replies."
+  CON-R18: "A customer change requires the target email to resolve to an existing customer, stores both customer id and email, and writes a customer-changed line item only when the change was performed by a user."
+  CON-R19: "Only published conversations appear in normal lifecycle folders; deleted conversations appear in Deleted, drafts use draft visibility rules, and users restricted to assigned work additionally see only conversations assigned to or created by them."
+use_cases:
+  CON-UC01:
+    priority: P1
+    story: Agent assigns and closes a customer conversation
+    rules: [CON-R05, CON-R06, CON-R08, CON-R09]
+    acceptance:
+      - "Given an unassigned active conversation, when the agent assigns themselves, then the primary folder becomes Assigned and a line item records the assignee change"
+      - "Given the assigned conversation, when the agent closes it, then closed metadata is recorded and the primary folder becomes Closed"
+  CON-UC02:
+    priority: P1
+    story: System derives the correct folder after state and assignment changes
+    rules: [CON-R06, CON-R07]
+    acceptance:
+      - "Given a published spam conversation with an assignee, when the folder is recalculated, then Spam takes precedence over Assigned"
+      - "Given a draft conversation, when the folder is recalculated, then it is placed in Drafts"
+  CON-UC03:
+    priority: P1
+    story: Agent merges a duplicate into the main conversation
+    rules: [CON-R14]
+    acceptance:
+      - "Given two published conversations, when the duplicate is merged into the main conversation, then all duplicate threads belong to the main conversation and the duplicate becomes deleted"
+      - "Given either side is a draft, when merge is attempted, then no threads are moved"
+  CON-UC04:
+    priority: P2
+    story: Agent moves a conversation to a mailbox the current assignee cannot access
+    rules: [CON-R12]
+    acceptance:
+      - "Given the assignee lacks access to the target mailbox, when the conversation is moved, then it becomes unassigned and the move history is preserved"
+      - "Given a starred user also has access to the target mailbox, when the move completes, then that user's starred indirect membership is recreated"
+  CON-UC05:
+    priority: P2
+    story: Agent forwards a conversation with attachments
+    rules: [CON-R17]
+    acceptance:
+      - "Given a conversation with prior reply attachments, when the agent forwards it including attachments, then a new Fwd conversation contains a linked copied message thread and copied attachment records"
+  CON-UC06:
+    priority: P3
+    story: Administrator permanently deletes old conversations
+    rules: [CON-R15]
+    acceptance:
+      - "Given conversations already in Deleted, when permanent deletion runs, then their threads, attachments, followers and folder links are hard-deleted and folder counters are refreshed"
+edge_cases:
+  - "next_ticket is lower than the next sequential number or already exists -> CON-R01"
+  - "A custom status such as 31 is normalized for main-status behavior -> CON-R04"
+  - "The priority configuration is empty or malformed -> CON-R10"
+  - "The assignee of a moved conversation cannot access the target mailbox -> CON-R12"
+  - "A merge target or source is in draft state -> CON-R14"

@@ -1,0 +1,91 @@
+domain: mfa
+prefix: MFA
+summary: TOTP, lookup-code and WebAuthn multi-factor setup, validation and assurance-level effects.
+patterns: [strategy, state-machine]
+pattern_details:
+  strategy:
+    roles:
+      context: settings.StrategyProvider
+      strategy: settings.Strategy
+      impls: [totp.Strategy, lookup.Strategy, webauthn.Strategy, passkey.Strategy]
+    evidence: ["selfservice/strategy/totp/strategy.go", "selfservice/strategy/lookup/strategy.go", "selfservice/strategy/webauthn/strategy.go", "selfservice/strategy/passkey/passkey_strategy.go"]
+    note: "each MFA method implements the same strategy interface for login, settings and verification flows"
+  state-machine:
+    roles:
+      states: [unvalidated, validated, removed, unused, used]
+      context: identity.TOTPCredential
+    evidence: ["identity/credentials_totp.go", "identity/credentials_lookup.go"]
+entities:
+  TOTPCredential: [identityId, totpUrl, validated, config, identifiers, version]
+  LookupCredential: [identityId, codes, config, identifiers, version]
+  LookupCode: [code, expiresAt, usedAt]
+  WebAuthnCredential: [identityId, credentialId, publicKey, userHandle, attestationType, transports, backupEligible, backupState]
+  SettingsFlow: [id, type, expiresAt, state, activeMethod, ui, identityId, internalContext]
+states:
+  TOTPCredential: "unvalidated -> validated | removed"
+  LookupCode: "unused -> used"
+permissions:
+  identity_owner: [start_totp, validate_totp, remove_totp, regenerate_lookup_codes, use_lookup_code, use_webauthn]
+  anonymous_user: [complete_second_factor_login]
+rules:
+  MFA-R01: TOTP and lookup-code login methods are populated only when the login flow requests aal2 and the identity has the corresponding credential type configured.
+  MFA-R02: Second-factor strategy handlers resolve the target identity from the AAL1 session attached to the login flow before validating credentials.
+  MFA-R03: Adding, validating or removing TOTP requires a privileged session; an unprivileged session is redirected to a re-authentication login flow.
+  MFA-R04: An invalid or empty TOTP validation code is rejected and the credential is not stored.
+  MFA-R05: Validating TOTP stores the secret keyed by the TOTP URL, removes the totp_url from internal context and records the authentication method with aal2 on the current session.
+  MFA-R06: Successful second-factor authentication appends a method completed at the current time, refreshes authenticatedAt and recomputes the session assurance level.
+  MFA-R07: A privileged session is false when the session or identity is absent or authenticatedAt is zero; if the configured maximum age is positive, authenticatedAt plus that duration must still be in the future.
+  MFA-R08: Exactly 12 lookup codes are generated for regeneration, and each code is 8 lowercase alphanumeric characters.
+  MFA-R09: Regenerating lookup codes requires the user to confirm that they understand the previous codes become invalid; unconfirmed regeneration does not alter the credential.
+  MFA-R10: A lookup-code login succeeds only for an unused non-expired code, marks exactly that code used with the current UTC time rounded to the second and deletes the flow identifier from internal context.
+  MFA-R11: Reusing a lookup code is rejected as a used or invalid credential and does not authenticate the session.
+  MFA-R12: Confirming lookup-code setup records an aal2 lookup_secret method on the current session.
+  MFA-R13: If upstream OIDC acr or amr values match configured AAL2 values, a session can become aal2 without a separate local second-factor method.
+  MFA-R14: An invalid WebAuthn assertion is rejected; credential removal and passwordless versus multi-factor use depend on the configured WebAuthn mode.
+use_cases:
+  MFA-UC01:
+    priority: P1
+    story: User with AAL1 session completes TOTP as the second factor
+    rules: [MFA-R01, MFA-R02, MFA-R06]
+    acceptance:
+      - "Given aal2 login and configured TOTP, when the valid code is submitted, then a completed aal2 TOTP method is appended"
+      - "Given the session initially has an AAL1 method, when TOTP succeeds, then the recomputed assurance level is aal2"
+  MFA-UC02:
+    priority: P1
+    story: User sets up TOTP only after proving possession of the secret
+    rules: [MFA-R03, MFA-R04, MFA-R05]
+    acceptance:
+      - "Given a privileged session and correct validation code, when TOTP is saved, then the secret is stored and the temporary URL is removed"
+      - "Given an incorrect validation code, when TOTP setup is submitted, then the credential is not stored"
+  MFA-UC03:
+    priority: P1
+    story: Privileged-session boundary protects MFA changes
+    rules: [MFA-R03, MFA-R07]
+    acceptance:
+      - "Given authenticatedAt outside the configured privileged window, when TOTP removal is attempted, then a re-authentication redirect occurs"
+      - "Given no authenticatedAt value, when privilege is evaluated, then the session is not privileged"
+  MFA-UC04:
+    priority: P2
+    story: User regenerates and uses lookup codes
+    rules: [MFA-R08, MFA-R09, MFA-R10, MFA-R12]
+    acceptance:
+      - "Given confirmed regeneration, when it succeeds, then exactly 12 new 8-character lowercase alphanumeric codes exist"
+      - "Given a valid unused code, when second-factor login succeeds, then it is marked used and the session records lookup_secret at aal2"
+  MFA-UC05:
+    priority: P2
+    story: Attacker cannot replay a lookup code
+    rules: [MFA-R10, MFA-R11]
+    acceptance:
+      - "Given a code already marked used, when submitted again, then authentication fails"
+      - "Given the failed replay, when the session is inspected, then no additional authentication method is appended"
+  MFA-UC06:
+    priority: P2
+    story: Upstream MFA elevates OIDC login assurance
+    rules: [MFA-R13]
+    acceptance:
+      - "Given an OIDC login whose upstream acr or amr matches configured AAL2 evidence, when the session is evaluated, then it can be aal2 without local TOTP or lookup evidence"
+edge_cases:
+  - "TOTP code has a one-period time drift allowance -> MFA-R04"
+  - "Privileged max age is zero or negative -> MFA-R07"
+  - "Lookup regeneration without confirmation -> MFA-R09"
+  - "OIDC evidence and local second-factor evidence are both present -> MFA-R13"

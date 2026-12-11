@@ -1,0 +1,75 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: workers
+prefix: WRK
+summary: Worker registration, typed slots, label-based affinity, sticky assignment, heartbeats and reassignment of tasks in Hatchet.
+patterns: [repository, state-machine, factory]
+pattern_details:
+  repository:
+    roles:
+      store: Repository
+      impls: [WorkerRepository, DispatcherRepository]
+    evidence: ["pkg/repository/repository.go", "pkg/repository/worker.go", "pkg/repository/dispatcher.go"]
+    note: "worker registrations, heartbeats and dispatcher rows persisted via dedicated repositories"
+  state-machine:
+    roles:
+      context: Worker
+      states: [registered, active, draining, offline]
+      impls: [Dispatcher]
+    evidence: ["pkg/repository/worker.go", "pkg/repository/dispatcher.go", "pkg/enums/enums.gen.go"]
+    note: "workers heartbeat to stay active; dispatchers are created, heartbeated, marked inactive and deleted"
+  factory:
+    roles:
+      factory: claimer
+      products: [dagoperator, grpc operator, contract operator]
+    evidence: ["internal/operator/claimer/claimer.go", "pkg/operator/operator.go", "pkg/operator/dagoperator"]
+    note: "claimed operator rows are instantiated by kind/name-keyed factories inside the dispatcher"
+entities:                   # Entity: [fields]
+  Worker: [worker_id, tenant_id, slots, slot_config, labels, max_runs, is_active, last_heartbeat, dispatcher_id]
+  DesiredWorkerLabels: [value, required, comparator, weight]
+  TaskAssignment: [task_id, worker_id, retry_count, dispatcher_id]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Worker: "registered -> active -> draining | offline"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  worker: [register, receive_assignments, report_results, heartbeat, unregister]
+  workflow_developer: [update_worker, set_desired_labels, trigger_with_desired_worker]
+  tenant_api_token: [update_worker]
+rules:
+  WRK-R01: A worker registers with a tenant, a slot configuration of typed slots (default and durable) and an optional maximum number of concurrent runs.
+  WRK-R02: A task may request slot units per slot type, so durable or heavy tasks consume dedicated capacity on the worker.
+  WRK-R03: A worker's labels describe its capabilities and a task's desired worker labels express affinity with a comparator, a required flag and a weight.
+  WRK-R04: Label comparators range from EQUAL through NOT_EQUAL and ordering comparisons; a required label that does not match excludes the worker.
+  WRK-R05: When multiple workers can run a task, affinity weights bias assignment toward better-matching workers.
+  WRK-R06: A sticky strategy SOFT or HARD on a workflow prefers reusing the worker that ran earlier tasks of the run, and a trigger may pin a desired worker id.
+  WRK-R07: Task assignments are delivered in bulk per dispatcher; a worker without a live dispatcher connection cannot receive new assignments.
+  WRK-R08: Workers heartbeat through their dispatcher; if no dispatcher records heartbeats for about a minute, task reassignment is paused.
+  WRK-R09: When a worker is evicted or lost, its running tasks are marked EVICTED and made available for reassignment to another worker.
+  WRK-R10: A task that keeps being reassigned fails once it reaches its maximum reassignment count rather than looping forever.
+  WRK-R11: On graceful shutdown a worker can pause itself through its token so it stops receiving new tasks while draining in-flight work.
+  WRK-R12: A worker may run serverless or child worker processes, and child workflows may target a desired worker through the parent context.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  WRK-UC01:
+    priority: P1
+    story: Worker registers capacity and receives tasks matching its slots and labels
+    rules: [WRK-R01, WRK-R03, WRK-R07]
+    acceptance:
+      - "Given a worker registers with 4 default slots, when tasks are assigned, then at most 4 run concurrently on it"
+      - "Given a task requires a label the worker lacks, when assignment is evaluated, then the worker is skipped"
+  WRK-UC02:
+    priority: P1
+    story: Workflow keeps steps on the same worker via sticky assignment
+    rules: [WRK-R06]
+    acceptance:
+      - "Given a workflow with a sticky strategy, when its first task completes on a worker, then subsequent tasks prefer that worker"
+  WRK-UC03:
+    priority: P2
+    story: System recovers tasks from a dead worker
+    rules: [WRK-R09, WRK-R10]
+    acceptance:
+      - "Given a worker stops heartbeating, when its tasks are detected, then they are marked EVICTED and reassigned to another worker"
+      - "Given a task exceeds max reassignments, when reassignment is attempted again, then the task fails with a maximum-reassignment error"
+edge_cases:               # "situation -> WRK-R01" (each one points to a rule)
+- "Worker crashes without reporting results -> WRK-R09"
+- "All dispatchers lose heartbeats -> WRK-R08"
+- "Task requires a label no worker has -> WRK-R04"
+- "Durable task competes with regular tasks for slots -> WRK-R02"

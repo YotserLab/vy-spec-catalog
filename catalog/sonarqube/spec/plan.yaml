@@ -1,0 +1,148 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Java server (SonarQube) exposing web API v2 and legacy webservices; React web UI is out of scope"
+  compute: "compute engine (CE) processes REPORT tasks asynchronously, reading work from the DB task queue"
+  storage: "external relational database (PostgreSQL/MSSQL/Oracle) for measures, issues and tasks; bundled Elasticsearch for search/rules"
+  integrations: "scanner report ingest over HTTPS with project tokens; ALM sync for GitHub, GitLab, Azure DevOps and Bitbucket"
+decisions:
+  D01:
+    decision: "Asynchronous compute engine pipeline: scanners submit reports, CE processes REPORT tasks and publishes atomically"
+    because: "PRJ-R02/R03/R04: heavy analysis never blocks the web tier; a failed report keeps the previous published snapshot"
+    rejected: "Synchronous report processing inside the web request"
+    accepted_loss: "Eventual consistency between submit and publish; operators must run CE workers"
+    revisit_when: "Analysis latency or CE queue backlog becomes a scaling bottleneck"
+  D02:
+    decision: "Measures stored per component and per period (overall vs new code)"
+    because: "PRJ-R10/PRJ-R06: dashboards and quality gates need both all-code and new-code values; new-code period is configurable"
+    rejected: "Single measure set per component"
+    accepted_loss: "Double storage and evaluation logic for period variants"
+    revisit_when: "Metric cardinality makes per-period storage too expensive"
+  D03:
+    decision: "Issue lifecycle as a single state machine shared by UI, API and bulk operations"
+    because: "NF02/ISS-R01: one transition table prevents divergent behavior across entry points; analysis auto-tracks and reopens (ISS-R05/R06)"
+    rejected: "Per-endpoint status handling"
+    accepted_loss: "Bulk operations inherit single-issue constraints and need issueadmin rights (ISS-R11)"
+    revisit_when: "New issue states require schema-level workflow changes"
+  D04:
+    decision: "Quality gates as data (metric + operator + threshold conditions) evaluated at analysis time with default-gate fallback"
+    because: "QG-R01/R02/R05: gates are configurable rows, not code; unresolvable gate fails analysis (QG-R03)"
+    rejected: "Hard-coded gate logic per project"
+    accepted_loss: "NO_VALUE conditions silently pass (QG-R04) which can mask missing metrics"
+    revisit_when: "Gate expressiveness needs compound or statistical conditions"
+  D05:
+    decision: "External relational database plus bundled Elasticsearch rather than an embedded store"
+    because: "Production deployments need a supported external DB (sonar.jdbc.url for PostgreSQL/MSSQL/Oracle); search/rules live in Elasticsearch"
+    rejected: "Embedded database as the production store"
+    accepted_loss: "Operators must provision and tune DB and JVM heap"
+    revisit_when: "A supported embedded or managed-store option is offered"
+data_model:
+  Project:
+    fields: [uuid, key, name, qualifier, visibility, main_branch_project_uuid]
+    relations:
+      - {to: Branch, kind: one-to-many, via: project_uuid}
+      - {to: PullRequest, kind: one-to-many, via: project_uuid}
+      - {to: Analysis, kind: one-to-many, via: project_uuid}
+      - {to: QualityGateStatus, kind: one-to-many, via: project_uuid}
+      - {to: Issue, kind: one-to-many, via: component_uuid}
+  Branch:
+    fields: [uuid, project_uuid, branch_type, key, is_main]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_uuid}
+  PullRequest:
+    fields: [uuid, project_uuid, key, title, status, base_branch_name]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_uuid}
+  Analysis:
+    fields: [uuid, project_uuid, status, submitted_at, processed_at]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_uuid}
+  Issue:
+    fields: [uuid, key, rule_key, component_uuid, status, resolution, severity, type, effort, assignee_uuid, author_login, creation_date, update_date, close_date, branch]
+    relations:
+      - {to: Project, kind: many-to-one, via: component_uuid}
+      - {to: User, kind: many-to-one, via: assignee_uuid}
+  QualityGate:
+    fields: [uuid, name, is_default, conditions]
+    relations:
+      - {to: QualityGateCondition, kind: one-to-many, via: quality_gate_uuid}
+      - {to: QualityGateStatus, kind: one-to-many, via: quality_gate_uuid}
+  QualityGateCondition:
+    fields: [quality_gate_uuid, metric_uuid, operator, error_threshold]
+    relations:
+      - {to: QualityGate, kind: many-to-one, via: quality_gate_uuid}
+  QualityGateStatus:
+    fields: [project_uuid, status, conditions_evaluated]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_uuid}
+  QualityProfile:
+    fields: [uuid, name, language, is_built_in, is_default, rules]
+    relations:
+      - {to: QualityProfileRule, kind: one-to-many, via: profile_uuid}
+  QualityProfileRule:
+    fields: [profile_uuid, rule_key, severity, parameters]
+    relations:
+      - {to: QualityProfile, kind: many-to-one, via: profile_uuid}
+  User:
+    fields: [uuid, login, name, email, active, local]
+    relations:
+      - {to: Authorization, kind: one-to-many, via: grantee_uuid}
+      - {to: Issue, kind: one-to-many, via: assignee_uuid}
+  Group:
+    fields: [uuid, name, description]
+    relations:
+      - {to: Authorization, kind: one-to-many, via: grantee_uuid}
+  PermissionTemplate:
+    fields: [uuid, name, permissions]
+    relations: []
+  Authorization:
+    fields: [entity_uuid, entity_type, permission, grantee_type, grantee_uuid]
+    relations:
+      - {to: User, kind: many-to-one, via: grantee_uuid}
+      - {to: Group, kind: many-to-one, via: grantee_uuid}
+contracts:
+  scanner_ingest:
+    kind: http
+    producer: scanner
+    consumers: [projects]
+    idempotency: "Reports submitted with a project analysis token; re-submission creates a new REPORT task rather than mutating in place (PRJ-R02, PER-R06)"
+    rules: [PRJ-R02, PER-R06, PRJ-R08]
+  compute_engine_queue:
+    kind: queue
+    producer: projects
+    consumers: ["compute engine", issues, quality-gates]
+    idempotency: "One REPORT task per submitted analysis; CE picks tasks from the DB queue and publishes per project (PRJ-R02/R03)"
+    on_failure: "Failed or canceled analysis leaves the previous published snapshot intact; project returns to prior SUCCESS state (PRJ-R04)"
+    rules: [PRJ-R02, PRJ-R03, PRJ-R04]
+  gate_evaluation:
+    kind: job
+    producer: quality-gates
+    consumers: [projects]
+    idempotency: "Effective gate resolved per project with default fallback; conditions with no metric value evaluate as NO_VALUE (QG-R02, QG-R04)"
+    on_failure: "Unresolvable gate fails the analysis (QG-R03); evaluation errors leave previous gate status snapshot (PRJ-R04)"
+    rules: [QG-R01, QG-R02, QG-R03, QG-R05, QG-R06]
+  alm_sync:
+    kind: http
+    producer: alm
+    consumers: [projects]
+    idempotency: "ALM integration syncs pull request title, branches and status into PullRequest components (PRJ-R05)"
+    rules: [PRJ-R05]
+  web_api:
+    kind: http
+    producer: projects
+    consumers: [issues, quality-gates, quality-profiles, permissions, "web UI"]
+    idempotency: "REST/webservice endpoints share permission checks; public projects implicitly grant user+codeviewer (PER-R03)"
+    rules: [PER-R02, PER-R03, PER-R04, ISS-R09]
+  issue_workflow:
+    kind: http
+    producer: issues
+    consumers: [permissions]
+    idempotency: "Single state machine enforced for single and bulk changes; analysis auto-track and reopen handled by ISS-R05/R06"
+    rules: [ISS-R01, ISS-R02, ISS-R05, ISS-R06, ISS-R11]
+external:
+  - "scanner"
+  - "compute engine"
+  - "alm"
+  - "web UI"
+  - "Elasticsearch"
+  - "relational database"
+structure: "server/ (sonar-webserver, sonar-ce compute engine, sonar-db-dao), sonar-core/ shared kernel, sonar-ws/ web services, plugins/ language plugins"

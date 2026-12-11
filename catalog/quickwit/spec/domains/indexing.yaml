@@ -1,0 +1,65 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: indexing
+prefix: IND
+summary: "Actor-based indexing pipeline, control-plane scheduling of indexing and merge work, commit triggering, split serialization and cooperative indexing."
+patterns: [command, strategy]
+pattern_details:
+  command:
+    roles:
+      invoker: ActorHandle / actor mailboxes
+      command: Command enum (Pause, Resume, ExitWithSuccess, graceful shutdown)
+      receiver: pipeline actors (DocProcessor, Indexer, IndexSerializer, Packager, Uploader, Sequencer, Publisher)
+    evidence: ["quickwit-actors/src/command.rs", "quickwit-actors/src/mailbox.rs", "quickwit-indexing/src/actors/"]
+    note: "actor framework delivers control commands with priority over regular messages"
+  strategy:
+    roles:
+      strategy: indexing Source trait
+      impls: [kafka_source, kinesis, pulsar_source, gcp_pubsub_source, file_source, stdin_source, ingest_api_source, vec_source]
+    evidence: ["quickwit-indexing/src/source/source_factory.rs", "quickwit-indexing/src/source/"]
+    note: "document sources are interchangeable implementations behind the Source trait"
+entities:                   # Entity: [fields]
+  IndexingPipeline: [actors, workbench]
+  IndexingPlan: [index_uid, tasks, assignments]
+  MergePlan: [candidate_splits, merge_operations]
+states: "na: pipeline stages are actor message states without persistent lifecycles"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  cluster_operator: [enable_cooperative_indexing, tune_heap_size, emit_indexing_plans]
+rules:
+  IND-R01: The ingest indexing pipeline is a chain of actors running Source, DocProcessor, Indexer, IndexSerializer, Packager, Uploader, Sequencer and Publisher in order.
+  IND-R02: A parallel merge pipeline with its own planner, scheduler and executor compacts splits independently of the ingest path.
+  IND-R03: The control plane emits indexing plans that assign indexing work to indexer nodes; running indexers pick up new doc mappings and settings on the next plan.
+  IND-R04: enable_cooperative_indexing lets indexer nodes share indexing workbenches to bound memory when many indexes are actively written.
+  IND-R05: "IndexingResources bounds per-index heap usage, defaulting to a 2 GiB heap per indexer workbench."
+  IND-R06: Packager and Uploader persist split files to object storage before the metastore publishes the split, so a split only becomes searchable after upload completes.
+  IND-R07: The Sequencer assigns publish positions to serialized splits so split ordering within an index stays consistent.
+  IND-R08: DocProcessor applies VRL transforms and doc mapping validation before documents reach the Indexer.
+  IND-R09: Merge operations respect the configured merge policy and produce a merged split that records its parent_split_ids lineage.
+  IND-R10: The compactor service is an opt-in standalone role responsible for merge execution in dedicated deployments.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  IND-UC01:
+    priority: P1
+    story: Ingested documents flow through the pipeline into published splits
+    rules: [IND-R01, IND-R06, IND-R07, IND-R08]
+    acceptance:
+      - "Given queued documents, when the pipeline runs, then they are processed, serialized, uploaded and published as a split"
+      - "Given a document violating the doc mapping, when DocProcessor runs, then it is rejected before indexing"
+      - "Given two concurrent pipelines, when splits publish, then each receives a distinct sequencer position"
+  IND-UC02:
+    priority: P1
+    story: Control plane distributes indexing load across the cluster
+    rules: [IND-R03, IND-R04, IND-R10]
+    acceptance:
+      - "Given an updated index config, when the control plane emits a new plan, then indexers apply it on their next cycle"
+      - "Given dozens of active indexes, when cooperative indexing is enabled, then workbench memory stays bounded"
+      - "Given a dedicated compactor node, when merge work is scheduled, then it executes merges without running ingest indexing"
+  IND-UC03:
+    priority: P2
+    story: Merge pipeline keeps split count bounded over time
+    rules: [IND-R02, IND-R09]
+    acceptance:
+      - "Given immature splits below split_num_docs_target, when the merge planner runs, then candidates are grouped per the merge policy"
+      - "Given a completed merge, when the new split publishes, then it records the parent split IDs it replaced"
+edge_cases:
+  - "A crashed indexer leaves staged splits that are cleaned by recovery rather than left half-published -> IND-R06"
+  - "Cooperative indexing trades per-index isolation for shared memory bounds and is recommended only for many active indexers -> IND-R04"

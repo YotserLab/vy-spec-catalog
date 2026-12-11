@@ -1,0 +1,135 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "PHP 8.x server-side application with a component-model MVC layer"
+  database: "Driver-agnostic SQL through the Joomla Database API (MySQL, MariaDB, PostgreSQL, SQL Server)"
+  web: "Apache or Nginx serving two entry points: public site (client_id 0) and administrator (client_id 1)"
+  content: "Articles and categories with alias-per-category uniqueness, scheduling windows and version history"
+  acl: "Asset-based permissions evaluated per action with group nesting and view levels"
+  menus: "Nested menu items bound to menu types with home-item, alias and template-style rules"
+  modules: "Module instances placed in template positions with access, schedule and menu-assignment rules"
+  extensions: "Typed extension records (component, module, plugin, template, language, library, package, file) with manifest-driven install"
+decisions:
+  D01:
+    decision: "Asset-based ACL evaluated per action instead of role-only checks."
+    because: "Permissions must vary per article, category, menu and module asset with parent inheritance (USR-R07, CNT-R05)."
+    rejected: "A flat role matrix without per-asset grants."
+    accepted_loss: "Every protected action pays an ACL evaluation cost; rules must be kept consistent across assets."
+    revisit_when: "ACL evaluation becomes a measurable performance bottleneck."
+  D02:
+    decision: "Checkout locking on editable items to prevent concurrent edits."
+    because: "Two editors on one article corrupt content; the lock expires automatically (CNT-R06)."
+    rejected: "Last-write-wins editing without locks."
+    accepted_loss: "A crashed editor session blocks the item until the lock expires or is checked in."
+    revisit_when: "Real-time collaborative editing replaces the checkout model."
+  D03:
+    decision: "Extension types registered as records with XML manifests driving install, update and uninstall."
+    because: "A uniform manifest contract lets core and third parties extend the CMS identically (EXT-R01, EXT-R02)."
+    rejected: "Hard-coded per-type installers without a manifest contract."
+    accepted_loss: "Manifest validation and rollback must be maintained for every extension type."
+    revisit_when: "A package manager or signed extension registry replaces update sites."
+data_model:
+  Article:
+    fields: [id, title, alias, introtext, fulltext, catid, state, featured, publish_up, publish_down, access, language, created_by, checked_out, checked_out_time, hits]
+    relations:
+      - {to: Category, kind: many-to-one, via: catid}
+      - {to: User, kind: many-to-one, via: created_by}
+      - {to: ViewLevel, kind: many-to-one, via: access}
+  Category:
+    fields: [id, title, alias, parent_id, state, access, language, lft, rgt, numarticles]
+    relations:
+      - {to: Category, kind: many-to-one, via: parent_id}
+      - {to: ViewLevel, kind: many-to-one, via: access}
+  Extension:
+    fields: [extension_id, type, element, folder, client_id, enabled, protected, manifest_cache]
+    relations:
+      - {to: UpdateSite, kind: many-to-one, via: update_site}
+  UpdateSite:
+    fields: [id, name, type, location, enabled]
+    relations:
+      - {to: Extension, kind: one-to-many, via: location}
+  MenuType:
+    fields: [id, title, description]
+    relations:
+      - {to: MenuItem, kind: one-to-many, via: menutype}
+  MenuItem:
+    fields: [id, title, alias, menutype, type, link, parent_id, ordering, state, publish_up, publish_down, access, language, home, browserNav, template_style_id, lft, rgt]
+    relations:
+      - {to: MenuType, kind: many-to-one, via: menutype}
+      - {to: MenuItem, kind: many-to-one, via: parent_id}
+      - {to: ViewLevel, kind: many-to-one, via: access}
+  Module:
+    fields: [id, title, module, position, published, publish_up, publish_down, access, language, ordering, assignment, assigned, client_id, params]
+    relations:
+      - {to: ViewLevel, kind: many-to-one, via: access}
+  User:
+    fields: [id, username, email, password, block, activation, lastvisitDate, params]
+    relations:
+      - {to: UserGroup, kind: many-to-many, via: groups}
+  UserGroup:
+    fields: [id, title, parent_id, lft, rgt]
+    relations:
+      - {to: UserGroup, kind: many-to-one, via: parent_id}
+      - {to: PermissionRule, kind: one-to-many, via: group_id}
+  ViewLevel:
+    fields: [id, title, ordering]
+    relations:
+      - {to: AccessLevelMap, kind: one-to-many, via: access_level}
+  PermissionRule:
+    fields: [asset_id, group_id, action, value]
+    relations:
+      - {to: UserGroup, kind: many-to-one, via: group_id}
+  AccessLevelMap:
+    fields: [content_id, access_level]
+    relations:
+      - {to: ViewLevel, kind: many-to-one, via: access_level}
+contracts:
+  front_end_render:
+    kind: screen
+    producer: users-acl
+    consumers: [content, menus, modules]
+    idempotency: "Every front-end request re-evaluates ACL and view levels server-side; guest sessions get the Public level only (USR-R10, USR-R12)."
+    rules: [USR-R10, USR-R12, CNT-R04, MNU-R05, MOD-R04, MOD-R05]
+  acl_check:
+    kind: http
+    producer: users-acl
+    consumers: [content, menus, modules, extensions]
+    idempotency: "Permission checks are deterministic per asset, action and group nesting; root user and core.admin bypass all checks (USR-R09)."
+    on_failure: "na: synchronous check; a denied action aborts the request with an authorization error."
+    rules: [USR-R05, USR-R07, USR-R08, USR-R09, USR-R10, CNT-R05, EXT-R09]
+  checkout_lock:
+    kind: job
+    producer: content
+    consumers: [content]
+    idempotency: "Only one editor holds a checkout lock per item; expired locks are released in bulk by com_checkin (CNT-R06)."
+    on_failure: "A crashed editor leaves the lock until expiry; others see the item as checked out rather than editing stale copies (CNT-R06)."
+    rules: [CNT-R06, CNT-R12]
+  extension_install:
+    kind: job
+    producer: extensions
+    consumers: [extensions]
+    idempotency: "Installing an already-installed extension version is rejected by the manifest validation; packages apply child operations atomically (EXT-R02, EXT-R03)."
+    on_failure: "Failed installs roll back partial file changes where supported and surface the error to the administrator (EXT-R10)."
+    rules: [EXT-R01, EXT-R02, EXT-R03, EXT-R04, EXT-R05, EXT-R09, EXT-R10]
+  update_site_sync:
+    kind: http
+    producer: extensions
+    consumers: ["Joomla update sites (extension repositories)"]
+    idempotency: "Update metadata is fetched per configured update site; re-checking the same site yields the same available versions (EXT-R06)."
+    on_failure: "na: synchronous metadata fetch; an unreachable site leaves the current version installed."
+    rules: [EXT-R06]
+  menu_render:
+    kind: screen
+    producer: menus
+    consumers: [modules, content]
+    idempotency: "Menu state, publish window, access and language filter items identically on every render; one home item per language per menu type (MNU-R04, MNU-R05, MNU-R06)."
+    rules: [MNU-R04, MNU-R05, MNU-R06, MNU-R07, MNU-R11, MOD-R05, MOD-R06]
+external:
+  - "Joomla update sites (extension repositories)"
+  - "SMTP server for password recovery and notification mail"
+  - "LDAP and SSO identity providers via authentication plugins"
+structure:
+  administrator/: "Administrator backend (client_id 1) components and controllers"
+  components/: "Site components such as com_content, com_users, com_menus, com_modules, com_installer"
+  libraries/: "Framework classes: application, database, ACL, form and template layers"
+  plugins/: "Authentication, content and system plugins"
+  templates/: "Site and administrator template overrides"

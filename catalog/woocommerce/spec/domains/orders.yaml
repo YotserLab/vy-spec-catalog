@@ -1,0 +1,118 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: orders
+prefix: ORD
+summary: Checkout-created orders - status lifecycle, cart-hash resume, stock reduction/restoration and order notes.
+patterns: [state-machine, observer]
+pattern_details:
+  state-machine:
+    roles:
+      context: "WC_Order"
+      states: ["pending", "processing", "on-hold", "completed", "cancelled", "refunded", "failed"]
+    evidence: ["plugins/woocommerce/includes/class-wc-order.php", "plugins/woocommerce/includes/wc-order-functions.php"]
+    note: "order lifecycle statuses are named wc- prefixed states with transitions driven by payment, stock and fulfillment events"
+  observer:
+    roles:
+      subject: "order lifecycle"
+      listeners: ["woocommerce_order_status_changed hooks", "woocommerce_payment_complete hooks", "apply_filters extension points"]
+    evidence: ["plugins/woocommerce/includes/class-wc-order.php"]
+    note: "every order mutation fires do_action/apply_filters hooks that extensions subscribe to or override"
+entities:                   # Entity: [fields]
+  Order:
+    - id
+    - number
+    - status
+    - currency
+    - total
+    - cart_hash
+    - created_via
+    - customer_id
+    - payment_method
+    - customer_ip_address
+    - date_created
+    - date_paid
+    - date_completed
+    - date_modified
+  OrderItem:
+    - id
+    - order_id
+    - product_id
+    - variation_id
+    - quantity
+    - subtotal
+    - total
+    - taxes
+    - reduced_stock
+  OrderNote:
+    - id
+    - order_id
+    - note
+    - is_customer_note
+    - added_by
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Order: "draft -> pending -> processing -> completed | on-hold -> processing | failed -> pending | cancelled | refunded"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  shopper:
+    - view_own_orders
+    - place_order
+    - cancel_unpaid_order
+  merchant:
+    - view_orders
+    - create_manual_order
+    - change_order_status
+    - add_order_note
+    - cancel_order
+  payment_gateway:
+    - mark_payment_complete
+    - fail_payment
+rules:
+  ORD-R01: Checkout creates a draft order with status checkout-draft or pending and records the cart hash; a resubmitted checkout with an unchanged cart hash resumes the same pending/failed order instead of creating a new one.
+  ORD-R02: A repeated checkout submit whose session order already moved past payment returns an error naming that order, preventing a double charge.
+  ORD-R03: Order statuses are pending, processing, on-hold, completed, cancelled, refunded, failed plus draft variants; set_status records a transition and fires hooks for the from->to pair.
+  ORD-R04: payment_complete() only applies to orders in pending, failed, on-hold or cancelled status; it marks the order paid and moves it to processing when physical items need fulfillment, else completed.
+  ORD-R05: date_paid is stamped once when the order first reaches its payment-complete status (processing or completed); date_completed is stamped when the order reaches completed.
+  ORD-R06: Every status change appends an order note describing the transition unless the note is explicitly suppressed, skipping drafts as the source status.
+  ORD-R07: Stock reduces when payment completes or the order enters processing, on-hold or completed - each line item is decremented once and marked with a reduced-stock flag.
+  ORD-R08: Stock is restored when a stock-reduced order moves to cancelled, pending or failed, and only when the order still carries the stock-reduced flag.
+  ORD-R09: Stock reduction requires the store-wide manage_stock option; virtual products, unmanaged products and products already reduced are skipped; a failed decrement adds an error note and continues with the other items.
+  ORD-R10: When an order is cancelled or fails, held (reserved) stock for the order is released so the units become purchasable again.
+  ORD-R11: Order totals are computed from line items, fees, shipping lines, tax lines and coupon lines; each order item snapshots product name, SKU and price at creation time.
+  ORD-R12: A shopper may cancel only their own unpaid order; a merchant may change any order status, and every manual change is recorded as a note.
+  ORD-R13: Order lookup and writes are scoped to the current store and customer; shoppers see only their own orders in account areas while merchants see all.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  ORD-UC01:
+    priority: P1
+    story: Shopper checks out and the cart becomes a placed order awaiting payment
+    rules: [ORD-R01, ORD-R11]
+    acceptance:
+      - "Given a cart with items and a chosen payment method, when checkout submits, then an order exists with status pending, the cart hash and line items snapshotting prices"
+      - "Given a checkout submit repeated with an unchanged cart, when it runs again, then the same pending order is resumed, not duplicated"
+  ORD-UC02:
+    priority: P1
+    story: Payment gateway confirms payment and the order advances with stock reduced
+    rules: [ORD-R04, ORD-R05, ORD-R07, ORD-R09]
+    acceptance:
+      - "Given a pending order with physical products, when payment_complete is called, then status becomes processing, date_paid is set and each managed product's stock decreases by the item quantity"
+      - "Given a pending order containing only virtual products, when payment completes, then status becomes completed"
+      - "Given an order whose stock was already reduced, when payment completes again, then no line item is decremented twice"
+  ORD-UC03:
+    priority: P1
+    story: Merchant cancels an order and stock returns to the catalog
+    rules: [ORD-R03, ORD-R08, ORD-R10, ORD-R12]
+    acceptance:
+      - "Given a processing order that reduced stock, when it is cancelled, then stock is increased by the reduced quantities and the flag clears"
+      - "Given a pending order that never reduced stock, when it is cancelled, then no stock is added back"
+      - "Given a cancelled order, when payment_complete is called, then the order still advances because cancelled is a valid payment-complete source"
+  ORD-UC04:
+    priority: P2
+    story: Shopper or gateway marks a failed payment and retries checkout
+    rules: [ORD-R01, ORD-R08, ORD-R03]
+    acceptance:
+      - "Given a pending order whose payment failed, when the shopper resubmits the same cart, then the failed order resumes and can reach pending again"
+      - "Given a stock-reduced order that failed after an async payment, when it moves to failed, then stock is restored"
+edge_cases:                 # "situation -> ORD-R01" (each one points to a rule)
+  - "checkout submit retried after the gateway already charged -> ORD-R02"
+  - "cart edited between draft creation and payment -> ORD-R01"
+  - "order reaches completed directly without processing -> ORD-R05"
+  - "product stock hits zero mid-checkout -> ORD-R10"
+  - "guest shopper without account tries to view orders -> ORD-R13"

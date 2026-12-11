@@ -1,0 +1,145 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Rust (server, worker and shared crates)"
+  runtime: "server process serving HTTP API + web UI; worker processes claiming jobs from the same PostgreSQL database"
+  storage: "single PostgreSQL database: runnables, jobs, queue entries, schedules, worker pings"
+  script_runtime: "Deno runtime executes deployed scripts; flow steps orchestrate nested jobs"
+  queue_model: "transactional queue rows in PostgreSQL claimed with locked-row skipping (JOB-R01, WRK-R02)"
+  deployment: "one binary per role (server, worker, worker-native); docker images and orchestration manifests are packaging only"
+decisions:
+  D01:
+    decision: "Queue lives as rows in the same PostgreSQL database instead of an external broker"
+    because: "JOB-R01 requires job, permissions, runtime and queue entry to commit in one transaction and WRK-R02 claims rows with locked-row skipping; constraints.infra_forbidden bars a mandatory message broker"
+    rejected: "Dedicated broker (RabbitMQ/Kafka) or separate queue service as the job backbone"
+    accepted_loss: "Queue throughput and observability are bounded by PostgreSQL polling instead of a push broker"
+    revisit_when: "Queue depth or claim latency exceeds what PostgreSQL row locking can sustain"
+  D02:
+    decision: "Scripts and flows are immutable versioned runnables with hash-addressed deployments"
+    because: "SCR-R01..SCR-R05 and FLW-R03 chain versions by parent hash under a linear lineage per path, giving reproducible runs and safe rollbacks"
+    rejected: "Mutable latest-only runnable records edited in place"
+    accepted_loss: "Every deploy appends a version row; storage grows with history"
+    revisit_when: "Retention or compaction of old versions becomes a product requirement"
+  D03:
+    decision: "Schedules are stored cron expressions evaluated by chained server-side ticks that push jobs"
+    because: "SCH-R02 stores UTC occurrences computed in the configured timezone and SCH-R11 deduplicates future ticks, avoiding a separate cron daemon"
+    rejected: "External cron triggering the API or a dedicated scheduler service"
+    accepted_loss: "Missed ticks depend on server liveness; SCH-R15 detects and alerts on late chains"
+    revisit_when: "Multi-instance deployments need leader-elected tick ownership"
+data_model:
+  ScriptVersion:
+    fields: [workspace_id, hash, path, parent_hashes, summary, description, content, lock, schema, language, kind, tag, archived, deleted, draft_only, concurrent_limit, concurrency_time_window_s, cache_ttl, dedicated_worker, priority, timeout, restart_unless_cancelled, concurrency_key, visible_to_runner_only, job_token_scopes, created_by, created_at]
+    relations:
+      - {to: ScriptVersion, kind: many-to-one, via: parent_hashes}
+      - {to: ScriptDraft, kind: one-to-many, via: path}
+  ScriptDraft:
+    fields: [workspace_id, path, value, created_at, owner_email]
+    relations:
+      - {to: ScriptVersion, kind: many-to-one, via: path}
+  Flow:
+    fields: [workspace_id, path, summary, description, value, schema, edited_by, edited_at, archived, extra_perms, dependency_job, draft_only, tag, dedicated_worker, timeout, visible_to_runner_only, concurrency_key, versions, on_behalf_of, labels, job_token_scopes]
+    relations:
+      - {to: FlowVersion, kind: one-to-many, via: versions}
+      - {to: FlowModule, kind: one-to-many, via: value}
+      - {to: Job, kind: many-to-one, via: dependency_job}
+  FlowVersion:
+    fields: [id, workspace_id, path, value, schema, created_by, created_at]
+    relations:
+      - {to: Flow, kind: many-to-one, via: path}
+  FlowModule:
+    fields: [id, value, retry, stop_after_if, input_transforms, tag_override, apply_preprocessor]
+    relations:
+      - {to: Flow, kind: many-to-one, via: flow_path}
+  Job:
+    fields: [id, workspace_id, runnable_id, runnable_path, kind, script_lang, args, parent_job, root_job, flow_step_id, trigger, trigger_kind, permissioned_as, created_by, tag, priority, timeout, cache_ttl, concurrent_limit, concurrency_time_window_s, same_worker, created_at]
+    relations:
+      - {to: Job, kind: many-to-one, via: parent_job}
+      - {to: Job, kind: many-to-one, via: root_job}
+      - {to: QueueEntry, kind: one-to-one, via: id}
+      - {to: CompletedJob, kind: one-to-one, via: id}
+      - {to: JobPerms, kind: one-to-one, via: job_id}
+      - {to: ScriptVersion, kind: many-to-one, via: runnable_id}
+      - {to: Flow, kind: many-to-one, via: runnable_id}
+  QueueEntry:
+    fields: [id, workspace_id, scheduled_for, started_at, running, canceled_by, canceled_reason, suspend, suspend_until, tag, priority, worker, runnable_settings_handle]
+    relations:
+      - {to: Job, kind: one-to-one, via: id}
+  CompletedJob:
+    fields: [id, workspace_id, started_at, duration_ms, result, status, canceled_by, canceled_reason, flow_status, memory_peak, worker, completed_at, retries]
+    relations:
+      - {to: Job, kind: one-to-one, via: id}
+  JobPerms:
+    fields: [job_id, email, username, is_admin, is_operator, groups, folders, workspace_id, end_user_email, job_token_scopes]
+    relations:
+      - {to: Job, kind: many-to-one, via: job_id}
+  Schedule:
+    fields: [workspace_id, path, schedule, timezone, enabled, script_path, is_flow, args, edited_by, edited_at, email, permissioned_as, error, on_failure, on_failure_times, on_failure_exact, on_failure_extra_args, on_recovery, on_recovery_times, on_recovery_extra_args, on_success, on_success_extra_args, retry, no_flow_overlap, tag, paused_until, cron_version, dynamic_skip, labels, late_run_streak, missed_occurrences, last_missed_at]
+    relations:
+      - {to: ScriptVersion, kind: many-to-one, via: script_path}
+      - {to: Flow, kind: many-to-one, via: script_path}
+      - {to: ScheduledOccurrence, kind: one-to-many, via: schedule_path}
+      - {to: Job, kind: one-to-many, via: dynamic_skip}
+  ScheduledOccurrence:
+    fields: [job_id, schedule_path, runnable_path, scheduled_for, args, trigger_kind, parent_job]
+    relations:
+      - {to: Job, kind: many-to-one, via: job_id}
+      - {to: Schedule, kind: many-to-one, via: schedule_path}
+      - {to: Job, kind: many-to-one, via: parent_job}
+  Worker:
+    fields: [worker, worker_instance, worker_group, started_at, ping_at, ip, jobs_executed, custom_tags, dedicated_worker, wm_version, current_job_id, current_job_workspace_id, vcpus, memory, occupancy_rate, memory_usage, job_isolation, draining]
+    relations:
+      - {to: WorkerGroup, kind: many-to-one, via: worker_group}
+      - {to: Job, kind: many-to-one, via: current_job_id}
+  WorkerGroup:
+    fields: [name, config, worker_tags, priority_tags, paused, fairness_reserve]
+    relations:
+      - {to: Worker, kind: one-to-many, via: worker_group}
+  WorkerTagAssignment:
+    fields: [job_id, tag, workspace_id, language, dedicated_worker, runnable_path]
+    relations:
+      - {to: Job, kind: many-to-one, via: job_id}
+contracts:
+  api_push_job:
+    kind: http
+    producer: api_clients
+    consumers: jobs_queues
+    idempotency: "caller-supplied job ids are rejected on collision; JOB-R02 generates a ULID-derived UUID otherwise (JOB-R02)"
+    rules: [JOB-R01, JOB-R02, JOB-R03, JOB-R04, JOB-R05]
+  worker_claim_complete:
+    kind: queue
+    producer: jobs_queues
+    consumers: workers
+    idempotency: "claim marks the queue row running atomically under locked-row skip so two workers cannot run the same entry; completion deletes the queue row and writes the terminal row in one transaction (JOB-R08, WRK-R02, WRK-R03)"
+    on_failure: "stale worker pings trigger zombie requeue up to 3 times then failure; same-worker jobs fail unrecoverable after 60s without ping (JOB-R13, JOB-R14)"
+    rules: [JOB-R08, JOB-R13, JOB-R14, WRK-R01, WRK-R02, WRK-R03, WRK-R09]
+  schedule_tick:
+    kind: job
+    producer: schedules
+    consumers: jobs_queues
+    idempotency: "future occurrences are deduplicated by workspace, path, exact UTC timestamp and target; disabling a schedule deletes its queued non-running occurrences (SCH-R09, SCH-R11)"
+    on_failure: "invalid cron or retry config is rejected before save; native retries carry the schedule trigger and handlers fire only on terminal attempts (SCH-R06, SCH-R14)"
+    rules: [SCH-R02, SCH-R03, SCH-R04, SCH-R09, SCH-R11, SCH-R13, SCH-R14]
+  flow_dependency_deploy:
+    kind: job
+    producer: flows
+    consumers: jobs_queues
+    idempotency: "each deploy appends an immutable flow_version and stores its dependency job id before the deployment transaction commits (FLW-R03, FLW-R04)"
+    on_failure: "dependency job insertion failure rolls back the whole flow deployment (FLW-R04)"
+    rules: [FLW-R03, FLW-R04, FLW-R05]
+  worker_ping:
+    kind: job
+    producer: workers
+    consumers: workers
+    idempotency: "heartbeats refresh the worker_ping row keyed by stable worker suffix identity (WRK-R09, WRK-R13)"
+    on_failure: "stale pings mark the worker offline; its jobs are requeued or failed by the zombie monitor (JOB-R13, JOB-R14)"
+    rules: [WRK-R09, WRK-R10, WRK-R13]
+external:
+  - api_clients
+  - external_webhook_triggers
+  - hub_registry
+  - package_registries
+structure:
+  - "server/: HTTP API, workspace auth, runnable and job management"
+  - "worker/: job claim loop, executors for script and flow kinds, heartbeat"
+  - "frontend/: web UI (out of scope detail)"
+  - "libs/: shared database models, queue and permission code"
+  - "ee/: enterprise-only features gated by edition (out of scope detail)"

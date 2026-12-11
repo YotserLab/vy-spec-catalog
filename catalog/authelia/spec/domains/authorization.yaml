@@ -1,0 +1,89 @@
+domain: authorization
+prefix: ACL
+summary: Access control - ordered ACL rules matched on domain/resource/query/method/network/subject with none/one_factor/two_factor policies, evaluated by authz endpoint implementations.
+patterns: [chain-of-responsibility, strategy, builder]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      chain: Authorizer.rules
+      handlers: AccessControlRule
+      fallback: default policy
+    evidence: ["internal/authorization/authorizer.go", "internal/authorization/access_control_rule.go"]
+    note: "GetRequiredLevel iterates ordered rules; first match supplies the required level, otherwise default policy applies"
+  strategy:
+    roles:
+      context: Authz
+      strategy: AuthzImplementation
+      impls: [AuthzImplLegacy, AuthzImplForwardAuth, AuthzImplAuthRequest, AuthzImplExtAuthz]
+    evidence: ["internal/handlers/handler_authz_types.go", "internal/handlers/handler_authz.go", "internal/handlers/handler_authz_impl_forwardauth.go", "internal/handlers/handler_authz_impl_authrequest.go", "internal/handlers/handler_authz_impl_extauthz.go", "internal/handlers/handler_authz_impl_legacy.go"]
+    note: "authz endpoints switch response/request handling by implementation (NGINX auth_request, Traefik/Caddy forward auth, Envoy ext_authz, legacy)"
+  builder:
+    roles:
+      builder: AuthzBuilder
+      steps: [WithStrategies, WithImplementationLegacy, WithImplementationForwardAuth, WithImplementationAuthRequest, WithImplementationExtAuthz, WithConfig, WithEndpointConfig, WithEndpointHeaders, WithURIParser]
+      product: Authz
+    evidence: ["internal/handlers/handler_authz_builder.go", "internal/middlewares/bridge.go"]
+    note: "fluent With* steps assemble the authz endpoint; BridgeBuilder similarly composes pre/post middleware"
+entities:
+  AccessControlRule:
+  - position
+  - domains
+  - domains_regex
+  - resources
+  - query
+  - methods
+  - networks
+  - subjects
+  - policy
+  AuthorizationObject:
+  - scheme
+  - host
+  - path
+  - method
+  - query
+states: "na: rules are static ordered configuration evaluated per request"
+permissions:
+  upstream_proxy:
+  - request_authorization
+  end_user:
+  - access_per_policy
+  admin:
+  - configure_acl_rules
+rules:
+  ACL-R01: Rules are evaluated in configuration order and the first matching rule decides the required policy; when none match the default policy applies.
+  ACL-R02: A rule matches on domains (exact or regex), resources, query parameters, HTTP methods, client networks and subjects simultaneously.
+  ACL-R03: Policies are none (allow without authentication), one_factor and two_factor.
+  ACL-R04: Subject matchers cover user, group and network identity; rules without subjects match any authenticated user at the required level.
+  ACL-R05: Authz endpoints support implementations for auth-request, ForwardAuth, Envoy ext-authz and legacy header-based checks.
+  ACL-R06: ForwardAuth-style endpoints build the authorization object from X-Forwarded-Method/Proto/Host/URI headers and require them to be present and trusted.
+  ACL-R07: An allowed request returns success with identity headers for the upstream; a denied or unauthenticated request returns 401/302 toward the login portal.
+  ACL-R08: A user authenticated below the required level is redirected into the missing factor flow rather than granted access.
+  ACL-R09: The /api/authz endpoint returns JSON authorization details for XHR-driven checks.
+  ACL-R10: Post-login redirection targets are validated as safe to prevent open redirects.
+  ACL-R11: Identity claims (username, groups, display name, email) are exposed to upstreams via response headers configured per endpoint.
+use_cases:
+  ACL-UC01:
+    priority: P1
+    story: Proxy asks Authelia whether a request may proceed
+    rules: [ACL-R01, ACL-R02, ACL-R05, ACL-R06, ACL-R07]
+    acceptance:
+    - Given a request to a two_factor domain, when the user has only one factor, then the response directs to the second-factor flow
+    - Given a request matching a none-policy rule, when evaluated, then it is allowed without authentication
+  ACL-UC02:
+    priority: P1
+    story: First-match-wins rule ordering with default fallback
+    rules: [ACL-R01, ACL-R03, ACL-R04]
+    acceptance:
+    - Given an earlier broad rule and a later specific rule, when both could match, then the earlier rule's policy applies
+    - Given no matching rule, when evaluated, then the configured default policy applies
+  ACL-UC03:
+    priority: P2
+    story: Safe post-login redirect
+    rules: [ACL-R10]
+    acceptance:
+    - Given a redirect parameter pointing outside allowed domains, when checked, then it is rejected as unsafe
+edge_cases:
+- Missing X-Forwarded-* headers on ForwardAuth -> request rejected as malformed -> ACL-R06
+- User in group matching subject but wrong level -> policy still requires the factor -> ACL-R03, ACL-R04
+- Regex domain rule -> evaluated via compiled domain regex matchers -> ACL-R02
+- Open-redirect attempt via rd parameter -> safe-redirection check blocks it -> ACL-R10

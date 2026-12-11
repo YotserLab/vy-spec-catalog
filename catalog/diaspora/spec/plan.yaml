@@ -1,0 +1,235 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Ruby on Rails 6.1 monolith served by Puma"
+  database: "PostgreSQL (MySQL supported as an optional bundle group)"
+  jobs: "Sidekiq + sidekiq-cron workers for federated deliveries and maintenance"
+  federation: "diaspora_federation-* gems; HTTPS pod-to-pod delivery with RSA signatures and guid dedup"
+  frontend: "Backbone/Ember single-page app assets"
+  mail: "SMTP delivery for notification emails (optional)"
+decisions:
+  D01:
+    decision: "Federation via signed entity deliveries to subscriber pods with guid-based deduplication"
+    because: "FED-R01 to FED-R04 and NF02 define signed, replay-safe pod-to-pod delivery; constraints.infra_forbidden bars a centralized non-federated backbone"
+    rejected: "A central message bus owned by one provider"
+    accepted_loss: "Delivery latency and retry complexity across unreliable pods"
+    revisit_when: "the federation protocol changes shape (e.g. ActivityPub bridging becomes core)"
+  D02:
+    decision: "Rails monolith with Sidekiq workers so federated deliveries never block local writes"
+    because: "NF01 requires asynchronous queued deliveries and constraints.infra_allowed lists Sidekiq for background work"
+    rejected: "Synchronous inline federation delivery inside web requests"
+    accepted_loss: "A worker tier must be operated alongside the web tier"
+    revisit_when: "delivery volume outgrows a single Sidekiq deployment under constraints.infra_allowed"
+  D03:
+    decision: "Post visibility modeled by aspect memberships plus per-shareable visibility records"
+    because: "ASP-R04, ASP-R10 and PST-R02 restrict non-public posts to selected aspects without per-user ACLs"
+    rejected: "Per-user permission lists stored on every post"
+    accepted_loss: "Removing an aspect keeps stored visibility records (ASP-R05)"
+    revisit_when: "fine-grained per-user sharing becomes a product requirement"
+  D04:
+    decision: "Remote people, posts and profiles are cached locally with explicit purge paths"
+    because: "FED-R08 and CON-R08 cache remote copies so streams never do live remote lookups"
+    rejected: "Fetching remote entities on every stream render"
+    accepted_loss: "Cached remote data can go stale until purged or refreshed"
+    revisit_when: "cache consistency requirements tighten beyond purge-on-demand"
+data_model:
+  Aspect:
+    fields: [id, user_id, name, order_id, hidden]
+    relations:
+      - {to: AspectMembership, kind: one-to-many, via: aspect_id}
+      - {to: AspectVisibility, kind: one-to-many, via: aspect_id}
+  AspectMembership:
+    fields: [id, aspect_id, contact_id]
+    relations:
+      - {to: Aspect, kind: many-to-one, via: aspect_id}
+      - {to: Contact, kind: many-to-one, via: contact_id}
+  AspectVisibility:
+    fields: [id, aspect_id, shareable_id, shareable_type]
+    relations:
+      - {to: Aspect, kind: many-to-one, via: aspect_id}
+      - {to: Post, kind: many-to-one, via: shareable_id}
+  Contact:
+    fields: [id, user_id, person_id, receiving, sharing]
+    relations:
+      - {to: Person, kind: many-to-one, via: person_id}
+      - {to: AspectMembership, kind: one-to-many, via: contact_id}
+      - {to: Block, kind: one-to-one, via: person_id}
+  Person:
+    fields: [id, guid, diaspora_handle, owner_id, pod_id, closed_account, public_key]
+    relations:
+      - {to: Profile, kind: one-to-one, via: person_id}
+      - {to: Contact, kind: one-to-many, via: person_id}
+      - {to: Block, kind: one-to-many, via: person_id}
+      - {to: InboundEntity, kind: one-to-many, via: author_diaspora_id}
+      - {to: NotificationActor, kind: one-to-many, via: person_id}
+      - {to: ConversationVisibility, kind: one-to-many, via: person_id}
+      - {to: Mention, kind: one-to-many, via: person_id}
+      - {to: PollParticipation, kind: one-to-many, via: author_id}
+  Profile:
+    fields: [id, person_id, first_name, last_name, bio, tags, photo]
+    relations:
+      - {to: Person, kind: many-to-one, via: person_id}
+  Block:
+    fields: [id, user_id, person_id]
+    relations:
+      - {to: Person, kind: many-to-one, via: person_id}
+  Delivery:
+    fields: [id, entity_guid, recipient_pod_id, status]
+    relations:
+      - {to: Post, kind: many-to-one, via: entity_guid}
+      - {to: Relay, kind: many-to-one, via: recipient_pod_id}
+  Relay:
+    fields: [id, url, public]
+  InboundEntity:
+    fields: [id, guid, author_diaspora_id, signature_valid]
+    relations:
+      - {to: Person, kind: many-to-one, via: author_diaspora_id}
+      - {to: Post, kind: one-to-one, via: guid}
+  Conversation:
+    fields: [id, author_id, subject]
+    relations:
+      - {to: Message, kind: one-to-many, via: conversation_id}
+      - {to: ConversationVisibility, kind: one-to-many, via: conversation_id}
+  Message:
+    fields: [id, conversation_id, author_id, text, created_at]
+    relations:
+      - {to: Conversation, kind: many-to-one, via: conversation_id}
+      - {to: Person, kind: many-to-one, via: author_id}
+  ConversationVisibility:
+    fields: [id, conversation_id, person_id, unread]
+    relations:
+      - {to: Conversation, kind: many-to-one, via: conversation_id}
+      - {to: Person, kind: many-to-one, via: person_id}
+  Report:
+    fields: [id, user_id, item_type, item_id, text, created_at]
+    relations:
+      - {to: Post, kind: many-to-one, via: item_id}
+  Role:
+    fields: [id, name, user_id]
+  AccountMigration:
+    fields: [id, user_id, old_diaspora_id, new_diaspora_id]
+    relations:
+      - {to: Person, kind: many-to-one, via: new_diaspora_id}
+  Notification:
+    fields: [id, recipient_id, type, target_id, target_type, unread]
+    relations:
+      - {to: NotificationActor, kind: one-to-many, via: notification_id}
+      - {to: Post, kind: many-to-one, via: target_id}
+  NotificationActor:
+    fields: [id, notification_id, person_id]
+    relations:
+      - {to: Notification, kind: many-to-one, via: notification_id}
+      - {to: Person, kind: many-to-one, via: person_id}
+  UserPreference:
+    fields: [id, user_id, email_type, enabled]
+  Post:
+    fields: [guid, author_id, public, text, created_at, comments_count, likes_count, reshares_count, hidden]
+    relations:
+      - {to: Person, kind: many-to-one, via: author_id}
+      - {to: StatusMessage, kind: one-to-one, via: guid}
+      - {to: Comment, kind: one-to-many, via: commentable_id}
+      - {to: Like, kind: one-to-many, via: target_id}
+      - {to: Reshare, kind: one-to-many, via: root_guid}
+      - {to: Mention, kind: one-to-many, via: post_id}
+      - {to: AspectVisibility, kind: one-to-many, via: shareable_id}
+      - {to: Poll, kind: one-to-many, via: status_message_guid}
+      - {to: Delivery, kind: one-to-many, via: entity_guid}
+      - {to: InboundEntity, kind: one-to-one, via: guid}
+      - {to: Notification, kind: one-to-many, via: target_id}
+  StatusMessage:
+    fields: [guid, text, public, nsfw]
+    relations:
+      - {to: Post, kind: one-to-one, via: guid}
+      - {to: Poll, kind: one-to-one, via: status_message_guid}
+  Comment:
+    fields: [id, commentable_type, commentable_id, text, author_id]
+    relations:
+      - {to: Post, kind: many-to-one, via: commentable_id}
+      - {to: Person, kind: many-to-one, via: author_id}
+  Like:
+    fields: [id, target_type, target_id, author_id]
+    relations:
+      - {to: Post, kind: many-to-one, via: target_id}
+      - {to: Person, kind: many-to-one, via: author_id}
+  Reshare:
+    fields: [id, root_guid, author_id, text]
+    relations:
+      - {to: Post, kind: many-to-one, via: root_guid}
+      - {to: Person, kind: many-to-one, via: author_id}
+  Poll:
+    fields: [id, status_message_guid, question]
+    relations:
+      - {to: StatusMessage, kind: many-to-one, via: status_message_guid}
+      - {to: PollAnswer, kind: one-to-many, via: poll_id}
+      - {to: PollParticipation, kind: one-to-many, via: poll_id}
+  PollAnswer:
+    fields: [id, poll_id, answer, vote_count]
+    relations:
+      - {to: Poll, kind: many-to-one, via: poll_id}
+      - {to: PollParticipation, kind: one-to-many, via: poll_answer_id}
+  PollParticipation:
+    fields: [id, poll_id, poll_answer_id, author_id]
+    relations:
+      - {to: Poll, kind: many-to-one, via: poll_id}
+      - {to: PollAnswer, kind: many-to-one, via: poll_answer_id}
+      - {to: Person, kind: many-to-one, via: author_id}
+  Mention:
+    fields: [id, post_id, person_id]
+    relations:
+      - {to: Post, kind: many-to-one, via: post_id}
+      - {to: Person, kind: many-to-one, via: person_id}
+contracts:
+  federated-delivery:
+    kind: job
+    producer: posts
+    consumers: ["remote diaspora* pods"]
+    idempotency: "entities deduplicated by guid so replays do not duplicate records (FED-R04)"
+    on_failure: "failed deliveries retry with backoff and are marked failed after exhausting attempts (FED-R07, NF01)"
+    rules: "Non-public posts go only to aspect contacts' pods; public posts to all subscribers -> PST-R02, PST-R11, FED-R01, FED-R02, FED-R03, FED-R04, FED-R07"
+  inbound-federation:
+    kind: http
+    producer: ["remote diaspora* pods", "relay pods"]
+    consumers: [federation]
+    idempotency: "inbound entities verified by signature and deduplicated by guid (FED-R02, FED-R04)"
+    rules: "Inbound entities are signature-verified, deduplicated and cached -> FED-R02, FED-R04, FED-R05, FED-R06, FED-R08"
+  aspect-scoping:
+    kind: http
+    producer: aspects
+    consumers: [posts, federation]
+    idempotency: "aspect membership reads are stable until membership changes (ASP-R10)"
+    rules: "Aspect memberships decide which restricted posts a contact receives -> ASP-R04, ASP-R06, ASP-R10, PST-R02, PST-R10, FED-R03"
+  private-messaging:
+    kind: job
+    producer: messaging
+    consumers: ["remote diaspora* pods"]
+    idempotency: "messages addressed to participant inboxes; guid dedup applies (MSG-R06, FED-R04)"
+    on_failure: "failed deliveries retry via the federation queue without exposing messages publicly (MSG-R03, MSG-R06, FED-R07)"
+    rules: "Private conversations between contacts federate to participant pods -> MSG-R01, MSG-R02, MSG-R03, MSG-R05, MSG-R06"
+  notification-dispatch:
+    kind: event
+    producer: [posts, messaging, contacts]
+    consumers: [notifications]
+    idempotency: "one notification per actor-target pair; duplicate events collapse per NTF-R06"
+    on_failure: "notification creation failure does not roll back the triggering content write (NTF-R01)"
+    rules: "Content events create per-recipient notifications with actors -> NTF-R01, NTF-R02, NTF-R03, NTF-R05, NTF-R06, PST-R07, PST-R08"
+  email-notify:
+    kind: job
+    producer: notifications
+    consumers: ["SMTP mail server"]
+    idempotency: "each notification generates at most one email per enabled type (NTF-R04)"
+    on_failure: "failed sends retry through Sidekiq; the notification record persists (NTF-R04, NF01)"
+    rules: "Per-type email preferences gate notification emails -> NTF-R04"
+  abuse-reporting:
+    kind: http
+    producer: posts
+    consumers: [moderation]
+    idempotency: "one report per user per item enforced by uniqueness (MOD-R01)"
+    rules: "Members file abuse reports on posts and comments -> MOD-R01, MOD-R02, MOD-R07"
+external:
+  - remote diaspora* pods
+  - relay pods
+  - SMTP mail server
+structure:
+  - "app/models Rails domain models"
+  - "app/workers Sidekiq federation jobs"
+  - "lib/diaspora federation protocol layer"
+  - "public/ Ember single-page app"

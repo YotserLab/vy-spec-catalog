@@ -1,0 +1,263 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Node.js/TypeScript Express API (packages/back-end) with Mongoose"
+  frontend: "Next.js React application (packages/front-end)"
+  database: "MongoDB as the primary document store"
+  cache: "optional Redis"
+  contracts: "Zod schemas in packages/shared as the shape source of truth"
+  delivery: "per-connection compiled SDK payloads for js/react and other languages"
+decisions:
+  D01:
+    decision: "Store features, experiments, metrics and access entities as MongoDB documents"
+    because: "entities carry deeply nested rules, phases and settings that are rewritten as a unit, matching document storage and whole-entity compare-and-swap updates"
+    rejected: "a normalized relational schema for the flag and experiment model"
+    accepted_loss: "cross-entity queries need application-level joins and aggregation"
+    revisit_when: "when reporting workloads require relational analytics over the store"
+  D02:
+    decision: "Land flag changes through revisions with compare-and-swap on date_updated and compensation on mid-landing failure"
+    because: "NF01 and NF02 require permission re-checks inside CAS retries and rewindable multi-collection writes because landing cannot be atomic"
+    rejected: "mutating live entities directly without a revision and rollback path"
+    accepted_loss: "publish complexity grows with satellite refresh and stranded-merge recovery"
+    revisit_when: "na: revision engine is the shipped governance model"
+  D03:
+    decision: "Recompile SDK payloads per affected environment whenever a publish lands"
+    because: "NF04 fixes absolute UTC scheduling and payload freshness; DLV-R12 makes payload refresh a satellite step of every publish"
+    rejected: "serving live-evaluated flag state to SDKs on each request"
+    accepted_loss: "payload compilation cost on every publish and per-connection shaping"
+    revisit_when: "when payload size or compile latency becomes a measured bottleneck"
+  D04:
+    decision: "Treat Zod validators in packages/shared as the contract source of truth for entity shapes and enums"
+    because: "A03 records that API, back-end and SDK payload shapes share one schema definition, preventing drift"
+    rejected: "per-layer hand-maintained request/response types"
+    accepted_loss: "schema changes must be propagated through the shared package deliberately"
+    revisit_when: "na: shared schema package is the shipped contract layer"
+data_model:
+  Feature:
+    fields: [id, organization, project, targeting_projects, targeting_all_projects, value_type, default_value, base_config, version, environment_settings, rules, prerequisites, holdout, linked_experiments, json_schema, archived, never_stale, next_scheduled_update, tags, owner]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: Project, kind: many-to-one, via: project}
+      - {to: FeatureRule, kind: one-to-many, via: rules}
+      - {to: FeatureRevision, kind: one-to-many, via: feature_id}
+      - {to: SafeRollout, kind: one-to-many, via: feature_id}
+  FeatureRule:
+    fields: [id, type, description, condition, all_environments, environments, all_projects, projects, enabled, schedule_rules, saved_groups, prerequisites, sparse]
+    relations:
+      - {to: Feature, kind: many-to-one, via: prerequisites}
+      - {to: ScheduleRule, kind: one-to-many, via: schedule_rules}
+      - {to: SavedGroup, kind: many-to-many, via: saved_groups}
+      - {to: Environment, kind: many-to-many, via: environments}
+      - {to: Project, kind: many-to-many, via: projects}
+  FeatureEnvironment:
+    fields: [enabled, prerequisites]
+  SavedGroup:
+    fields: [id, organization, attribute_key, type, values, condition, projects, owner]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: Project, kind: many-to-many, via: projects}
+  ScheduleRule:
+    fields: [timestamp, enabled]
+  SafeRollout:
+    fields: [id, feature_id, environment, status, datasource_id, guardrail_metric_ids, ramp_up_schedule, seed]
+    relations:
+      - {to: Feature, kind: many-to-one, via: feature_id}
+      - {to: DataSource, kind: many-to-one, via: datasource_id}
+      - {to: Metric, kind: many-to-many, via: guardrail_metric_ids}
+      - {to: Environment, kind: many-to-one, via: environment}
+  FeatureRevision:
+    fields: [organization, feature_id, version, status, base_version, target, comment, published_by, review_cycle, auto_publish_on_approval, scheduled_publish_at, date_created, date_updated]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: Feature, kind: many-to-one, via: feature_id}
+      - {to: ReviewVerdict, kind: one-to-many, via: review_cycle}
+  GenericRevision:
+    fields: [id, organization, target, status, changes, base_version, review_cycle]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+  ReviewVerdict:
+    fields: [reviewer, decision, review_cycle, date_created]
+    relations:
+      - {to: FeatureRevision, kind: many-to-one, via: review_cycle}
+  Experiment:
+    fields: [id, organization, project, status, type, phases, variations, hash_attribute, fallback_attribute, hash_version, goal_metrics, secondary_metrics, guardrail_metrics, activation_metric, datasource, exposure_query_id, segment, linked_features, pending_feature_drafts, pending_feature_unlinks, released_variation_id, exclude_from_payload, results, winner, archived, holdout_id, bandit_stage, stats_engine, auto_snapshots, status_update_schedule, analysis_summary]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: Project, kind: many-to-one, via: project}
+      - {to: ExperimentPhase, kind: one-to-many, via: phases}
+      - {to: Variation, kind: one-to-many, via: variations}
+      - {to: Holdout, kind: many-to-one, via: holdout_id}
+      - {to: DataSource, kind: many-to-one, via: datasource}
+      - {to: Metric, kind: many-to-many, via: goal_metrics}
+      - {to: Metric, kind: many-to-many, via: secondary_metrics}
+      - {to: Metric, kind: many-to-many, via: guardrail_metrics}
+      - {to: Metric, kind: many-to-one, via: activation_metric}
+      - {to: Segment, kind: many-to-one, via: segment}
+      - {to: Feature, kind: many-to-many, via: linked_features}
+  ExperimentPhase:
+    fields: [date_started, date_ended, name, reason, coverage, condition, namespace, seed, variation_weights, variations, bandit_events]
+    relations:
+      - {to: Variation, kind: one-to-many, via: variations}
+  Variation:
+    fields: [id, key, name, description, screenshots]
+  Holdout:
+    fields: [id, organization, projects, analysis_settings]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: Project, kind: many-to-many, via: projects}
+  DataSource:
+    fields: [id, organization, type, params, settings, exposure_queries, projects]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: Project, kind: many-to-many, via: projects}
+      - {to: FactTable, kind: one-to-many, via: datasource}
+      - {to: FactMetric, kind: one-to-many, via: datasource}
+      - {to: Metric, kind: one-to-many, via: datasource}
+      - {to: Segment, kind: one-to-many, via: datasource}
+      - {to: Dimension, kind: one-to-many, via: datasource}
+  FactTable:
+    fields: [id, organization, datasource, name, sql, columns, filters, projects]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: DataSource, kind: many-to-one, via: datasource}
+      - {to: Project, kind: many-to-many, via: projects}
+      - {to: FactMetric, kind: one-to-many, via: datasource}
+  FactMetric:
+    fields: [id, organization, datasource, metric_type, numerator, denominator, quantile_settings, funnel_settings, conversion_window, projects]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: DataSource, kind: many-to-one, via: datasource}
+      - {to: FactTable, kind: many-to-one, via: numerator}
+      - {to: Project, kind: many-to-many, via: projects}
+  Metric:
+    fields: [id, organization, datasource, type, goal, cap, conversion_window, sql, conditions, projects]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: DataSource, kind: many-to-one, via: datasource}
+      - {to: Project, kind: many-to-many, via: projects}
+  Segment:
+    fields: [id, datasource, sql, identifier_type, projects]
+    relations:
+      - {to: DataSource, kind: many-to-one, via: datasource}
+      - {to: Project, kind: many-to-many, via: projects}
+  Dimension:
+    fields: [id, datasource, sql, projects]
+    relations:
+      - {to: DataSource, kind: many-to-one, via: datasource}
+      - {to: Project, kind: many-to-many, via: projects}
+  Organization:
+    fields: [id, members, invites, pending_members, teams, license_key, settings, restricted_login_method]
+    relations:
+      - {to: Member, kind: one-to-many, via: members}
+      - {to: Invite, kind: one-to-many, via: invites}
+      - {to: Team, kind: one-to-many, via: teams}
+  Member:
+    fields: [id, role, limit_access_by_environment, environments, project_roles, additional_roles, teams, managed_by_idp]
+    relations:
+      - {to: ProjectRole, kind: one-to-many, via: project_roles}
+      - {to: Team, kind: many-to-many, via: teams}
+      - {to: Environment, kind: many-to-many, via: environments}
+  ProjectRole:
+    fields: [project, role, limit_access_by_environment, environments, additional_roles]
+    relations:
+      - {to: Project, kind: many-to-one, via: project}
+      - {to: Environment, kind: many-to-many, via: environments}
+  Project:
+    fields: [id, organization, name, settings]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+  Environment:
+    fields: [id, organization, projects, default_state]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: Project, kind: many-to-many, via: projects}
+  Team:
+    fields: [id, organization, name, role, project_roles, limit_access_by_environment]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: ProjectRole, kind: one-to-many, via: project_roles}
+  Invite:
+    fields: [email, key, role, project_roles, date_created, invited_by]
+    relations:
+      - {to: ProjectRole, kind: one-to-many, via: project_roles}
+  ApiKey:
+    fields: [id, organization, secret, role, project, environment, encrypt_sdk, disabled, expires_at]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: Project, kind: many-to-one, via: project}
+      - {to: Environment, kind: many-to-one, via: environment}
+  SdkConnection:
+    fields: [id, organization, name, environment, projects, languages, sdk_version, key, encrypt_payload, encryption_key, proxy_enabled, proxy_host, proxy_signing_key, sse_enabled, remote_eval_enabled, hash_secure_attributes, include_flags, saved_group_format, archived]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: Environment, kind: many-to-one, via: environment}
+      - {to: Project, kind: many-to-many, via: projects}
+      - {to: SdkWebhook, kind: one-to-many, via: sdk_connection}
+  SdkWebhook:
+    fields: [id, endpoint, signing_key, payload_format, sdk_connection, enabled]
+    relations:
+      - {to: SdkConnection, kind: many-to-one, via: sdk_connection}
+  EventWebhook:
+    fields: [id, organization, url, events, method, payload_type, headers, enabled, last_state]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: EventWebhookLog, kind: one-to-many, via: webhook}
+  EventWebhookLog:
+    fields: [id, webhook, result, response_code, payload]
+    relations:
+      - {to: EventWebhook, kind: many-to-one, via: webhook}
+  Event:
+    fields: [id, organization, event, data, date_created]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+  AuditEntry:
+    fields: [organization, entity, event, user, details, date_created]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+contracts:
+  sdk_payload_delivery:
+    kind: http
+    producer: delivery
+    consumers: [SDK clients]
+    idempotency: "payloads are recompiled per affected environment on publish, so identical state yields identical bytes"
+    rules: [DLV-R01, DLV-R03, DLV-R04, DLV-R05, DLV-R12, NF04]
+  sdk_webhook:
+    kind: http
+    producer: delivery
+    consumers: [SDK webhook endpoints]
+    idempotency: "payload pushes are signed per connection and repeatable for the same compiled payload"
+    rules: [DLV-R05, DLV-R06]
+  event_webhook_delivery:
+    kind: event
+    producer: delivery
+    consumers: [event webhook endpoints]
+    idempotency: "subscription filters by event names, environments, projects and tags make redelivery deterministic"
+    on_failure: "every attempt updates last_state and appends an EventWebhookLog entry with result and response code"
+    rules: [DLV-R08, DLV-R09, DLV-R10, DLV-R11]
+  publish_landing:
+    kind: job
+    producer: revisions
+    consumers: [delivery]
+    idempotency: "compare-and-swap on date_updated plus compensation restores live state before reopening the revision"
+    on_failure: "mid-landing failure triggers rewind; stranded merges recover only when live still matches the revision base"
+    rules: [REV-R06, REV-R07, REV-R09, REV-R11, REV-R15, NF02]
+  experiment_analysis:
+    kind: job
+    producer: experiments
+    consumers: [warehouse data source]
+    idempotency: "analysis snapshots are keyed by experiment phase and metric overrides; auto_snapshots rerun on a fixed cadence"
+    on_failure: "failed snapshots retry on the next cadence and surface in the analysis summary health"
+    rules: [EXP-R10, EXP-R12, EXP-R14, MET-R01, MET-R02]
+external:
+  - SDK clients
+  - SDK webhook endpoints
+  - event webhook endpoints
+  - warehouse data source
+  - MongoDB
+  - Redis
+  - proxy host
+structure:
+  - "packages/back-end/ (Express API, models, services)"
+  - "packages/front-end/ (Next.js app)"
+  - "packages/shared/ (Zod schemas and types)"
+  - "packages/sdk-js/ and packages/sdk-react/ (client SDKs)"
+  - "packages/stats/ and packages/stats-ts/ (stats engine)"

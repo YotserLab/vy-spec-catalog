@@ -1,0 +1,200 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Python application on the Frappe framework (ERPNext as a Frappe app)"
+  database: "MariaDB"
+  cache_and_queue: "Redis with RQ background workers"
+  frontend: "Frappe Desk web client, print formats and portal pages"
+  integration: "REST API plus document lifecycle hooks"
+decisions:
+  D01:
+    decision: "Metadata-driven DocType architecture inside one Frappe app"
+    because: "NF02 and NF05: fields, permissions and validations are declared per DocType and enforced uniformly per company"
+    rejected: "hand-written per-entity services"
+    accepted_loss: "custom behavior needs hooks and client scripts"
+    revisit_when: "a domain outgrows DocType metadata and needs bespoke storage"
+  D02:
+    decision: "Immutable ledger and stock entries posted on submit and reversed on cancel"
+    because: "NF01 and NF02 require auditable GL and SLE rows; nothing is updated in place"
+    rejected: "mutable balances updated directly"
+    accepted_loss: "every correction is a reversal plus a new entry"
+    revisit_when: "never; auditability is a hard requirement"
+  D03:
+    decision: "Three-state docstatus (draft, submitted, cancelled) plus derived business status"
+    because: "NF04 separates document state from workflow status recomputed from linked quantities and payments"
+    rejected: "single free-form status field"
+    accepted_loss: "status must be recomputed on every linked change"
+    revisit_when: "a document type needs states outside the docstatus model"
+  D04:
+    decision: "Role- and permission-based authorization scoped per company"
+    because: "NF05 denies operations on documents of companies the user cannot access"
+    rejected: "global role checks without company scoping"
+    accepted_loss: "every query must filter by permitted companies"
+    revisit_when: "multi-company deployments need finer grants"
+data_model:
+  Account:
+    fields: ["name: string unique", "account_name: string", "account_number: string", "parent_account: string FK Account", "is_group: bool", "root_type: enum", "account_type: enum", "account_currency: string", "freeze_account: date", "disabled: bool", "company: string"]
+    relations:
+      - {to: Account, kind: many-to-one, via: parent_account}
+      - {to: JournalEntryAccount, kind: one-to-many, via: account}
+      - {to: Warehouse, kind: one-to-many, via: account}
+  JournalEntry:
+    fields: ["name: string", "voucher_type: enum", "posting_date: date", "company: string", "total_debit: currency", "total_credit: currency", "accounts: child table", "user_remark: text"]
+    relations:
+      - {to: JournalEntryAccount, kind: one-to-many, via: accounts}
+  JournalEntryAccount:
+    fields: ["account: string FK Account", "party_type: string", "party: string", "debit: currency", "debit_in_account_currency: currency", "credit: currency", "credit_in_account_currency: currency", "cost_center: string"]
+    relations:
+      - {to: Account, kind: many-to-one, via: account}
+      - {to: JournalEntry, kind: many-to-one, via: accounts}
+  PaymentEntry:
+    fields: ["name: string", "payment_type: enum", "party_type: string", "party: string", "paid_from: string", "paid_to: string", "paid_amount: currency", "source_exchange_rate: float", "target_exchange_rate: float", "references: child table", "company: string"]
+    relations:
+      - {to: PaymentEntryReference, kind: one-to-many, via: references}
+  PaymentEntryReference:
+    fields: ["reference_doctype: string", "reference_name: string", "total_amount: currency", "outstanding_amount: currency", "allocated_amount: currency"]
+    relations:
+      - {to: PaymentEntry, kind: many-to-one, via: references}
+  SupplierQuotation:
+    fields: ["name: string", "supplier: string", "transaction_date: date", "valid_till: date", "status: enum", "docstatus: int", "items: child table", "grand_total: currency", "company: string"]
+    relations: []
+  PurchaseOrder:
+    fields: ["name: string", "supplier: string", "transaction_date: date", "schedule_date: date", "status: enum", "per_received: percent", "per_billed: percent", "advance_payment_status: enum", "grand_total: currency", "company: string"]
+    relations: []
+  PurchaseReceipt:
+    fields: ["name: string", "supplier: string", "posting_date: date", "status: enum", "per_billed: percent", "is_return: bool", "return_against: string", "items: child table", "grand_total: currency", "update_stock: bool", "company: string"]
+    relations:
+      - {to: PurchaseInvoice, kind: many-to-one, via: return_against}
+  PurchaseInvoice:
+    fields: ["name: string", "supplier: string", "posting_date: date", "due_date: date", "status: enum", "outstanding_amount: currency", "grand_total: currency", "is_return: bool", "update_stock: bool", "company: string"]
+    relations: []
+  Item:
+    fields: ["item_code: string unique", "item_name: string", "item_group: string", "stock_uom: string", "is_stock_item: bool", "has_variants: bool", "variant_of: string FK Item", "is_purchase_item: bool", "is_sales_item: bool", "is_customer_provided_item: bool", "has_serial_no: bool", "has_batch_no: bool", "valuation_method: enum", "opening_stock: float", "valuation_rate: currency", "company: string"]
+    relations:
+      - {to: Item, kind: many-to-one, via: variant_of}
+      - {to: StockLedgerEntry, kind: one-to-many, via: item_code}
+      - {to: SalesOrderItem, kind: one-to-many, via: item_code}
+      - {to: BOMItem, kind: one-to-many, via: item_code}
+      - {to: BillOfMaterials, kind: one-to-many, via: item}
+      - {to: WorkOrder, kind: one-to-many, via: item_code}
+  ItemUOM:
+    fields: ["uom: string", "conversion_factor: float"]
+    relations: []
+  Warehouse:
+    fields: ["name: string unique", "warehouse_name: string", "parent_warehouse: string FK Warehouse", "is_group: bool", "warehouse_type: enum", "company: string", "account: string FK Account", "default_in_transit_warehouse: string", "disabled: bool"]
+    relations:
+      - {to: Warehouse, kind: many-to-one, via: parent_warehouse}
+      - {to: Account, kind: many-to-one, via: account}
+      - {to: StockLedgerEntry, kind: one-to-many, via: warehouse}
+  StockLedgerEntry:
+    fields: ["item_code: string FK Item", "warehouse: string FK Warehouse", "posting_date: datetime", "posting_time: time", "actual_qty: float", "qty_after_transaction: float", "valuation_rate: currency", "stock_value: currency", "stock_value_difference: currency", "voucher_type: string", "voucher_no: string", "is_cancelled: bool", "batch_no: string", "serial_no: string", "serial_and_batch_bundle: string"]
+    relations:
+      - {to: Item, kind: many-to-one, via: item_code}
+      - {to: Warehouse, kind: many-to-one, via: warehouse}
+  MaterialRequest:
+    fields: ["name: string", "material_request_type: enum", "transaction_date: date", "schedule_date: date", "status: enum", "transfer_status: enum", "per_ordered: percent", "per_received: percent", "items: child table", "company: string"]
+    relations: []
+  BillOfMaterials:
+    fields: ["name: string", "item: string FK Item", "item_name: string", "quantity: float", "uom: string", "company: string", "is_active: bool", "is_default: bool", "with_operations: bool", "raw_material_cost: currency", "cost_allocation_per: enum", "exploded_items: json", "docstatus: int"]
+    relations:
+      - {to: Item, kind: many-to-one, via: item}
+      - {to: BOMItem, kind: one-to-many, via: exploded_items}
+      - {to: WorkOrder, kind: one-to-many, via: bom_no}
+  BOMItem:
+    fields: ["item_code: string FK Item", "item_name: string", "qty: float", "uom: string", "rate: currency", "source_warehouse: string FK Warehouse", "is_phantom_item: bool"]
+    relations:
+      - {to: Item, kind: many-to-one, via: item_code}
+      - {to: BillOfMaterials, kind: many-to-one, via: exploded_items}
+  WorkOrder:
+    fields: ["name: string", "production_item: string FK Item", "bom_no: string FK BillOfMaterials", "qty: float", "produced_qty: float", "item_code: string", "sales_order: string FK SalesOrder", "planned_start_date: datetime", "planned_end_date: datetime", "actual_start_date: datetime", "actual_end_date: datetime", "status: enum", "wip_warehouse: string", "fg_warehouse: string", "batch_size: int", "docstatus: int"]
+    relations:
+      - {to: Item, kind: many-to-one, via: production_item}
+      - {to: BillOfMaterials, kind: many-to-one, via: bom_no}
+      - {to: SalesOrder, kind: many-to-one, via: sales_order}
+      - {to: WorkOrderOperation, kind: one-to-many, via: operations}
+      - {to: JobCard, kind: one-to-many, via: work_order}
+  WorkOrderOperation:
+    fields: ["operation: string", "workstation: string", "time_in_mins: float", "completed_qty: float", "status: enum"]
+    relations:
+      - {to: WorkOrder, kind: many-to-one, via: operations}
+      - {to: JobCard, kind: one-to-many, via: operation}
+  JobCard:
+    fields: ["work_order: string FK WorkOrder", "operation: string", "workstation: string", "expected_start_date: datetime", "expected_end_date: datetime", "status: enum"]
+    relations:
+      - {to: WorkOrder, kind: many-to-one, via: work_order}
+      - {to: WorkOrderOperation, kind: many-to-one, via: operation}
+  Quotation:
+    fields: ["name: string", "quotation_to: string", "party_name: string", "transaction_date: date", "valid_till: date", "status: enum", "docstatus: int", "items: child table", "grand_total: currency", "company: string"]
+    relations: []
+  SalesOrder:
+    fields: ["name: string", "customer: string", "transaction_date: date", "delivery_date: date", "status: enum", "delivery_status: enum", "billing_status: enum", "advance_payment_status: enum", "per_delivered: percent", "per_billed: percent", "grand_total: currency", "company: string", "coupon_code: string"]
+    relations:
+      - {to: SalesOrderItem, kind: one-to-many, via: items}
+      - {to: WorkOrder, kind: one-to-many, via: sales_order}
+  SalesOrderItem:
+    fields: ["item_code: string FK Item", "qty: float", "delivered_qty: float", "billed_amt: currency", "sales_order: string FK SalesOrder", "delivery_date: date", "warehouse: string FK Warehouse", "sales_invoice: string"]
+    relations:
+      - {to: SalesOrder, kind: many-to-one, via: sales_order}
+      - {to: Item, kind: many-to-one, via: item_code}
+      - {to: Warehouse, kind: many-to-one, via: warehouse}
+      - {to: SalesInvoice, kind: many-to-one, via: sales_invoice}
+  DeliveryNote:
+    fields: ["name: string", "customer: string", "posting_date: date", "status: enum", "per_billed: percent", "is_return: bool", "return_against: string", "items: child table", "grand_total: currency", "company: string"]
+    relations:
+      - {to: SalesInvoice, kind: many-to-one, via: return_against}
+  SalesInvoice:
+    fields: ["name: string", "customer: string", "posting_date: date", "due_date: date", "status: enum", "outstanding_amount: currency", "grand_total: currency", "is_return: bool", "update_stock: bool", "company: string"]
+    relations:
+      - {to: SalesOrderItem, kind: one-to-many, via: sales_invoice}
+contracts:
+  document_submit_event:
+    kind: event
+    producer: selling
+    consumers: [accounting, inventory]
+    idempotency: "submit posts GL and SLE rows once; cancel posts reversal entries marked is_cancelled (NF01, NF02)"
+    on_failure: "posting failure rolls back the document transaction; nothing is partially posted"
+    rules: [SEL-R01, SEL-R02, SEL-R03, INV-R01, INV-R02, ACC-R01, ACC-R02]
+  stock_valuation_job:
+    kind: job
+    producer: inventory
+    consumers: [accounting]
+    idempotency: "SLE rows carry qty_after_transaction and stock_value_difference; recomputation is deterministic"
+    on_failure: "failed valuation leaves the voucher unsubmitted and retries on next job run"
+    rules: [INV-R03, INV-R04, INV-R05, ACC-R03, ACC-R04]
+  payment_allocation_job:
+    kind: job
+    producer: accounting
+    consumers: [selling, buying]
+    idempotency: "PaymentEntryReference allocated amounts are validated against outstanding_amount before posting"
+    on_failure: "over-allocation is rejected and the payment entry stays in draft"
+    rules: [ACC-R05, ACC-R06, ACC-R07, SEL-R08, BUY-R08]
+  production_order_event:
+    kind: event
+    producer: manufacturing
+    consumers: [inventory, accounting]
+    idempotency: "work order consumption and production post stock entries once per operation completion"
+    on_failure: "failed material issue blocks the job card until stock is reconciled"
+    rules: [MFG-R01, MFG-R02, MFG-R03, MFG-R04, INV-R06]
+  desk_rest_api:
+    kind: http
+    producer: selling
+    consumers: ["Frappe Desk client", "Customer portal"]
+    idempotency: "REST reads are idempotent; document writes go through the docstatus lifecycle"
+    rules: [SEL-R09, SEL-R10, SEL-R11, SEL-R12]
+  overdue_check_job:
+    kind: job
+    producer: selling
+    consumers: ["Email server"]
+    idempotency: "daily overdue scan recomputes status and sends each reminder once per due date"
+    on_failure: "failed email leaves the status update committed; reminder retries next run"
+    rules: [SEL-R13, SEL-R14, SEL-R15]
+external:
+  - "Frappe framework"
+  - "Frappe Desk client"
+  - "Customer portal"
+  - "Payment gateway"
+  - "Email server"
+  - "Redis"
+  - "MariaDB"
+structure:
+  - "erpnext/ selling, buying, stock, accounts, manufacturing apps"
+  - "spec/domains/ per business cycle"

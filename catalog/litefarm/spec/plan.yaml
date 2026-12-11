@@ -1,0 +1,235 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Node.js Express REST API with Knex query builder (packages/api)"
+  database: "PostgreSQL 13 reached through Knex migrations and seeds"
+  jobs: "Bull queues on Redis plus node-cron scheduled jobs for notifications and reminders"
+  storage: "MinIO/S3-compatible object storage with an imaginary image-processing sidecar"
+  frontend: "React webapp (packages/webapp) with offline-first queued mutations"
+  deploy: "Docker Compose bundles (api, webapp, postgres, redis, minio, imaginary)"
+decisions:
+  D01:
+    decision: "Asynchronous work (notifications, scheduled reminders, offline-event processing) runs on Bull queues backed by Redis"
+    because: "field workloads are intermittent; durable retries keep farm operations reliable without blocking requests (ENG-R01, TSK-R05)"
+    rejected: "in-process timers and fire-and-forget promises"
+    accepted_loss: "Redis becomes a hard runtime dependency for the API"
+    revisit_when: "queue throughput outgrows a single Redis instance"
+  D02:
+    decision: "Every farm-scoped row carries farm_id and queries filter on it directly"
+    because: "multi-farm isolation must hold at the data layer, not only in permission checks (NF03, FMR-R01)"
+    rejected: "join-based scoping through user_farm lookups on every query"
+    accepted_loss: "every query must remember the farm filter"
+    revisit_when: "PostgreSQL row-level security replaces application scoping"
+  D03:
+    decision: "Offline mutations are queued client-side and replayed through the REST API"
+    because: "field workers operate without connectivity; the server treats offline_event_log as telemetry only (A03, ENG-R07)"
+    rejected: "server-side offline merge or CRDT conflict resolution"
+    accepted_loss: "conflict ordering relies on client replay order"
+    revisit_when: "replay conflicts become user-visible data loss"
+  D04:
+    decision: "All models use soft delete via a deleted flag with actor and timestamp stamps"
+    because: "farm records are auditable and recovery must not depend on backups (NF01)"
+    rejected: "hard deletes with database-level cascade"
+    accepted_loss: "storage grows with deleted rows"
+    revisit_when: "retention or privacy rules require physical deletion"
+data_model:
+  Farm:
+    fields: [id, farm_name, address, country_id, owner_operated, grid_points, units, currency, utc_offset, sandbox_farm]
+    relations:
+    - {to: UserFarm, kind: one-to-many, via: farm_id}
+    - {to: Location, kind: one-to-many, via: farm_id}
+    - {to: FarmExpense, kind: one-to-many, via: farm_id}
+    - {to: Sale, kind: one-to-many, via: farm_id}
+    - {to: TaskType, kind: one-to-many, via: farm_id}
+    - {to: AnimalGroup, kind: one-to-many, via: farm_id}
+    - {to: NotificationUser, kind: one-to-many, via: farm_id}
+    - {to: UserLog, kind: one-to-many, via: farm_id}
+    - {to: SurveyResponse, kind: one-to-many, via: farm_id}
+    - {to: Certification, kind: one-to-many, via: farm_id}
+  UserFarm:
+    fields: [user_id, farm_id, role_id, status, wage, consent_version, has_consent]
+    relations:
+    - {to: Farm, kind: many-to-one, via: farm_id}
+    - {to: FarmRole, kind: many-to-one, via: role_id}
+  FarmRole:
+    fields: [role_id, role]
+    relations:
+    - {to: FarmPermission, kind: one-to-many, via: role_id}
+  FarmPermission:
+    fields: [permission_id, name, description]
+    relations: []
+  Location:
+    fields: [location_id, farm_id, name, notes]
+    relations:
+    - {to: Farm, kind: many-to-one, via: farm_id}
+    - {to: Field, kind: one-to-many, via: location_id}
+    - {to: TaskLocation, kind: one-to-many, via: location_id}
+    - {to: Animal, kind: one-to-many, via: location_id}
+    - {to: PlantingRecord, kind: one-to-many, via: location_id}
+  Field:
+    fields: [location_id, organic_status, transition_date, station_id]
+    relations:
+    - {to: Location, kind: many-to-one, via: location_id}
+  Task:
+    fields: [task_id, task_type_id, due_date, owner_user_id, assignee_user_id, complete_date, abandon_date, abandonment_reason, happiness, duration, wage_at_moment, override_hourly_wage, revision_date, revised_by_user_id]
+    relations:
+    - {to: TaskType, kind: many-to-one, via: task_type_id}
+    - {to: TaskLocation, kind: one-to-many, via: task_id}
+    - {to: TaskNotification, kind: one-to-many, via: task_id}
+    - {to: PlantingRecord, kind: one-to-many, via: task_id}
+    - {to: HarvestRecord, kind: one-to-many, via: task_id}
+    - {to: AnimalMovement, kind: one-to-many, via: task_id}
+    - {to: NotificationUser, kind: one-to-many, via: task_id}
+  TaskType:
+    fields: [task_type_id, task_name, farm_id, task_translation_key]
+    relations:
+    - {to: Farm, kind: many-to-one, via: farm_id}
+    - {to: Task, kind: one-to-many, via: task_type_id}
+  TaskLocation:
+    fields: [task_id, location_id]
+    relations:
+    - {to: Task, kind: many-to-one, via: task_id}
+    - {to: Location, kind: many-to-one, via: location_id}
+  TaskNotification:
+    fields: [recipient_id, sender_id, task_id, type]
+    relations:
+    - {to: Task, kind: many-to-one, via: task_id}
+  Crop:
+    fields: [crop_id, crop_common_name, crop_variety, crop_genus, crop_specie, crop_group, nutrients, kc_values, user_added, reviewed]
+    relations:
+    - {to: CropVariety, kind: one-to-many, via: crop_id}
+    - {to: Yield, kind: one-to-many, via: crop_id}
+    - {to: PlantingRecord, kind: one-to-many, via: crop_id}
+  CropVariety:
+    fields: [crop_variety_id, crop_id, crop_variety_name, organic, treated, genetically_engineered, supplier]
+    relations:
+    - {to: Crop, kind: many-to-one, via: crop_id}
+    - {to: CropVarietySale, kind: one-to-many, via: crop_variety_id}
+  PlantingRecord:
+    fields: [task_id, crop_id, variety, location_id, seeding_date, plant_date, germination_date]
+    relations:
+    - {to: Task, kind: many-to-one, via: task_id}
+    - {to: Crop, kind: many-to-one, via: crop_id}
+    - {to: Location, kind: many-to-one, via: location_id}
+  HarvestRecord:
+    fields: [task_id, harvest_date, quantity, units]
+    relations:
+    - {to: Task, kind: many-to-one, via: task_id}
+  Yield:
+    fields: [yield_id, crop_id, quantity_kg_per_m2, date]
+    relations:
+    - {to: Crop, kind: many-to-one, via: crop_id}
+  ManagementPlan:
+    fields: [plan_id, name, start_date, tasks]
+    relations:
+    - {to: Task, kind: many-to-many, via: tasks}
+  Animal:
+    fields: [animal_id, name, internal_identifier, animal_group_id, animal_batch_id, location_id, sex, breed, type]
+    relations:
+    - {to: AnimalGroup, kind: many-to-one, via: animal_group_id}
+    - {to: AnimalBatch, kind: many-to-one, via: animal_batch_id}
+    - {to: Location, kind: many-to-one, via: location_id}
+    - {to: AnimalMovement, kind: one-to-many, via: animal_id}
+    - {to: AnimalSale, kind: one-to-many, via: animal_id}
+  AnimalGroup:
+    fields: [animal_group_id, name, farm_id]
+    relations:
+    - {to: Farm, kind: many-to-one, via: farm_id}
+    - {to: Animal, kind: one-to-many, via: animal_group_id}
+  AnimalBatch:
+    fields: [animal_batch_id, name, quantity, default_type_id, custom_type_id, default_breed_id, custom_breed_id, organic_status]
+    relations:
+    - {to: Animal, kind: one-to-many, via: animal_batch_id}
+    - {to: AnimalSale, kind: one-to-many, via: animal_batch_id}
+  AnimalMovement:
+    fields: [task_id, animal_id, from_location_id, to_location_id, purpose]
+    relations:
+    - {to: Task, kind: many-to-one, via: task_id}
+    - {to: Animal, kind: many-to-one, via: animal_id}
+    - {to: Location, kind: many-to-one, via: from_location_id}
+    - {to: Location, kind: many-to-one, via: to_location_id}
+  AnimalSale:
+    fields: [animal_sale_id, sale_id, animal_id, animal_batch_id, price]
+    relations:
+    - {to: Sale, kind: many-to-one, via: sale_id}
+    - {to: Animal, kind: many-to-one, via: animal_id}
+    - {to: AnimalBatch, kind: many-to-one, via: animal_batch_id}
+  FarmExpense:
+    fields: [farm_expense_id, expense_date, value, note, expense_type_id, farm_id]
+    relations:
+    - {to: ExpenseType, kind: many-to-one, via: expense_type_id}
+    - {to: Farm, kind: many-to-one, via: farm_id}
+  ExpenseType:
+    fields: [expense_type_id, expense_type_name, expense_type_category]
+    relations:
+    - {to: FarmExpense, kind: one-to-many, via: expense_type_id}
+  Sale:
+    fields: [sale_id, customer_name, sale_date, value, note, revenue_type_id, farm_id]
+    relations:
+    - {to: RevenueType, kind: many-to-one, via: revenue_type_id}
+    - {to: Farm, kind: many-to-one, via: farm_id}
+    - {to: CropVarietySale, kind: one-to-many, via: sale_id}
+    - {to: AnimalSale, kind: one-to-many, via: sale_id}
+  RevenueType:
+    fields: [revenue_type_id, revenue_type_name]
+    relations:
+    - {to: Sale, kind: one-to-many, via: revenue_type_id}
+  Product:
+    fields: [product_id, product_name, unit, sku, price]
+    relations: []
+  CropVarietySale:
+    fields: [crop_variety_sale_id, sale_id, crop_variety_id, quantity, price]
+    relations:
+    - {to: Sale, kind: many-to-one, via: sale_id}
+    - {to: CropVariety, kind: many-to-one, via: crop_variety_id}
+  NotificationUser:
+    fields: [notification_id, user_id, farm_id, task_id, type, read_at]
+    relations:
+    - {to: Farm, kind: many-to-one, via: farm_id}
+    - {to: Task, kind: many-to-one, via: task_id}
+  UserLog:
+    fields: [log_id, user_id, action, farm_id, created_at]
+    relations:
+    - {to: Farm, kind: many-to-one, via: farm_id}
+  OfflineEventLog:
+    fields: [id, session_id, event_name, event_at, went_online_at, status_code, url, app_version]
+    relations: []
+  UserNotificationSetting:
+    fields: [alert_weather, alert_worker_finish, alert_action_after_scouting, alert_before_planned_date, alert_pest]
+    relations: []
+  SurveyResponse:
+    fields: [survey_response_id, farm_id, survey_version, project_id, responses]
+    relations:
+    - {to: Farm, kind: many-to-one, via: farm_id}
+  Certification:
+    fields: [certification_id, farm_id, certification_system, status]
+    relations:
+    - {to: Farm, kind: many-to-one, via: farm_id}
+contracts:
+  rest_api:
+    kind: http
+    producer: farm-access
+    consumers: [integration_client, webapp]
+    idempotency: "REST verbs are safe to retry; farm scoping is enforced per request (NF03, FMR-R01)"
+    rules: [FMR-R01, FMR-R04, FMR-R08, FMR-R11]
+  offline_event_ingestion:
+    kind: http
+    producer: webapp
+    consumers: [engagement]
+    idempotency: "each offline event carries a session_id and event_at so replays are deduplicated (ENG-R07)"
+    rules: [ENG-R01, ENG-R07, ENG-R08]
+  task_jobs:
+    kind: job
+    producer: tasks
+    consumers: [engagement]
+    idempotency: "job payloads carry task_id and a deterministic type so retries recompute the same notification (TSK-R05, ENG-R02)"
+    on_failure: "failed jobs are retried by Bull with backoff and dead-lettered for operator inspection (TSK-R13)"
+    rules: [TSK-R05, TSK-R08, TSK-R13, ENG-R02, ENG-R03]
+  image_processing:
+    kind: job
+    producer: farm-access
+    consumers: [image_processor]
+    idempotency: "uploads are keyed by farm and content hash so reprocessing is idempotent (FMR-R09)"
+    on_failure: "processing failures leave the upload marked failed without blocking the farm record (FMR-R10)"
+    rules: [FMR-R09, FMR-R10]
+external: [integration_client, webapp, image_processor]
+structure: "pnpm/lerna monorepo: packages/{api (Express+Knex), webapp (React), shared, end-to-end}; infra in docker-compose*.yml"

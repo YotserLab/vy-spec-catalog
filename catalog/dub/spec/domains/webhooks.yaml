@@ -1,0 +1,69 @@
+domain: webhooks
+prefix: WHK
+summary: Outgoing webhook subscriptions that deliver link, lead and sale events to workspace endpoints.
+patterns: [state-machine, observer, adapter]
+pattern_details:
+  state-machine:
+    roles:
+      context: Webhook
+      states: [active, failing, disabled]
+    evidence: ["apps/web/lib/webhook/failure.ts", "apps/web/lib/webhook/constants.ts"]
+    note: "consecutiveFailures counter drives notify thresholds then auto-disable at 20"
+  observer:
+    roles:
+      subject: WorkspaceEvents
+      listeners: [Webhook]
+    evidence: ["apps/web/lib/webhook/publish.ts", "apps/web/lib/webhook/get-webhooks.ts"]
+    note: "link/lead/sale events fan out to subscribed webhooks filtered by trigger and linkScope"
+  adapter:
+    roles:
+      adapter: sendWebhooks
+      target: QStash
+    evidence: ["apps/web/lib/webhook/qstash.ts", "apps/web/app/api/webhooks/callback/route.ts"]
+    note: "deliveries are signed and enqueued through QStash; callback route records failures"
+entities:
+  Webhook: [id, projectId, installationId, receiver, name, url, secret, triggers, linkScope, consecutiveFailures, lastFailedAt, disabledAt, createdAt]
+  LinkWebhook: [id, linkId, webhookId]
+  FolderWebhook: [id, folderId, webhookId]
+states:
+  Webhook: "active -> failing -> disabled | active (failure count resets on success)"
+permissions:
+  owner: [create, edit, delete, test]
+  member: [view]
+  api_client: [create, edit, delete]
+rules:
+  WHK-R01: Supported triggers are exactly link.created, link.updated, link.deleted, link.clicked, lead.created and sale.created.
+  WHK-R02: Every webhook has a secret with prefix "whsec_" used to sign each delivery; the signature is sent in the Dub-Signature HTTP header.
+  WHK-R03: Each delivered event carries a unique id with prefix "evt_" so receivers can deduplicate.
+  WHK-R04: A failed delivery increments consecutiveFailures; a successful delivery resets the counter and clears lastFailedAt.
+  WHK-R05: Workspace owners are notified by email when consecutiveFailures reaches 5, 10 or 15.
+  WHK-R06: At 20 consecutive failures the webhook is automatically disabled (disabledAt set), owners are notified and it stops receiving events.
+  WHK-R07: The linkScope filter (workspace, folders or specific links) only applies to the link.clicked trigger; other triggers always fire workspace-wide.
+  WHK-R08: A webhook scoped to folders can reference at most 100 folders.
+  WHK-R09: Events are only published to webhooks whose disabledAt is null.
+use_cases:
+  WHK-UC01:
+    priority: P1
+    story: API client subscribes an endpoint to link lifecycle events
+    rules: [WHK-R01, WHK-R02, WHK-R03]
+    acceptance:
+      - "Given a webhook subscribed to link.created, when a member creates a link, then a signed event with an evt_ id is delivered to the endpoint"
+      - "Given the endpoint URL, when the event is delivered, then the Dub-Signature header can be verified with the whsec_ secret"
+  WHK-UC02:
+    priority: P1
+    story: Failing endpoint gets its webhook automatically disabled
+    rules: [WHK-R04, WHK-R05, WHK-R06]
+    acceptance:
+      - "Given 4 consecutive failures, when the fifth delivery fails, then owners receive a failure notification email"
+      - "Given 19 consecutive failures, when the twentieth fails, then the webhook is disabled and stops receiving events"
+      - "Given a webhook with 3 consecutive failures, when a delivery succeeds, then the counter resets to zero"
+  WHK-UC03:
+    priority: P2
+    story: Growth team listens to clicks only on links inside specific folders
+    rules: [WHK-R07, WHK-R08, WHK-R09]
+    acceptance:
+      - "Given a webhook scoped to folder A with the link.clicked trigger, when a link in folder B is clicked, then no event is delivered"
+      - "Given a webhook scoped to 101 folders, when it is saved, then validation rejects the scope"
+edge_cases:
+  - "Webhook already disabled keeps failing silently without new notifications -> WHK-R06"
+  - "lead.created fires for every workspace link regardless of folder scope -> WHK-R07"

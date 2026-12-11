@@ -1,0 +1,136 @@
+domain: metering
+prefix: MET
+summary: Meter definitions, CloudEvents ingestion, deduplication, Kafka transport, ClickHouse persistence and windowed usage queries.
+patterns: [decorator, ports-and-adapters]
+pattern_details:
+  decorator:
+    roles:
+      decorator: DeduplicatingCollector
+      wrapped: Collector
+    evidence: ["openmeter/ingest/dedupe.go"]
+    note: "DeduplicatingCollector wraps any Collector and drops non-unique CloudEvents before ingest"
+  ports-and-adapters:
+    roles:
+      core: ingest.Collector service
+      ports: [ingestadapter, kafkaingest, inmemory]
+      adapters: [Kafka collector, in-memory collector, telemetry adapter]
+    evidence: ["openmeter/ingest/service.go", "openmeter/ingest/kafkaingest/", "openmeter/ingest/inmemory.go", "openmeter/ingest/ingestadapter/"]
+    note: "event ingestion behind transport-specific collectors; usage persisted to ClickHouse"
+entities:
+  Meter:
+  - id
+  - key
+  - slug
+  - name
+  - event_type
+  - event_from
+  - aggregation
+  - value_property
+  - group_by
+  UsageEvent:
+  - id
+  - source
+  - subject
+  - type
+  - time
+  - data
+  - namespace
+  - ingested_at
+  - stored_at
+  MeterQueryRow:
+  - window_start
+  - window_end
+  - subject
+  - group_values
+  - value
+states:
+  UsageEvent: received -> validated -> published -> persisted -> aggregated | dropped
+  Meter: draft -> active -> archived
+permissions:
+  api_integrator:
+  - ingest_events
+  - create_meter
+  - update_meter
+  - delete_meter
+  - query_usage
+  - list_meter_events
+  billing_admin:
+  - create_meter
+  - update_meter
+  - delete_meter
+rules:
+  MET-R01: Meter aggregations are exactly SUM, AVG, MIN, MAX, COUNT, LATEST and UNIQUE_COUNT.
+  MET-R02: valueProperty must be a JSONPath starting with $ for every aggregation except COUNT, and must not be set for COUNT.
+  MET-R03: groupBy keys must match alphanumeric-plus-underscore, values must be JSONPaths starting with $, must differ from valueProperty and keys must be unique.
+  MET-R04: A meter requires a key and an event type, and the event type must not match reserved patterns.
+  MET-R05: Ingestion accepts application/json with a single event or batch, application/cloudevents+json and application/cloudevents-batch+json; other content types are rejected.
+  MET-R06: An event without a timestamp is stamped with the current UTC time at ingestion and all timestamps are normalized to UTC.
+  MET-R07: Events are routed to Kafka topics resolved from their namespace, and every stored event carries its namespace.
+  MET-R08: Dedupe identity is namespace plus event id plus source; API-side dedupe is disabled by default and sink dedupe is optional with memory or Redis drivers.
+  MET-R09: The sink drops messages missing the namespace header, failing JSON parsing, failing CloudEvents validation or already processed by dedupe.
+  MET-R10: The sink persists validated events to ClickHouse before storing Kafka offsets, giving at-least-once processing.
+  MET-R11: Each persisted event is resolved to the meters it affects through a meter cache before storage.
+  MET-R12: Usage queries aggregate events into windows of SECOND through MONTH granularity, minimum one second, with filters on subject, customer, type, source and time.
+  MET-R13: Usage is tracked per subject and per groupBy permutation inside each window.
+  MET-R14: Multiple subject filters require subject in groupBy, multiple customer filters require customer_id in groupBy, and customer_id groupBy requires at least one customer filter.
+  MET-R15: The customer id filter supports only the in operator.
+use_cases:
+  MET-UC01:
+    priority: P1
+    story: Integrator defines a meter that sums token usage per model
+    rules:
+    - MET-R01
+    - MET-R02
+    - MET-R03
+    - MET-R04
+    acceptance:
+    - Given a SUM meter with valueProperty $.tokens and groupBy model, when it is created, then events of its type feed the aggregation
+    - Given a COUNT meter with a valueProperty, when it is validated, then creation is rejected
+    - Given a groupBy value that is not a $-prefixed JSONPath, when the meter is validated, then creation is rejected
+  MET-UC02:
+    priority: P1
+    story: Integrator ingests a batch of CloudEvents
+    rules:
+    - MET-R05
+    - MET-R06
+    - MET-R07
+    acceptance:
+    - Given a cloudevents-batch+json payload, when the integrator posts it, then each event is forwarded to the namespace topic and acknowledged
+    - Given an unsupported content type, when the integrator posts events, then the request is rejected
+    - Given an event without time, when it is ingested, then it is stamped with current UTC time
+  MET-UC03:
+    priority: P1
+    story: System deduplicates and persists retried events exactly once
+    rules:
+    - MET-R08
+    - MET-R09
+    - MET-R10
+    acceptance:
+    - Given dedupe enabled, when the same id and source arrive twice, then only the first is persisted
+    - Given a message missing the namespace header, when the sink processes it, then it is dropped with a reason
+    - Given a Kafka offset commit failure after persistence, when the batch is reprocessed, then dedupe prevents double counting
+  MET-UC04:
+    priority: P2
+    story: Integrator queries aggregated usage over a window
+    rules:
+    - MET-R12
+    - MET-R13
+    - MET-R14
+    - MET-R15
+    acceptance:
+    - Given usage events across two hours, when the integrator queries with HOUR windows and groupBy model, then one row per window and model is returned
+    - Given two subject filters without subject groupBy, when the query is validated, then it is rejected as ambiguous
+    - Given a customer_id groupBy without customer filter, when the query is validated, then it is rejected
+  MET-UC05:
+    priority: P3
+    story: Support inspects raw events stored for a meter
+    rules:
+    - MET-R07
+    - MET-R12
+    acceptance:
+    - Given stored events, when the integrator lists meter events with time filters, then matching CloudEvents are returned
+edge_cases:
+- Event timestamp missing -> MET-R06
+- Same event id different source -> MET-R08
+- Sink crash after storage before offset commit -> MET-R10
+- Query spanning from equal to to -> MET-R12

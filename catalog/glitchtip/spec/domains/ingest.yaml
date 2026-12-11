@@ -1,0 +1,71 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per line, no repeating another rule.
+domain: ingest
+prefix: EVT
+summary: Sentry-compatible event ingestion authenticated by project DSN, with throttling, PII scrubbing and issue grouping.
+patterns: [cache, embedded-queue]
+pattern_details:
+  cache:
+    roles:
+      cache: django.core.cache
+      keys: ["uuid<event_id>", "eventblock<project_id>[:<sentry_key>]", "throttle counters"]
+      source: [EventIngestApi, DsnAuthentication]
+    evidence: ["apps/event_ingest/api.py", "apps/event_ingest/authentication.py"]
+    note: "cache.aadd on the event uuid makes redelivery idempotent; block-cache and throttle counters gate DSN auth and rate limits"
+  embedded-queue:
+    roles:
+      jobs: [ingest_event]
+      message: IngestTaskMessage
+      enqueuer: aenqueue
+    evidence: ["apps/event_ingest/api.py", "apps/issue_events/tasks.py"]
+    note: "accepted events are serialized and aenqueue'd to a django.tasks worker instead of being processed inline"
+entities:
+  IngestEnvelope: [projectId, header, items, receivedAt]
+  ProcessingEvent: [projectId, organizationId, issueHash, title, level, transaction, metadata, eventData, tags, releaseId, uuid, received]
+  ProjectKey: [id, projectId, publicKey, isActive, rateLimitCount, rateLimitWindow, name]
+states:
+  ProcessingEvent: "received -> queued -> processed | dropped (throttle, duplicate event id, invalid payload)"
+permissions:
+  sdk_client: [send_events]
+rules:
+  EVT-R01: Envelope POST authenticates with project_id plus a sentry_key or glitchtip_key UUID matching an active ProjectKey of that project; missing or invalid credentials are rejected with 403.
+  EVT-R02: Non-POST methods on the envelope endpoint are rejected with 405; a DSN key that is not a valid UUID or a project id outside the bigint range is rejected as invalid.
+  EVT-R03: Each incoming event is sampled independently against both the organization event_throttle_rate and the project event_throttle_rate; the event is dropped when either sample rejects it.
+  EVT-R04: A throttle rate of 0 accepts every event and 100 rejects every event; values between drop that percentage of events probabilistically.
+  EVT-R05: A throttled request is answered 429 with a Retry-After derived from the throttle percentage, using 600 seconds for a hard block; repeated invalid DSN attempts are block-cached for 30 seconds.
+  EVT-R06: An event item whose event_id was already seen within the dedup cache window is skipped, making re-delivery of the same client event idempotent.
+  EVT-R07: Decompressed envelope bodies are capped at 5 MB by default and oversized bodies are rejected with 413 before any item is processed.
+  EVT-R08: Only globally routable client IPs are recorded on the event user; the IP is anonymized when the project or its organization has scrub_ip_addresses enabled.
+  EVT-R09: Every payload passes through server-side PII scrubbing resolved from the project's scrub_config with fallback to the fleet-wide default; a disabled scrubber leaves the payload untouched.
+  EVT-R10: The issue grouping hash is computed from title, culprit, event type and fingerprint, so identical errors group into one issue regardless of timestamp or release.
+  EVT-R11: An event matching a known project and hash attaches to the existing issue; otherwise a new issue and its hash are created atomically under a per-project unique constraint.
+  EVT-R12: A new event on a resolved issue reopens it to unresolved unless the event's release equals the release it was resolved in; ignored issues are never reopened by ingest.
+  EVT-R13: Supported envelope item types are event, transaction, span, log, otel_log, user_report and feedback; other item types are acknowledged and skipped.
+  EVT-R14: The project's first_event timestamp is set once by the first accepted event and never overwritten afterwards.
+use_cases:
+  EVT-UC01:
+    priority: P1
+    story: SDK client sends an error event envelope and it becomes a stored event on an issue
+    rules: [EVT-R01, EVT-R06, EVT-R10, EVT-R11]
+    acceptance:
+      - "Given a valid project DSN, when an event item is posted, then the event is queued for processing and acknowledged"
+      - "Given the same event_id posted twice, when the second request arrives, then the duplicate item is skipped"
+  EVT-UC02:
+    priority: P1
+    story: High-volume project exceeds its event quota and events are sampled out
+    rules: [EVT-R03, EVT-R04, EVT-R05]
+    acceptance:
+      - "Given an organization throttle of 50, when many events arrive, then roughly half are processed and the rest get 429 with Retry-After"
+      - "Given a project throttle of 100, when any event arrives, then it is rejected with 429 and Retry-After of 600 seconds"
+  EVT-UC03:
+    priority: P2
+    story: Repeated identical exceptions group into a single issue with growing count
+    rules: [EVT-R10, EVT-R11, EVT-R12]
+    acceptance:
+      - "Given two events with the same title, culprit, type and fingerprint, when both are processed, then they attach to the same issue and the count increases"
+      - "Given a resolved issue whose resolved_in_release differs from the event release, when a new matching event arrives, then the issue reopens as unresolved"
+edge_cases:
+  - "Invalid or missing DSN -> EVT-R01"
+  - "Duplicate event_id redelivery -> EVT-R06"
+  - "Throttle rate exactly 100 -> EVT-R04"
+  - "Private or non-routable client IP -> EVT-R08"

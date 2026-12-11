@@ -1,0 +1,243 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Ruby on Rails monolith (solidus_core gem) with ActiveRecord models, state machines for order/payment/shipment and Solidus engine extensions"
+  storefront: "Rails storefront and admin/backend engines plus JSON REST API (solidus_api)"
+  storage: "relational database (PostgreSQL/MySQL) via ActiveRecord; multi-store scoping on Store records"
+  extensions: "gems per concern: solidus_promotions, solidus_backend, solidus_api, solidus_frontend"
+decisions:
+  D01:
+    decision: "Composable Rails engines (core, promotions, backend, api, storefront) instead of one flat app"
+    because: "Merchants and host apps can swap engines; upstream ships them as separate gems (solidus.gemspec, core/, promotions/, api/, backend/)"
+    rejected: "Single monolithic application"
+    accepted_loss: "Cross-engine coupling via Spree/ Solidus core APIs; upgrade coordination between gems"
+    revisit_when: "Extension API stability becomes a release bottleneck"
+  D02:
+    decision: "Checkout as a configurable forward-only state machine ending in complete"
+    because: "ORD-R02/R03: hosts reorder steps but transitions only move forward; payment_failed loops back to payment (ORD-R10)"
+    rejected: "Free-form order status field"
+    accepted_loss: "Custom flows must fit the step/wizard model; skipped states need explicit rules (ORD-R13)"
+    revisit_when: "A merchant needs non-linear checkout graphs"
+  D03:
+    decision: "Promotions as rules engine: conditions gate, calculators price, benefits apply, lanes order lanes"
+    because: "PRM-R07..R10: lane-ordered adjustments let later lanes see earlier discounts; usage limits claimed around completion (PRM-R11/R12)"
+    rejected: "Hard-coded discount codes"
+    accepted_loss: "Complex eligibility needs many condition/calculator/benefit rows; debugging requires tracing adjustments"
+    revisit_when: "Promotion combinatorial complexity hurts order recalculation performance"
+  D04:
+    decision: "Inventory tracked per stock location via count_on_hand plus per-unit InventoryUnit states"
+    because: "INV-R03 row locks keep counts consistent; INV-R06 units split on_hand/backordered at shipment creation"
+    rejected: "Single global stock counter"
+    accepted_loss: "Backorder fulfillment ordering rules (INV-R13) and multi-location bookkeeping complexity"
+    revisit_when: "Warehouse-scale inventory needs dedicated OMS"
+data_model:
+  Product:
+    fields: [id, name, slug, description, meta_title, meta_description, meta_keywords, price, available_on, discontinue_on, deleted_at, stores]
+    relations:
+      - {to: Variant, kind: one-to-many, via: product_id}
+      - {to: Classification, kind: one-to-many, via: product_id}
+  Variant:
+    fields: [id, product_id, is_master, sku, price, cost_price, track_inventory, weight, height, width, depth, position]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: Price, kind: one-to-many, via: variant_id}
+      - {to: StockItem, kind: one-to-many, via: variant_id}
+      - {to: InventoryUnit, kind: one-to-many, via: variant_id}
+      - {to: LineItem, kind: one-to-many, via: variant_id}
+  Taxonomy:
+    fields: [id, name]
+    relations:
+      - {to: Taxon, kind: one-to-many, via: taxonomy_id}
+  Taxon:
+    fields: [id, taxonomy_id, parent_id, name, permalink, position]
+    relations:
+      - {to: Taxonomy, kind: many-to-one, via: taxonomy_id}
+      - {to: Taxon, kind: many-to-one, via: parent_id}
+      - {to: Classification, kind: one-to-many, via: taxon_id}
+  OptionType:
+    fields: [id, name, presentation, position]
+    relations:
+      - {to: OptionValue, kind: one-to-many, via: option_type_id}
+  OptionValue:
+    fields: [id, option_type_id, name, presentation, position]
+    relations:
+      - {to: OptionType, kind: many-to-one, via: option_type_id}
+  Price:
+    fields: [id, variant_id, amount, currency]
+    relations:
+      - {to: Variant, kind: many-to-one, via: variant_id}
+  Classification:
+    fields: [id, product_id, taxon_id, position]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: Taxon, kind: many-to-one, via: taxon_id}
+  Property:
+    fields: [id, name, presentation]
+    relations: []
+  StockLocation:
+    fields: [id, name, active, propagate_all_variants]
+    relations:
+      - {to: StockItem, kind: one-to-many, via: stock_location_id}
+      - {to: Shipment, kind: one-to-many, via: stock_location_id}
+      - {to: Carton, kind: one-to-many, via: stock_location_id}
+  StockItem:
+    fields: [id, stock_location_id, variant_id, count_on_hand, backorderable_default]
+    relations:
+      - {to: StockLocation, kind: many-to-one, via: stock_location_id}
+      - {to: Variant, kind: many-to-one, via: variant_id}
+      - {to: StockMovement, kind: one-to-many, via: stock_item_id}
+  StockMovement:
+    fields: [id, stock_item_id, quantity, originator_type, originator_id]
+    relations:
+      - {to: StockItem, kind: many-to-one, via: stock_item_id}
+  InventoryUnit:
+    fields: [id, variant_id, line_item_id, shipment_id, carton_id, state, pending]
+    relations:
+      - {to: Variant, kind: many-to-one, via: variant_id}
+      - {to: LineItem, kind: many-to-one, via: line_item_id}
+      - {to: Shipment, kind: many-to-one, via: shipment_id}
+      - {to: Carton, kind: many-to-one, via: carton_id}
+      - {to: ReturnItem, kind: one-to-many, via: inventory_unit_id}
+  Shipment:
+    fields: [id, order_id, stock_location_id, shipping_method_id, state, cost, tracking, shipped_at]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: StockLocation, kind: many-to-one, via: stock_location_id}
+      - {to: InventoryUnit, kind: one-to-many, via: shipment_id}
+  Carton:
+    fields: [id, number, address_id, stock_location_id, shipping_method_id]
+    relations:
+      - {to: StockLocation, kind: many-to-one, via: stock_location_id}
+      - {to: InventoryUnit, kind: one-to-many, via: carton_id}
+  Order:
+    fields: [id, number, store_id, user_id, email, state, payment_state, shipment_state, currency, item_total, shipment_total, adjustment_total, total, payment_total, promo_total, included_tax_total, additional_tax_total, completed_at, guest_token, bill_address_id, ship_address_id]
+    relations:
+      - {to: Address, kind: many-to-one, via: bill_address_id}
+      - {to: LineItem, kind: one-to-many, via: order_id}
+      - {to: Adjustment, kind: one-to-many, via: order_id}
+      - {to: Payment, kind: one-to-many, via: order_id}
+      - {to: Shipment, kind: one-to-many, via: order_id}
+      - {to: ReturnAuthorization, kind: one-to-many, via: order_id}
+      - {to: CustomerReturn, kind: one-to-many, via: order_id}
+      - {to: Reimbursement, kind: one-to-many, via: order_id}
+  LineItem:
+    fields: [id, order_id, variant_id, quantity, price, currency, cost_price]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Variant, kind: many-to-one, via: variant_id}
+      - {to: InventoryUnit, kind: one-to-many, via: line_item_id}
+  Adjustment:
+    fields: [id, order_id, adjustable_type, adjustable_id, label, amount, source_type, source_id]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  Address:
+    fields: [id, user_id, firstname, lastname, address1, city, zipcode, country_id, phone]
+    relations:
+      - {to: Order, kind: one-to-many, via: bill_address_id}
+  Payment:
+    fields: [id, order_id, payment_method_id, source_id, amount, state, response_code, avs_response, cvv_response_code, created_at, updated_at]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Refund, kind: one-to-many, via: payment_id}
+  Refund:
+    fields: [id, payment_id, amount, reason_id, created_by_id, created_at]
+    relations:
+      - {to: Payment, kind: many-to-one, via: payment_id}
+  ReturnAuthorization:
+    fields: [id, order_id, stock_location_id, return_reason_id, number, memo, state]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: ReturnItem, kind: one-to-many, via: return_authorization_id}
+  CustomerReturn:
+    fields: [id, order_id, number, stock_location_id, created_at]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: ReturnItem, kind: one-to-many, via: customer_return_id}
+      - {to: Reimbursement, kind: one-to-many, via: customer_return_id}
+  ReturnItem:
+    fields: [id, return_authorization_id, inventory_unit_id, customer_return_id, amount, acceptance_status, reception_status, exchange_variant_id]
+    relations:
+      - {to: ReturnAuthorization, kind: many-to-one, via: return_authorization_id}
+      - {to: CustomerReturn, kind: many-to-one, via: customer_return_id}
+      - {to: InventoryUnit, kind: many-to-one, via: inventory_unit_id}
+  Reimbursement:
+    fields: [id, order_id, customer_return_id, number, total, reimbursement_status]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: CustomerReturn, kind: many-to-one, via: customer_return_id}
+  Promotion:
+    fields: [id, name, description, customer_label, path, code, promotion_category_id, lane, apply_automatically, usage_limit, per_code_usage_limit, starts_at, expires_at]
+    relations:
+      - {to: PromotionCode, kind: one-to-many, via: promotion_id}
+      - {to: Condition, kind: one-to-many, via: promotion_id}
+      - {to: Calculator, kind: one-to-many, via: promotion_id}
+      - {to: Benefit, kind: one-to-many, via: promotion_id}
+  PromotionCode:
+    fields: [id, promotion_id, value, promotion_code_batch_id]
+    relations:
+      - {to: Promotion, kind: many-to-one, via: promotion_id}
+      - {to: PromotionCodeBatch, kind: many-to-one, via: promotion_code_batch_id}
+  PromotionCodeBatch:
+    fields: [id, prefix, expires_at, number_of_codes]
+    relations:
+      - {to: PromotionCode, kind: one-to-many, via: promotion_code_batch_id}
+  Condition:
+    fields: [id, promotion_id, type, preferred_match_policy]
+    relations:
+      - {to: Promotion, kind: many-to-one, via: promotion_id}
+  Calculator:
+    fields: [id, promotion_id, type, preferred_flat_percent, preferred_amount, preferred_currency, preferred_tier_order]
+    relations:
+      - {to: Promotion, kind: many-to-one, via: promotion_id}
+      - {to: Benefit, kind: one-to-many, via: calculator_id}
+  Benefit:
+    fields: [id, promotion_id, type, calculator_id]
+    relations:
+      - {to: Promotion, kind: many-to-one, via: promotion_id}
+      - {to: Calculator, kind: many-to-one, via: calculator_id}
+contracts:
+  checkout_flow:
+    kind: screen
+    producer: orders
+    consumers: [payments, promotions, inventory, catalog, customer]
+    idempotency: "Forward-only state machine (ORD-R02/R03); completion validates items, promotions, inventory and payments (ORD-R09)"
+    rules: [ORD-R02, ORD-R04, ORD-R09, ORD-R10, ORD-R13]
+  payment_gateway:
+    kind: http
+    producer: payments
+    consumers: ["payment gateway", orders]
+    idempotency: "Gateway events drive payment state transitions; invalid/void/failed payments excluded from totals (PAY-R01, PAY-R02)"
+    on_failure: "Failed gateway callbacks leave payment in pending/failed; order payment_state recomputes as balance_due (PAY-R08, PAY-R09)"
+    rules: [PAY-R01, PAY-R02, PAY-R06, PAY-R08, PAY-R09]
+  order_recalculation:
+    kind: job
+    producer: orders
+    consumers: [payments, promotions]
+    idempotency: "Single totals updater recomputes item/shipment/adjustment/payment totals; promotions before tax (NF01, ORD-R08)"
+    on_failure: "Recalculation runs inside the order save transaction; failure rolls back the triggering change"
+    rules: [ORD-R07, ORD-R08, ORD-R15, PRM-R07]
+  promotion_usage:
+    kind: job
+    producer: promotions
+    consumers: [orders]
+    idempotency: "Usage claimed around order completion, released on cancel, reclaimed on resume (PRM-R12); per-code limits fall back to promotion limit (PRM-R13)"
+    on_failure: "Claim/release happen in the same transaction as the order state change; failures roll back completion or cancel"
+    rules: [PRM-R11, PRM-R12, PRM-R13, ORD-R12]
+  stock_mutation:
+    kind: job
+    producer: inventory
+    consumers: [orders, catalog]
+    idempotency: "count_on_hand changes run under row lock and process backorders by delta (INV-R03); stock movements adjust counts after create (INV-R05)"
+    on_failure: "Locked adjustment failure aborts the movement; inventory units stay unfilled until stock arrives (INV-R07)"
+    rules: [INV-R03, INV-R04, INV-R05, INV-R06, INV-R13]
+  rest_api:
+    kind: http
+    producer: orders
+    consumers: ["api_integrator", payments, promotions, inventory, catalog]
+    idempotency: "REST endpoints expose checkout, order and payment flows; guest access gated by guest_token (ORD-R14)"
+    rules: [ORD-R14, CAT-R03, PAY-R04]
+external:
+  - "payment gateway"
+  - "shipping carrier"
+  - "api_integrator"
+  - "customer"
+structure: "core/ models+state machines, promotions/ promotion engine, admin/ backend/, api/ REST API, storefront/ customer-facing Rails app"

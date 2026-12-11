@@ -1,0 +1,87 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: moderation
+prefix: MOD
+summary: Moderation - role-based policies aggregation, abuse reports lifecycle and forwarding, moderation logs and user suspension effects.
+patterns: [strategy, state-machine]
+pattern_details:
+  strategy:
+    roles:
+      context: RoleService.getUserPolicies
+      strategy: perPolicyAggregateFn
+      impls: [aggregateChatAvailability, aggregateByPriority]
+    evidence: ["packages/backend/src/core/RoleService.ts"]
+    note: "each policy key applies its own aggregate function over priority-filtered role policies (2 > 1 > 0)"
+  state-machine:
+    roles:
+      context: [AbuseReportService, UserSuspendService]
+      states: [unresolved, resolved, forwarded]
+      transitions: [resolve, forward, suspend, unsuspend]
+    evidence: ["packages/backend/src/core/AbuseReportService.ts", "packages/backend/src/core/UserSuspendService.ts", "packages/backend/src/models/AbuseUserReport.ts"]
+    note: "abuse reports move through resolved/forwarded flags; user suspension toggles isSuspended with post-effects"
+entities:
+  Role:
+  - name
+  - policies
+  RoleAssignment:
+  - userId
+  - roleId
+  AbuseUserReport:
+  - reporterId
+  - targetUserId
+  - comment
+  - resolved
+  - resolvedAs
+  - forwarded
+  - assigneeId
+  ModerationLog:
+  - moderatorId
+  - type
+  - info
+states:
+  AbuseUserReport: open -> resolved -> forwarded
+  RoleAssignment: assigned -> revoked
+permissions:
+  user: [report_abuse]
+  moderator: [resolve_abuse_reports, suspend_users, read_moderation_logs, update_user_notes]
+  administrator: [assign_roles, delete_accounts, forward_abuse_reports_to_origin, unset_mfa]
+rules:
+  MOD-R01: "Effective user policies are computed by aggregating assigned roles - per policy, priority-2 roles win, then priority-1, then server defaults; lists are merged and scalars combined per policy type."
+  MOD-R02: Default policies include canPublicNote true, mentionLimit 20, driveCapacityMb 100, maxFileSizeMb 30 and a default uploadable MIME allowlist of text, json, image, video and audio.
+  MOD-R03: Abuse reports are filed against a target user with a comment; creation notifies admins via stream, system webhook and email.
+  MOD-R04: Resolving a report marks it resolved with resolvedAs and assignee, writes a moderation log and notifies via system webhook.
+  MOD-R05: Reports against remote users can be forwarded to the target's origin instance as a Flag activity; forwarding is idempotent (forwarded flag prevents duplicates).
+  MOD-R06: Suspending a user logs the action, deletes their follow requests, unfollows all their followings silently and federates a Delete of their actor.
+  MOD-R07: Unsuspending logs the action and federates an Undo of the Delete so remote instances restore the actor.
+  MOD-R08: Moderation logs record moderator, action type and payload for suspend, unsuspend, resolveAbuseReport and other admin actions; they are queryable by admins.
+  MOD-R09: Admins can reset a user's password, unset MFA, delete accounts and delete all files of a user.
+  MOD-R10: Role assignment grants policy bundles to users; unassigning revokes them and caches are invalidated.
+use_cases:
+  MOD-UC01:
+    priority: P1
+    story: As a user I report an abusive account to the moderators.
+    rules: [MOD-R03]
+    acceptance:
+    - "Given I file an abuse report, when moderators are notified, then they receive it via admin stream, webhook and email."
+  MOD-UC02:
+    priority: P1
+    story: As a moderator I resolve an abuse report and suspend the offender.
+    rules: [MOD-R04, MOD-R06, MOD-R08]
+    acceptance:
+    - "Given an open report, when I resolve it and suspend the user, then the report is marked resolved, a moderation log entry is written and the user's federation graph is torn down."
+  MOD-UC03:
+    priority: P2
+    story: As a moderator I forward a report about a remote user to their home instance.
+    rules: [MOD-R05]
+    acceptance:
+    - "Given a report targets a remote user, when I forward it, then a Flag activity is sent to the origin inbox and the report is marked forwarded."
+  MOD-UC04:
+    priority: P2
+    story: As an admin I grant a custom role that raises drive capacity.
+    rules: [MOD-R01, MOD-R02, MOD-R10]
+    acceptance:
+    - "Given a role with driveCapacityMb 500, when assigned to a user, then their effective drive capacity becomes 500MB."
+edge_cases:
+- "Forwarding a report for a local user fails because there is no remote host (MOD-R05)."
+- "A second forward attempt on the same report throws because forwarded is already true (MOD-R05)."
+- "Suspending an already-suspended user still rewrites state and re-runs cleanup idempotently (MOD-R06)."

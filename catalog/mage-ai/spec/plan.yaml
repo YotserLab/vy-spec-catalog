@@ -1,0 +1,153 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Python server exposing the REST API plus Jupyter kernel executors that run block code"
+  frontend: "React SPA served by the backend (frontend internals out of spec scope)"
+  database: "PostgreSQL as system of record for pipelines, runs, triggers, users and secrets"
+  queue: "in-process job queue by default; Redis-backed distributed queue as optional backend"
+  scheduling: "in-process scheduler daemon evaluating active triggers each cycle under per-schedule locks"
+  deployment: "Docker images (mage/data, mage/data_spark) orchestrated by docker-compose"
+decisions:
+  D01:
+    decision: "Pipelines are plain files (metadata YAML, block Python, variables dir, triggers YAML) inside a git-tracked project repository."
+    because: "PIP-R01 and PIP-R11 make pipelines versionable, reviewable code rather than rows editable only in an admin UI."
+    rejected: "Database-only pipeline definitions managed through a visual editor."
+    accepted_loss: "Pipeline changes require code edits and deployment, not click-only authoring."
+    revisit_when: "Non-technical users need to author or edit pipelines without git access."
+  D02:
+    decision: "PostgreSQL stores all orchestration state (pipelines, runs, block runs, triggers, users, secrets)."
+    because: "Run lifecycle and concurrency quotas (RUN-R01, TRG-R10) need ACID transactions, and JSONB holds block graphs and variables."
+    rejected: "File-only state or a document database without transactional guarantees."
+    accepted_loss: "Every deployment requires a running database even for small projects."
+    revisit_when: "Single-file or edge deployment becomes a primary target."
+  D03:
+    decision: "Block runs dispatch through an in-process queue by default, with a Redis/Celery queue enabled only when REDIS_URL is set."
+    because: "QueueConfig defaults to PROCESS, so local runs need no broker while distributed execution stays available."
+    rejected: "Always-on message broker as a hard dependency."
+    accepted_loss: "The default mode cannot spread block execution across hosts."
+    revisit_when: "Multi-host block execution becomes a common requirement."
+  D04:
+    decision: "A single scheduler loop evaluates active triggers sequentially under per-schedule locks and enforces global and per-trigger run quotas."
+    because: "NF01 serializes evaluation so quota checks and skip_if_previous_running behave deterministically."
+    rejected: "Distributed scheduler with leader election across many nodes."
+    accepted_loss: "Trigger evaluation is a single point of scheduling throughput."
+    revisit_when: "Horizontal scheduler scaling becomes necessary."
+data_model:
+  User:
+    fields: [id, username, email, password_hash, password_salt, roles, preferences]
+    relations: []
+  Role:
+    fields: [id, name, entity, entity_id, permissions]
+    relations: []
+  Permission:
+    fields: [entity, entity_id, access_level]
+    relations: []
+  UserProject:
+    fields: [user_id, project]
+    relations: []
+  Oauth2AccessToken:
+    fields: [token, user, expires, application]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+  Secret:
+    fields: [name, value, repo_name, key_uuid]
+    relations: []
+  Backfill:
+    fields: [id, pipeline_uuid, pipeline_schedule_id, name, interval_type, interval_units, start_datetime, end_datetime, status]
+    relations:
+      - {to: Pipeline, kind: many-to-one, via: pipeline_uuid}
+      - {to: PipelineSchedule, kind: many-to-one, via: pipeline_schedule_id}
+  BackfillRun:
+    fields: [pipeline_run, execution_date, backfill_id]
+    relations:
+      - {to: Backfill, kind: many-to-one, via: backfill_id}
+      - {to: PipelineRun, kind: many-to-one, via: pipeline_run}
+  Pipeline:
+    fields: [uuid, type, blocks_by_uuid, variables, triggers, repo_path]
+    relations: []
+  Block:
+    fields: [uuid, type, upstream_blocks, downstream_blocks, conditional_blocks, settings, retry_config]
+    relations: []
+  PipelineFile:
+    fields: [metadata_yaml, block_files, variables_dir, triggers_yaml]
+    relations: []
+  PipelineRun:
+    fields: [id, pipeline_uuid, pipeline_schedule_id, execution_date, status, variables, metrics, backfill_id]
+    relations:
+      - {to: Pipeline, kind: many-to-one, via: pipeline_uuid}
+      - {to: PipelineSchedule, kind: many-to-one, via: pipeline_schedule_id}
+      - {to: Backfill, kind: many-to-one, via: backfill_id}
+  BlockRun:
+    fields: [id, pipeline_run_id, block_uuid, status, started_at, completed_at, metrics]
+    relations:
+      - {to: PipelineRun, kind: many-to-one, via: pipeline_run_id}
+      - {to: Block, kind: many-to-one, via: block_uuid}
+  RetryConfig:
+    fields: [retries, delay, max_delay, exponential_backoff]
+    relations: []
+  Job:
+    fields: [job_type, block_run_id, process]
+    relations:
+      - {to: BlockRun, kind: many-to-one, via: block_run_id}
+  Trigger:
+    fields: [name, pipeline_uuid, schedule_type, schedule_interval, status, start_time, variables, sla, settings]
+    relations:
+      - {to: Pipeline, kind: many-to-one, via: pipeline_uuid}
+  PipelineSchedule:
+    fields: [id, trigger_config, status, last_enabled_at, token]
+    relations: []
+  ScheduleSettings:
+    fields: [skip_if_previous_running, allow_blocks_to_fail, create_initial_pipeline_run, landing_time_enabled, pipeline_run_limit, timeout, timeout_status]
+    relations: []
+  Variable:
+    fields: [key, pipeline_uuid, block_uuid, data, metadata, variable_type]
+    relations:
+      - {to: Pipeline, kind: many-to-one, via: pipeline_uuid}
+      - {to: Block, kind: many-to-one, via: block_uuid}
+  GlobalVariable:
+    fields: [key, value, project]
+    relations: []
+  GlobalDataProduct:
+    fields: [uuid, producer_pipeline, consumers, latest_data]
+    relations:
+      - {to: Pipeline, kind: many-to-one, via: producer_pipeline}
+contracts:
+  api_trigger_endpoint:
+    kind: http
+    producer: "External API client"
+    consumers: [triggers]
+    idempotency: "run creation per schedule and execution date honors prevent_duplicates so retried calls do not double-launch"
+    rules: [TRG-R12, ACC-R06, ACC-R09]
+  scheduler_cycle:
+    kind: job
+    producer: triggers
+    consumers: [runs]
+    idempotency: "each schedule and execution date yields at most one pipeline run per cycle"
+    on_failure: "enqueue failures are logged and the trigger is re-evaluated on the next cycle; quotas defer rather than drop runs"
+    rules: [TRG-R03, TRG-R09, TRG-R10, RUN-R01]
+  block_execution_queue:
+    kind: queue
+    producer: runs
+    consumers: ["Block executor"]
+    idempotency: "block runs are keyed by pipeline_run_id and block_uuid so a redelivered job resumes the same run state"
+    on_failure: "orphaned running or queued block runs whose job process died are reset to initial and rescheduled"
+    rules: [RUN-R02, RUN-R10, RUN-R12]
+  backfill_fanout:
+    kind: job
+    producer: backfills
+    consumers: [runs]
+    idempotency: "each interval produces one pipeline run tied to the backfill id"
+    on_failure: "cancelling a backfill stops scheduling of remaining intervals; failures surface on the backfill status"
+    rules: [BCK-R01, BCK-R08, BCK-R09]
+  data_product_event:
+    kind: event
+    producer: variables
+    consumers: [triggers]
+    idempotency: "consumer pipelines trigger once per published global data product update"
+    on_failure: "na: in-process dispatch; failures are logged and the next update re-triggers consumers"
+    rules: [TRG-R13, VAR-R07]
+external:
+  - "External API client"
+  - "Block executor"
+  - "Data warehouse"
+  - "OAuth identity provider"
+structure: "na: spec describes the upstream mage-ai codebase layout, not a new greenfield structure"

@@ -1,0 +1,102 @@
+domain: promotions
+prefix: PRM
+summary: Catalog price rules indexed per product, channel and customer group, plus cart rules with coupons, action types, usage limits and shipping discounts.
+patterns: [strategy, chain-of-responsibility, observer, embedded-queue]
+pattern_details:
+  strategy:
+    roles:
+      context: CartRule helper
+      strategy: action_type
+      impls: [by_percent, by_fixed, cart_fixed, buy_x_get_y]
+    evidence: ["packages/Webkul/CartRule/src/Helpers/CartRule.php"]
+    note: "switch on action_type selects the discount computation per rule"
+  chain-of-responsibility:
+    roles:
+      chain: cart rules ordered by sort_order
+      handlers: CartRule
+      terminator: end_other_rules
+    evidence: ["packages/Webkul/CartRule/src/Helpers/CartRule.php"]
+    note: "rules applied in sort_order; a rule with end_other_rules stops lower-priority rules for that item or shipping rate"
+  observer:
+    roles:
+      subjects: cart and order lifecycle
+      listeners: [CartRule\\Listeners\\Cart, CartRule\\Listeners\\Order]
+      events: cart/order before-after pairs
+    evidence: ["packages/Webkul/CartRule/src/Listeners/", "packages/Webkul/CartRule/src/Providers/EventServiceProvider.php"]
+    note: "rule application and usage tracking run as event listeners"
+  embedded-queue:
+    roles:
+      jobs: [UpdateCreateProductIndex, UpdateCreateCatalogRuleIndex, DeleteCatalogRuleIndex]
+      scheduler: Console/Commands/PriceRuleIndex
+    evidence: ["packages/Webkul/CatalogRule/src/Jobs/", "packages/Webkul/CatalogRule/src/Console/Commands/PriceRuleIndex.php"]
+    note: "catalog-rule price indices maintained by queued jobs inside the app"
+entities:
+  CatalogRule: [id, name, status, starts_from, ends_till, sort_order, action_type, discount_amount, end_other_rules, conditions]
+  CatalogRuleProduct: [id, catalog_rule_id, product_id, channel_id, customer_group_id, action_type, discount_amount, end_other_rules]
+  CatalogRuleProductPrice: [id, catalog_rule_id, product_id, channel_id, customer_group_id, rule_date, price, starts_from, ends_till]
+  CartRule: [id, name, status, coupon_type, starts_from, ends_till, sort_order, action_type, discount_amount, discount_quantity, discount_step, free_shipping, apply_to_shipping, end_other_rules, usage_per_customer, times_used, conditions]
+  CartRuleCoupon: [id, cart_rule_id, code, usage_limit, usage_per_customer, times_used, is_primary]
+  CartRuleCouponUsage: [id, cart_rule_coupon_id, customer_id, times_used]
+  CartRuleCustomer: [id, cart_rule_id, customer_id, times_used]
+states: "na: rules are activated by status flag and date range rather than a lifecycle machine; effectiveness is computed from dates, channel and group"
+permissions:
+  admin: [manage_cart_rules, manage_catalog_rules, manage_coupons, reindex_rule_prices]
+  customer: [apply_coupon]
+  guest: [apply_coupon]
+  system: [apply_rules, index_rule_prices, track_usage]
+rules:
+  PRM-R01: "Cart rules apply only when enabled, within their optional starts_from and ends_till window, and assigned to the cart's channel and the shopper's customer group, evaluated in sort_order."
+  PRM-R02: "Cart rule action types are by_percent, by_fixed, cart_fixed and buy_x_get_y; by_percent is capped at 100 percent and an item's total discount never exceeds its line total."
+  PRM-R03: "A cart_fixed rule spreads its fixed amount across eligible items pro-rata to each item's base total."
+  PRM-R04: "A buy_x_get_y rule is skipped when its free quantity exceeds its buy step; otherwise each full buy-plus-free period grants the free quantity and leftover items above the step grant additional free units."
+  PRM-R05: "When a cart rule has end_other_rules set, no lower-priority rules are applied to that item or shipping rate afterward."
+  PRM-R06: "A coupon-type rule applies only when the cart's coupon code matches a coupon of that rule that is under its global and per-customer usage limits."
+  PRM-R07: "A rule's usage_per_customer blocks application once the shopper's recorded usage count reaches the limit."
+  PRM-R08: "Rules flagged apply_to_shipping discount the selected shipping rate by percent or fixed amount, capped at the shipping price."
+  PRM-R09: "A free_shipping rule zeroes the selected shipping rate entirely when any cart item matches its conditions."
+  PRM-R10: "After order placement each applied cart rule and coupon increments its times_used and the per-customer usage row under a row lock, and exceeding a limit aborts the order."
+  PRM-R11: "A coupon code left on the cart that does not map to an applied rule is removed from the cart during total collection."
+  PRM-R12: "Catalog rules are indexed into per product, channel and customer group rows with computed rule prices for the previous, current and next day."
+  PRM-R13: "Catalog rule action types are to_fixed (price becomes the lower of amount and price), to_percent (price times amount percent), by_fixed (price minus amount, floored at zero) and by_percent (price reduced by percent)."
+  PRM-R14: "When several catalog rules hit the same product key the computed price stacks on the previous result, and end_other_rules stops lower-priority rules for that product and date."
+use_cases:
+  PRM-UC01:
+    priority: P1
+    story: Shopper applies a limited-use coupon to the cart
+    rules: [PRM-R01, PRM-R06, PRM-R10, PRM-R11]
+    acceptance:
+      - "Given a valid coupon under its usage limit, when totals collect, then the matching rule discounts eligible items"
+      - "Given a coupon whose usage limit was consumed by a concurrent order, when order placement runs, then the order is aborted and the coupon is removed from the cart"
+  PRM-UC02:
+    priority: P1
+    story: Merchant runs a percent-off campaign restricted to a customer group
+    rules: [PRM-R01, PRM-R02]
+    acceptance:
+      - "Given a by_percent rule for the wholesale group, when a wholesale shopper's cart collects totals, then eligible items are discounted by the percent"
+      - "Given the same rule and a guest cart, when totals collect, then no discount is applied"
+  PRM-UC03:
+    priority: P1
+    story: Catalog rule lowers storefront prices for a date window
+    rules: [PRM-R12, PRM-R13, PRM-R14]
+    acceptance:
+      - "Given a by_percent catalog rule valid today, when rule prices are indexed, then the product's rule price for today is reduced and shown as the final price"
+      - "Given a rule whose ends_till passed, when index rows are read, then no rule price applies for later dates"
+  PRM-UC04:
+    priority: P2
+    story: Promotion grants free shipping
+    rules: [PRM-R08, PRM-R09]
+    acceptance:
+      - "Given a free_shipping rule matching a cart item, when totals collect, then the selected shipping rate becomes zero"
+      - "Given an apply_to_shipping by_fixed rule, when totals collect, then the shipping rate is discounted but never below zero"
+  PRM-UC05:
+    priority: P2
+    story: Two cart rules interact through end_other_rules
+    rules: [PRM-R05]
+    acceptance:
+      - "Given a high-priority rule with end_other_rules, when it applies to an item, then lower sort_order rules add no further discount to that item"
+edge_cases:
+  - "Coupon still on cart after its rule stopped matching -> PRM-R11"
+  - "Concurrent orders race for the last coupon usage -> PRM-R10"
+  - "Buy X get Y where free quantity exceeds the buy step -> PRM-R04"
+  - "Fixed cart discount larger than one eligible item's price -> PRM-R03"
+  - "Overlapping catalog rules on the same day -> PRM-R14"

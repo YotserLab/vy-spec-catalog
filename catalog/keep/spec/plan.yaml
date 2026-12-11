@@ -1,0 +1,177 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Python FastAPI modular monolith (keep/api) with SQLAlchemy 2 data layer"
+  database: "SQLAlchemy dialects: SQLite default, PostgreSQL and MySQL via DATABASE_CONNECTION_STRING"
+  queue: "arq workers on Redis for async alert processing (optional profile)"
+  realtime: "Soketi/Pusher websocket server feeding the Next.js UI"
+  frontend: "Next.js app (keep-ui)"
+  providers: "pluggable alert providers: webhook, consume/poll loops, on-demand query, streaming sources"
+  observability: "Prometheus metrics endpoint and optional Grafana dashboards; OpenTelemetry instrumentation"
+  auth: "tenant API keys with RBAC scopes; optional OIDC via oauth2proxy/Keycloak"
+decisions:
+  D01:
+    decision: "Default the datastore to SQLite through SQLAlchemy with PostgreSQL/MySQL dialects"
+    because: "self-hosters get a working install with zero external services while operators can scale to a real RDBMS (constraints.infra_allowed)"
+    rejected: "MongoDB-only document store"
+    accepted_loss: "alert payloads lose document-store flexibility and need relational mapping"
+    revisit_when: "payload flexibility requirements outgrow the relational model"
+  D02:
+    decision: "Process alert events asynchronously through arq jobs on Redis"
+    because: "ingestion must not block on dedup, incident rules and workflow fan-out; jobs retry up to 5 times (NF03, constraints.infra_allowed)"
+    rejected: "synchronous in-request alert processing"
+    accepted_loss: "a Redis service is required for the async profile"
+    revisit_when: "queue volume justifies evaluating a different job backend"
+  D03:
+    decision: "Define workflows and incident rules as versioned YAML plus CEL"
+    because: "operators can review, diff and provision automation as files, and CEL keeps rules inspectable (WFL-R01, INC-R01)"
+    rejected: "GUI-only or code-only automation definitions"
+    accepted_loss: "CEL/YAML learning curve and bounded expressiveness"
+    revisit_when: "users demand a visual workflow designer at parity"
+  D04:
+    decision: "Keep heavy integrations optional behind provider plugins"
+    because: "streaming brokers, log stores, object storage and OIDC are opt-in per constraints; the core runs on SQLite plus optional Redis"
+    rejected: "requiring the full observability and streaming stack for a minimal install"
+    accepted_loss: "a wider provider matrix to test and document"
+    revisit_when: "one optional integration becomes core to the default install"
+data_model:
+  Tenant:
+    fields: ["id: uuid", "name: string", "configuration: json"]
+  TenantApiKey:
+    fields: ["tenantId: uuid", "referenceId: string", "keyHash: string", "isSystem: boolean", "isDeleted: boolean", "role: string", "createdBy: string", "createdAt: timestamp", "lastUsed: timestamp"]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenantId}
+  User:
+    fields: ["id: uuid", "tenantId: uuid", "username: string", "lastSignIn: timestamp", "createdAt: timestamp"]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenantId}
+  Alert:
+    fields: ["id: uuid", "tenantId: uuid", "timestamp: timestamp", "providerType: string", "providerId: string", "event: string", "fingerprint: string", "alertHash: string", "status: string", "lastReceived: timestamp"]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenantId}
+      - {to: AlertToIncident, kind: one-to-many}
+      - {to: AlertAudit, kind: one-to-many}
+  LastAlert:
+    fields: ["tenantId: uuid", "fingerprint: string", "alertId: uuid", "alertHash: string", "timestamp: timestamp", "firstTimestamp: timestamp"]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenantId}
+      - {to: Alert, kind: many-to-one, via: alertId}
+  AlertEnrichment:
+    fields: ["id: uuid", "tenantId: uuid", "alertFingerprint: string", "enrichments: json", "timestamp: timestamp"]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenantId}
+      - {to: Alert, kind: many-to-one, via: alertFingerprint}
+  AlertDeduplicationRule:
+    fields: ["id: uuid", "tenantId: uuid", "name: string", "providerType: string", "providerId: string", "fingerprintFields: list", "ignoreFields: list", "fullDeduplication: boolean", "enabled: boolean"]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenantId}
+      - {to: Provider, kind: many-to-one, via: providerId}
+  AlertAudit:
+    fields: ["tenantId: uuid", "fingerprint: string", "userId: string", "action: string", "description: string", "timestamp: timestamp"]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenantId}
+      - {to: Alert, kind: many-to-one, via: fingerprint}
+  Incident:
+    fields: ["id: uuid", "tenantId: uuid", "runningNumber: int", "status: string", "severity: string", "forcedSeverity: string", "userGeneratedName: string", "generatedSummary: string", "assignee: string", "ruleId: uuid", "ruleFingerprint: string", "resolveOn: string", "alertsCount: int", "affectedServices: list", "sources: list", "incidentType: string", "isVisible: boolean", "isPredicted: boolean", "isCandidate: boolean", "mergedIntoIncidentId: uuid", "mergedAt: timestamp", "mergedBy: string"]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenantId}
+      - {to: Rule, kind: many-to-one, via: ruleId}
+      - {to: Incident, kind: many-to-one, via: mergedIntoIncidentId}
+      - {to: AlertToIncident, kind: one-to-many}
+  AlertToIncident:
+    fields: ["alertId: uuid", "incidentId: uuid", "tenantId: uuid", "timestamp: timestamp", "isCreatedByAi: boolean"]
+    relations:
+      - {to: Alert, kind: many-to-one, via: alertId}
+      - {to: Incident, kind: many-to-one, via: incidentId}
+      - {to: Tenant, kind: many-to-one, via: tenantId}
+  Rule:
+    fields: ["id: uuid", "tenantId: uuid", "name: string", "definitionCel: string", "timeframe: int", "groupingCriteria: list", "threshold: int", "createOn: string", "resolveOn: string", "incidentNameTemplate: string", "incidentPrefix: string", "requireApprove: boolean", "multiLevel: boolean", "isDeleted: boolean"]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenantId}
+      - {to: Incident, kind: one-to-many, via: ruleId}
+  Provider:
+    fields: ["id: uuid", "tenantId: uuid", "type: string", "installedBy: string", "validatedScopes: list", "provisioned: boolean", "providerMetadata: json"]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenantId}
+      - {to: ProviderExecutionLog, kind: one-to-many}
+      - {to: AlertDeduplicationRule, kind: one-to-many, via: providerId}
+  ProviderExecutionLog:
+    fields: ["id: uuid", "tenantId: uuid", "providerId: uuid", "timestamp: timestamp", "logMessage: string", "logLevel: string", "context: json"]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenantId}
+      - {to: Provider, kind: many-to-one, via: providerId}
+  Workflow:
+    fields: ["id: uuid", "tenantId: uuid", "name: string", "description: string", "revision: int", "workflowRaw: string", "isDisabled: boolean", "isDeleted: boolean", "interval: string", "provisioned: boolean", "provisionedFile: string"]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenantId}
+      - {to: WorkflowVersion, kind: one-to-many}
+      - {to: WorkflowExecution, kind: one-to-many}
+      - {to: WorkflowToAlertExecution, kind: one-to-many}
+  WorkflowVersion:
+    fields: ["workflowId: uuid", "revision: int", "workflowRaw: string", "isValid: boolean", "isCurrent: boolean", "updatedBy: string", "updatedAt: timestamp"]
+    relations:
+      - {to: Workflow, kind: many-to-one, via: workflowId}
+  WorkflowExecution:
+    fields: ["id: uuid", "workflowId: uuid", "workflowRevision: int", "tenantId: uuid", "status: string", "started: timestamp", "triggeredBy: string", "executionNumber: int", "error: string", "executionTime: float"]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenantId}
+      - {to: Workflow, kind: many-to-one, via: workflowId}
+      - {to: WorkflowToAlertExecution, kind: one-to-many}
+  WorkflowToAlertExecution:
+    fields: ["workflowId: uuid", "workflowExecutionId: uuid", "alertFingerprint: string", "eventId: string", "workflowStatus: string"]
+    relations:
+      - {to: Workflow, kind: many-to-one, via: workflowId}
+      - {to: WorkflowExecution, kind: many-to-one, via: workflowExecutionId}
+      - {to: Alert, kind: many-to-one, via: alertFingerprint}
+contracts:
+  alert-events-api:
+    kind: http
+    producer: alerts
+    consumers: [incidents, workflows]
+    idempotency: "fingerprint plus alertHash dedup marks partial vs full duplicates (ALT-R07, ALT-R11)"
+    rules: [ALT-R04, ALT-R07, ALT-R08, ALT-R09, ALT-R10, ALT-R11]
+  provider-webhook-ingest:
+    kind: http
+    producer: providers
+    consumers: [alerts]
+    idempotency: "provider-specific URLs route to the installed provider; generic endpoint serves the built-in provider (PRV-R09)"
+    rules: [PRV-R03, PRV-R04, PRV-R08, PRV-R09]
+  alert-processing-jobs:
+    kind: job
+    producer: alerts
+    consumers: [incidents, workflows]
+    idempotency: "dedup evaluation is deterministic per fingerprint; repeated deliveries collapse via LastAlert (ALT-R11)"
+    on_failure: "arq retries failed jobs up to 5 times before marking the event failed (NF03)"
+    rules: [ALT-R09, ALT-R10, INC-R01, INC-R02, WFL-R02]
+  streaming-provider:
+    kind: queue
+    producer: "Kafka cluster"
+    consumers: [providers]
+    idempotency: "provider consume loops track offsets; alerts still dedup by fingerprint downstream (ALT-R07)"
+    on_failure: "provider execution logs record failures when log storage is enabled (PRV-R10); the consumer loop restarts from its stored offset"
+    rules: [PRV-R03, PRV-R08]
+  workflow-actions:
+    kind: http
+    producer: workflows
+    consumers: ["Slack", "Microsoft Teams", "PagerDuty", "Jira", "SMTP relay", "Webhook endpoint"]
+    idempotency: "step retry counts and continue_on_error bound action failures; throttle and one_until_resolved suppress repeats (WFL-R08, WFL-R09)"
+    rules: [WFL-R05, WFL-R06, WFL-R08, WFL-R09, WFL-R15]
+  provider-outbound-actions:
+    kind: http
+    producer: providers
+    consumers: ["Alert management tool"]
+    idempotency: "notify and incident webhooks are issued per provider configuration; OAuth tokens are stored as provider secrets (PRV-R05, PRV-R07)"
+    rules: [PRV-R05, PRV-R06, PRV-R07, PRV-R12]
+external:
+  - "Alert source webhook"
+  - "Slack"
+  - "Microsoft Teams"
+  - "PagerDuty"
+  - "Jira"
+  - "SMTP relay"
+  - "Kafka cluster"
+  - "Elasticsearch cluster"
+  - "OIDC identity provider"
+  - "S3 bucket"
+  - "Webhook endpoint"
+  - "Alert management tool"
+structure: "keep/api (FastAPI backend), keep-ui (Next.js), keep/providers/*, docker-compose*.yml"

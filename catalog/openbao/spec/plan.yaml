@@ -1,0 +1,231 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: Go
+  framework: 'OpenBao server forked from Vault architecture: core, barrier, mounts, expiration manager'
+  backend: single Go binary exposing HTTP API with integrated storage or pluggable physical backends
+  storage: integrated Raft for HA clusters; external backends Consul, etcd, PostgreSQL, MySQL, S3, Azure Blob, GCS,
+    DynamoDB via physical layer
+  security: security barrier encrypts all persisted data; Shamir unseal shares or auto-unseal via external KMS/PKCS#11
+  high_availability: active/standby cores; standbys forward requests, active core runs expiration and revocation
+    jobs
+  audit: audit devices file, socket, HTTP or syslog recording each request and response
+  ui: built-in web UI served by the binary
+decisions:
+  D01:
+    decision: All persisted data is encrypted by the security barrier and a sealed barrier rejects every storage
+      operation
+    because: NF01 makes confidentiality independent of mount choice; seal drops the in-memory key (OPS-R03)
+    rejected: per-mount or application-level encryption only
+    accepted_loss: every read/write pays barrier encrypt/decrypt cost
+    revisit_when: hardware crypto offload makes barrier cost negligible
+  D02:
+    decision: Unseal uses Shamir threshold shares, with auto-unseal via stored or external KMS keys as an alternative
+    because: NF05 forbids a single stored master key; constraints infra_allowed permits cloud KMS and PKCS#11
+    rejected: a single unseal key file
+    accepted_loss: operators must safeguard shares or integrate a KMS
+    revisit_when: a deployment class cannot meet the threshold ceremony
+  D03:
+    decision: Secret leases register in an expiration manager; revocation is an asynchronous retried job
+    because: NF03 forbids blocking API callers on backend revocation; LSE-R03/R05 define sweep semantics
+    rejected: synchronous revoke inside the request path
+    accepted_loss: revocation lag until the job runs
+    revisit_when: compliance requires synchronous revocation guarantees
+  D04:
+    decision: Integrated Raft storage is the default HA backend alongside pluggable external backends
+    because: constraints infra_allowed lists Raft; self-contained HA avoids mandating Consul/etcd for small clusters
+    rejected: requiring an external consensus store for all deployments
+    accepted_loss: Raft snapshots and restore need operational care
+    revisit_when: cluster size outgrows Raft's practical limits
+  D05:
+    decision: ACL evaluation happens in core before dispatch to any mount on every request
+    because: NF02 centralizes authorization; ACL-R05 evaluates path+operation per request
+    rejected: delegating authz to each secrets engine
+    accepted_loss: every request pays policy evaluation
+    revisit_when: policy count makes evaluation a measured hot path
+data_model:
+  SecretKey:
+    fields:
+    - path
+    - currentVersion
+    - maxVersions
+    - casRequired
+    - metadataCasRequired
+    - deleteVersionAfter
+    - customMetadata
+  SecretVersion:
+    fields:
+    - version
+    - data
+    - createdTime
+    - deletionTime
+    - destroyed
+  MountConfig:
+    fields:
+    - maxVersions
+    - casRequired
+    - deleteVersionAfter
+  Token:
+    fields:
+    - id
+    - policies
+    - ttl
+    - maxTtl
+    - explicitMaxTtl
+    - period
+    - renewable
+    - numUses
+    - type
+    - orphan
+    - displayName
+    - meta
+    - boundCidrs
+    relations:
+    - to: Lease
+      kind: one-to-many
+      via: clientToken
+  AuthMount:
+    fields:
+    - path
+    - type
+    - defaultLeaseTtl
+    - maxLeaseTtl
+  AppRole:
+    fields:
+    - roleName
+    - bindSecretId
+    - secretIdTtl
+    - secretIdNumUses
+    - secretIdBoundCidrs
+    - tokenPolicies
+    - tokenTtl
+    - tokenMaxTtl
+    - tokenNumUses
+    - tokenPeriod
+    - tokenType
+  SecretId:
+    fields:
+    - accessor
+    - numUses
+    - ttl
+    - cidrList
+    - expirationTime
+  Policy:
+    fields:
+    - name
+    - rules
+    - type
+    - paths
+  PathRule:
+    fields:
+    - path
+    - capabilities
+    - deniedParameters
+    - requiredParameters
+    - mfaMethods
+    - paginationLimit
+    - responseKeysFilterPath
+  Lease:
+    fields:
+    - leaseId
+    - path
+    - ttl
+    - expireTime
+    - renewable
+    - explicitMaxTtl
+    - clientToken
+    - auth
+    - revokePending
+    relations:
+    - to: Token
+      kind: many-to-one
+      via: clientToken
+  Barrier:
+    fields:
+    - sealed
+    - keyring
+    - sealConfig
+  SealConfig:
+    fields:
+    - secretShares
+    - secretThreshold
+    - pgpKeys
+    - recoveryShares
+    - recoveryThreshold
+  UnsealKey:
+    fields:
+    - share
+    - pgpEncrypted
+  Namespace:
+    fields:
+    - id
+    - path
+    - sealed
+contracts:
+  kv-read-write:
+    kind: http
+    producer: Client applications
+    consumers:
+    - kv
+    - acl
+    idempotency: check-and-set via cas token makes conditional writes idempotent; versioned reads are deterministic
+    on_failure: 'na: synchronous http'
+    rules:
+    - KVS-R01
+    - KVS-R03
+    - KVS-R10
+    - ACL-R05
+  token-login:
+    kind: http
+    producer: Client applications
+    consumers:
+    - auth
+    - acl
+    idempotency: each login issues a fresh token; num_uses and TTL bound reuse
+    on_failure: failed logins return the same error for unknown user or bad credential
+    rules:
+    - AUT-R01
+    - AUT-R06
+    - AUT-R07
+    - AUT-R09
+  lease-lifecycle:
+    kind: job
+    producer: leases
+    consumers:
+    - kv
+    - auth
+    idempotency: lease ids key the expiration manager; renew extends up to explicit_max_ttl
+    on_failure: revocation job retries backend revoke; failures can mark the lease irrevocable
+    rules:
+    - LSE-R01
+    - LSE-R03
+    - LSE-R05
+    - LSE-R06
+  audit-recording:
+    kind: event
+    producer: operator
+    consumers:
+    - Audit endpoints
+    idempotency: each request/response pair is logged once in configured format
+    on_failure: audit device failure policy applies per device (blocking or non-blocking)
+    rules:
+    - OPS-R07
+  ha-forwarding:
+    kind: http
+    producer: operator
+    consumers:
+    - Client applications
+    idempotency: standby cores forward client requests to the active core transparently
+    on_failure: active core failover promotes a standby; in-flight requests retry
+    rules:
+    - OPS-R05
+external:
+- Client applications
+- External KMS
+- Identity provider (JWT/OIDC)
+- Audit endpoints
+structure:
+- internal/vault/ core, barrier, expiration, HA
+- internal/builtin/{credential,logical,audit}/ engines
+- internal/physical/ storage backends
+- sdk/ Go client library
+- ui/ web interface

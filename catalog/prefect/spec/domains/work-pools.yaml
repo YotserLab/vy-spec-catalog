@@ -1,0 +1,97 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: work-pools
+prefix: WPL
+summary: "Work pools, work queues and workers: pool and queue lifecycle statuses, priorities, pause, concurrency slots, worker heartbeats and work stealing."
+patterns: [plugin-architecture, factory]
+pattern_details:
+  plugin-architecture:
+    roles:
+      plugins: [ProcessWorker, DockerWorker, KubernetesWorker, CloudRunWorker]
+      registry: BaseWorker.get_all_available_worker_types
+    evidence: ["src/prefect/workers/base.py", "src/prefect/workers/process.py", "src/prefect/workers/utilities.py", "src/prefect/utilities/dispatch.py"]
+    note: "worker types self-register via register_base_type and are resolved by work pool type; docker/k8s workers live in integrations"
+  factory:
+    roles:
+      factory: BaseWorker.get_worker_class / job configuration resolution
+      products: [BaseJobConfiguration subclasses]
+    evidence: ["src/prefect/workers/base.py", "src/prefect/workers/process.py"]
+    note: "worker class and job configuration are constructed from the work pool type and variables"
+entities:
+  WorkPool:
+  - name
+  - type
+  - status
+  - default_queue_id
+  - concurrency_limit
+  WorkQueue:
+  - name
+  - work_pool_id
+  - priority
+  - is_paused
+  - concurrency_limit
+  - last_polled
+  - status
+  Worker:
+  - name
+  - work_pool_id
+  - last_heartbeat_time
+  - status
+states:
+  WorkPool: ready -> not_ready -> paused -> ready
+  WorkQueue: ready -> not_ready -> paused -> ready
+  Worker: online -> offline
+permissions:
+  worker_operator: [create_pool, update_pool, create_queue, pause_queue, run_worker]
+  operator: [read_pool, read_queue]
+  viewer: [read_pool]
+rules:
+  WPL-R01: A work pool has a type that determines how workers execute runs, with process as the default local type.
+  WPL-R02: Work queues inside a pool have a priority where lower numbers dispatch first, plus optional pause and concurrency limits.
+  WPL-R03: A pool reports READY when at least one of its workers is online, NOT_READY otherwise, and PAUSED when paused.
+  WPL-R04: Workers poll their queues for scheduled flow runs and publish heartbeats that keep them online.
+  WPL-R05: A worker whose heartbeat goes stale transitions to OFFLINE and stops receiving new work.
+  WPL-R06: Pausing a work queue stops dispatch of its scheduled runs without affecting other queues in the pool.
+  WPL-R07: A queue concurrency limit caps concurrent flow runs through counted active slots.
+  WPL-R08: An idle worker may pull scheduled runs from lower-priority queues in the same pool when its own queue is empty.
+  WPL-R09: A default agent work pool is provisioned for local development so runs work without explicit pool setup.
+  WPL-R10: Deployments are assigned to a pool and queue; runs inherit that assignment at dispatch.
+  WPL-R11: Queue status flips to READY when a worker polls it recently and to NOT_READY after unpausing without recent polls.
+  WPL-R12: A paused work pool stops delivery of all its queued work regardless of individual queue states.
+use_cases:
+  WPL-UC01:
+    priority: P1
+    story: Worker polls a pool queue and executes a scheduled run
+    rules:
+    - WPL-R02
+    - WPL-R04
+    - WPL-R10
+    acceptance:
+    - Given a deployment scheduled to a queue, when its scheduled time arrives and a worker is polling, then the worker receives the run and executes it
+  WPL-UC02:
+    priority: P1
+    story: Operator pauses a queue during an incident
+    rules:
+    - WPL-R06
+    - WPL-R12
+    acceptance:
+    - Given a paused queue, when runs are scheduled to it, then they accumulate without dispatch until unpaused
+  WPL-UC03:
+    priority: P2
+    story: Work stealing balances load across queues
+    rules:
+    - WPL-R08
+    acceptance:
+    - Given an idle worker on a high-priority queue, when lower queues have scheduled runs, then the worker picks them up
+  WPL-UC04:
+    priority: P2
+    story: Dead worker is detected and its runs recovered
+    rules:
+    - WPL-R05
+    acceptance:
+    - Given a worker that stops heartbeating, when the timeout passes, then it reports OFFLINE and its unfinished runs are marked crashed
+edge_cases:
+- All workers offline -> WPL-R03
+- Queue paused but pool ready -> WPL-R06
+- Concurrency slots exhausted -> WPL-R07
+- Pool paused with queued runs -> WPL-R12

@@ -1,0 +1,96 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: buying
+prefix: BUY
+summary: Buying cycle from supplier quotation to purchase order to purchase receipt and purchase invoice, including derived statuses, advance payments and returns.
+patterns: [state-machine, template-method, observer]
+pattern_details:
+  state-machine:
+    roles:
+      entity: StatusUpdater
+      states: status_map
+      guards: [per_received, per_billed, advance_payment_status]
+    evidence: ["erpnext/controllers/status_updater.py"]
+    note: "status_map derives Supplier Quotation/Purchase Order/Purchase Receipt status from billed and received percentages on every update"
+  template-method:
+    roles:
+      abstract: [StockController, SubcontractingController, BuyingController]
+      concrete: [SupplierQuotation, PurchaseOrder, PurchaseReceipt, PurchaseInvoice]
+    evidence: ["erpnext/controllers/buying_controller.py", "erpnext/controllers/subcontracting_controller.py", "erpnext/controllers/stock_controller.py"]
+    note: "buying doctypes inherit the fixed validate/submit pipeline and override stock/GL posting steps"
+  observer:
+    roles:
+      subject: [PurchaseInvoice, PurchaseOrder, SupplierQuotation]
+      listeners: [update_grand_total_for_rcm, validate_returns, terms_and_conditions.set_terms]
+    evidence: ["erpnext/hooks.py"]
+    note: "doc_events attaches regional validators and shared terms handling to buying doctypes"
+entities:                   # Entity: [fields]
+  SupplierQuotation: [name, supplier, transaction_date, valid_till, status, docstatus, items, grand_total, company]
+  PurchaseOrder: [name, supplier, transaction_date, schedule_date, status, per_received, per_billed, advance_payment_status, grand_total, company]
+  PurchaseReceipt: [name, supplier, posting_date, status, per_billed, is_return, return_against, items, grand_total, update_stock, company]
+  PurchaseInvoice: [name, supplier, posting_date, due_date, status, outstanding_amount, grand_total, is_return, update_stock, company]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  SupplierQuotation: "Draft -> Submitted | Expired | Stopped | Partially Ordered | Ordered | Cancelled"
+  PurchaseOrder: "Draft -> On Hold | To Pay | To Receive and Bill | To Bill | To Receive | Completed | Delivered | Closed | Cancelled"
+  PurchaseReceipt: "Draft -> To Bill | Partly Billed | Completed | Return | Return Issued | Closed | Cancelled"
+  PurchaseInvoice: "Draft -> Submitted | Paid | Partly Paid | Unpaid | Overdue | Return | Debit Note Issued | Cancelled"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  purchase_user: [create, read, update, submit, cancel]
+  accounts_user: [read, reconcile]
+  system: [recompute_status]
+rules:
+  BUY-R01: "Every buying document follows the docstatus lifecycle draft -> submitted -> cancelled; only drafts can be deleted and cancelled documents keep their ledger history."
+  BUY-R02: "Purchase Order status is derived from per_received, per_billed and advance_payment_status: Completed at 100 percent received and billed, To Pay when an advance payment is initiated, Cancelled when docstatus is 2, and On Hold or Closed only through explicit status updates on a submitted order."
+  BUY-R03: "A submitted Purchase Order cannot be cancelled while a draft purchase document still references it, and cancelling the order cancels linked stock reservations and reopens requested quantities on material requests."
+  BUY-R04: "On Purchase Order submit, ordered quantities are written back to the source material request or quotation rows, requested quantities are recalculated, and the budget check plus approval authority validation run before the document is accepted."
+  BUY-R05: "Purchase Receipt submit updates the previous document status, posts stock ledger and GL entries, reserves received stock and marks the receipt Completed only when per_billed reaches 100 percent or billing is not applicable."
+  BUY-R06: "Purchase Invoice may update stock directly when update_stock is set, posting stock ledger entries itself instead of relying on a purchase receipt, and a return invoice updates the linked purchase order billed amounts unless the bypass flag is set."
+  BUY-R07: "Purchase Invoice status is derived like the sales side: Paid, Partly Paid or Unpaid from outstanding_amount, Overdue when scheduled payment amounts fall due, and a daily job flips unpaid invoices to Overdue."
+  BUY-R08: "Purchase and sales returns are separate documents flagged is_return with return_against pointing to the original; return series are used and billed-amount tracking on the original is adjusted accordingly."
+  BUY-R09: "Supplier Quotation expires automatically: a submitted quotation whose valid_till date is before today is reported as Expired, and ordered quantities drive Partially Ordered or Ordered statuses."
+  BUY-R10: "Advance payment status on purchase documents progresses Not Initiated -> Initiated -> Partially Paid -> Fully Paid as advance payment entries are allocated against the order."
+  BUY-R11: "Taxes and charges, landed-cost style additional charges and supplier currency conversion follow the same taxes-and-totals engine as selling documents, with base-currency equivalents stored alongside transaction currency."
+  BUY-R12: "Authorization Control validates approving authority on Purchase Order, Purchase Receipt and Purchase Invoice submit when the company configures an approval limit on the document grand total."
+  BUY-R13: "Inter-company purchase and sales documents are linked so that the counterpart document is updated or unlinked on submit and cancel without duplicating ledger postings."
+  BUY-R14: "Purchase documents reference the requesting material request so ordered and received percentages feed back into the request's own status."
+  BUY-R15: "When Buying Settings enable maintain_same_rate, purchase receipts and invoices must keep the same item rate as the referenced purchase order or receipt instead of repricing, and this check is skipped for returns."
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  BUY-UC01:
+    priority: P1
+    story: Purchase user orders from a supplier against a material request
+    rules: [BUY-R03, BUY-R04, BUY-R14]
+    acceptance:
+      - "Given a submitted material request, when a purchase order is created and submitted, then ordered quantity is written back to the request items"
+      - "Given a purchase order with draft invoices linked, when the order is cancelled, then cancellation is rejected"
+  BUY-UC02:
+    priority: P1
+    story: Purchase user receives goods and bills the supplier
+    rules: [BUY-R05, BUY-R06, BUY-R07]
+    acceptance:
+      - "Given a submitted purchase order, when a purchase receipt is submitted, then stock ledger entries are posted and previous document status is updated"
+      - "Given a purchase invoice with update_stock enabled, when submitted, then stock ledger entries are posted by the invoice itself"
+      - "Given a fully billed and received purchase order, when statuses recompute, then the order becomes Completed"
+  BUY-UC03:
+    priority: P2
+    story: Purchase user returns goods to the supplier
+    rules: [BUY-R08]
+    acceptance:
+      - "Given a submitted purchase receipt, when a return receipt is created with is_return and return_against, then the return uses the return series and the original billed amounts adjust"
+  BUY-UC04:
+    priority: P2
+    story: Purchase user pays an advance against a purchase order
+    rules: [BUY-R02, BUY-R10]
+    acceptance:
+      - "Given a submitted purchase order, when an advance payment is allocated, then advance_payment_status moves to Initiated and later to Partially Paid or Fully Paid"
+      - "Given an order with initiated advance payment and incomplete receipt, when status recomputes, then the status can become To Pay"
+  BUY-UC05:
+    priority: P3
+    story: Purchase user works with expired supplier quotations
+    rules: [BUY-R09]
+    acceptance:
+      - "Given a submitted supplier quotation past valid_till, when status is recomputed, then the status becomes Expired"
+edge_cases:                 # "situation -> BUY-R01" (each one points to a rule)
+  - "Purchase return invoice that bypasses billed-amount tracking -> BUY-R06"
+  - "Receipt against a fully billed order -> BUY-R05"
+  - "Invoice repricing when maintain_same_rate is disabled -> BUY-R15"
+  - "Cancel order still referenced by draft documents -> BUY-R03"

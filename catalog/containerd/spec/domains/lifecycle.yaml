@@ -1,0 +1,96 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: lifecycle
+prefix: LCY
+summary: Container and task lifecycle - creating containers from images and snapshots, task state machine, exec/resize/pause/resume/kill/stop/delete, and event emission.
+patterns: [state-machine, observer, repository, facade]
+pattern_details:
+  state-machine:
+    roles:
+      context: runtime.Task
+      states: [CreatedStatus, RunningStatus, PausedStatus, PausingStatus, StoppedStatus, DeletedStatus]
+    evidence: ["core/runtime/task.go", "api/events/container.pb.go", "api/events/task.pb.go"]
+    note: "task/process status enum drives the created -> running -> paused/stopped -> deleted lifecycle"
+  observer:
+    roles:
+      subject: events.Publisher
+      listeners: [events.Subscriber]
+    evidence: ["core/events/events.go", "core/events/exchange/", "plugins/services/events/"]
+    note: "container and task events (create/start/exit/delete) published on topics to subscribed clients"
+  repository:
+    roles:
+      container: metadata container store
+      task: metadata task store
+    evidence: ["core/metadata/containers.go", "core/metadata/buckets.go"]
+    note: "container and task records stored per namespace in the bolt metadata DB"
+  facade:
+    roles:
+      facade: client.Client
+      subsystems: [containers, tasks, snapshots, content, images, leases]
+    evidence: ["client/client.go", "client/container.go", "client/task.go"]
+    note: "client.Client is the single entry point bundling all containerd service clients"
+entities:
+  Container:
+  - id
+  - image
+  - snapshot_key
+  - runtime
+  - spec
+  - labels
+  Task:
+  - container_id
+  - pid
+  - status
+  - exit_code
+  - io
+states:
+  Task: UNKNOWN -> CREATED -> RUNNING -> STOPPED | PAUSED
+  Container: created -> running -> stopped -> removed
+permissions:
+  client_application: [create_container, create_task, start_task, stop_task, kill_task, delete_task, exec_process, pause_task, resume_task, delete_container]
+  kubelet: [create_sandbox_container, create_container, start_container, stop_container, exec_sync, kill_container]
+rules:
+  LCY-R01: A container record binds an image, a snapshot key and a runtime type; it is created before any task exists for it.
+  LCY-R02: Creating a task requires the container's snapshot mounts and OCI spec; the shim creates the container process but the task stays CREATED until started.
+  LCY-R03: Task status transitions are UNKNOWN, CREATED, RUNNING, STOPPED, PAUSING, PAUSED; transitions are driven by shim-reported events.
+  LCY-R04: Kill sends a signal to all processes in the task; stop requests graceful exit then kills after the timeout expires.
+  LCY-R05: Deleting a task removes its runtime state and rootfs mounts; deleting a STOPPED task is required before its container can be fully cleaned by GC.
+  LCY-R06: Exec creates additional processes inside a running task's namespaces; stdio is streamed over the task's IO fifos or direct FIFOs.
+  LCY-R07: Pause uses cgroup freezer (or runtime equivalent) to suspend all task processes; resume thaws them; PAUSING is the transitional state.
+  LCY-R08: Resize updates the task's terminal/console size via the shim, affecting processes like shells inside the container.
+  LCY-R09: Every lifecycle mutation emits a typed event (container/task create, start, exit, delete, etc.) on the events service for subscribers.
+  LCY-R10: A container cannot be deleted while it has non-STOPPED tasks; the client must stop/delete tasks first.
+  LCY-R11: Task IO is attached via fifos opened by the shim; stdin/stdout/stderr are multiplexed by the client-side shim protocol.
+  LCY-R12: The runtime used for a task is selected by the container's runtime label/type resolved through configured runtime handlers (e.g. io.containerd.runc.v2).
+use_cases:
+  LCY-UC01:
+    priority: P1
+    story: Client runs a container end to end
+    rules: [LCY-R01, LCY-R02, LCY-R03]
+    acceptance:
+    - "Given an image and snapshot, when a container and task are created and started, then the task reports RUNNING and emits create/start events"
+    - "Given the process exits, when the shim reports exit, then task status becomes STOPPED with the exit code recorded"
+  LCY-UC02:
+    priority: P1
+    story: Client stops and removes a container
+    rules: [LCY-R04, LCY-R05, LCY-R10]
+    acceptance:
+    - "Given a RUNNING task, when stop is requested with a timeout, then the process exits gracefully or is killed after timeout and task becomes STOPPED"
+    - "Given a container with a STOPPED task, when container delete is issued, then the record is removed once the task is deleted"
+  LCY-UC03:
+    priority: P2
+    story: Client execs into a running container
+    rules: [LCY-R06, LCY-R11]
+    acceptance:
+    - "Given a RUNNING task, when exec /bin/sh is requested, then a new process starts in the container namespaces with streamed stdio"
+  LCY-UC04:
+    priority: P2
+    story: Client pauses and resumes a task
+    rules: [LCY-R07]
+    acceptance:
+    - "Given a RUNNING task, when pause is issued, then status passes through PAUSING to PAUSED and processes are frozen; resume returns it to RUNNING"
+edge_cases:
+- Delete container with running task -> LCY-R10
+- Kill with invalid signal -> LCY-R04
+- Exec into stopped task -> LCY-R06
+- Task exits between stop and kill -> LCY-R04

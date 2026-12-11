@@ -1,0 +1,128 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language_runtime: Go
+  datastore: single SQLite database via go-sqlite3
+  api: Subsonic-compatible plus Jellyfin and native REST endpoints
+  streaming: direct file streaming or ffmpeg-based transcoding per client
+  background: buffered scrobble workers and filesystem watcher scans
+decisions:
+  D01:
+    decision: single Go binary serving all API surfaces over one SQLite database
+    because: upstream navidrome is a self-contained server matching the constraints.infra_allowed single-host model
+    rejected: per-service databases or a separate streaming tier
+    accepted_loss: one process bounds concurrent scan and stream throughput
+    revisit_when: deployments need horizontal scaling or very large libraries
+  D02:
+    decision: Subsonic-compatible API as the primary client contract
+    because: upstream exposes Subsonic semantics with Jellyfin and native extensions over the same services
+    rejected: inventing a brand-new protocol as the only contract
+    accepted_loss: Subsonic quirks constrain endpoint design
+    revisit_when: a new client ecosystem demands a different primary API
+  D03:
+    decision: filesystem scan with persistent IDs and missing-file tracking instead of inotify-only sync
+    because: LIB-R02 to LIB-R08 require incremental and full scans, watcher-triggered refresh and regrouping on persistent-ID changes
+    rejected: real-time-only file watching without reconciliation scans
+    accepted_loss: large libraries take a full scan to reach consistency
+    revisit_when: watcher reliability makes periodic reconciliation unnecessary
+  D04:
+    decision: scrobbles are buffered per service and user then flushed by workers
+    because: SCR-R02, SCR-R08 and SCR-R10 require ordered buffered submission tolerant of provider outages
+    rejected: synchronous HTTP call per scrobble
+    accepted_loss: scrobbles can lag behind playback by the buffer window
+    revisit_when: external providers guarantee delivery or buffering moves to a durable queue
+
+data_model:
+  User:
+    fields: [id, user_name, name, email, is_admin, last_login_at, last_access_at, created_at, updated_at, scrobble_filter, libraries, password, token_epoch, new_password, current_password]
+    relations:
+      - {to: Library, kind: many-to-many, via: libraries}
+  Grant:
+    fields: [id, user_id, name, client, client_version, scopes, provider, secret_hash, user_epoch, created_at, last_used_at, last_used_ip]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Player:
+    fields: [id, user_id, name, client, user_agent, ip, last_seen, transcoding_id, max_bit_rate, report_real_path, scrobble_enabled, api_key]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Library:
+    fields: [id, name, path, remote_path, last_scan_at, last_scan_started_at, full_scan_in_progress, default_new_users, pid_album, pid_track, scanned_pid_album, scanned_pid_track, total_songs, total_albums, total_artists, total_folders, total_files, total_missing_files, total_size, total_duration]
+  MediaFile:
+    fields: [id, pid, library_id, folder_id, path, title, album, artist, album_artist, album_id, track_number, disc_number, year, duration, bit_rate, codec, genre, compilation, lyrics, bpm, explicit_status, mbz_recording_id, participants, tags, missing, birth_time, created_at, updated_at, annotations]
+    relations:
+      - {to: Library, kind: many-to-one, via: library_id}
+      - {to: Folder, kind: many-to-one, via: folder_id}
+  Folder:
+    fields: [id, library_id, parent_id, name, path]
+    relations:
+      - {to: Library, kind: many-to-one, via: library_id}
+      - {to: Folder, kind: many-to-one, via: parent_id}
+  Playlist:
+    fields: [id, name, comment, owner_id, owner_name, public, sync, path, duration, size, song_count, uploaded_image, external_image_url, created_at, updated_at, imported_hash, rules, evaluated_at]
+    relations:
+      - {to: User, kind: many-to-one, via: owner_id}
+  PlaylistTrack:
+    fields: [id, playlist_id, media_file_id, media_file]
+    relations:
+      - {to: Playlist, kind: many-to-one, via: playlist_id}
+      - {to: MediaFile, kind: many-to-one, via: media_file_id}
+  Share:
+    fields: [id, user_id, username, description, downloadable, expires_at, last_visited_at, resource_ids, resource_type, contents, format, max_bit_rate, visit_count, created_at, updated_at, tracks, albums]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  PlayQueue:
+    fields: [id, user_id, current, position, changed_by, items, created_at, updated_at]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: MediaFile, kind: many-to-many, via: items}
+  Scrobble:
+    fields: [id, media_file_id, user_id, submission_time]
+    relations:
+      - {to: MediaFile, kind: many-to-one, via: media_file_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  ScrobbleEntry:
+    fields: [id, service, user_id, play_time, enqueue_time, media_file_id, media_file]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: MediaFile, kind: many-to-one, via: media_file_id}
+
+contracts:
+  sonic_api:
+    kind: http
+    producer: subsonic_client
+    consumers: [users, playback]
+    idempotency: read endpoints are naturally idempotent; mutating calls use token-authenticated requests
+    rules: [USR-R01, USR-R04, PBK-R01, PBK-R02]
+  library_scan:
+    kind: job
+    producer: libraries
+    consumers: [libraries]
+    idempotency: incremental scans only import files newer than stored records or marked missing per LIB-R02
+    on_failure: scan errors are reported to the caller and the watcher retries after its wait period per LIB-R04 and LIB-R08
+    rules: [LIB-R02, LIB-R03, LIB-R04, LIB-R05, LIB-R08, LIB-R11]
+  share_access:
+    kind: http
+    producer: share_visitor
+    consumers: [shares]
+    idempotency: loading a share only updates LastVisitedAt and VisitCount per SHR-R03
+    rules: [SHR-R01, SHR-R02, SHR-R03, SHR-R08]
+  scrobble_submit:
+    kind: event
+    producer: scrobbling
+    consumers: [scrobble_service]
+    idempotency: buffered entries dequeue once per service per SCR-R02
+    on_failure: provider failures keep entries buffered for later retries per SCR-R02 and SCR-R10
+    rules: [SCR-R02, SCR-R05, SCR-R07, SCR-R08]
+  metadata_lookup:
+    kind: http
+    producer: libraries
+    consumers: [musicbrainz]
+    idempotency: MusicBrainz identifiers are stored per track and album for stable external matching per LIB-R10
+    rules: [LIB-R10, LIB-R13]
+
+external: [subsonic_client, share_visitor, scrobble_service, musicbrainz]
+structure:
+  - cmd/ (server entrypoint)
+  - core/ (library, playback, playlists, shares, scrobbling, stream, ffmpeg)
+  - persistence/ (SQLite layer, migrations, repository)
+  - model/ (domain entities)
+  - api/ and adapters/ (Subsonic, Jellyfin, native endpoints)

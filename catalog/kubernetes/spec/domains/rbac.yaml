@@ -1,0 +1,105 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: rbac
+prefix: RBA
+summary: Kubernetes authorization - configurable authorizer modes, union decision semantics, RBAC roles and bindings with subjects, aggregation rules, bootstrap policies and non-resource URLs.
+patterns: [rbac-matrix, chain-of-responsibility]
+pattern_details:
+  rbac-matrix:
+    roles:
+      actors: [Role, ClusterRole, RoleBinding, ClusterRoleBinding]
+      resolver: rbac.New
+      matrix: [rbac policy rules verbs x apiGroups x resources x resourceNames x nonResourceURLs]
+    evidence: ["plugin/pkg/auth/authorizer/rbac/rbac.go", "plugin/pkg/auth/authorizer/rbac/bootstrappolicy/"]
+    note: "RBAC authorizer evaluates policy rules against subject attributes"
+  chain-of-responsibility:
+    roles:
+      handler: authorizer.Authorizer
+      chain: [configured authorizer modes unioned]
+    evidence: ["staging/src/k8s.io/apiserver/pkg/authorization/union/union.go", "staging/src/k8s.io/apiserver/pkg/authorization/authorizerfactory/builtin.go"]
+    note: "union authorizer defers on NoOpinion; first Allow/Deny wins, deny-by-default when all abstain"
+entities:
+  Role:
+  - rules
+  - namespace
+  ClusterRole:
+  - rules
+  - aggregation_rule
+  RoleBinding:
+  - role_ref
+  - subjects
+  - namespace
+  ClusterRoleBinding:
+  - role_ref
+  - subjects
+  PolicyRule:
+  - verbs
+  - api_groups
+  - resources
+  - resource_names
+  - non_resource_urls
+  Subject:
+  - kind (User, Group, ServiceAccount)
+  - name
+  - namespace
+  - api_group
+states: "na: each request yields a per-request Allow/Deny/NoOpinion decision; there is no persisted authorization lifecycle"
+permissions:
+  cluster_admin: [manage_cluster_roles, manage_cluster_role_bindings, configure_authorizer_modes]
+  rbac_subject: [authorized_per_role_rules, not_manage_rbac_objects_unless_granted]
+  pod: [acts_as_service_account_subject]
+rules:
+  RBA-R01: The API server evaluates configured authorization modes as a union of authorizers; the first authorizer returning Allow or Deny decides, and NoOpinion defers to the next.
+  RBA-R02: If every authorizer returns NoOpinion the request is denied; an authorizer returning Deny short-circuits later authorizers only when it is ordered first in the configured chain.
+  RBA-R03: Authorization modes are operator-configured (AlwaysAllow, AlwaysDeny, ABAC, Webhook, RBAC, Node); AlwaysAllow authorizes every request and AlwaysDeny authorizes none, including health probes unless exempted.
+  RBA-R04: A PolicyRule grants verbs (get, list, watch, create, update, patch, delete, deletecollection, impersonate, bind, escalate) over apiGroups/resources and optional resourceNames; empty lists mean all values in that dimension.
+  RBA-R05: A RoleBinding in namespace N can only reference a Role in N or a ClusterRole; it grants permissions only within namespace N regardless of the role's scope.
+  RBA-R06: A ClusterRoleBinding grants cluster-wide permissions; combined with Roles it is the only way to authorize non-namespaced resources.
+  RBA-R07: Subjects are Users, Groups or ServiceAccounts; a ServiceAccount subject is namespaced and identified by namespace plus name, and pods authenticate as their bound ServiceAccount.
+  RBA-R08: "RBAC has escalation protections: a subject may not grant permissions it does not already hold (escalate verb) unless bound to a role that itself permits escalation."
+  RBA-R09: ClusterRoles support aggregationRule matching labels on other ClusterRoles; matching rules are merged into the aggregating role's rules automatically.
+  RBA-R10: nonResourceURLs in a rule match URL paths outside the API resource tree (e.g. /healthz, /metrics); a leading wildcard path segment matches any suffix.
+  RBA-R11: The Node authorizer restricts kubelet credentials to reading and writing only the resources of pods scheduled to that node and their related objects.
+  RBA-R12: Bootstrap ClusterRoles (system:*-*) are seeded at startup; system:masters is bound to cluster-admin, and controllers receive narrowly scoped roles like system:controller:deployment.
+  RBA-R13: RBAC evaluation is cached per authorizer with short TTLs; binding or role changes propagate to authorizers through watch-driven cache invalidation, not restarts.
+  RBA-R14: Impersonation headers (Impersonate-User, Impersonate-Group, Impersonate-Extra-*) let an authorized caller act as another subject; the impersonate verb must be granted on the target user resource.
+  RBA-R15: ResourceNames restrict a rule to specific object names; it only applies to get, update, patch, delete and watch-by-name style requests, not to list or create.
+use_cases:
+  RBA-UC01:
+    priority: P1
+    story: Cluster admin grants namespace-scoped access via Role and RoleBinding
+    rules: [RBA-R04, RBA-R05, RBA-R07]
+    acceptance:
+    - "Given a Role allowing pods get/list in namespace apps, when bound to Group devs in apps, then members can list pods only in apps"
+    - "Given the same binding, when a member tries to list pods in namespace prod, then the request is denied"
+  RBA-UC02:
+    priority: P1
+    story: Requests pass through the union authorizer chain and fail closed on NoOpinion
+    rules: [RBA-R01, RBA-R02, RBA-R03]
+    acceptance:
+    - "Given modes RBAC and Webhook configured, when RBAC returns NoOpinion, then the Webhook authorizer is consulted"
+    - "Given all authorizers return NoOpinion, when any request arrives, then the API returns 403 Forbidden"
+  RBA-UC03:
+    priority: P2
+    story: ClusterRole aggregation composes permissions from labeled roles
+    rules: [RBA-R09]
+    acceptance:
+    - "Given ClusterRole admin with aggregationRule matching label rbac.example.com/aggregate-to-admin, when another ClusterRole carries that label with pods delete, then admin's effective rules include pods delete"
+  RBA-UC04:
+    priority: P2
+    story: ServiceAccount pods inherit only their bound permissions
+    rules: [RBA-R07, RBA-R12]
+    acceptance:
+    - "Given pod using ServiceAccount default in namespace apps, when it calls the API as that account, then it receives only permissions granted by bindings to system:serviceaccount:apps:default"
+  RBA-UC05:
+    priority: P3
+    story: Node authorizer confines kubelet credentials to node-scoped resources
+    rules: [RBA-R11]
+    acceptance:
+    - "Given a kubelet credential for node-1, when it requests a pod not scheduled on node-1, then the Node authorizer denies it"
+edge_cases:
+- RBAC returns NoOpinion for every authorizer -> RBA-R02
+- RoleBinding in apps references ClusterRole with cluster-wide rules -> only namespaced scope granted -> RBA-R05
+- Escalation attempt: user binds a role granting secrets get without holding it -> RBA-R08
+- Impersonate-Extra-* header injection -> RBA-R14
+- nonResourceURL wildcard matching -> RBA-R10

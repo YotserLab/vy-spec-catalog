@@ -1,0 +1,269 @@
+stack:
+  runtime: Node.js/Express application server
+  database: MongoDB via mongoose; comments, notes, attachments and history are embedded ticket subdocuments
+  search: Elasticsearch index for ticket search
+  auth: session or accesstoken header for API v1; JWT via passport for API v2
+  realtime: socket.io events for ticket updates and in-app notifications
+  mail: SMTP mailer for new-ticket and notice emails
+decisions:
+  D01:
+    decision: Comments, notes, attachments and history are embedded arrays inside the Ticket document
+    because: 'TKT-R04: every mutation appends a history entry atomically with the ticket write'
+    rejected: separate collections per child entity
+    accepted_loss: document growth and no independent child queries
+    revisit_when: ticket documents approach the MongoDB size limit
+  D02:
+    decision: Tickets are soft-deleted via a deleted flag and every list query filters it
+    because: NF03 and TKT-R09/TKT-R10 require recoverable deletion with admin restore
+    rejected: hard deletion of ticket documents
+    accepted_loss: storage growth from deleted tickets
+    revisit_when: never
+  D03:
+    decision: API v1 accepts session or accesstoken auth while API v2 requires JWT
+    because: 'ACC-R05: backward compatibility with existing integrations while moving to token auth'
+    rejected: a single auth scheme for both API versions
+    accepted_loss: two authentication paths to maintain
+    revisit_when: the v1 API is retired upstream
+  D04:
+    decision: Ticket and status uids come from an atomic counter with upsert
+    because: 'NF01: sequential unique ids under concurrent creation'
+    rejected: ObjectId or random identifiers for public ticket urls
+    accepted_loss: a counter collection hot spot
+    revisit_when: id gaps or counter throughput become a problem
+data_model:
+  User:
+    fields:
+    - username
+    - password
+    - fullname
+    - email
+    - role
+    - title
+    - accessToken
+    - resetPassHash
+    - resetPassExpire
+    - tOTPKey
+    - hasL2Auth
+    - preferences
+    - deleted
+    - lastOnline
+    relations:
+    - to: Role
+      kind: many-to-one
+      via: role
+  Role:
+  - name
+  - normalized
+  - grants
+  Group:
+    fields:
+    - name
+    - members
+    - sendMailTo
+    - public
+    relations:
+    - to: User
+      kind: many-to-many
+      via: members
+  Department:
+    fields:
+    - name
+    - normalized
+    - teams
+    - groups
+    - allGroups
+    - publicGroups
+    relations:
+    - to: Group
+      kind: many-to-many
+      via: groups
+    - to: Team
+      kind: many-to-many
+      via: teams
+  Team:
+    fields:
+    - name
+    - normalized
+    - members
+    relations:
+    - to: User
+      kind: many-to-many
+      via: members
+  Notice:
+  - name
+  - message
+  - color
+  - fontColor
+  - active
+  - activeDate
+  - alertWindow
+  Notification:
+    fields:
+    - owner
+    - title
+    - message
+    - type
+    - data
+    - unread
+    - created
+    relations:
+    - to: User
+      kind: many-to-one
+      via: owner
+  TicketStatus:
+  - name
+  - uid
+  - order
+  - htmlColor
+  - isResolved
+  - isLocked
+  - slatimer
+  TicketType:
+    fields:
+    - name
+    - priorities
+    relations:
+    - to: TicketPriority
+      kind: one-to-many
+      via: priorities
+  TicketPriority:
+  - name
+  - overdueIn
+  - htmlColor
+  - default
+  Tag:
+  - name
+  - normalized
+  Ticket:
+    fields:
+    - uid
+    - owner
+    - group
+    - assignee
+    - type
+    - status
+    - priority
+    - tags
+    - subject
+    - issue
+    - dueDate
+    - closedDate
+    - deleted
+    - comments
+    - notes
+    - attachments
+    - history
+    - subscribers
+    - date
+    - updated
+    relations:
+    - to: Group
+      kind: many-to-one
+      via: group
+    - to: User
+      kind: many-to-one
+      via: owner
+    - to: User
+      kind: many-to-one
+      via: assignee
+    - to: TicketStatus
+      kind: many-to-one
+      via: status
+    - to: TicketType
+      kind: many-to-one
+      via: type
+    - to: TicketPriority
+      kind: many-to-one
+      via: priority
+    - to: Tag
+      kind: many-to-many
+      via: tags
+  Comment:
+    fields:
+    - owner
+    - date
+    - comment
+    - deleted
+    relations:
+    - to: Ticket
+      kind: many-to-one
+      via: owner
+  InternalNote:
+    fields:
+    - owner
+    - date
+    - note
+    - deleted
+    relations:
+    - to: Ticket
+      kind: many-to-one
+      via: owner
+  Attachment:
+    fields:
+    - owner
+    - name
+    - date
+    - path
+    - type
+    relations:
+    - to: Ticket
+      kind: many-to-one
+      via: owner
+  HistoryEntry:
+    fields:
+    - action
+    - date
+    - owner
+    - description
+    relations:
+    - to: Ticket
+      kind: many-to-one
+      via: owner
+  Counter:
+  - _id
+  - next
+contracts:
+  ticket_api:
+    kind: http
+    producer: api-clients
+    consumers:
+    - tickets
+    - taxonomy
+    - access
+    idempotency: GET reads are idempotent; every mutation appends a HistoryEntry (TKT-R04)
+    rules: TKT-R02, TKT-R03, TKT-R04, TKT-R09, ACC-R05
+  ticket_events:
+    kind: event
+    producer: tickets
+    consumers:
+    - notifications
+    idempotency: events are emitted once per mutation; subscriber addition is idempotent per user (TKT-R08)
+    on_failure: socket emission is best-effort; failures never block the ticket save (NTF-R08)
+    rules: TKT-R04, TKT-R05, NTF-R03, NTF-R05, NTF-R06
+  email_notifications:
+    kind: job
+    producer: notifications
+    consumers:
+    - mail-server
+    idempotency: recipients deduplicated by email; owner excluded from creation mail (NTF-R04)
+    on_failure: send failures are logged and never block the ticket save (NTF-R08)
+    rules: NTF-R04, NTF-R08
+  public_submission:
+    kind: http
+    producer: public-requesters
+    consumers:
+    - tickets
+    - access
+    idempotency: when enabled, submission auto-creates a user with a random password and a public group (TKT-R13)
+    rules: TKT-R13, ACC-R09
+  overdue_detection: overdue flag derives from slatimer status plus priority overdueIn minutes -> TKT-R12, TAX-R03, TAX-R07
+external:
+- api-clients
+- public-requesters
+- mail-server
+structure:
+- app.js
+- routes/
+- models/
+- docker-compose.yml
+- kubernetes/

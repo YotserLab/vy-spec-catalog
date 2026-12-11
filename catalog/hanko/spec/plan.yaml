@@ -1,0 +1,111 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "Go 1.x backend (backend/) exposing REST APIs: flow API, management/admin API, sessions validate; labstack/echo v4"
+  database: "PostgreSQL via pgx/v5 (backend/persistence), schema-per-tenant selection"
+  cache: "optional Redis for flow locker store and distributed rate limiting; in-memory fallback"
+  crypto: "WebAuthn ceremonies (go-webauthn style), bcrypt/scrypt password hashes, JWK-signed session JWTs"
+  email: "SMTP client for passcode and notification emails"
+  webhooks: "per-trigger worker goroutines delivering signed JSON POSTs"
+decisions:
+  D01:
+    decision: "Validate sessions with both a tenant-JWK-signed JWT and an existing session row"
+    because: "NF04 and SES rules require revocation by deleting the row even while the JWT remains cryptographically valid"
+    rejected: "stateless JWT-only validation with no server-side session record"
+    accepted_loss: "every session validation costs a database lookup"
+    revisit_when: "session lookup latency becomes a measured bottleneck"
+  D02:
+    decision: "Model authentication as persistent server-side flow state machines with per-execution CSRF tokens"
+    because: "FLW rules require resumable multi-step ceremonies (login, registration, MFA) that survive redirects and SDK clients"
+    rejected: "stateless token-per-step API without server-side flow state"
+    accepted_loss: "flow rows accumulate and need expiry cleanup"
+    revisit_when: "flow volume makes cleanup or storage a problem"
+  D03:
+    decision: "Store passwords and email passcodes only as bcrypt hashes (cost 12), never plaintext"
+    because: "NF01 and CRD rules forbid persisting secrets in plaintext; passcodes are also single-use"
+    rejected: "plaintext or reversible storage of passcodes"
+    accepted_loss: "passcode verification requires a hash comparison per attempt"
+    revisit_when: "bcrypt cost must be raised for new compliance requirements"
+  D04:
+    decision: "Deliver webhooks fire-and-forget through per-trigger workers with failure counting that disables hooks"
+    because: "NF05 and WHK rules require bounded retries and automatic disabling after 5 consecutive failures"
+    rejected: "synchronous webhook delivery inside the request path"
+    accepted_loss: "webhook loss is possible once a hook is disabled"
+    revisit_when: "consumers need guaranteed delivery semantics"
+  D05:
+    decision: "Persist ephemeral WebAuthn session data (challenge, allowed credentials) that is deleted after one successful verification"
+    because: "NF03 requires single-use ceremony data to prevent replay"
+    rejected: "reusable or stateless challenge storage"
+    accepted_loss: "abandoned ceremonies leave rows until expiry"
+    revisit_when: "expiry cleanup becomes measurable overhead"
+data_model:
+  User:
+    fields: [id, public_id, tenant_id, emails, username, metadata, created_at, updated_at]
+    relations:
+      - {to: Email, kind: one-to-many, via: user_id}
+      - {to: Username, kind: one-to-many, via: user_id}
+      - {to: Identity, kind: one-to-many, via: user_id}
+      - {to: UserMetadata, kind: one-to-many, via: user_id}
+      - {to: PasswordCredential, kind: one-to-many, via: user_id}
+      - {to: OTPSecret, kind: one-to-many, via: user_id}
+      - {to: WebauthnCredential, kind: one-to-many, via: user_id}
+      - {to: Session, kind: one-to-many, via: user_id}
+  Email: {fields: [id, user_id, address, primary, verified], relations: [{to: User, kind: many-to-one, via: user_id}]}
+  Username: {fields: [id, user_id, username], relations: [{to: User, kind: many-to-one, via: user_id}]}
+  Identity: {fields: [user_id, provider_id], relations: [{to: User, kind: many-to-one, via: user_id}]}
+  UserMetadata: {fields: [user_id, key, value], relations: [{to: User, kind: many-to-one, via: user_id}]}
+  PasswordCredential:
+    fields: [id, user_id, password, tenant_id, created_at, updated_at]
+    relations: [{to: User, kind: many-to-one, via: user_id}]
+  Passcode: {fields: [id, code, ttl, try_count, tenant_id, created_at, updated_at]}
+  OTPSecret: {fields: [id, user_id, secret, tenant_id], relations: [{to: User, kind: many-to-one, via: user_id}]}
+  WebauthnCredential:
+    fields: [id, user_id, public_key, attestation_type, transports, backup_eligible, backup_state, sign_count, user_handle, mfa_only, last_used_at, tenant_id]
+    relations: [{to: User, kind: many-to-one, via: user_id}]
+  WebauthnSessionData:
+    fields: [id, challenge, operation, allowed_credential_ids, user_id, expires_at, tenant_id]
+    relations: [{to: User, kind: many-to-one, via: user_id}]
+  Session:
+    fields: [id, user_id, session_id, user_agent, ip_address, expires_at, last_used, tenant_id]
+    relations: [{to: User, kind: many-to-one, via: user_id}]
+  SessionJWTClaims: {fields: [sub, session_id, email, username, iat, exp, aud, iss, custom_template_claims]}
+  WebhookConfigHook: {fields: [url, events, timeout, enabled]}
+  WebhookDBHook:
+    fields: [id, url, events, failures, expire_at, tenant_id]
+  WebhookEvent: {fields: [name, payload]}
+  JobData: {fields: [token, evt]}
+  Flow: {fields: [id, name, state, tenant_id, csrf_token, stash, created_at, updated_at]}
+  FlowAction: {fields: [action_id, name, payload]}
+contracts:
+  flow_api:
+    kind: http
+    producer: flows
+    consumers: [users, passkeys, credentials, sessions]
+    idempotency: "flow actions are guarded by per-execution CSRF tokens; retried requests with stale tokens are rejected"
+    rules: [FLW-R01, FLW-R02, FLW-R03, FLW-R04, FLW-R05, FLW-R06, FLW-R07, FLW-R08, FLW-R09, FLW-R10]
+  session_validation:
+    kind: http
+    producer: sessions
+    consumers: ["app clients"]
+    idempotency: "validation is a pure read; repeated calls are safe"
+    rules: [SES-R01, SES-R02, SES-R03, SES-R04, SES-R05, SES-R06, SES-R07, SES-R08, SES-R09, SES-R10]
+  passcode_email:
+    kind: job
+    producer: credentials
+    consumers: ["SMTP email server"]
+    idempotency: "each passcode row is single-use; resending issues a new passcode"
+    on_failure: "SMTP failure leaves the passcode unverified until TTL expiry; the user can request a new one"
+    rules: [CRD-R01, CRD-R02, CRD-R03, CRD-R04, CRD-R05, CRD-R06, CRD-R07, CRD-R08, CRD-R09, CRD-R10]
+  webhook_delivery:
+    kind: event
+    producer: webhooks
+    consumers: ["webhook consumer endpoints"]
+    idempotency: "payloads carry a job token; consumers may dedupe on it"
+    on_failure: "delivery failures increment the hook failure counter; DB hooks disable after more than 5 consecutive failures"
+    rules: [WHK-R01, WHK-R02, WHK-R03, WHK-R04, WHK-R05, WHK-R06, WHK-R07, WHK-R08, WHK-R09, WHK-R10]
+external:
+  - "SMTP email server"
+  - "app clients"
+  - "webhook consumer endpoints"
+  - "WebAuthn authenticators"
+  - "third-party OAuth providers"
+structure: "na: upstream monorepo with backend/ (Go), frontend/ and deploy/; spec tracks the backend service only"

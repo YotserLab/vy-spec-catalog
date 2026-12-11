@@ -1,0 +1,101 @@
+domain: posts
+prefix: PST
+summary: Drafting, publishing, scheduling, access gating and revision behavior of posts and pages.
+patterns: [state-machine, observer, adapter]
+pattern_details:
+  state-machine:
+    roles:
+      context: Post
+      states: [draft, scheduled, published, email_only_published, sent]
+    evidence: ["ghost/core/server/models/post.js", "ghost/core/server/services/posts/post-scheduling.js", "ghost/core/server/services/post-scheduling/post-scheduling.ts"]
+    note: "status transitions (including scheduled -> published/sent and email-only terminal 'sent') are enforced in model hooks and the scheduling service"
+  observer:
+    roles:
+      subject: Post
+      listeners: [PostScheduling]
+    evidence: ["ghost/core/server/services/post-scheduling/post-scheduling.ts", "ghost/core/server/lib/common/events.js"]
+    note: "PostScheduling subscribes to post.scheduled/post.rescheduled domain events and registers timed publish jobs"
+  adapter:
+    roles:
+      adapter: SchedulingAdapter
+      adaptee: SchedulingDefault
+      target: "@tryghost/adapter-base-scheduling"
+    evidence: ["ghost/core/server/adapters/scheduling/scheduling-default.ts", "ghost/core/server/adapters/scheduling/build-signed-job.ts"]
+    note: "scheduled publishes run through a pluggable scheduling adapter that wakes up and fires signed HTTP callbacks"
+entities:
+  Post: [id, uuid, title, slug, status, type, visibility, published_at, published_by, newsletter_id, email_recipient_filter, lexical, html, plaintext, featured, created_at, updated_at]
+  PostRevision: [id, post_id, lexical, title, custom_excerpt, feature_image, post_status, created_at]
+  TierAccess: [post_id, tier_id, sort_order]
+states:
+  Post: "draft -> published -> draft; draft -> scheduled -> published | draft; email_only_published -> sent"
+permissions:
+  staff_editor: [create, edit, publish, schedule, unpublish, delete]
+  staff_admin: [create, edit, publish, schedule, unpublish, delete]
+  member: [read_permitted_content]
+  visitor: [read_public_content]
+rules:
+  PST-R01: A new post defaults to status draft, type post, featured false, email_recipient_filter all, and visibility from the publication default-content-visibility setting.
+  PST-R02: Public post queries are constrained to published posts; non-internal default queries also constrain type to post.
+  PST-R03: Changing a post directly from published to scheduled is rejected with a validation error telling the user the post is already published.
+  PST-R04: A scheduled post must have a valid published_at date; missing or invalid values are validation errors.
+  PST-R05: Scheduling or rescheduling through the public API rejects a published_at earlier than the configured threshold, whose default is two minutes before the current time; imports and internal contexts are exempt.
+  PST-R06: When a scheduled post within 2 minutes of publication is updated without material changes, the save is forcibly touched so the scheduler observes the update.
+  PST-R07: When a post first becomes published or sent without published_at, published_at is set to the current time and published_by to the acting user; later published_by changes are reverted except during imports.
+  PST-R08: newsletter_id is read-only in normal input and can only be assigned while publishing, scheduling or sending with a newsletter parameter matching an active newsletter slug.
+  PST-R09: An email_segment option is only applied when a newsletter is supplied in the same publish or schedule operation; otherwise email_recipient_filter is reset to all.
+  PST-R10: When a post returns to draft and no email has been sent for it, newsletter_id is cleared and email_recipient_filter resets to all.
+  PST-R11: An email-only post moving to published is stored as sent, while a non-email-only post moving to sent is coerced back to published.
+  PST-R12: Legacy visibility value status:-free normalizes to paid, and a visibility filter naming a member segment is rejected because access checks cannot evaluate segments in memory.
+  PST-R13: Public visibility permits everyone, members visibility permits any signed-in member, paid visibility requires member status other than free, and tiers visibility requires one of the post's tiers.
+  PST-R14: Post revisions are retained at most 25 per post and revision creation is throttled to one per 10 minutes per post.
+  PST-R15: Post slugs are generated from the requested slug or title and deduplicated across posts in every status, not only drafts.
+use_cases:
+  PST-UC01:
+    priority: P1
+    story: Staff editor drafts a post and publishes it to the public site
+    rules: [PST-R01, PST-R02, PST-R07, PST-R15]
+    acceptance:
+      - "Given a draft post, when the editor publishes it without a date, then status becomes published and published_at is set to now"
+      - "Given a published post, when a visitor queries the public content API, then the post is visible"
+  PST-UC02:
+    priority: P1
+    story: Staff editor schedules a post for future publication
+    rules: [PST-R03, PST-R04, PST-R05, PST-R06]
+    acceptance:
+      - "Given a draft with a valid future published_at, when the editor schedules it, then status becomes scheduled"
+      - "Given a published post, when the editor tries to schedule it, then the transition is rejected"
+      - "Given a scheduled post without published_at, when it is saved, then validation fails"
+  PST-UC03:
+    priority: P1
+    story: Staff editor publishes a post as a newsletter email to a segment
+    rules: [PST-R08, PST-R09, PST-R11]
+    acceptance:
+      - "Given an active newsletter slug, when the editor publishes with that newsletter, then newsletter_id is stored"
+      - "Given an inactive newsletter slug, when the editor publishes with it, then the request is rejected"
+      - "Given an email-only post, when it is published, then its stored status is sent"
+  PST-UC04:
+    priority: P1
+    story: Member accesses gated content according to visibility
+    rules: [PST-R12, PST-R13]
+    acceptance:
+      - "Given a public post, when a visitor opens it, then access is permitted"
+      - "Given a members post and no signed-in member, when it is opened, then access is blocked"
+      - "Given a tiers post, when a member holding one listed tier opens it, then access is permitted"
+  PST-UC05:
+    priority: P2
+    story: Staff editor unpublishes a post that was never emailed
+    rules: [PST-R10]
+    acceptance:
+      - "Given a published post with no email row, when it returns to draft, then newsletter linkage and recipient filtering are cleared"
+  PST-UC06:
+    priority: P2
+    story: Staff editor inspects recent revisions after repeated edits
+    rules: [PST-R14]
+    acceptance:
+      - "Given more than 25 revisions, when another revision is created, then older revisions outside the retention limit are not retained"
+edge_cases:
+  - "Published post is sent back to scheduling -> PST-R03"
+  - "Scheduled post is edited less than 2 minutes before publication -> PST-R06"
+  - "Visibility expression names a segment that cannot be evaluated for one member -> PST-R12"
+  - "Email-only post accidentally saved as sent when the flag is absent -> PST-R11"
+  - "Draft title changes before first publication and regenerates a colliding slug -> PST-R15"

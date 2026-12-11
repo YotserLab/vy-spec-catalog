@@ -1,0 +1,104 @@
+domain: docs
+prefix: DOC
+summary: "Workspace documents in page and edgeless modes stored as snapshot plus ordered updates, with trash/restore lifecycle, publishing and history recovery."
+patterns: [event-sourcing, adapter, observer, state-machine]
+pattern_details:
+  event-sourcing:
+    roles:
+      log: DocUpdate
+      snapshot: DocSnapshot
+      squasher: DocStorageAdapter.squashUpdates
+      merger: mergeUpdatesWithNative
+      archive: HistoryModel
+    evidence: ["packages/backend/server/src/core/doc/storage/doc.ts",
+      "packages/backend/server/src/core/doc/merge-updates.ts",
+      "packages/backend/server/src/models/history.ts",
+      "packages/backend/server/src/core/doc-jobs/job.ts"]
+    note: "doc content is a base snapshot plus an ordered update log; reads merge, DocJobRunner compacts, history archives snapshots before recovery"
+  adapter:
+    roles:
+      port: DocStorageAdapter
+      adapters: [PgWorkspaceDocStorageAdapter, PgUserspaceDocStorageAdapter]
+    evidence: ["packages/backend/server/src/core/doc/storage/doc.ts",
+      "packages/backend/server/src/core/doc/adapters/workspace.ts",
+      "packages/backend/server/src/core/doc/adapters/userspace.ts"]
+    note: "doc persistence is behind an abstract storage adapter implemented per space kind"
+  observer:
+    roles:
+      dispatcher: EventBus
+      events: ["doc.snapshot.updated"]
+      listeners: "OnEvent-decorated handlers scanned by EventHandlerScanner"
+    evidence: ["packages/backend/server/src/base/event/eventbus.ts",
+      "packages/backend/server/src/core/doc/event.ts"]
+    note: "doc writes emit typed events over an EventEmitter2 bus with optional Redis broadcast"
+  state-machine:
+    roles:
+      entity: WorkspaceDoc
+      states: [active, trashed, deleted]
+      flag: lifecycle_state
+    evidence: ["packages/backend/server/schema.prisma",
+      "packages/backend/server/src/models/doc.ts"]
+    note: "DocLifecycleState enum tracks trashed/deleted with lifecycle_changed_at; listing queries filter on it"
+entities:
+  WorkspaceDoc: [workspace_id, doc_id, mode, blocked, title, summary, published_at, lifecycle_state, lifecycle_changed_at]
+  DocSnapshot: [workspace_id, guid, blob, timestamp]
+  DocUpdate: [workspace_id, guid, blob, created_at]
+  DocHistory: [workspace_id, guid, timestamp, blob, state, expired_at]
+  DocMode: [page, edgeless]
+states:
+  WorkspaceDoc: "active -> trashed -> deleted (restore returns to active)"
+permissions:
+  owner: [read, update, trash, restore, delete, publish, unpublish, history_read, recover, transfer_owner]
+  admin: [read, update, trash, restore, publish, unpublish, history_read]
+  member: [read, update, trash, restore, publish]
+  guest: [read_granted]
+rules:
+  DOC-R01: Every workspace doc has a mode of page or edgeless and optional title, summary, published_at and blocked flag.
+  DOC-R02: Doc content is stored as a base snapshot blob plus ordered update blobs; readers apply updates in creation order.
+  DOC-R03: A doc that was never changed has no workspace_pages row and uses default values in business logic.
+  DOC-R04: Publishing requires the doc to have a snapshot or at least one update; publishing an empty doc is rejected.
+  DOC-R05: Unpublishing is only meaningful for docs whose access policy is public with external role.
+  DOC-R06: Trashing sets lifecycle_state to trashed with a changed timestamp; deleting sets it to deleted.
+  DOC-R07: Restore is only valid from trashed state and re-checks workspace quota before applying.
+  DOC-R08: Permanent deletion of an already-deleted doc requires workspace sync permission.
+  DOC-R09: History recovery archives the current blob into snapshot_histories before restoring a past timestamp, preserving the pre-recovery state.
+  DOC-R10: A workspace id used as doc id is rejected; docs cannot shadow the workspace root.
+  DOC-R11: Doc updates are validated for size and format before being appended; invalid updates are rejected.
+  DOC-R12: Recovery timestamps must match an existing snapshot_histories entry or the command fails with doc_history_not_found.
+use_cases:
+  DOC-UC01:
+    priority: P1
+    story: Member creates and edits a page doc
+    rules: [DOC-R01, DOC-R02]
+    acceptance:
+      - "Given a new doc id, when updates are appended, then readers see snapshot plus ordered updates"
+  DOC-UC02:
+    priority: P1
+    story: Member trashes and restores a doc
+    rules: [DOC-R06, DOC-R07]
+    acceptance:
+      - "Given an active doc, when trashed then restored, then lifecycle returns to active"
+  DOC-UC03:
+    priority: P1
+    story: Editor publishes a doc publicly
+    rules: [DOC-R04, DOC-R05]
+    acceptance:
+      - "Given a doc with content, when published, then anonymous visitors can read it per the access policy"
+      - "Given an empty doc, when publishing, then it is rejected"
+  DOC-UC04:
+    priority: P2
+    story: Manager recovers a doc to a previous timestamp
+    rules: [DOC-R09, DOC-R12]
+    acceptance:
+      - "Given a history entry, when recovering, then the current blob is archived and the doc reverts"
+  DOC-UC05:
+    priority: P2
+    story: Member deletes a doc permanently
+    rules: [DOC-R06, DOC-R08]
+    acceptance:
+      - "Given a deleted doc, when deletion is reapplied, then it requires sync permission"
+edge_cases:
+  - "Publish with neither snapshot nor updates -> DOC-R04"
+  - "Restore of a non-trashed doc -> DOC-R07"
+  - "Recover with unknown timestamp -> DOC-R12"
+  - "Doc id equal to workspace id -> DOC-R10"

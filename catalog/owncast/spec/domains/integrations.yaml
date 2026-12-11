@@ -1,0 +1,80 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+domain: integrations
+prefix: INT
+summary: Admin authentication, external API access tokens, IP bans, webhook delivery and go-live notifications.
+patterns: [plugin-architecture, embedded-queue]
+pattern_details:
+  plugin-architecture:
+    roles:
+      plugins: [wasm plugins via services/plugins.Manager]
+      host: pluginhost auth gates and plugin APIs
+    evidence: ["pluginhost/authgate.go", "pluginhost/pluginhost.go", "services/plugins/manager.go"]
+    note: "admin auth can be delegated to wasm plugin auth gates discovered at runtime"
+  embedded-queue:
+    roles:
+      queue: services/webhooks worker pool
+      jobs: [WebhookEvent deliveries]
+    evidence: ["services/webhooks/workerpool.go", "services/webhooks/webhooks.go"]
+    note: "webhook deliveries are queued to an in-process worker pool sized by GOMAXPROCS with per-destination tracking"
+entities:
+  AdminCredential: [password]
+  ExternalAPIUser: [id, display_name, access_token, scopes, last_used_at, is_bot]
+  IPBan: [address, note]
+  Webhook: [id, url, events, secret, last_used]
+  NotificationConfig: [discord_webhook, discord_enabled, browser_push_enabled, go_live_message]
+states:
+  IPBan: "none -> banned -> removed"
+permissions:
+  admin: [manage_webhooks, manage_api_users, manage_ip_bans, change_admin_password, send_system_messages]
+  external_api_user: [call_scoped_endpoints]
+  moderator: [ban_ip_address, enable_disable_users, grant_moderator]
+rules:
+  INT-R01: Admin API endpoints require HTTP Basic auth against the configured admin password; a successful basic-auth request primes a session cookie usable as an alternative auth path.
+  INT-R02: Startup aborts when no admin password is configured.
+  INT-R03: External API users are created by an admin with a name and a list of scopes drawn from a fixed valid set; an access token is generated server-side.
+  INT-R04: Third-party requests authenticate with a Bearer token that must match a stored token holding the required scope; authenticated responses get wildcard CORS and the token's last-used timestamp is updated.
+  INT-R05: User-token endpoints (chat websocket and moderation) reject banned IP addresses and disabled users before serving the request.
+  INT-R06: IP bans are added with an optional note by admins or moderators, listed, and removable; a banned address is refused on authenticated user paths.
+  INT-R07: A webhook subscribes to a subset of a fixed set of valid event types; saving a webhook with any unknown event type is rejected.
+  INT-R08: Webhook delivery POSTs a JSON payload to the configured URL with an owncast-signature header containing an HMAC-SHA256 signature over timestamp plus body using the webhook secret, with a 30 second timeout.
+  INT-R09: Successful webhook deliveries update the webhook's last-used timestamp; failures are logged and do not retry indefinitely.
+  INT-R10: Go-live notifications can post to a configured Discord webhook and send browser push alerts when their respective settings are enabled.
+  INT-R11: Disabling a chat user marks them disabled with a moderation-only reason, and their reason is never exposed in public chat or webhook payloads.
+  INT-R12: Granting or revoking the MODERATOR scope controls whether a user can perform moderation actions on chat and users.
+use_cases:
+  INT-UC01:
+    priority: P1
+    story: Admin creates a scoped API integration
+    rules: [INT-R03, INT-R04]
+    acceptance:
+      - "Given a valid scope list, when the admin creates an API user, then a bearer token is returned once and stored"
+      - "Given a token lacking the required scope, when a request hits a scoped endpoint, then it is denied with 401"
+      - "Given a valid token, when a request succeeds, then the integration's last-used timestamp updates and CORS is wildcard"
+  INT-UC02:
+    priority: P1
+    story: Admin registers and manages a webhook
+    rules: [INT-R07, INT-R08, INT-R09]
+    acceptance:
+      - "Given an event name outside the valid set, when saving the webhook, then the save is rejected"
+      - "Given a stream-started event, when it fires, then each subscribed webhook receives a signed JSON POST within 30 seconds"
+      - "Given a failing endpoint, when delivery fails, then the error is logged without blocking other deliveries"
+  INT-UC03:
+    priority: P1
+    story: Moderator bans an abusive IP
+    rules: [INT-R05, INT-R06]
+    acceptance:
+      - "Given a banned IP, when a user-token request arrives from it, then access is denied before token validation completes"
+      - "Given an active ban, when the admin lists bans, then the address and note are returned"
+      - "Given a ban entry, when the admin removes it, then subsequent requests from that address are allowed"
+  INT-UC04:
+    priority: P2
+    story: Admin rotates credentials and moderates users
+    rules: [INT-R01, INT-R02, INT-R11, INT-R12]
+    acceptance:
+      - "Given a valid admin password, when admin endpoints are called with basic auth, then they succeed and a session cookie is primed"
+      - "Given an empty admin password at startup, when the server boots, then startup fails"
+      - "Given a disabled user, when their details are fetched publicly, then the disabled reason is not exposed"
+edge_cases:
+  - "webhook endpoint down -> INT-R09"
+  - "token with expired or unknown scope -> INT-R04"
+  - "banned IP on websocket -> INT-R05"

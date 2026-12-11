@@ -1,0 +1,113 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  web: "Python web application (Galaxy) served by a WSGI server behind nginx"
+  orm: "SQLAlchemy 2.0 models with alembic migrations on PostgreSQL or SQLite (NF01)"
+  jobs: "Celery workers on an AMQP or Redis broker driving job state machine and workflow invocations"
+  storage: "dataset bytes in a configured object store (local filesystem, S3-compatible or cloud) with per-user quota accounting"
+  auth: "session or OIDC login with role/group-based authorization checked on every protected action (NF03)"
+  frontend: "JavaScript SPA client served by the same application"
+decisions:
+  D01:
+    decision: "Persist all business state in a single relational database through SQLAlchemy ORM models with alembic migrations"
+    because: "NF01 mandates one relational store; JOB and HIS rules require transactional state transitions and history audit rows"
+    rejected: "document store or per-domain databases"
+    accepted_loss: "dataset bytes live outside the database, so integrity spans object store and DB"
+    revisit_when: "object counts or query patterns exceed what one relational schema serves well"
+  D02:
+    decision: "Use uniform soft-delete flags (deleted, purged) on histories, datasets and collections"
+    because: "NF02 and HIS/DAT rules filter on NOT deleted everywhere, enabling recovery and consistent listings"
+    rejected: "hard deletes with cascade"
+    accepted_loss: "storage grows until purge tasks reclaim space"
+    revisit_when: "purge workloads become a scaling problem"
+  D03:
+    decision: "Authorize every protected action through role and group associations evaluated per object"
+    because: "NF03 and ACC rules grant access only when a user's direct or group-derived role permits the action on that item"
+    rejected: "coarse per-history ACL lists only"
+    accepted_loss: "permission checks add a join-heavy query path on every request"
+    revisit_when: "authorization latency becomes measurable in production"
+  D04:
+    decision: "Execute tools and workflows asynchronously on Celery workers with a persisted job state machine"
+    because: "JOB rules require pause/resume, retries and state history; long bioinformatics jobs cannot run in-request"
+    rejected: "synchronous in-request execution or a custom scheduler"
+    accepted_loss: "job runner choice (local, DRM, cloud batch) is pluggable but each adds ops surface"
+    revisit_when: "a runner backend cannot honor the JOB state contract"
+  D05:
+    decision: "Define tools declaratively (XML/YAML, CWL, bio.tools) resolved through pluggable dependency resolvers"
+    because: "JOB-R01 keeps tool metadata versioned in the database so admins install and pin tools without code changes"
+    rejected: "hard-coded per-tool handlers"
+    accepted_loss: "tool resolution and conda/container dependency fetching is delegated to external resolvers"
+    revisit_when: "dependency resolution needs deeper platform integration"
+data_model:
+  User: {fields: [id, email, username, display_name, active, deleted, purged, disk_usage, external], relations: [{to: UserGroupAssociation, kind: one-to-many, via: user_id}, {to: UserRoleAssociation, kind: one-to-many, via: user_id}, {to: History, kind: one-to-many, via: user_id}]}
+  Group: {fields: [id, name, deleted], relations: [{to: UserGroupAssociation, kind: one-to-many, via: group_id}, {to: GroupRoleAssociation, kind: one-to-many, via: group_id}, {to: GroupQuotaAssociation, kind: one-to-many, via: group_id}]}
+  Role: {fields: [id, name, description, type], relations: [{to: UserRoleAssociation, kind: one-to-many, via: role_id}, {to: GroupRoleAssociation, kind: one-to-many, via: role_id}]}
+  UserGroupAssociation: {fields: [user_id, group_id], relations: [{to: User, kind: many-to-one, via: user_id}, {to: Group, kind: many-to-one, via: group_id}]}
+  UserRoleAssociation: {fields: [user_id, role_id], relations: [{to: User, kind: many-to-one, via: user_id}, {to: Role, kind: many-to-one, via: role_id}]}
+  GroupRoleAssociation: {fields: [group_id, role_id], relations: [{to: Group, kind: many-to-one, via: group_id}, {to: Role, kind: many-to-one, via: role_id}]}
+  History: {fields: [id, user_id, name, slug, deleted, purged, archived, published, importable], relations: [{to: User, kind: many-to-one, via: user_id}, {to: HistoryDatasetAssociation, kind: one-to-many, via: history_id}, {to: HistoryUserShareAssociation, kind: one-to-many, via: history_id}, {to: HistoryDatasetCollectionAssociation, kind: one-to-many, via: history_id}, {to: HistoryAudit, kind: one-to-many, via: history_id}, {to: Job, kind: one-to-many, via: history_id}, {to: WorkflowInvocation, kind: one-to-many, via: history_id}]}
+  HistoryAudit: {fields: [id, history_id, update_time], relations: [{to: History, kind: many-to-one, via: history_id}]}
+  HistoryUserShareAssociation: {fields: [history_id, user_id], relations: [{to: History, kind: many-to-one, via: history_id}, {to: User, kind: many-to-one, via: user_id}]}
+  Dataset: {fields: [id, uuid, state, external_filename, file_size, purged, deleted, datatype, hashes], relations: [{to: HistoryDatasetAssociation, kind: one-to-many, via: dataset_id}, {to: DatasetSource, kind: one-to-many, via: dataset_id}, {to: DatasetHash, kind: one-to-many, via: dataset_id}]}
+  HistoryDatasetAssociation: {fields: [id, history_id, dataset_id, hid, visible, deleted, purged], relations: [{to: History, kind: many-to-one, via: history_id}, {to: Dataset, kind: many-to-one, via: dataset_id}]}
+  DatasetSource: {fields: [id, dataset_id, source_uri], relations: [{to: Dataset, kind: many-to-one, via: dataset_id}]}
+  DatasetHash: {fields: [id, dataset_id, hash_function, hash_value], relations: [{to: Dataset, kind: many-to-one, via: dataset_id}]}
+  DatasetCollection: {fields: [id, name, type, populated_state, populated_state_message, deleted, purged], relations: [{to: DatasetCollectionElement, kind: one-to-many, via: dataset_collection_id}, {to: HistoryDatasetCollectionAssociation, kind: one-to-many, via: dataset_collection_id}, {to: Subcollection, kind: one-to-many, via: dataset_collection_id}]}
+  DatasetCollectionElement: {fields: [id, dataset_collection_id, element_identifier, model], relations: [{to: DatasetCollection, kind: many-to-one, via: dataset_collection_id}, {to: Subcollection, kind: one-to-many, via: element_id}]}
+  HistoryDatasetCollectionAssociation: {fields: [id, history_id, dataset_collection_id, hid, visible, deleted], relations: [{to: History, kind: many-to-one, via: history_id}, {to: DatasetCollection, kind: many-to-one, via: dataset_collection_id}]}
+  Subcollection: {fields: [id, element_id, dataset_collection_id], relations: [{to: DatasetCollectionElement, kind: many-to-one, via: element_id}, {to: DatasetCollection, kind: many-to-one, via: dataset_collection_id}]}
+  Quota: {fields: [id, name, description, bytes, operation, quota_source_label, default, deleted], relations: [{to: UserQuotaAssociation, kind: one-to-many, via: quota_id}, {to: GroupQuotaAssociation, kind: one-to-many, via: quota_id}, {to: DefaultQuotaAssociation, kind: one-to-many, via: quota_id}]}
+  UserQuotaAssociation: {fields: [id, user_id, quota_id], relations: [{to: User, kind: many-to-one, via: user_id}, {to: Quota, kind: many-to-one, via: quota_id}]}
+  GroupQuotaAssociation: {fields: [id, group_id, quota_id], relations: [{to: Group, kind: many-to-one, via: group_id}, {to: Quota, kind: many-to-one, via: quota_id}]}
+  DefaultQuotaAssociation: {fields: [id, type, quota_id], relations: [{to: Quota, kind: many-to-one, via: quota_id}]}
+  UserObjectstoreUsage: {fields: [id, user_id, object_store_id, disk_usage], relations: [{to: User, kind: many-to-one, via: user_id}]}
+  Job: {fields: [id, tool_id, history_id, state, tool_state, user_id, dependencies], relations: [{to: History, kind: many-to-one, via: history_id}, {to: User, kind: many-to-one, via: user_id}, {to: JobParameter, kind: one-to-many, via: job_id}, {to: Task, kind: one-to-many, via: job_id}]}
+  JobParameter: {fields: [id, job_id, name, value], relations: [{to: Job, kind: many-to-one, via: job_id}]}
+  Task: {fields: [id, job_id, state, exit_code], relations: [{to: Job, kind: many-to-one, via: job_id}]}
+  DynamicTool: {fields: [id, uuid, tool_id, active, user_id], relations: [{to: User, kind: many-to-one, via: user_id}]}
+  ToolRequest: {fields: [id, tool_id, state, message], relations: [{to: DynamicTool, kind: many-to-one, via: tool_id}]}
+  StoredWorkflow: {fields: [id, name, user_id, deleted, published, importable], relations: [{to: User, kind: many-to-one, via: user_id}, {to: Workflow, kind: one-to-many, via: workflow_id}]}
+  Workflow: {fields: [id, steps], relations: [{to: WorkflowStep, kind: one-to-many, via: workflow_id}]}
+  WorkflowStep: {fields: [id, workflow_id, type, tool_id, when_expression, subworkflow_id], relations: [{to: Workflow, kind: many-to-one, via: workflow_id}, {to: WorkflowStepInput, kind: one-to-many, via: workflow_step_id}, {to: WorkflowStepConnection, kind: one-to-many, via: output_step_id}]}
+  WorkflowStepInput: {fields: [id, workflow_step_id, name, merge_type, scatter_type], relations: [{to: WorkflowStep, kind: many-to-one, via: workflow_step_id}]}
+  WorkflowStepConnection: {fields: [id, output_step_id, input_step_id], relations: [{to: WorkflowStep, kind: many-to-one, via: output_step_id}, {to: WorkflowStep, kind: many-to-one, via: input_step_id}]}
+  WorkflowInvocation: {fields: [id, workflow_id, history_id, state], relations: [{to: Workflow, kind: many-to-one, via: workflow_id}, {to: History, kind: many-to-one, via: history_id}, {to: WorkflowInvocationStep, kind: one-to-many, via: workflow_invocation_id}]}
+  WorkflowInvocationStep: {fields: [id, workflow_invocation_id, workflow_step_id, state], relations: [{to: WorkflowInvocation, kind: many-to-one, via: workflow_invocation_id}, {to: WorkflowStep, kind: many-to-one, via: workflow_step_id}]}
+contracts:
+  analysis_ui:
+    kind: screen
+    producer: histories
+    consumers: [datasets, tools-jobs, workflows, collections]
+    rules: [HIS-R01, HIS-R02, DAT-R01, JOB-R02, WF-R04, COL-R01]
+  job_execution:
+    kind: job
+    producer: tools-jobs
+    consumers: [datasets, histories, quotas]
+    on_failure: "failed jobs land in error state with job_state_history entries; outputs are not charged to disk usage until the job settles"
+    rules: [JOB-R01, JOB-R02, JOB-R03, JOB-R04, DAT-R01, DAT-R04, QUA-R04]
+  workflow_invocation:
+    kind: job
+    producer: workflows
+    consumers: [tools-jobs, histories]
+    on_failure: "a failed or cancelled invocation marks its steps and the invocation failed; rerun creates a new invocation bound to the same history"
+    rules: [WF-R01, WF-R02, WF-R03, WF-R04, HIS-R03]
+  dataset_upload:
+    kind: http
+    producer: datasets
+    consumers: [histories, quotas]
+    rules: [DAT-R01, DAT-R03, DAT-R06, QUA-R03, QUA-R04]
+  account_authz:
+    kind: http
+    producer: accounts
+    consumers: [histories, datasets, collections, tools-jobs, workflows, quotas]
+    rules: [ACC-R01, ACC-R02, ACC-R05, ACC-R07, ACC-R08, ACC-R14]
+external:
+  - "job runner backends (local, DRM, Pulsar, cloud batch)"
+  - "conda/mulled and container dependency resolvers"
+  - "S3-compatible and cloud object stores"
+  - "OIDC and other external identity providers"
+  - "bioinformatics tool definitions from tool sheds and repositories"
+structure:
+  - "lib/galaxy/: application code (web framework, models, tools, workflows)"
+  - "client/: JavaScript SPA"
+  - "config/: galaxy.yml and sample configuration files"
+  - "database/ and cron/: schema migrations and scheduled maintenance"

@@ -1,0 +1,90 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: applications
+prefix: APP
+summary: "Application CR model: sources, destination, sync policy, automated sync triggers, retries, ignore differences and deletion semantics."
+patterns: [embedded-queue, cache]
+pattern_details:
+  embedded-queue:
+    roles:
+      producer: ApplicationController
+      queues: [appRefreshQueue, appOperationQueue, appComparisonTypeRefreshQueue, projectRefreshQueue, appHydrateQueue]
+      workers: processAppRefreshQueueItem
+    evidence: ["controller/appcontroller.go"]
+    note: "rate-limited workqueues drive refresh, operation, comparison and hydration reconcile loops"
+  cache:
+    roles:
+      cache: [LiveStateCache, liveStateCache]
+      stored: [clustercache.ClusterCache, appStateManager]
+      invalidation: cacheSettings
+    evidence: ["controller/cache/cache.go", "controller/state.go"]
+    note: "live cluster state and comparison results memoized per cluster and invalidated on settings change"
+entities:
+  Application:
+    - name
+    - namespace
+    - project
+    - source
+    - sources
+    - destination
+    - sync_policy
+    - sync_windows
+    - ignore_differences
+    - revision_history_limit
+  ApplicationSource:
+    - repo_url
+    - path
+    - target_revision
+    - helm
+    - kustomize
+    - directory
+  ApplicationDestination:
+    - server
+    - namespace
+states:
+  Application: "absent -> declared -> syncing -> synced | out_of_sync"
+permissions:
+  operator: [create, edit, sync, terminate, rollback, delete, prune]
+  developer: [read, propose]
+  ci_automation: [sync, rollback]
+  viewer: [read]
+  admin: [create, edit, sync, terminate, rollback, delete, prune]
+rules:
+  APP-R01: An Application declares desired state through one source or a merged list of sources, each with repoURL, path, targetRevision and a renderer such as helm, kustomize, jsonnet or directory.
+  APP-R02: targetRevision resolves against the git repository to a commit, tag or branch; an unresolvable revision marks the source comparison as error and blocks sync.
+  APP-R03: Every Application must reference an existing AppProject, and the project's source repo and destination constraints are enforced on create and update.
+  APP-R04: spec.syncPolicy.automated.enabled true makes the controller sync automatically whenever git desired state differs from live state; nil automated means manual sync only.
+  APP-R05: automated.prune deletes cluster resources no longer present in git; automated.selfHeal reverts manual cluster edits back to git state.
+  APP-R06: automated.allowEmpty controls whether an application may sync when its rendered manifests are empty; without it empty manifests are rejected.
+  APP-R07: syncPolicy.retry configures limit, backoff duration, max duration and factor for retrying failed syncs; defaults are limit 5 with 5s base backoff doubling up to 3m.
+  APP-R08: An Application may declare syncOptions that tune each sync, such as Prune, Force, Replace, ServerSideApply, Validate and SkipDryRunOnMissingResource.
+  APP-R09: ignoreDifferences names resource fields (by group/kind/namespace/name/jsonPointers or managedFields) whose drift is not reported as OutOfSync.
+  APP-R10: Deleting an Application removes its managed cluster resources unless the PreserveResourcesOnDeletion annotation is set, in which case resources are orphaned.
+  APP-R11: status.operation records the current or last sync operation and status.history keeps up to revisionHistoryLimit past revisions for audit and rollback.
+  APP-R12: An Application sync compares desired manifests against live resources and marks the app Synced only when every tracked resource matches, otherwise OutOfSync.
+  APP-R13: spec.syncWindows and project sync windows restrict when automated syncs may run by schedule, timezone, kind allow/deny, application, namespace and cluster selectors.
+use_cases:
+  APP-UC01:
+    priority: P1
+    story: Operator creates an Application pointing at a git path and lets automated sync keep it converged
+    rules: [APP-R01, APP-R03, APP-R04, APP-R05]
+    acceptance:
+      - "Given a git repo path with manifests, when the operator creates the Application in an allowed project, then the controller renders, applies and reports Synced"
+      - "Given automated enabled, when someone edits a resource in the cluster, then selfHeal reverts it to the git state"
+  APP-UC02:
+    priority: P1
+    story: Operator reviews drift and triggers a manual sync with prune
+    rules: [APP-R08, APP-R12]
+    acceptance:
+      - "Given a resource deleted from git, when the operator syncs with Prune, then the live resource is removed and the app returns to Synced"
+  APP-UC03:
+    priority: P2
+    story: Operator rolls back to a previous revision
+    rules: [APP-R11]
+    acceptance:
+      - "Given revision history entries, when the operator requests rollback to revision N, then a new sync operation targets that revision"
+edge_cases:
+  - "targetRevision does not resolve -> APP-R02"
+  - "Rendered manifests are empty and allowEmpty is false -> APP-R06"
+  - "Sync fails and retry limit is exhausted -> APP-R07"
+  - "Application references a project that forbids the destination namespace -> APP-R03"

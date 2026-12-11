@@ -1,0 +1,111 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: checkout
+prefix: CHK
+summary: Cart requirements, checkout steps and the idempotent three-phase completion pipeline into a placed order.
+entities:                   # Entity: [fields]
+  Cart:
+    - id
+    - token
+    - customer_id
+    - market_id
+    - channel_id
+    - currency
+    - locale
+    - email
+    - ship_address_id
+    - bill_address_id
+    - coupon_code
+    - gift_card_id
+    - completed_at
+    - total
+    - item_total
+    - payment_total
+    - outstanding_balance
+  PaymentSession:
+    - id
+    - external_id
+    - status
+    - payment_method_id
+    - currency
+    - expires_at
+  CartLineItem:
+    - id
+    - cart_id
+    - variant_id
+    - quantity
+    - price
+    - custom_fields
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  PaymentSession: "pending -> processing -> completed | failed"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  shopper:
+    - manage_own_cart
+    - apply_coupon_code
+    - apply_gift_card
+    - apply_store_credit
+    - complete_checkout
+  merchant_staff:
+    - create_draft_order
+    - complete_draft_order
+rules:
+  CHK-R01: Checkout steps are computed per cart from a registry - address, delivery when shipping is needed, payment when the total is positive, confirm when required, complete.
+  CHK-R02: current_checkout_step reports the first unmet requirement's step; a cart missing only line items reports address and a completed cart reports complete.
+  CHK-R03: Advisory requirements cover line items, email, ship address when shipping is required, a market-served address, selected delivery method, satisfied payment, PO number, custom fields and order minimum.
+  CHK-R04: Completion additionally enforces stock availability, discontinued products, quantity rules, variant orderability, assortment membership, payment rules and the guest-checkout policy.
+  CHK-R05: Cart completion runs three phases - a locked prepare that builds the draft order, payment processing outside any DB transaction, then a finalize transaction.
+  CHK-R06: A repeated completion replays to the existing order, and a concurrent in-flight completion is refused with completion_in_progress until its claim TTL expires.
+  CHK-R07: The client-sent expected total is verified against the recalculated total inside the lock; drift rejects the completion before any order row is written.
+  CHK-R08: Completion re-checks coupon-code validity and delivery-rate freshness inside the lock before creating the draft order.
+  CHK-R09: A cart whose total is not positive skips the payment step entirely; store credit is applied through its own endpoint and never appears as a checkout payment method.
+  CHK-R10: A shipping address is required only when the cart ships physical goods; digital-only and pickup carts may omit it.
+  CHK-R11: Lines whose product is excluded from the cart's market or below a catalog order minimum block checkout, and the same exclusions bind staff-created draft orders.
+  CHK-R12: Signing in merges the guest cart into the customer's cart; carts emit lifecycle events on create, update and delete for abandonment tooling.
+  CHK-R13: Placement requires payment coverage of the order total; an uncovered payment fails completion with payment_failed and no order is placed.
+  CHK-R14: Offline payment methods collapse into the finalize phase without gateway calls, while gateway methods run in the dedicated payment phase.
+  CHK-R15: Custom checkout steps and requirements register globally on the checkout registry and are evaluated when cart requirements are computed.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  CHK-UC01:
+    priority: P1
+    story: Shopper walks checkout steps until every requirement is met
+    rules: [CHK-R01, CHK-R02, CHK-R03]
+    acceptance:
+      - "Given a cart with items but no email, when checkout state is read, then current_checkout_step is address with an email_required requirement"
+      - "Given a cart missing only a delivery method, when checkout state is read, then current_checkout_step is delivery"
+      - "Given a completed cart, when checkout state is read, then current_checkout_step is complete"
+  CHK-UC02:
+    priority: P1
+    story: Shopper places the order and the cart becomes a placed order
+    rules: [CHK-R05, CHK-R06, CHK-R07, CHK-R08, CHK-R13]
+    acceptance:
+      - "Given a cart with covered payment and matching expected total, when complete runs, then a draft order is created, payment processed outside the transaction and the order placed"
+      - "Given a double-submitted complete, when it replays, then the same order is returned and no duplicate is created"
+      - "Given an expected total that differs from the recalculated total, when complete runs, then it is rejected before any order exists"
+      - "Given a payment that does not cover the total, when complete runs, then it fails with payment_failed"
+  CHK-UC03:
+    priority: P1
+    story: Shopper buys a zero-total cart without choosing a payment method
+    rules: [CHK-R09, CHK-R10]
+    acceptance:
+      - "Given a cart whose promotions bring the total to zero, when checkout state is read, then the payment step does not apply"
+      - "Given a digital-only cart, when checkout requirements are evaluated, then no ship address is required"
+  CHK-UC04:
+    priority: P2
+    story: Guest signs in and their cart merges into the customer account
+    rules: [CHK-R12]
+    acceptance:
+      - "Given an anonymous cart with items, when the shopper signs in, then the guest cart is merged into the customer's cart"
+      - "Given a store with guest checkout disabled, when a guest tries to complete, then completion is refused with guest_checkout_not_allowed"
+  CHK-UC05:
+    priority: P3
+    story: Merchant staff completes a back-office draft order directly
+    rules: [CHK-R04, CHK-R11, CHK-R14]
+    acceptance:
+      - "Given a staff draft order with payment_pending, when it completes, then it places without processing payments"
+      - "Given a draft order containing a market-excluded product, when it completes, then it is refused like a cart would be"
+edge_cases:                 # "situation -> CHK-R01" (each one points to a rule)
+  - "double-click on Place Order -> CHK-R06"
+  - "price changed while shopper was in checkout -> CHK-R07"
+  - "coupon invalidated after being applied -> CHK-R08"
+  - "delivery rates expired before payment -> CHK-R08"
+  - "cart total drops to zero via promotion -> CHK-R09"

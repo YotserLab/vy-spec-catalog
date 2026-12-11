@@ -1,0 +1,176 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go codebase split into modular services: distributor, ingester, querier, index-gateway, ruler, compactor"
+  api: "gRPC and HTTP endpoints; protobuf/snappy push encoding; LogQL query language"
+  database: "TSDB index stored as tables in object storage; no relational database in the hot path"
+  storage: "compressed log chunks as immutable blocks in filesystem, S3, GCS or Azure blob storage"
+  discovery: "memberlist gossip ring for ingester and store-gateway membership"
+  ruler: "Prometheus-style rule evaluation producing alert instances per tenant"
+decisions:
+  D01:
+    decision: "Log data is stored as compressed immutable chunks in object storage with a TSDB index pointing at them"
+    because: "log volume demands cheap append-only storage; chunks target ~1.5 MB compressed so per-stream memory stays bounded (NF03, STB-R01)"
+    rejected: "per-stream files on local disks or a relational database as primary store"
+    accepted_loss: "queries fan out to index gateways and chunk fetchers"
+    revisit_when: "query latency breaches tenant SLOs at current index sharding"
+  D02:
+    decision: "Per-tenant ingestion limits are enforced at the distributor before data reaches ingesters"
+    because: "multi-tenant fairness requires rejecting excess pushes early (NF01, NF02, ING-R05)"
+    rejected: "enforcing limits only at query time or per-ingester"
+    accepted_loss: "rejected pushes lose log data by design"
+    revisit_when: "tenants need burst credits or token-bucket shaping"
+  D03:
+    decision: "LogQL compiles into chunk iterators over the label index rather than SQL"
+    because: "label-indexed log semantics (selectors, pipeline stages, aggregations) differ fundamentally from relational queries (QRY-R01, NF04)"
+    rejected: "delegating query evaluation to a generic SQL engine"
+    accepted_loss: "the query engine is custom code that must be maintained"
+    revisit_when: "LogQL feature requests outpace engine development"
+  D04:
+    decision: "The ruler evaluates LokiRule expressions through the LogQL engine and stores results per tenant"
+    because: "alerting reuses the query path so rules see exactly what queries see (RUL-R01, RUL-R05)"
+    rejected: "a separate alerting datastore with its own evaluation semantics"
+    accepted_loss: "rule results live under tenant prefixes in ruler storage"
+    revisit_when: "ruler HA or multi-region evaluation becomes required"
+data_model:
+  PushRequest:
+    fields: [tenant_id, streams, payload_encoding]
+    relations:
+    - {to: Stream, kind: one-to-many, via: streams}
+    - {to: Tenant, kind: many-to-one, via: tenant_id}
+  Stream:
+    fields: [labels, fingerprint, entries, structured_metadata]
+    relations:
+    - {to: LogEntry, kind: one-to-many, via: entries}
+    - {to: LogChunk, kind: one-to-many, via: stream_fingerprint}
+  LogEntry:
+    fields: [timestamp_ns, line, structured_metadata]
+    relations:
+    - {to: Stream, kind: many-to-one, via: entries}
+  DistributorRing:
+    fields: [ingesters, replication_factor, healthy_count]
+    relations:
+    - {to: TenantLimiter, kind: one-to-many, via: tenant_id}
+  TenantLimiter:
+    fields: [ingestion_rate_mb, per_stream_rate_limit, max_streams]
+    relations: []
+  LogQLQuery:
+    fields: [expression, start, end, step, direction]
+    relations:
+    - {to: QueryRange, kind: one-to-one, via: start}
+    - {to: Querier, kind: many-to-one, via: expression}
+  QueryRange:
+    fields: [start_time, end_time, limit]
+    relations: []
+  Querier:
+    fields: [query_scheduler, ingester_clients, store_clients]
+    relations:
+    - {to: IndexGateway, kind: many-to-one, via: query_scheduler}
+    - {to: TailSession, kind: one-to-many, via: since}
+  IndexGateway:
+    fields: [ring_members, period_cache]
+    relations: []
+  TailSession:
+    fields: [since, filters, live_entries]
+    relations:
+    - {to: LogEntry, kind: one-to-many, via: live_entries}
+  LokiRule:
+    fields: [name, rule_type, expr, for_duration, interval, labels, annotations, namespace]
+    relations:
+    - {to: RuleGroup, kind: many-to-one, via: namespace}
+    - {to: AlertInstance, kind: one-to-many, via: labels}
+    - {to: EvaluationResult, kind: one-to-many, via: rule_id}
+  RuleGroup:
+    fields: [tenant_id, namespace, interval, rules]
+    relations:
+    - {to: Tenant, kind: many-to-one, via: tenant_id}
+    - {to: LokiRule, kind: one-to-many, via: rules}
+    - {to: RulerStorage, kind: many-to-one, via: tenant_id}
+  AlertInstance:
+    fields: [labels, annotations, state, starts_at, ends_at]
+    relations: []
+  RulerStorage:
+    fields: [backend, tenant_prefixes]
+    relations:
+    - {to: Tenant, kind: many-to-one, via: tenant_prefixes}
+  EvaluationResult:
+    fields: [rule_id, evaluated_at, samples, error]
+    relations:
+    - {to: LokiRule, kind: many-to-one, via: rule_id}
+  LogChunk:
+    fields: [stream_fingerprint, from, through, blocks, compressed_bytes]
+    relations:
+    - {to: ChunkBlock, kind: one-to-many, via: blocks}
+    - {to: IndexTable, kind: one-to-many, via: stream_fingerprints}
+  ChunkBlock:
+    fields: [encoding, min_time, max_time, entries]
+    relations:
+    - {to: LogEntry, kind: one-to-many, via: entries}
+  IndexTable:
+    fields: [period, tenant_id, stream_fingerprints, chunk_references, deleted]
+    relations:
+    - {to: Tenant, kind: many-to-one, via: tenant_id}
+    - {to: LogChunk, kind: one-to-many, via: chunk_references}
+    - {to: DeleteRequest, kind: one-to-many, via: deleted}
+  DeleteRequest:
+    fields: [tenant_id, selector, start_time, end_time]
+    relations:
+    - {to: Tenant, kind: many-to-one, via: tenant_id}
+    - {to: Compactor, kind: many-to-one, via: delete_request_store}
+  Compactor:
+    fields: [ring_members, retention_enabled, delete_request_store]
+    relations: []
+  Tenant:
+    fields: [tenant_id, active_streams, retention_period]
+    relations:
+    - {to: TenantOverrides, kind: one-to-one, via: tenant_id}
+    - {to: FederatedQuery, kind: one-to-many, via: requesting_tenant}
+  TenantOverrides:
+    fields: [ingestion_limits, query_limits, retention, ruler_config, source]
+    relations:
+    - {to: Tenant, kind: one-to-one, via: tenant_id}
+  FederatedQuery:
+    fields: [requesting_tenant, tenant_list, authorized]
+    relations:
+    - {to: Tenant, kind: many-to-one, via: requesting_tenant}
+contracts:
+  log_push:
+    kind: http
+    producer: log_producer_ext
+    consumers: [ingestion]
+    idempotency: "push requests are validated per stream; retries of the same batch deduplicate on stream fingerprint and entry timestamps (ING-R02, ING-R04)"
+    rules: [ING-R01, ING-R02, ING-R04, ING-R05, ING-R07, ING-R11]
+  logql_query:
+    kind: http
+    producer: log_consumer_ext
+    consumers: [querying]
+    idempotency: "queries are read-only and bounded by max_entries_limit_per_query and max_query_length (NF04, QRY-R02)"
+    rules: [QRY-R01, QRY-R03, QRY-R05, QRY-R08, QRY-R10, QRY-R11]
+  chunk_flush:
+    kind: job
+    producer: storage
+    consumers: [object_storage]
+    idempotency: "chunks flush once per stream window; WAL replay after restart re-derives the same flush set (NF03, STB-R03)"
+    on_failure: "unflushed chunks stay in the WAL and ingester memory until a successful flush; object-store errors retry with backoff (STB-R04, STB-R07)"
+    rules: [STB-R01, STB-R02, STB-R03, STB-R04, STB-R07]
+  rule_evaluation:
+    kind: job
+    producer: rules
+    consumers: [querying, ruler_storage_ext]
+    idempotency: "each evaluation records evaluated_at per rule; rerunning an interval recomputes the same samples (RUL-R04, RUL-R07)"
+    on_failure: "evaluation errors are recorded in EvaluationResult and the next interval retries; alerts keep their last known state (RUL-R06, RUL-R09)"
+    rules: [RUL-R01, RUL-R04, RUL-R05, RUL-R06, RUL-R09, RUL-R11]
+  delete_compaction:
+    kind: job
+    producer: storage
+    consumers: [object_storage]
+    idempotency: "delete requests apply per period; compaction is idempotent over already-deleted chunks (STB-R08, STB-R10)"
+    on_failure: "failed compactions retry on the next cycle; delete markers remain pending until applied (STB-R09, STB-R11)"
+    rules: [STB-R08, STB-R09, STB-R10, STB-R11]
+  tenant_resolution:
+    kind: http
+    producer: tenancy
+    consumers: [ingestion, querying, rules]
+    idempotency: "tenant identity resolves once per request from the trusted scope header; overrides merge deterministically (TEN-R01, TEN-R03)"
+    rules: [TEN-R01, TEN-R02, TEN-R03, TEN-R05, TEN-R07, TEN-R08]
+external: [log_producer_ext, log_consumer_ext, object_storage, ruler_storage_ext]
+structure: "Go module with cmd/loki plus pkg/{distributor,ingester,querier,ruler,compactor,storage,indexgateway,logql,push,loghttp}; clients/ and docs/"

@@ -1,0 +1,294 @@
+stack:
+  backend: 'Go services: REST + gRPC API, evaluation engine, data recorder and notifier'
+  database: GORM over MySQL or PostgreSQL for flags, segments and snapshots
+  eval_cache: In-process lookup maps by flag id, key and tags rebuilt only when max flag_snapshot id changes
+  jobs: Async notification dispatch with webhook retries; scheduled eval-cache refresh
+  api: REST evaluation/exposure/CRUD plus gRPC; optional JWT or basic auth with path whitelist
+  integrations: Pluggable flag JSON sources (file/http drivers), notification webhooks, gated data recorder sinks
+decisions:
+  D01:
+    decision: In-memory eval cache rebuilt only when the maximum flag_snapshot id changes
+    because: Hot-path evaluation must not hit the database; NF01 requires cache-only reads
+    rejected: Per-request database reads for flag configuration
+    accepted_loss: Results can be stale up to the refresh interval (default 3s)
+    revisit_when: Evaluation freshness SLOs tighten below the poll interval
+  D02:
+    decision: Every mutation stores a full flag JSON snapshot in the same transaction
+    because: Eval cache rebuilds and downstream analysis need one consistent config version per change (RUN-R01, NF03)
+    rejected: Row-level change events as the source of truth for config
+    accepted_loss: Snapshot storage grows with every mutation
+    revisit_when: Flag count or mutation volume makes snapshots costly
+  D03:
+    decision: Deterministic CRC32 bucketing over 1000 buckets salted by flag id
+    because: The same entity must always evaluate to the same variant for a given flag (EVL-R07)
+    rejected: Random or time-based variant assignment
+    accepted_loss: 1000-bucket granularity limits sub-0.1% rollouts
+    revisit_when: Finer rollout percentages are required
+  D04:
+    decision: Pluggable flag source drivers including eval-only file/http modes
+    because: CDN-style deployments serve flags without CRUD APIs; RUN-R04/RUN-R05 define the eval-only contract
+    rejected: Single database-backed configuration mode
+    accepted_loss: Eval-only mode loses snapshot versioning and CRUD management
+    revisit_when: Eval-only consumers need snapshot-id correlation guarantees
+data_model:
+  EvalContext:
+    fields:
+    - 'entity_id: int'
+    - 'entity_type: text'
+    - 'entity_context: text'
+    - 'enable_debug: bool'
+    - 'flag_id: int'
+    - 'flag_key: text'
+    - 'flag_tags: text'
+    - 'flag_tags_operator: text'
+    relations:
+    - to: Flag
+      kind: many-to-one
+      via: flag_id
+  EvalResult:
+    fields:
+    - 'flag_id: int'
+    - 'flag_key: text'
+    - 'flag_snapshot_id: int'
+    - 'segment_id: int'
+    - 'variant_id: int'
+    - 'variant_key: text'
+    - 'variant_attachment: text'
+    - 'flag_tags: text'
+    - 'timestamp: timestamp'
+    - 'record_source: text'
+    - 'data_records_enabled: bool'
+    - 'eval_debug_log: text'
+    relations:
+    - to: Flag
+      kind: many-to-one
+      via: flag_id
+    - to: FlagSnapshot
+      kind: many-to-one
+      via: flag_snapshot_id
+    - to: Segment
+      kind: many-to-one
+      via: segment_id
+    - to: Variant
+      kind: many-to-one
+      via: variant_id
+  Exposure:
+    fields:
+    - 'flag_id: int'
+    - 'flag_key: text'
+    - 'variant_id: int'
+    - 'variant_key: text'
+    - 'entity_id: int'
+    - 'entity_type: text'
+    - 'entity_context: text'
+    - 'flag_snapshot_id: int'
+    - 'timestamp: timestamp'
+    relations:
+    - to: Flag
+      kind: many-to-one
+      via: flag_id
+    - to: Variant
+      kind: many-to-one
+      via: variant_id
+    - to: FlagSnapshot
+      kind: many-to-one
+      via: flag_snapshot_id
+  ExposureRowError:
+    fields:
+    - 'index: int'
+    - 'message: text'
+    relations: []
+  DataRecord:
+    fields:
+    - 'flag_id: int'
+    - 'flag_key: text'
+    - 'flag_snapshot_id: int'
+    - 'variant_id: int'
+    - 'variant_key: text'
+    - 'entity_id: int'
+    - 'entity_type: text'
+    - 'entity_context: text'
+    - 'timestamp: timestamp'
+    - 'record_source: text'
+    relations:
+    - to: Flag
+      kind: many-to-one
+      via: flag_id
+    - to: FlagSnapshot
+      kind: many-to-one
+      via: flag_snapshot_id
+    - to: Variant
+      kind: many-to-one
+      via: variant_id
+  Flag:
+    fields:
+    - 'id: int'
+    - 'key: text'
+    - 'description: text'
+    - 'created_by: text'
+    - 'updated_by: text'
+    - 'enabled: bool'
+    - 'data_records_enabled: bool'
+    - 'entity_type: text'
+    - 'snapshot_id: int'
+    - 'notes: text'
+    - 'deleted_at: timestamp'
+    relations:
+    - to: FlagEntityType
+      kind: many-to-one
+      via: entity_type
+    - to: FlagSnapshot
+      kind: many-to-one
+      via: snapshot_id
+  Variant:
+    fields:
+    - 'id: int'
+    - 'flag_id: int'
+    - 'key: text'
+    - 'attachment: text'
+    relations:
+    - to: Flag
+      kind: many-to-one
+      via: flag_id
+  Tag:
+    fields:
+    - 'id: int'
+    - 'value: text'
+    - 'deleted_at: timestamp'
+    relations: []
+  FlagEntityType:
+    fields:
+    - 'id: int'
+    - 'key: text'
+    relations: []
+  FlagSnapshot:
+    fields:
+    - 'id: int'
+    - 'flag_id: int'
+    - 'updated_by: text'
+    - 'flag_json: text'
+    - 'created_at: timestamp'
+    relations:
+    - to: Flag
+      kind: many-to-one
+      via: flag_id
+  EvalCache:
+    fields:
+    - 'lookup_by_flag_id: int'
+    - 'lookup_by_flag_key: text'
+    - 'lookup_by_tags: text'
+    - 'max_snapshot_id: int'
+    relations: []
+  Notification:
+    fields:
+    - 'operation: decimal'
+    - 'component_type: text'
+    - 'component_id: int'
+    - 'component_key: text'
+    - 'subject: text'
+    - 'flag_snapshot_id: int'
+    - 'timestamp: timestamp'
+    relations:
+    - to: FlagSnapshot
+      kind: many-to-one
+      via: flag_snapshot_id
+  Segment:
+    fields:
+    - 'id: int'
+    - 'flag_id: int'
+    - 'description: text'
+    - 'rank: int'
+    - 'rollout_percent: decimal'
+    - 'deleted_at: timestamp'
+    relations:
+    - to: Flag
+      kind: many-to-one
+      via: flag_id
+  Constraint:
+    fields:
+    - 'id: int'
+    - 'segment_id: int'
+    - 'property: text'
+    - 'operator: text'
+    - 'value: text'
+    relations:
+    - to: Segment
+      kind: many-to-one
+      via: segment_id
+  Distribution:
+    fields:
+    - 'id: int'
+    - 'segment_id: int'
+    - 'variant_id: int'
+    - 'variant_key: text'
+    - 'percent: decimal'
+    - 'bitmap: text'
+    relations:
+    - to: Segment
+      kind: many-to-one
+      via: segment_id
+    - to: Variant
+      kind: many-to-one
+      via: variant_id
+contracts:
+  evaluation_api:
+    kind: http
+    producer: API client
+    consumers:
+    - evaluation
+    idempotency: Evaluation is read-only; deterministic bucketing makes repeated calls return the same variant
+    rules: EVL-R01, EVL-R03, EVL-R07, EVL-R10
+  exposure_api:
+    kind: http
+    producer: SDK client
+    consumers:
+    - exposure
+    idempotency: Per-row errors are reported without failing the batch; valid rows still process with HTTP 200
+    rules: EXP-R01, EXP-R03, EXP-R04
+  flag_crud:
+    kind: http
+    producer: Operator
+    consumers:
+    - flags
+    - segments
+    idempotency: Mutations run in one transaction writing a flag_snapshot; duplicate keys are rejected
+    rules: FLG-R01, FLG-R02, SEG-R07, RUN-R01
+  notifications:
+    kind: event
+    producer: runtime
+    consumers:
+    - Webhook endpoints
+    idempotency: Each mutation dispatches a notification carrying operation, component id and snapshot id; webhook delivery retries with backoff
+    rules: RUN-R10, RUN-R11
+    on_failure: Webhook delivery retries with backoff and never fails the already-committed API request (RUN-R10)
+  data_recorder:
+    kind: queue
+    producer:
+    - evaluation
+    - exposure
+    consumers:
+    - Data recorder sinks
+    idempotency: Recorded rows carry flagSnapshotID and recordSource (evaluation vs exposure); same record frame for both
+    rules: EVL-R12, EXP-R06, EXP-R07, EXP-R08, EXP-R09
+    on_failure: 'Recording requires three gates: global recorder enabled, active recorder type and flag dataRecordsEnabled; closed gates return 200 with loggedCount 0'
+  snapshot_export:
+    kind: http
+    producer: runtime
+    consumers:
+    - Eval-only consumers
+    idempotency: Consumers poll max snapshot id and fetch the eval cache JSON to detect configuration changes
+    rules: RUN-R03, RUN-R09
+external:
+- API client
+- SDK client
+- Operator
+- Webhook endpoints
+- Data recorder sinks
+- Eval-only consumers
+- JSON flag source
+structure:
+- cmd/
+- pkg/handler/
+- pkg/evalcache/
+- pkg/datastore/
+- swagger/

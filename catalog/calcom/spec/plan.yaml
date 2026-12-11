@@ -1,0 +1,142 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "TypeScript monorepo: Next.js app (apps/web) + tRPC API layer (packages/trpc) + feature packages"
+  database: "PostgreSQL via Prisma ORM (packages/prisma schema and migrations)"
+  cache_queue: "Redis for queues, caching and rate limiting"
+  api: "tRPC routers plus REST API v2; webhooks for booking lifecycle events"
+  scheduling_core: "availability schedules, slot generation and booking lifecycle in packages/features"
+decisions:
+  D01:
+    decision: "All booking times are stored in UTC while availability is stored as wall-clock time per schedule timezone"
+    because: "instants stay comparable worldwide while hosts think in local working hours (NF01)"
+    rejected: "storing availability already converted to UTC"
+    accepted_loss: "every slot computation must convert wall-clock ranges through the schedule timezone with DST correction (AVL-R02, AVL-R03)"
+    revisit_when: "hosts need sub-minute timezone precision beyond IANA zones"
+  D02:
+    decision: "Slot rounding is computed in the display timezone before aligning minutes"
+    because: "half-hour-offset zones like Asia/Kolkata get locally aligned slots instead of UTC-aligned ones (SLT-R02)"
+    rejected: "rounding slot starts in UTC then converting for display"
+    accepted_loss: "slot boundaries differ per viewer timezone"
+    revisit_when: "a single canonical slot grid per event type is required"
+  D03:
+    decision: "Double booking is prevented by a unique idempotency key at the database layer surfacing as 409"
+    because: "application-level availability checks race under concurrency; the DB constraint is authoritative (BKG-R08)"
+    rejected: "check-then-insert availability validation only"
+    accepted_loss: "clients must handle 409 conflicts and retry with fresh slots"
+    revisit_when: "booking sources that cannot supply idempotency keys appear"
+  D04:
+    decision: "Booking limits and duration limits are counted in the organizer timezone and exclude rescheduled bookings"
+    because: "quotas reflect the host's business days and moving a booking does not consume quota twice (EVT-R03, EVT-R04, BKG-R09)"
+    rejected: "counting windows in UTC or the booker's timezone"
+    accepted_loss: "limit windows shift with the organizer's DST transitions"
+    revisit_when: "teams span timezones with conflicting quota expectations"
+  D05:
+    decision: "Slot reservation is a short-lived SelectedSlot row with releaseAt that must be converted by a booking"
+    because: "bookers can hold a slot briefly without blocking it forever; expired reservations free the slot (SLT-R06, SLT-R07)"
+    rejected: "immediate booking creation at slot selection time"
+    accepted_loss: "abandoned reservations leave rows until releaseAt cleanup"
+    revisit_when: "reservation abuse requires shorter TTLs or captcha"
+data_model:
+  EventType:
+    fields: [id, title, slug, length, offsetStart, hidden, userId, teamId, schedulingType, minimumBookingNotice, beforeEventBuffer, afterEventBuffer, minimumRescheduleNotice, slotInterval, seatsPerTimeSlot, requiresConfirmation, disableGuests, disableCancelling, disableRescheduling, periodType, periodDays, periodStartDate, periodEndDate, bookingLimits, durationLimits, recurringEvent, maxActiveBookingsPerBooker, lockTimeZoneToggleOnBookingPage, lockedTimeZone, useBookerTimezone, createdAt, updatedAt]
+    relations:
+      - {to: Host, kind: one-to-many, via: Host.eventTypeId}
+      - {to: Availability, kind: one-to-many, via: Availability.eventTypeId}
+      - {to: HashedLink, kind: one-to-many, via: HashedLink.eventTypeId}
+      - {to: SelectedSlot, kind: one-to-many, via: SelectedSlot.eventTypeId}
+      - {to: Booking, kind: one-to-many, via: Booking.eventTypeId}
+  Host:
+    fields: [id, eventTypeId, userId, priority, weight, isFixed, scheduleId]
+    relations:
+      - {to: EventType, kind: many-to-one, via: eventTypeId}
+      - {to: Schedule, kind: many-to-one, via: scheduleId}
+  HashedLink:
+    fields: [id, link, eventTypeId]
+    relations:
+      - {to: EventType, kind: many-to-one, via: eventTypeId}
+  Schedule:
+    fields: [id, userId, name, timeZone]
+    relations:
+      - {to: Availability, kind: one-to-many, via: scheduleId}
+      - {to: Host, kind: one-to-many, via: scheduleId}
+  Availability:
+    fields: [id, userId, eventTypeId, scheduleId, days, startTime, endTime, date]
+    relations:
+      - {to: Schedule, kind: many-to-one, via: scheduleId}
+      - {to: EventType, kind: many-to-one, via: eventTypeId}
+  TravelSchedule:
+    fields: [id, userId, startDate, endDate, timeZone]
+  OutOfOfficeEntry:
+    fields: [id, uuid, userId, start, end, toUserId, reasonId, notes]
+    relations:
+      - {to: Slot, kind: one-to-many, via: "away flag on generated slots (AVL-R08, SLT-R11)"}
+  Slot:
+    fields: [time, userIds, away, fromUser, toUser, reason]
+  SelectedSlot:
+    fields: [id, eventTypeId, userId, slotUtcStartDate, slotUtcEndDate, uid, releaseAt, isSeat]
+    relations:
+      - {to: EventType, kind: many-to-one, via: eventTypeId}
+      - {to: Booking, kind: many-to-one, via: uid}
+  Booking:
+    fields: [id, uid, idempotencyKey, userId, eventTypeId, title, startTime, endTime, status, paid, cancellationReason, rejectionReason, rescheduled, fromReschedule, recurringEventId, rescheduledBy, cancelledBy, iCalUID, iCalSequence, rating, noShowHost, createdAt, updatedAt]
+    relations:
+      - {to: EventType, kind: many-to-one, via: eventTypeId}
+      - {to: Attendee, kind: one-to-many, via: Attendee.bookingId}
+      - {to: BookingReference, kind: one-to-many, via: BookingReference.bookingId}
+      - {to: BookingSeat, kind: one-to-many, via: BookingSeat.bookingId}
+      - {to: Booking, kind: many-to-one, via: recurringEventId}
+  Attendee:
+    fields: [id, email, name, timeZone, locale, bookingId, phoneNumber]
+    relations:
+      - {to: Booking, kind: many-to-one, via: bookingId}
+  BookingReference:
+    fields: [id, type, uid, meetingId, meetingPassword, meetingUrl, bookingId, externalCalendarId]
+    relations:
+      - {to: Booking, kind: many-to-one, via: bookingId}
+  BookingSeat:
+    fields: [id, bookingId, referenceUid, data, metadata]
+    relations:
+      - {to: Booking, kind: many-to-one, via: bookingId}
+      - {to: BookingReference, kind: many-to-one, via: referenceUid}
+contracts:
+  slot_api:
+    kind: http
+    producer: slots
+    consumers: [bookings, event-types]
+    idempotency: "slot reads are side-effect free; reservations are the only mutating step (SLT-R06)"
+    rules: [SLT-R01, SLT-R02, SLT-R03, SLT-R05, SLT-R09, SLT-R10, SLT-R11]
+  slot_reservation:
+    kind: queue
+    producer: slots
+    consumers: [bookings]
+    idempotency: "SelectedSlot unique per (userId, slot start, slot end, uid); releaseAt frees expired holds (SLT-R06, SLT-R07)"
+    on_failure: "expired or failed reservations release the slot; a slot reserved by another uid cannot be re-reserved (SLT-R07)"
+    rules: [SLT-R06, SLT-R07, SLT-R08]
+  availability_resolution:
+    kind: http
+    producer: availability
+    consumers: [slots, bookings]
+    idempotency: "availability computation is deterministic per schedule timezone and date (AVL-R02, AVL-R03)"
+    on_failure: "na: pure computation; invalid ranges are rejected at write time (AVL-R05)"
+    rules: [AVL-R01, AVL-R02, AVL-R03, AVL-R05, AVL-R06, AVL-R08, AVL-R09]
+  booking_lifecycle:
+    kind: http
+    producer: bookings
+    consumers: [bookers, hosts, event-types]
+    idempotency: "idempotencyKey unique per booking; duplicate submissions surface 409 (BKG-R08)"
+    rules: [BKG-R01, BKG-R02, BKG-R03, BKG-R04, BKG-R05, BKG-R08, BKG-R11, BKG-R12, BKG-R13, BKG-R14]
+  booking_webhooks:
+    kind: event
+    producer: bookings
+    consumers: [calendar_providers, payment_providers, video_conferencing_providers, email_recipients]
+    idempotency: "iCalUID plus incrementing iCalSequence make calendar updates idempotent (BKG-R14)"
+    on_failure: "booking state persists even if a downstream webhook fails; reschedule/cancel retries emit updated sequences"
+    rules: [BKG-R08, BKG-R10, BKG-R14]
+external:
+  - bookers
+  - hosts
+  - calendar_providers
+  - payment_providers
+  - video_conferencing_providers
+  - email_recipients
+structure: "apps/web (Next.js), apps/api (REST v2), packages/features (booking, availability), packages/trpc (routers), packages/prisma (schema)"

@@ -1,0 +1,98 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: selling
+prefix: SEL
+summary: Selling cycle from quotation to sales order to delivery note and sales invoice, including derived statuses, credit limits and returns.
+patterns: [state-machine, template-method, observer]
+pattern_details:
+  state-machine:
+    roles:
+      entity: StatusUpdater
+      states: status_map
+      guards: [per_delivered, per_billed, delivery_status, billing_status]
+    evidence: ["erpnext/controllers/status_updater.py"]
+    note: "status_map derives Quotation/Sales Order/Delivery Note status from delivered and billed percentages on every update"
+  template-method:
+    roles:
+      abstract: [AccountsController, StockController, SellingController]
+      concrete: [Quotation, SalesOrder, DeliveryNote, SalesInvoice]
+    evidence: ["erpnext/controllers/selling_controller.py", "erpnext/controllers/stock_controller.py", "erpnext/controllers/accounts_controller.py"]
+    note: "selling doctypes share the fixed validate/submit pipeline and override totals/stock/GL steps"
+  observer:
+    roles:
+      subject: [SalesInvoice, Quotation, SalesOrder]
+      listeners: [sales_invoice_on_submit, sales_invoice_on_cancel, terms_and_conditions.set_terms]
+    evidence: ["erpnext/hooks.py"]
+    note: "doc_events attaches regional e-invoicing handlers and shared terms handling to selling doctypes"
+entities:                   # Entity: [fields]
+  Quotation: [name, quotation_to, party_name, transaction_date, valid_till, status, docstatus, items, grand_total, company]
+  SalesOrder: [name, customer, transaction_date, delivery_date, status, delivery_status, billing_status, advance_payment_status, per_delivered, per_billed, grand_total, company, coupon_code]
+  SalesOrderItem: [item_code, qty, delivered_qty, billed_amt, sales_order, delivery_date, warehouse, sales_invoice]
+  DeliveryNote: [name, customer, posting_date, status, per_billed, is_return, return_against, items, grand_total, company]
+  SalesInvoice: [name, customer, posting_date, due_date, status, outstanding_amount, grand_total, is_return, update_stock, company]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Quotation: "Draft -> Open | Partially Ordered | Ordered | Lost | Cancelled"
+  SalesOrder: "Draft -> On Hold | To Pay | To Deliver and Bill | To Bill | To Deliver | Completed | Closed | Cancelled"
+  DeliveryNote: "Draft -> To Bill | Partially Billed | Completed | Return | Return Issued | Closed | Cancelled"
+  SalesInvoice: "Draft -> Submitted | Paid | Partly Paid | Unpaid | Overdue | Return | Credit Note Issued | Cancelled"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  sales_user: [create, read, update, submit, cancel]
+  system: [recompute_status, mark_overdue]
+rules:
+  SEL-R01: "Every selling document follows the docstatus lifecycle draft -> submitted -> cancelled; only draft documents can be deleted and cancelled documents keep their ledger history."
+  SEL-R02: "Sales Order status is derived, not stored manually: Completed when delivered and billed percentages both reach 100 percent, Cancelled when docstatus is 2, On Hold only via explicit update_status, and otherwise the To Pay/To Deliver and Bill/To Bill/To Deliver combination from per_delivered, per_billed and advance_payment_status."
+  SEL-R03: "A submitted Sales Order cannot be cancelled while it is Closed; the order must first be unclosed through the status endpoint restricted to Draft, On Hold and Closed."
+  SEL-R04: "On Sales Order submit the customer credit limit is validated and stock reservation entries are created when reserve_stock is set, unless the order is subcontracted."
+  SEL-R05: "Ordered quantities are written back to the source Quotation Item rows and the Quotation status is recomputed to Partially Ordered or Ordered from ordered versus requested quantities."
+  SEL-R06: "A Sales Order row delivered by supplier must name the supplier, and cancelling an order is blocked while draft Sales Invoices still reference it."
+  SEL-R07: "Delivery Note status is derived from per_billed: To Bill at zero billed, Partially Billed below 100 percent, Completed at 100 percent, Return Issued when the linked return fully returns it, and Return while an is_return document awaits billing."
+  SEL-R08: "Delivery Note and Sales Invoice may be created as returns only against a submitted original document via is_return and return_against, and use the dedicated return naming series."
+  SEL-R09: "Sales Invoice status moves from Draft to Submitted on submit, to Paid, Partly Paid or Unpaid according to outstanding_amount versus grand_total, and a daily job flips unpaid or partly paid invoices past their payment schedule due date to Overdue."
+  SEL-R10: "A Sales Invoice may skip stock movement entirely when update_stock is off and skip_delivery_note suppresses delivery tracking on the source Sales Order."
+  SEL-R11: "Item prices are resolved through price lists and item price rules at document time, taxes and charges are computed by the taxes-and-totals engine, and discounts may apply on Net Total or Grand Total per document setting."
+  SEL-R12: "Maximum discount limits per customer and item group are validated on selling documents, and coupon codes track used and cancelled counters on submit and cancel."
+  SEL-R13: "Authorization Control validates approving authority on Sales Order and Delivery Note submit when the company configures an approval limit on the document grand total."
+  SEL-R14: "Closing a Sales Order in bulk only applies to submitted documents with per_delivered and per_billed below 100 percent, and each document is permission-checked against the acting user's company scope."
+  SEL-R15: "Single-document and bulk status updates fetch each document with the submit permission so user permissions scoped to a company are enforced before any status change."
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  SEL-UC01:
+    priority: P1
+    story: Sales user quotes a customer and converts the quotation to a sales order
+    rules: [SEL-R05, SEL-R11]
+    acceptance:
+      - "Given an Open quotation with items, when a sales order is created from it, then ordered quantities are written back to the quotation items"
+      - "Given a fully ordered quotation, when statuses are recomputed, then the quotation status becomes Ordered"
+  SEL-UC02:
+    priority: P1
+    story: Sales user delivers goods and bills them against a sales order
+    rules: [SEL-R02, SEL-R07, SEL-R09]
+    acceptance:
+      - "Given a submitted sales order with delivered and billed percentages at 100, when status is recomputed, then the status becomes Completed"
+      - "Given a submitted delivery note with 40 percent billed, when the invoice is submitted, then the delivery note status becomes Partially Billed"
+      - "Given a submitted sales invoice with outstanding amount equal to grand total, when statuses update, then the invoice status becomes Unpaid"
+  SEL-UC03:
+    priority: P1
+    story: Sales user returns delivered goods
+    rules: [SEL-R08]
+    acceptance:
+      - "Given a submitted delivery note, when a return delivery note is created with is_return and return_against set, then the original note is referenced and the return uses the return series"
+  SEL-UC04:
+    priority: P2
+    story: Accounts user collects payment and invoice becomes paid
+    rules: [SEL-R09]
+    acceptance:
+      - "Given a partly paid sales invoice, when a payment fully covers the outstanding amount, then the invoice status becomes Paid"
+      - "Given an unpaid invoice whose payment schedule due date passed, when the daily job runs, then the status becomes Overdue"
+  SEL-UC05:
+    priority: P2
+    story: Sales user honours credit limit and approval thresholds
+    rules: [SEL-R04, SEL-R13]
+    acceptance:
+      - "Given a customer over its credit limit, when a sales order is submitted, then submission is rejected unless the credit check is bypassed"
+      - "Given an order above the configured approval limit, when submitted, then approving authority validation runs"
+edge_cases:                 # "situation -> SEL-R01" (each one points to a rule)
+  - "Sales order cancelled while Closed -> SEL-R03"
+  - "Cancel sales order with draft sales invoice linked -> SEL-R06"
+  - "Return document without return_against original -> SEL-R08"
+  - "Sales order row drop-shipped without supplier -> SEL-R06"
+  - "Invoice with update_stock disabled still billed -> SEL-R10"

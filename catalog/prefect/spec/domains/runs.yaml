@@ -1,0 +1,94 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: runs
+prefix: RUN
+summary: "Flow run lifecycle: scheduler-created scheduled runs, late marking, run counting, empirical policy, worker dispatch, cancellation cleanup, logs and events."
+patterns: [embedded-queue, observer]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: server services
+      workers: [Scheduler, LateRuns, CancellationCleanup, CleanupReconciler, PauseExpirations, Repossessor, TaskRunRecorder]
+    evidence: ["src/prefect/server/services/scheduler.py", "src/prefect/server/services/late_runs.py", "src/prefect/server/services/cancellation_cleanup.py", "src/prefect/server/services/base.py"]
+    note: "long-running in-server services poll the DB to materialize scheduled runs, mark late runs and reap cancellations"
+  observer:
+    roles:
+      subject: flow/task run events
+      listeners: [events subscribers, automations, FlowRunSubscriber]
+    evidence: ["src/prefect/events/subscribers.py", "src/prefect/events/clients.py", "src/prefect/events/worker.py"]
+    note: "run lifecycle emits prefect.* events consumed by websocket subscribers and automation triggers"
+entities:
+  FlowRun:
+  - id
+  - name
+  - flow_id
+  - deployment_id
+  - state
+  - parameters
+  - run_count
+  - empirical_policy
+  - scheduled_time
+  - next_scheduled_start_time
+  - infrastructure_pid
+  - tags
+  FlowRunState:
+  - flow_run_id
+  - state
+  TaskRunRecorder:
+  - flow_run_id
+  - task_key
+  - dynamic_key
+states:
+  FlowRun: scheduled -> late -> pending -> running -> completed | failed | cancelled | crashed
+permissions:
+  operator: [trigger_run, cancel_run, read_run, read_logs]
+  worker_operator: [update_run_state, stream_logs]
+  viewer: [read_run, read_logs]
+rules:
+  RUN-R01: A perpetual scheduler service creates scheduled flow runs from active deployment schedules in bounded batches.
+  RUN-R02: A scheduled run becomes eligible only when its scheduled time is reached; workers ignore future runs.
+  RUN-R03: A run that misses its scheduled window is marked late by a dedicated monitor service.
+  RUN-R04: run_count increments on each execution attempt and bounds retry eligibility.
+  RUN-R05: The empirical policy snapshot records runtime settings such as retries and retry delay for observability.
+  RUN-R06: Job variables and infrastructure overrides are applied when a worker dispatches the run.
+  RUN-R07: Cancellation sends a cleanup message to the worker; the run ends cancelled on confirmation or crashed on timeout.
+  RUN-R08: Run logs and events stream to the server over WebSocket subscriptions and persist through buffered writers.
+  RUN-R09: Task run records upsert by flow run, task key and dynamic key so retries update rather than duplicate.
+  RUN-R10: Flow run names default to a timestamped value and can be customized per run.
+  RUN-R11: Subflow runs link to their parent task run so hierarchies are navigable.
+  RUN-R12: Run parameters are stored with the flow run input so executions are reproducible.
+use_cases:
+  RUN-UC01:
+    priority: P1
+    story: Scheduler materializes deployment schedules into flow runs
+    rules:
+    - RUN-R01
+    - RUN-R02
+    acceptance:
+    - Given a deployment with an hourly schedule, when the scheduler iterates, then a scheduled run exists for each occurrence within the configured bounds
+  RUN-UC02:
+    priority: P1
+    story: Overdue run is flagged late
+    rules:
+    - RUN-R03
+    acceptance:
+    - Given a scheduled run whose time passed without pickup, when the late monitor evaluates it, then its state becomes late
+  RUN-UC03:
+    priority: P2
+    story: Operator cancels a stuck run
+    rules:
+    - RUN-R07
+    acceptance:
+    - Given a running flow, when cancel is requested, then the worker receives cleanup and the run ends cancelled or crashed
+  RUN-UC04:
+    priority: P2
+    story: Task retries update the same task run record
+    rules:
+    - RUN-R09
+    acceptance:
+    - Given a task that retries, when each attempt reports state, then the same task run row is updated rather than duplicated
+edge_cases:
+- Scheduler downtime misses occurrences -> RUN-R03
+- Worker dies mid-run -> RUN-R07
+- Duplicate task events from concurrent recorders -> RUN-R09
+- Parameters too large -> FLW-R11

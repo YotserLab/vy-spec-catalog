@@ -1,0 +1,107 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: execution
+prefix: EXE
+summary: Task execution of selected manifest nodes on a thread pool with statuses, dependency-aware skipping, hooks and retry.
+patterns: [template-method, embedded-queue, observer]
+pattern_details:
+  template-method:
+    roles:
+      skeleton: BaseRunner.run_with_hooks
+      steps: [before_execute, safe_run, after_execute]
+      overrides: [CompileRunner, ModelRunner, MicrobatchModelRunner]
+    evidence: ["core/dbt/task/base.py", "core/dbt/task/compile.py", "core/dbt/task/run.py"]
+    note: "run_with_hooks fixes skip/before/execute/after ordering; subclasses implement execute() per node kind"
+  embedded-queue:
+    roles:
+      queue: GraphRunnableTask.run_queue
+      pool: DbtThreadPool
+      scheduler: handle_job_queue
+    evidence: ["core/dbt/task/runnable.py", "core/dbt/graph/thread_pool.py", "core/dbt/graph/queue.py"]
+    note: "nodes are submitted to an in-process thread pool whose queue unlocks dependents as parents finish"
+  observer:
+    roles:
+      subject: [ModelRunner, GraphRunnableTask]
+      listeners: [safe_run_hooks, RunHookType, update_event_status]
+    evidence: ["core/dbt/task/run.py", "core/dbt/node_types.py"]
+    note: "on-run-start/on-run-end hook nodes fire around task execution; node event status updates stream to listeners"
+entities:
+  ExecutionResult:
+  - results
+  - elapsed_time
+  NodeResult:
+  - node
+  - status
+  - timing
+  - thread_id
+  - execution_time
+  - adapter_response
+  - message
+  - failures
+  RunStatus:
+  - success
+  - error
+  - fail
+  - warn
+  - skipped
+  - partial_success
+  - no_op
+  BatchResult:
+  - batch_results
+states:
+  NodeResult: "queued -> running -> success | error | fail | warn | skipped | partial success"
+permissions:
+  analytics_engineer:
+  - run_dbt_commands
+  data_platform_engineer:
+  - run_dbt_commands
+  - retry_failed_runs
+rules:
+  EXE-R01: "Each command maps to executable node types: run executes models, test executes tests, seed loads seeds, snapshot executes snapshots, build executes models, tests, seeds and snapshots together."
+  EXE-R02: "dbt build schedules nodes in dependency order so every parent finishes before its children start."
+  EXE-R03: "Selected nodes run in parallel on a thread pool whose size is bounded by the configured threads value."
+  EXE-R04: "When a node finishes in error, fail or partial success, every downstream dependent node is marked skipped without being executed."
+  EXE-R05: "A run is considered successful only when no node ends in error, fail, runtime error, partial success or skipped; warn results do not fail the run."
+  EXE-R06: "dbt retry reads the previous run_results.json and re-executes only nodes whose last status was error, fail, skipped, runtime error or partial success."
+  EXE-R07: "With fail-fast enabled, the first node error stops scheduling new nodes and cancels remaining work."
+  EXE-R08: "on-run-start hooks execute once before the node queue and on-run-end hooks once after it, inside the same invocation."
+  EXE-R09: "Every executed node produces a result recording status, timing breakdown, thread id, adapter response, message and failure count."
+  EXE-R10: "A seed task loads CSV rows into a warehouse table, replacing existing contents on full refresh and appending otherwise."
+  EXE-R11: "A snapshot task reads configured strategies to detect changed rows and inserts or updates the snapshot table accordingly."
+  EXE-R12: "A test task fails a node when its failing row count is greater than zero; a warn severity records warn instead of failing."
+  EXE-R13: "dbt compile renders each selected node's executable SQL into target/compiled without running it against the warehouse."
+  EXE-R14: "dbt retry reuses the flags of the original invocation, allowing only vars and threads to be overridden on the retry command line."
+  EXE-R15: "Microbatch models execute in time-windowed batches; a partial batch failure yields partial success and per-batch detail is written to batch_results.json."
+use_cases:
+  EXE-UC01:
+    priority: P1
+    story: Engineer runs a full dbt build and gets a pass or fail verdict
+    rules: [EXE-R01, EXE-R02, EXE-R05, EXE-R09]
+    acceptance:
+      - "Given selected models and tests, when dbt build runs, then parents complete before children and the run succeeds only with zero errors, fails or skips"
+      - "Given one failing model, when the run finishes, then its dependents are skipped and run_results.json records each node status"
+  EXE-UC02:
+    priority: P1
+    story: Engineer retries only the nodes that failed in the previous run
+    rules: [EXE-R06, EXE-R14]
+    acceptance:
+      - "Given a run_results.json with two errors and five successes, when dbt retry runs, then only the two failed nodes execute"
+      - "Given retry with --vars override, when the retried nodes compile, then the new vars apply"
+  EXE-UC03:
+    priority: P2
+    story: Engineer stops a long run early when something is wrong
+    rules: [EXE-R04, EXE-R07]
+    acceptance:
+      - "Given fail-fast enabled and an early node error, when the queue continues, then no new nodes are scheduled"
+      - "Given a node error without fail-fast, when dependents are reached, then they are marked skipped"
+  EXE-UC04:
+    priority: P3
+    story: Engineer runs a microbatch model over a backfill window
+    rules: [EXE-R15]
+    acceptance:
+      - "Given a microbatch model with a lookback window, when it runs, then batches execute per window and partial failures report partial success"
+edge_cases:
+  - "Node error with downstream dependents -> EXE-R04"
+  - "All nodes succeed but one is skipped as exposure -> EXE-R05"
+  - "Retry without a previous run_results.json -> EXE-R06"
+  - "Adapter returns warnings only -> EXE-R05"

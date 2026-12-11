@@ -1,0 +1,198 @@
+domain: experiments
+prefix: EXP
+summary: Experiment lifecycle with phases, variations, linked features, bandits, holdouts, analysis settings and scheduled status updates.
+patterns: [state-machine, template-method, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      context: Experiment
+      states: [draft, running, stopped]
+      transitions: [startExperiment, stopExperiment, updateExperimentStatus]
+    evidence: ["packages/back-end/src/models/ExperimentModel.ts", "packages/back-end/src/jobs/updateExperimentStatus.ts"]
+    note: "status field drives lifecycle; scheduled job auto-starts and auto-stops by phase dates"
+  template-method:
+    roles:
+      template: QueryRunner
+      steps: [checkPermissions, startQueries, runAnalysis, getLatestModel, updateModel]
+      impls: [ExperimentResultsQueryRunner, ExperimentIncrementalRefreshQueryRunner, PastExperimentsQueryRunner]
+    evidence: ["packages/back-end/src/queryRunners/QueryRunner.ts", "packages/back-end/src/queryRunners/ExperimentResultsQueryRunner.ts"]
+    note: "abstract QueryRunner fixes the run lifecycle; runners override query and analysis steps"
+  embedded-queue:
+    roles:
+      scheduler: init/queue.ts
+      jobs: [updateExperimentResults, updateExperimentStatus, updateContextualBanditResults, updateHoldoutStatus]
+    evidence: ["packages/back-end/src/init/queue.ts", "packages/back-end/src/jobs/"]
+    note: "Agenda jobs refresh results and status inside the app"
+entities:
+  Experiment:
+  - id
+  - organization
+  - project
+  - status
+  - type
+  - phases
+  - variations
+  - hash_attribute
+  - fallback_attribute
+  - hash_version
+  - goal_metrics
+  - secondary_metrics
+  - guardrail_metrics
+  - activation_metric
+  - datasource
+  - exposure_query_id
+  - segment
+  - linked_features
+  - pending_feature_drafts
+  - pending_feature_unlinks
+  - released_variation_id
+  - exclude_from_payload
+  - results
+  - winner
+  - archived
+  - holdout_id
+  - bandit_stage
+  - stats_engine
+  - auto_snapshots
+  - status_update_schedule
+  - analysis_summary
+  ExperimentPhase:
+  - date_started
+  - date_ended
+  - name
+  - reason
+  - coverage
+  - condition
+  - namespace
+  - seed
+  - variation_weights
+  - variations
+  - bandit_events
+  Variation:
+  - id
+  - key
+  - name
+  - description
+  - screenshots
+  Holdout:
+  - id
+  - organization
+  - projects
+  - analysis_settings
+states:
+  Experiment: draft -> running -> stopped
+permissions:
+  admin:
+  - manage_all_experiments
+  experimenter:
+  - create_experiment
+  - edit_experiment
+  - run_experiment
+  - link_features
+  analyst:
+  - view_experiment
+  - update_analysis
+  - run_queries
+  engineer:
+  - link_features
+  - view_experiment
+  project_admin:
+  - create_experiment
+  - run_experiment
+  viewer:
+  - view_experiment
+rules:
+  EXP-R01: Experiment status is draft, running or stopped; archived is a separate flag, and a holdout or multi-armed-bandit type is recorded
+    independently of status.
+  EXP-R02: Cluster-randomized experiments cannot run as multi-armed bandits; the combination is rejected at validation.
+  EXP-R03: Each phase captures its targeting condition, namespace, coverage, seed and variation weights; stopping closes the open phase with
+    date_ended and retargeting or restarting opens a new phase.
+  EXP-R04: Visitors bucket deterministically by hash_attribute with an optional fallback_attribute under hash_version 1 or 2, and each
+    phase's variation weights decide assignment.
+  EXP-R05: A stopped experiment records a results verdict of dnf, won, lost or inconclusive plus the winning variation index, and
+    released_variation_id controls which value the flag serves afterwards.
+  EXP-R06: exclude_from_payload removes the experiment's rule from SDK payloads, while a released variation keeps a temp-rollout rule serving
+    that variation.
+  EXP-R07: Linked features hold experiment-ref rules; drafts queued in pending_feature_drafts are merged sequentially when status becomes
+    running, one row per feature and revision version pair.
+  EXP-R08: Unlinking a flag that still carries the experiment's live rule queues it in pending_feature_unlinks until neither live nor any open
+    draft holds the rule.
+  EXP-R09: Bandits run an explore stage then exploit or paused; bandit events record each weight update with its snapshot, and burn-in,
+    schedule and conversion-window settings drive the cadence.
+  EXP-R10: Analysis settings are per experiment; the stats engine is bayesian or frequentist, sequential testing carries a tuning parameter,
+    regression adjustment is optional, and the attribution model is first_exposure, experiment_duration or lookback_override.
+  EXP-R11: Metric overrides on the experiment adjust conversion windows, delays, priors and regression adjustment per metric without mutating
+    the shared metric definition.
+  EXP-R12: Guardrail metric failures, sample-ratio mismatch and multiple exposures feed the analysis summary health and trigger experiment
+    notifications such as srm, guardrail_failed, significance, ending_soon, stale and underpowered.
+  EXP-R13: A status update schedule plans a future start or stop; a failed scheduled update is parked in scheduled_status_update_failure
+    until a new one is staged.
+  EXP-R14: auto_snapshots refreshes analysis on a cadence driven by last and next snapshot attempt timestamps, and an experiment may opt out
+    with disable_auto_snapshots.
+  EXP-R15: Running or stopping an experiment requires the environment-scoped run permission in every environment the experiment touches.
+use_cases:
+  EXP-UC01:
+    priority: P1
+    story: Experimenter links a flag, starts an experiment and the queued drafts land
+    rules:
+    - EXP-R01
+    - EXP-R05
+    - EXP-R07
+    acceptance:
+    - Given a draft flag revision queued in pending_feature_drafts, when the experiment starts running, then the queued drafts merge in order
+    - Given an experiment-ref rule on a flag, when the experiment is draft and the connection excludes draft refs, then the rule is absent
+      from the payload
+  EXP-UC02:
+    priority: P1
+    story: Experimenter stops an experiment and releases a winner
+    rules:
+    - EXP-R05
+    - EXP-R06
+    - EXP-R08
+    acceptance:
+    - Given a running experiment, when it is stopped with result won and a winner, then released_variation_id is set and the flag keeps
+      serving that variation
+    - Given a stopped experiment with exclude_from_payload, when the payload compiles, then its rule is absent
+  EXP-UC03:
+    priority: P2
+    story: Experimenter changes targeting mid-flight and a new phase opens
+    rules:
+    - EXP-R03
+    - EXP-R04
+    acceptance:
+    - Given a running experiment whose coverage changes, when the change lands, then the current phase closes with date_ended and a new phase
+      begins with its own seed and weights
+  EXP-UC04:
+    priority: P2
+    story: Analyst watches health and gets notified on guardrail failure
+    rules:
+    - EXP-R11
+    - EXP-R12
+    - EXP-R14
+    acceptance:
+    - Given a guardrail metric breaching its threshold on a fresh snapshot, when the snapshot lands, then the analysis summary health flags it
+      and a guardrail_failed notification fires
+    - Given an experiment with disable_auto_snapshots, when the scheduler runs, then no snapshot is attempted for it
+  EXP-UC05:
+    priority: P3
+    story: Experimenter schedules an automatic stop date
+    rules:
+    - EXP-R13
+    - EXP-R15
+    acceptance:
+    - Given a scheduled stop reaching its date, when the scheduled job runs and the caller lacks run authority in a touched environment, then
+      the update fails and is parked
+    - Given a parked schedule failure, when a new schedule is staged, then the failure record clears
+  EXP-UC06:
+    priority: P3
+    story: Experimenter runs a bandit with burn-in
+    rules:
+    - EXP-R02
+    - EXP-R09
+    acceptance:
+    - Given a cluster-randomized assignment, when the experiment type is set to multi-armed-bandit, then validation rejects the combination
+    - Given a bandit past burn-in, when a snapshot lands, then a bandit event records the updated weights
+edge_cases:
+- Multiple queued drafts for the same feature merge sequentially at experiment start -> EXP-R07
+- An unlinked flag waits until no live rule or open draft still references the experiment -> EXP-R08
+- A scheduled status update that fails stays parked until another schedule is staged -> EXP-R13

@@ -1,0 +1,172 @@
+domain: organization
+prefix: ORG
+summary: Tenant structure and membership - organizations, workspaces, roles, teams with per-workspace permissions, invites, API keys and retention policies.
+patterns: [outbox, rbac-matrix]
+pattern_details:
+  outbox:
+    roles:
+      outbox: authzedOutbox table
+      dispatcher: outbox worker
+      target: SpiceDB relationships
+    evidence: ["apps/web/lib/authzed/outbox-repository.ts", "apps/web/lib/authzed/"]
+    note: "authorization relationship changes are written to an outbox and delivered to SpiceDB with backoff and dead-lettering"
+  rbac-matrix:
+    roles:
+      actors: [owner, manager, member, billing admin]
+      resolver: SpiceDB via authzed client + workspace role checks
+      scope: organization/workspace
+    evidence: ["apps/web/lib/authzed/", "apps/web/modules/api/lib/"]
+    note: "roles grant per-workspace permission sets enforced through SpiceDB relationship checks; API keys and retention policies."
+entities:
+  Organization:
+  - id
+  - name
+  - billing
+  - isAIEnabled
+  - limits
+  - isContactsEnabled
+  - isResponseMetadataEnabled
+  - isInAppSurveyEnabled
+  - retentionPolicy
+  Workspace:
+  - id
+  - name
+  - organizationId
+  - slug
+  - retentionPolicy
+  Team:
+  - id
+  - name
+  - organizationId
+  TeamUser:
+  - teamId
+  - userId
+  - role
+  WorkspaceTeam:
+  - workspaceId
+  - teamId
+  - permission
+  Membership:
+  - organizationId
+  - userId
+  - role
+  - status
+  Invite:
+  - id
+  - email
+  - name
+  - organizationId
+  - role
+  - teamIds
+  - expiresAt
+  - accepted
+  ApiKey:
+  - id
+  - hashedKey
+  - label
+  - organizationId
+  ApiKeyWorkspace:
+  - apiKeyId
+  - workspaceId
+  - permission
+  RetentionPolicy:
+  - id
+  - scope
+  - responsesDays
+  - contactsDays
+  - action
+  - warnDays
+  RetentionExemption:
+  - id
+  - retentionPolicyId
+  - targetType
+  - targetId
+states:
+  Membership: pending -> active | inactive
+permissions:
+  owner:
+  - manage_organization
+  - manage_workspaces
+  - manage_teams
+  - manage_invites
+  - manage_api_keys
+  - manage_retention_policy
+  manager:
+  - manage_workspaces
+  - manage_teams
+  - manage_invites
+  - manage_api_keys
+  member:
+  - read_organization
+  api_client:
+  - act_within_key_permissions
+rules:
+  ORG-R01: An organization groups members and workspaces; every survey, contact, webhook and integration hangs off a workspace
+    inside one organization.
+  ORG-R02: A membership role is owner, manager or member; billing.payments.stripe from billing is gated to the owner.
+  ORG-R03: A team assigns users a team role of admin or contributor; a team admin may edit the team's own membership but has no
+    organization role.
+  ORG-R04: A team is granted per-workspace permission of read, readWrite or manage; workspace manage resolves from membership
+    role or team grants and lets a manager edit survey-level fields such as visibility.
+  ORG-R05: An invite binds an email to an organization role and optional team grants until it is accepted or expires.
+  ORG-R06: An API key holds per-workspace permissions of read, write or manage; permissionRequirements make handlers declare
+    the level each operation needs.
+  ORG-R07: Auth is established once per call and passed as context so workspace ownership is rechecked per request against the
+    session or key.
+  ORG-R08: Workspace creation seeds a default segment, the default language and starter action classes, and personal-account
+    workspaces seed nothing so their idempotent flag skips recreating starter data.
+  ORG-R09: A retention policy declares response and contact day limits plus an action of delete or anonymize; warnDays warns
+    before the destructive action.
+  ORG-R10: A retention exemption protects a single survey or contact and is enforced by a partial unique index on its target
+    type and target id.
+  ORG-R11: Organization feature flags such as contacts, response metadata and in-app surveys gate whole capability groups at
+    the permission layer rather than per endpoint.
+use_cases:
+  ORG-UC01:
+    priority: P1
+    story: Manager grants a team controlled workspace access
+    rules:
+    - ORG-R03
+    - ORG-R04
+    acceptance:
+    - Given a team granted readWrite on workspace A only, when a team member edits a survey in workspace B, then the edit
+      is denied
+    - Given a team admin who is not an organization manager, when they add a user to their own team, then it is allowed
+  ORG-UC02:
+    priority: P1
+    story: Owner scopes an API key per workspace
+    rules:
+    - ORG-R06
+    - ORG-R07
+    acceptance:
+    - Given a key with write on workspace A, when it calls a write endpoint for workspace B, then it is denied
+    - Given a key with only read permission, when it calls a manage operation, then it is denied
+  ORG-UC03:
+    priority: P2
+    story: Owner invites a member directly into teams
+    rules:
+    - ORG-R05
+    acceptance:
+    - Given an invite carrying team grants, when the invitee accepts, then the membership and team roles are created
+    - Given an expired invite, when the invitee accepts, then it is rejected
+  ORG-UC04:
+    priority: P2
+    story: Retention exempts protected targets
+    rules:
+    - ORG-R09
+    - ORG-R10
+    acceptance:
+    - Given a survey under an exemption, when the retention sweep runs, then its responses are kept
+    - Given a second exemption for the same survey, when it is created, then the unique index rejects the duplicate
+  ORG-UC05:
+    priority: P3
+    story: Feature flags gate whole capability groups
+    rules:
+    - ORG-R11
+    acceptance:
+    - Given contacts disabled, when a response links a contactId, then it is refused
+edge_cases:
+- A team admin promoting a teammate works even with no organization role -> ORG-R03
+- Inviting an email that already belongs to a member is rejected -> ORG-R05
+- A workspace created for a personal account seeds no starter data -> ORG-R08
+- An exemption on a deleted target is cleaned up with the target -> ORG-R10

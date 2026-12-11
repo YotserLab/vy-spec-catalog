@@ -1,0 +1,129 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: controllers
+prefix: CTR
+summary: Controller reconciliation in kube-controller-manager - workqueue rate limiting, leader election, garbage collection with cascading policies, and the workload controllers for deployments, replicasets, jobs, daemonsets and statefulsets.
+patterns: [embedded-queue, observer, template-method]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: workqueue.RateLimitingInterface
+      consumers: [DeploymentController, ReplicaSetController, JobController, DaemonSetController, StatefulSetController]
+      producer: controller sync handlers / informers
+    evidence: ["staging/src/k8s.io/client-go/util/workqueue/", "pkg/controller/deployment/deployment_controller.go"]
+    note: "per-key rate-limited queues with exponential backoff; processNextWorkItem dequeues and calls syncHandler"
+  observer:
+    roles:
+      subject: [informers via tools/cache]
+      listeners: [controller event handlers enqueueing keys]
+    evidence: ["staging/src/k8s.io/client-go/tools/cache/controller.go", "pkg/controller/deployment/deployment_controller.go"]
+    note: "informers watch API objects and enqueue reconciliation keys on change"
+  template-method:
+    roles:
+      abstract: controller worker loop
+      concrete: [DeploymentController, ReplicaSetController, JobController]
+    evidence: ["pkg/controller/deployment/deployment_controller.go"]
+    note: "worker/processNextWorkItem/handleErr skeleton fixed; syncHandler is the overridden step"
+entities:
+  Controller:
+  - name
+  - workqueue
+  - sync_handler
+  - rate_limiter
+  ReplicaSet:
+  - spec.replicas
+  - spec.selector
+  - status.replicas
+  - status.ready_replicas
+  Deployment:
+  - spec.replicas
+  - spec.strategy
+  - spec.revision_history_limit
+  - status.conditions
+  Job:
+  - spec.completions
+  - spec.parallelism
+  - spec.backoff_limit
+  - spec.ttl_seconds_after_finished
+  - spec.active_deadline_seconds
+  DaemonSet:
+  - spec.template
+  - spec.update_strategy
+  StatefulSet:
+  - spec.service_name
+  - spec.pod_management_policy
+  - spec.update_strategy
+  GarbageCollector:
+  - graph
+  - attempt_to_delete
+  Pod:
+  - phase
+  - spec.node_name
+  - status.container_statuses
+states:
+  Pod: pending -> running -> succeeded | failed | unknown
+  Deployment: progressing -> available | degraded -> progressing
+  ReplicaSet: scaling -> scaled
+  Job: active -> succeeded | failed
+permissions:
+  cluster_admin: [run_controller_manager, configure_leader_election, scale_workloads]
+  workload_owner: [create_workloads_via_api, not_run_controllers_directly]
+  controller: [watch_and_update_owned_objects, create_pods_replicasets, delete_orphaned_objects]
+rules:
+  CTR-R01: Each controller watches owned resources through informers and enqueues affected keys into a rate-limited workqueue; sync failures requeue with exponential backoff up to a configured cap.
+  CTR-R02: With leader election enabled, only the Lease holder runs controller loops; losing the lease stops reconciliation and another replica takes over after lease expiry.
+  CTR-R03: The garbage collector builds a dependency graph from ownerReferences; an object whose owners are all deleted and that has no finalizers blocking it is deleted by the GC.
+  CTR-R04: "Cascading deletion uses the owner's propagation policy: Orphan clears dependents' ownerReferences, Background deletes dependents after owner removal, Foreground adds a foregroundDeletion finalizer to the owner until dependents are gone."
+  CTR-R05: A ReplicaSet maintains spec.replicas pods matching its selector by creating missing pods and deleting surplus ones, respecting pod disruption constraints.
+  CTR-R06: A Deployment owns ReplicaSets; rolling update strategy scales up new ReplicaSet while scaling down old within maxSurge and maxUnavailable bounds, and records revision history up to revisionHistoryLimit.
+  CTR-R07: Deployment validation requires at least one of maxUnavailable or maxSurge to be non-zero; maxUnavailable may not exceed 100% of replicas.
+  CTR-R08: A Job creates pods until completions succeed pods are counted; pod failures count against backoffLimit and exceeding it marks the Job failed; parallelism caps concurrent pods.
+  CTR-R09: Job pod templates must use restartPolicy Never or OnFailure (not Always); podFailurePolicy can mark pods Failed without counting against backoffLimit.
+  CTR-R10: A Job with ttlSecondsAfterFinished is automatically deleted by the TTL controller a configurable time after it reaches a terminal condition (Complete or Failed).
+  CTR-R11: A DaemonSet ensures one pod per schedulable node matching its nodeSelector/nodeAffinity, tolerating taints per its update strategy (RollingUpdate or OnDelete).
+  CTR-R12: A StatefulSet provides stable pod names (ordinal suffixes), stable network identity via its governing Service, and ordered pod management (OrderedReady by default) plus RollingUpdate or OnDelete strategies.
+  CTR-R13: "The namespace controller finalizes namespace deletion: on Terminating it deletes all namespaced resources, then removes its own finalizer to complete deletion."
+  CTR-R14: Controllers write status through status subresources using resourceVersion-aware updates; conflicts trigger requeue rather than blind overwrite.
+  CTR-R15: CronJob (batch/v1) creates Jobs on a schedule with concurrencyPolicy controlling overlap (Allow, Forbid, Replace) and startingDeadlineSeconds bounding missed schedules.
+use_cases:
+  CTR-UC01:
+    priority: P1
+    story: ReplicaSet keeps the desired replica count of matching pods
+    rules: [CTR-R01, CTR-R05]
+    acceptance:
+    - "Given a ReplicaSet with replicas=3 and only 2 matching pods, when sync runs, then a third pod is created"
+    - "Given a sync error, when the handler fails, then the key is requeued with exponential backoff"
+  CTR-UC02:
+    priority: P1
+    story: Deployment performs a rolling update within surge/unavailable bounds
+    rules: [CTR-R06, CTR-R07]
+    acceptance:
+    - "Given a Deployment updating image with maxSurge=1 and maxUnavailable=0, when sync runs, then a new ReplicaSet pod is created before any old pod is removed"
+    - "Given maxSurge=0 and maxUnavailable=0, when validation runs, then the update is rejected"
+  CTR-UC03:
+    priority: P1
+    story: Garbage collection removes objects whose owners are gone
+    rules: [CTR-R03, CTR-R04]
+    acceptance:
+    - "Given Pods owned by a ReplicaSet deleted with Background propagation, when the GC observes missing owners, then the pods are deleted"
+    - "Given a delete with Orphan propagation, when the owner is removed, then dependents remain with ownerReferences cleared"
+  CTR-UC04:
+    priority: P1
+    story: Job runs to completion or fails after backoff limit
+    rules: [CTR-R08, CTR-R09, CTR-R10]
+    acceptance:
+    - "Given a Job with completions=3 and backoffLimit=2, when three pods succeed, then the Job is marked Complete"
+    - "Given three pod failures exceeding backoffLimit, when sync evaluates, then the Job is marked Failed"
+  CTR-UC05:
+    priority: P2
+    story: DaemonSet and StatefulSet provide per-node and ordered pod placement
+    rules: [CTR-R11, CTR-R12, CTR-R15]
+    acceptance:
+    - "Given a DaemonSet, when a new node joins, then a matching pod is scheduled onto it"
+    - "Given a StatefulSet with 3 replicas, when pods are created, then they are named with ordinals 0,1,2 in order"
+edge_cases:
+- Controller manager loses leader lease mid-sync -> CTR-R02
+- Owner deleted while dependents still terminating under Foreground -> CTR-R04
+- Job pod fails with restartPolicy Always -> CTR-R09
+- CronJob schedule overlaps previous run -> CTR-R15
+- Sync conflict on status update -> CTR-R14

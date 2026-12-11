@@ -1,0 +1,91 @@
+domain: streams
+prefix: STR
+summary: Stream routing configuration that decides which messages belong to which index set and outputs.
+patterns: [strategy, observer, cache]
+pattern_details:
+  strategy:
+    roles:
+      context: "stream rule evaluation per message"
+      strategy: StreamRuleMatcher
+      impls: [AlwaysMatcher, ExactMatcher, RegexMatcher, ContainsMatcher, GreaterMatcher, SmallerMatcher, FieldPresenceMatcher, InputMatcher]
+    evidence: ["graylog2-server/src/main/java/org/graylog2/streams/matchers/"]
+    note: "each stream rule selects a matcher implementation by its type"
+  observer:
+    roles:
+      subject: "Guava EventBus stream lifecycle events (StreamsChangedEvent, StreamDeletedEvent, StreamRenamedEvent)"
+      listeners: [DefaultStreamChangeHandler, StreamCache]
+    evidence: ["graylog2-server/src/main/java/org/graylog2/streams/events/", "graylog2-server/src/main/java/org/graylog2/streams/DefaultStreamChangeHandler.java", "graylog2-server/src/main/java/org/graylog2/streams/StreamCache.java"]
+    note: "stream changes are published on the EventBus; subscribers react and invalidate caches"
+  cache:
+    roles:
+      cache: StreamCache
+      store: "Guava LoadingCache title/system-stream maps"
+      invalidator: "@Subscribe on stream events"
+    evidence: ["graylog2-server/src/main/java/org/graylog2/streams/StreamCache.java"]
+    note: "stream lookups memoized and invalidated per affected stream id on change events"
+entities:
+  Stream: [id, title, description, disabled, matching_type, stream_rules, output_ids, index_set_id, creator_user_id, created_at, is_default, remove_matches_from_default_stream, content_pack, categories, is_editable, is_paused]
+  StreamRule: [id, type, field, value, stream_id]
+  IndexSet: [id, title, index_prefix, rotation_strategy, retention_strategy]
+  StreamOutput: [id, output_id]
+states:
+  Stream: "enabled -> disabled (paused) -> enabled"
+permissions:
+  admin: [create, edit, changestate, delete, assign_outputs, read]
+  operator: [create, edit, changestate, read]
+  analyst: [read]
+rules:
+  STR-R01: A stream rule type is one of exact, regex, greater, smaller, presence, contains, always_match and match_input.
+  STR-R02: A stream evaluates all its rules under matching_type AND or OR; the default is AND and an unknown value is rejected.
+  STR-R03: An always_match rule matches every message without inspecting fields.
+  STR-R04: A match_input rule matches only messages produced by the referenced input.
+  STR-R05: Messages not matched by any non-default stream remain assigned to the default system stream.
+  STR-R06: When a stream sets remove_matches_from_default_stream, messages matching it are removed from the default stream assignment.
+  STR-R07: Each stream references exactly one index_set_id; updates reject nonexistent, non-writable or non-regular index sets.
+  STR-R08: Streams bind outputs via output_ids; added outputs accumulate as a set and removed outputs are pulled individually.
+  STR-R09: System streams (default, failures, events, system events) have fixed ids and are not editable through normal CRUD.
+  STR-R10: Stream deletion runs registered deletion guards first and is rejected with StreamGuardException when a guard fails.
+  STR-R11: Pausing a stream sets disabled to true and resuming sets it to false; both publish a StreamsChangedEvent.
+  STR-R12: Every stream change publishes a StreamsChangedEvent that forces every node to rebuild its router engine with a new fingerprint.
+  STR-R13: Stream titles are trimmed on create and update; a rename publishes a StreamRenamedEvent to the cluster.
+  STR-R14: Streams contributed by content packs record content_pack provenance and keep is_editable semantics instead of looking user-created.
+use_cases:
+  STR-UC01:
+    priority: P1
+    story: Admin creates a stream that routes messages matching a rule into a dedicated index set
+    rules: [STR-R01, STR-R02, STR-R07]
+    acceptance:
+      - "Given a stream with matching_type AND and two rules, when a message matches only one rule, then it is not routed to that stream"
+      - "Given matching_type OR with the same rules, when a message matches one rule, then it is routed to the stream"
+      - "Given an index set id that does not exist, when the stream is updated, then the update is rejected"
+  STR-UC02:
+    priority: P1
+    story: Operator pauses a noisy stream without deleting its configuration
+    rules: [STR-R11, STR-R12]
+    acceptance:
+      - "Given an enabled stream, when the operator pauses it, then disabled becomes true and a StreamsChangedEvent is published"
+      - "Given a paused stream, when the operator resumes it, then disabled becomes false"
+  STR-UC03:
+    priority: P1
+    story: Messages flow through the router engine and land in the default stream when nothing matches
+    rules: [STR-R03, STR-R05, STR-R06]
+    acceptance:
+      - "Given no stream rule matches a message, when routing runs, then the message keeps the default stream assignment"
+      - "Given a stream with remove_matches_from_default_stream, when a message matches it, then the message is removed from the default stream"
+  STR-UC04:
+    priority: P2
+    story: Admin deletes a stream that is still referenced by a guard
+    rules: [STR-R10]
+    acceptance:
+      - "Given a stream that fails a deletion guard, when delete is requested, then StreamGuardException is raised and the stream remains"
+  STR-UC05:
+    priority: P2
+    story: Admin attaches an output to a stream so matched messages are forwarded
+    rules: [STR-R08]
+    acceptance:
+      - "Given a stream, when an output id is added, then it accumulates in output_ids; when removed, only that output is pulled"
+edge_cases:
+  - "Message matches both the default stream and a user stream with remove_matches_from_default_stream -> STR-R06"
+  - "Invalid matching_type value in an update request -> STR-R02"
+  - "Update request carries a null index_set_id -> STR-R07 (partial update keeps existing index set)"
+  - "Two concurrent stream edits on different nodes -> STR-R12 (cluster event rebuilds router engines)"

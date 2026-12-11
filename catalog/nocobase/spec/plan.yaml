@@ -1,0 +1,129 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language_runtime: TypeScript on Node.js
+  server: Koa-based app server hosting plugins as first-class packages
+  client: React web client served by the same deployment
+  datastore: abstracted database layer with per-dialect packages for PostgreSQL, MySQL, SQLite, MSSQL, Oracle and Snowflake
+  authz: permission sets, subjects, key scopes and record access rules resolved in the repository layer
+  extensibility: plugin packages under packages/plugins adding apps and collections
+decisions:
+  D01:
+    decision: collection metadata drives both schema and REST exposure through one repository layer
+    because: COL and REC rules require typed collections whose fields, constraints and mutations are enforced consistently
+    rejected: hand-written per-table APIs and models
+    accepted_loss: dynamic metadata adds runtime validation cost to every request
+    revisit_when: static code generation can replace runtime interpretation cheaply
+  D02:
+    decision: authorization enforced inside the repository layer, not only at routes
+    because: NF03 requires write policies and record scopes to hold regardless of the entry point
+    rejected: route-level middleware as the only guard
+    accepted_loss: repository code carries access-rule complexity on every query
+    revisit_when: a second access path proves the repository layer insufficient
+  D03:
+    decision: idempotency keys scoped to the principal with stored results replayed within 24 hours
+    because: NF02 and REC-R09 to REC-R10 require retried mutations to replay safely after re-checking permissions
+    rejected: client-side deduplication only
+    accepted_loss: mutation receipts must be stored and pruned
+    revisit_when: mutation volumes make receipt storage a bottleneck
+  D04:
+    decision: plugin architecture where apps contribute collections, auth and workflows as packages
+    because: upstream ships plugins for authentication, authorization, mail, scheduler and file handling under packages/plugins
+    rejected: a single monolithic codebase without plugin boundaries
+    accepted_loss: core behavior depends on plugin loading order and compatibility
+    revisit_when: plugin overhead exceeds the flexibility it provides
+
+data_model:
+  Collection:
+    fields: [name, kind, title, description, naming, db, view, optimistic_lock]
+    relations:
+      - {to: RecordAccessPolicy, kind: one-to-many, via: collections}
+      - {to: Record, kind: one-to-many, via: fields}
+  Field:
+    fields: [name, type, title, nullable, default_value, primary_key, unique, values]
+  Constraint:
+    fields: [type, fields, foreign_key, referential_action]
+    relations:
+      - {to: Field, kind: many-to-many, via: fields}
+      - {to: Field, kind: many-to-one, via: foreign_key}
+  Index:
+    fields: [name, fields, unique]
+  Record:
+    fields: [id, fields, version]
+  MutationReceipt:
+    fields: [key, principal, operation, input_digest, result]
+  PermissionSet:
+    fields: [key, title, grants, revision]
+    relations:
+      - {to: PermissionSetAssignment, kind: one-to-many, via: permission_set}
+  PermissionSetAssignment:
+    fields: [id, subject, permission_set]
+    relations:
+      - {to: Subject, kind: many-to-one, via: subject}
+      - {to: PermissionSet, kind: many-to-one, via: permission_set}
+  Subject:
+    fields: [type, id]
+  KeyScope:
+    fields: [key_id, resource_actions, object_ids]
+  RecordAccessPolicy:
+    fields: [key, collections, personal, required_fields]
+    relations:
+      - {to: Collection, kind: many-to-many, via: collections}
+      - {to: Field, kind: many-to-many, via: required_fields}
+  AccessRule:
+    fields: [key, resource, actions, subjects, reason]
+    relations:
+      - {to: Subject, kind: many-to-many, via: subjects}
+  FilterScope:
+    fields: [field, operator, value]
+    relations:
+      - {to: Field, kind: many-to-one, via: field}
+  User:
+    fields: [id, email, status, role_scopes, sessions]
+    relations:
+      - {to: RoleScope, kind: many-to-many, via: role_scopes}
+      - {to: UserInvitation, kind: one-to-many, via: accepted_user_id}
+  UserInvitation:
+    fields: [id, email, token_hash, role_scopes, expires_at, status, accepted_user_id]
+    relations:
+      - {to: User, kind: many-to-one, via: accepted_user_id}
+  RoleScope:
+    fields: [key, selection, required_on_create]
+
+contracts:
+  collections_api:
+    kind: http
+    producer: api_client
+    consumers: [collections]
+    idempotency: collection administration is configuration CRUD over collection, field, constraint and index metadata
+    rules: [COL-R01, COL-R02, COL-R04, COL-R07, COL-R08, COL-R11]
+  records_api:
+    kind: http
+    producer: api_client
+    consumers: [records]
+    idempotency: mutations accept an idempotency key scoped to the principal; retries within 24 hours replay the stored result per REC-R09
+    rules: [REC-R01, REC-R02, REC-R03, REC-R05, REC-R06, REC-R08, REC-R09, REC-R10]
+  record_access_rules:
+    kind: http
+    producer: access-rules
+    consumers: [records]
+    idempotency: resolved record scopes are filter trees evaluated per request; no stored effect to replay
+    rules: [RUL-R01, RUL-R03, RUL-R04, RUL-R07, RUL-R09, RUL-R10, RUL-R12]
+  permission_resolution:
+    kind: http
+    producer: permissions
+    consumers: [records, collections, users]
+    idempotency: access is resolved per principal plus subjects per PER-R06 with cached reads per PER-R07
+    rules: [PER-R01, PER-R04, PER-R05, PER-R06, PER-R09, PER-R10, PER-R11]
+  user_admin:
+    kind: http
+    producer: api_client
+    consumers: [users]
+    idempotency: administration actions serialize inside a transaction locking the user row per USR-R04
+    rules: [USR-R01, USR-R02, USR-R06, USR-R07, USR-R08, USR-R09]
+
+external: [api_client, anonymous_client]
+structure:
+  - packages/app (app-host, app-server, app-client, app-websocket)
+  - packages/libs (db dialects, authorization, repository-input, queue, message-broker)
+  - packages/plugins (authentication, authorization, users, file, mail, scheduler apps)
+  - packages/templates (collection and plugin scaffolding)

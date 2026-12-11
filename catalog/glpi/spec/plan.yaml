@@ -1,0 +1,128 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP >=8.3 monolith: front/controller + inc/ engine with manager/repository-style service layer"
+  database: "MariaDB/MySQL via mysqli (single database, entity-based multi-tenancy inside one schema)"
+  api: "in-app REST API plus GraphQL (webonyx/graphql-php) mirroring the same rights and rules as the web UI"
+  frontend: "legacy PHP-rendered pages plus Angular admin frontend served under /admin"
+  extensions: "plugin marketplace system loading PHP plugins into the same runtime"
+  jobs: "cron entry points driving SLA escalation, deadline alerts and recurrent ticket generation (NF05)"
+decisions:
+  D01:
+    decision: "Model multi-tenancy as an Entity tree inside one database with entity-recursive rights instead of per-tenant databases"
+    because: "A03 and ORG-R01 to ORG-R03 make entity reachability the isolation boundary; constraints.infra_allowed allows a single-instance deployment"
+    rejected: "separate databases or schemas per organization"
+    accepted_loss: "every query must apply entity scoping; a missed scope leaks across entities"
+    revisit_when: "a deployment requires hard tenant isolation for compliance"
+  D02:
+    decision: "Evaluate status transitions through a per-profile configurable status matrix rather than a fixed state machine"
+    because: "NF04 makes the matrix itself a security boundary; TKT-R01 fixes the six shared statuses while profiles decide allowed moves"
+    rejected: "a hard-coded finite-state machine per object type"
+    accepted_loss: "misconfigured matrices can permit unexpected transitions; validation is data, not code"
+    revisit_when: "audit requirements demand enforced state invariants beyond the matrix"
+  D03:
+    decision: "Route all object mutations through a common engine that writes history entries and honors rule-engine actions"
+    because: "NF02 requires reconstructible history and NF03 requires transactional multi-entity writes; RUL-R04 to RUL-R06 let rules assign fields and force statuses during the same commit"
+    rejected: "per-controller ad-hoc writes that skip history or rules"
+    accepted_loss: "the shared engine is a bottleneck and a single point where bypasses must be prevented"
+    revisit_when: "a second write path (e.g. bulk import) cannot reuse the engine"
+  D04:
+    decision: "Expose the same business layer through REST and GraphQL APIs with identical rights checks as the HTML UI"
+    because: "A04 states API parity is a goal; ORG-R03 rights resolution is shared so API clients cannot exceed UI permissions"
+    rejected: "a separate API-only authorization model"
+    accepted_loss: "API surface must be kept in lockstep with engine changes, slowing feature delivery"
+    revisit_when: "API and UI requirements diverge enough to justify separate models"
+data_model:
+  Entity: {fields: [id, name, completename, entities_id, sons_ids, comment, is_recursive], relations: [{to: Entity, kind: many-to-one, via: entities_id}]}
+  User: {fields: [id, name, realname, firstname, profiles_id, entities_id, is_active], relations: [{to: Profile, kind: many-to-one, via: profiles_id}, {to: Entity, kind: many-to-one, via: entities_id}]}
+  Group: {fields: [id, name, completename, groups_id, entities_id, is_usergroup], relations: [{to: Group, kind: many-to-one, via: groups_id}, {to: Entity, kind: many-to-one, via: entities_id}]}
+  Profile: {fields: [id, name, interface, rights, statusmatrix]}
+  User_Group: {fields: [id, users_id, groups_id], relations: [{to: User, kind: many-to-one, via: users_id}, {to: Group, kind: many-to-one, via: groups_id}]}
+  Entity_Group: {fields: [id, entities_id, groups_id], relations: [{to: Entity, kind: many-to-one, via: entities_id}, {to: Group, kind: many-to-one, via: groups_id}]}
+  Delegation: {fields: [id, users_id, users_id_delegate, begin_date, end_date], relations: [{to: User, kind: many-to-one, via: users_id}, {to: User, kind: many-to-one, via: users_id_delegate}]}
+  Ticket: {fields: [id, name, content, status, priority, urgency, impact, entities_id, users_id_recipient, slas_id, olas_id, locations_id, itilcategories_id, requesttypes_id, date, date_mod], relations: [{to: Entity, kind: many-to-one, via: entities_id}, {to: User, kind: many-to-one, via: users_id_recipient}, {to: SLA, kind: many-to-one, via: slas_id}, {to: OLA, kind: many-to-one, via: olas_id}, {to: Location, kind: many-to-one, via: locations_id}, {to: ITILCategory, kind: many-to-one, via: itilcategories_id}, {to: RequestType, kind: many-to-one, via: requesttypes_id}]}
+  Problem: {fields: [id, name, content, status, priority, entities_id, users_id_recipient], relations: [{to: Entity, kind: many-to-one, via: entities_id}, {to: User, kind: many-to-one, via: users_id_recipient}]}
+  Change: {fields: [id, name, content, status, priority, entities_id, users_id_recipient], relations: [{to: Entity, kind: many-to-one, via: entities_id}, {to: User, kind: many-to-one, via: users_id_recipient}]}
+  ITILActor: {fields: [id, itemtype, items_id, type, users_id, groups_id, suppliers_id, contacts_id], relations: [{to: User, kind: many-to-one, via: users_id}, {to: Group, kind: many-to-one, via: groups_id}, {to: Supplier, kind: many-to-one, via: suppliers_id}]}
+  SLA: {fields: [id, name, definition_time, resolution_time, entities_id], relations: [{to: Entity, kind: many-to-one, via: entities_id}]}
+  OLA: {fields: [id, name, ticket_timetoown, entities_id], relations: [{to: Entity, kind: many-to-one, via: entities_id}]}
+  StatusMatrix: {fields: [profile_id, itemtype, old_status, new_status], relations: [{to: Profile, kind: many-to-one, via: profile_id}]}
+  ITILFollowup: {fields: [id, itemtype, items_id, users_id, requesttypes_id, begin, end, content, is_private, sourceitems_id], relations: [{to: User, kind: many-to-one, via: users_id}, {to: RequestType, kind: many-to-one, via: requesttypes_id}]}
+  TicketTask: {fields: [id, itemtype, items_id, users_id_tech, users_id_editor, state, actiontime, begin, end, content, is_private], relations: [{to: User, kind: many-to-one, via: users_id_tech}, {to: User, kind: many-to-one, via: users_id_editor}]}
+  ITILSolution: {fields: [id, itemtype, items_id, solutiontypes_id, content, is_private]}
+  ITILReminder: {fields: [id, itemtype, items_id, users_id, date, content, is_private], relations: [{to: User, kind: many-to-one, via: users_id}]}
+  TicketValidation: {fields: [id, itemtype, items_id, users_id, status, comment_submission, comment_validation], relations: [{to: User, kind: many-to-one, via: users_id}]}
+  TicketValidationStep: {fields: [id, tickets_validations_id, users_id_validate, users_id_substitute, step, status, comment], relations: [{to: TicketValidation, kind: many-to-one, via: tickets_validations_id}, {to: User, kind: many-to-one, via: users_id_validate}, {to: User, kind: many-to-one, via: users_id_substitute}]}
+  TicketSatisfaction: {fields: [id, tickets_id, users_id, type, date, answer, satisfaction], relations: [{to: Ticket, kind: many-to-one, via: tickets_id}, {to: User, kind: many-to-one, via: users_id}]}
+  MainAsset: {fields: [id, name, itemtype, entities_id, states_id, locations_id, groups_id_tech, users_id, date_mod, is_recursive], relations: [{to: Entity, kind: many-to-one, via: entities_id}, {to: State, kind: many-to-one, via: states_id}, {to: Location, kind: many-to-one, via: locations_id}, {to: Group, kind: many-to-one, via: groups_id_tech}]}
+  InventoryAsset: {fields: [id, itemtype, items_id, name, serial, otherserial, states_id, locations_id], relations: [{to: State, kind: many-to-one, via: states_id}, {to: Location, kind: many-to-one, via: locations_id}]}
+  State: {fields: [id, name, is_purgeable]}
+  Location: {fields: [id, name, completename, entities_id, is_recursive], relations: [{to: Entity, kind: many-to-one, via: entities_id}]}
+  Reservation: {fields: [id, itemtype, items_id, users_id, entities_id, date_begin, date_end, group, comment], relations: [{to: User, kind: many-to-one, via: users_id}, {to: Entity, kind: many-to-one, via: entities_id}]}
+  ConsumableItem: {fields: [id, name, consumableitemtypes_id, entities_id, is_orderable, alert_threshold], relations: [{to: Entity, kind: many-to-one, via: entities_id}]}
+  ITILCategory: {fields: [id, name, knowbaseitemcategories_id, entities_id, is_helpdeskvisible, is_incident, is_problem, is_change], relations: [{to: Entity, kind: many-to-one, via: entities_id}]}
+  RequestType: {fields: [id, name, is_helpdeskvisible]}
+  ITILTemplate: {fields: [id, name, itemtype, entities_id], relations: [{to: Entity, kind: many-to-one, via: entities_id}]}
+  TicketTemplate: {fields: [id, name, itemtype, predefined_fields, mandatory_fields, readonly_fields, hidden_fields]}
+  TicketRecurrent: {fields: [id, name, itemtype, frequency, begin, end, next_create, status, users_id, requesttypes_id], relations: [{to: User, kind: many-to-one, via: users_id}, {to: RequestType, kind: many-to-one, via: requesttypes_id}]}
+  Contract: {fields: [id, name, contracttypes_id, suppliers_id, entities_id, begin_date, duration, periodicity, end_date, renewal, alert, is_deleted, billable], relations: [{to: Supplier, kind: many-to-one, via: suppliers_id}, {to: Entity, kind: many-to-one, via: entities_id}]}
+  Contract_Item: {fields: [id, contracts_id, itemtype, items_id], relations: [{to: Contract, kind: many-to-one, via: contracts_id}]}
+  Contract_User: {fields: [id, contracts_id, users_id], relations: [{to: Contract, kind: many-to-one, via: contracts_id}, {to: User, kind: many-to-one, via: users_id}]}
+  Contract_Supplier: {fields: [id, contracts_id, suppliers_id], relations: [{to: Contract, kind: many-to-one, via: contracts_id}, {to: Supplier, kind: many-to-one, via: suppliers_id}]}
+  Supplier: {fields: [id, name, suppliers_id, entities_id, is_recursive], relations: [{to: Entity, kind: many-to-one, via: entities_id}, {to: Supplier, kind: many-to-one, via: suppliers_id}]}
+  ContractCost: {fields: [id, contracts_id, begin_date, end_date, value], relations: [{to: Contract, kind: many-to-one, via: contracts_id}]}
+  RuleTicket: {fields: [id, name, match, is_active, entities_id, is_recursive], relations: [{to: Entity, kind: many-to-one, via: entities_id}]}
+  RuleProblem: {fields: [id, name, match, is_active, entities_id], relations: [{to: Entity, kind: many-to-one, via: entities_id}]}
+  RuleChange: {fields: [id, name, match, is_active, entities_id], relations: [{to: Entity, kind: many-to-one, via: entities_id}]}
+  RuleAsset: {fields: [id, name, match, is_active, entities_id], relations: [{to: Entity, kind: many-to-one, via: entities_id}]}
+  Rule: {fields: [id, name, match, is_active, entities_id], relations: [{to: Entity, kind: many-to-one, via: entities_id}]}
+  RuleCriteria: {fields: [id, rules_id, criteria, pattern, condition, condition2], relations: [{to: Rule, kind: many-to-one, via: rules_id}]}
+  RuleAction: {fields: [id, rules_id, action_type, field, value], relations: [{to: Rule, kind: many-to-one, via: rules_id}]}
+contracts:
+  helpdesk_ticket_lifecycle:
+    kind: http
+    producer: itil
+    consumers: [collaboration, rules, organization]
+    idempotency: "na: REST/CRUD mutations are naturally idempotent per request; history entries make effects auditable"
+    rules: [TKT-R01, TKT-R02, TKT-R03, TKT-R05, TKT-R06, COL-R13]
+  approval_validation_workflow:
+    kind: http
+    producer: collaboration
+    consumers: [itil, organization]
+    idempotency: "per-step answers are idempotent upserts; only authorized targets or substitutes may answer (COL-R11)"
+    rules: [COL-R08, COL-R09, COL-R10, COL-R11]
+  business_rule_engine:
+    kind: job
+    producer: rules
+    consumers: [itil, assets, catalog]
+    idempotency: "rules are re-evaluated deterministically on each object write; force-status actions are marked so status computation runs once (RUL-R05)"
+    on_failure: "a failing rule is logged and skipped; the object write proceeds without that action rather than aborting the whole transaction"
+    rules: [RUL-R01, RUL-R04, RUL-R05, RUL-R06, RUL-R07]
+  inventory_asset_management:
+    kind: http
+    producer: assets
+    consumers: [catalog, organization, contracts]
+    idempotency: "na: inventory CRUD and reservations are request-idempotent within entity rights"
+    rules: [AST-R01, AST-R02, AST-R04, AST-R06, CAT-R01]
+  contract_lifecycle_jobs:
+    kind: job
+    producer: contracts
+    consumers: [organization, catalog]
+    idempotency: "renewal and deadline alerts are recomputed from begin/duration; editing clears pending alerts so cron reruns converge (CON-R04)"
+    on_failure: "a failed cron pass leaves contract state untouched; the next scheduled run recomputes alerts from stored dates"
+    rules: [CON-R01, CON-R04, CON-R05, CON-R08]
+  api_surface:
+    kind: http
+    producer: "glpi api clients"
+    consumers: [itil, assets, contracts, organization, catalog, rules]
+    idempotency: "na: REST and GraphQL mutations share the engine's idempotent write path"
+    rules: [ORG-R02, ORG-R03, TKT-R01, AST-R05, CON-R07]
+external:
+  - "glpi api clients"
+  - "plugin marketplace extensions"
+  - "LDAP/AD authentication backends"
+  - "mail transports for notifications"
+structure:
+  - "front/: PHP controllers and pages per module"
+  - "inc/: engine, common DB objects and business-rule runtime"
+  - "apirest/ + graphql/: REST and GraphQL API layers"
+  - "install/ + tools/: installer, migration and CLI scripts"

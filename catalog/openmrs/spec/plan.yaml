@@ -1,0 +1,631 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: Java 21 with Spring Boot modular services
+  persistence: Hibernate/JPA-style DAO layer over relational DB; Liquibase migrations
+  api: Spring MVC REST endpoints under /openmrs/ws with OAuth2 and basic auth schemes
+  modules: optional OSGi-style modules (appointments, billing) loaded at runtime
+  build: Maven multi-module build; webapps packaged as WAR/JAR
+decisions:
+  D01:
+    decision: Keep business rules in service classes over a thin entity layer rather than rich domain entities
+    because: OBS/ORD/PTY rules need transaction-scoped validation and privilege checks (NF03, NF04); services centralize that logic
+    rejected: anemic entities with logic pushed into controllers
+    accepted_loss: service classes grow large and must be kept transaction-aware
+    revisit_when: a bounded-context split or module extraction is needed for scale
+  D02:
+    decision: Use soft-delete voided/voidReason columns instead of physical deletes for clinical records
+    because: NF02 and PTY/OBS rules require history preservation for patients, observations and orders
+    rejected: hard deletes with separate archive tables
+    accepted_loss: every query must filter voided rows and purge jobs exist for cleanup
+    revisit_when: storage or query cost of voided rows becomes material
+  D03:
+    decision: Model orders as a generic Order entity with order types instead of per-type tables
+    because: ORD rules cover test/drug/referral/service orders sharing lifecycle actions, urgency and fulfiller status
+    rejected: separate tables per order type
+    accepted_loss: type-specific fields live in concept answers and order attributes
+    revisit_when: a type needs first-class relational fields that attributes cannot express
+  D04:
+    decision: Retire metadata (concepts, locations, programs) instead of deleting it
+    because: NF05 requires historical references to stay valid after metadata is retired
+    rejected: physical deletion of unused concepts and locations
+    accepted_loss: retired rows accumulate and pickers must filter them
+    revisit_when: retired-row volume degrades metadata browsing
+data_model:
+  User:
+    fields:
+    - userId
+    - uuid
+    - username
+    - person
+    - active
+    - privileges
+    - roles
+    relations:
+    - to: Person
+      kind: many-to-one
+      via: person
+    - to: Role
+      kind: many-to-many
+      via: privileges
+  Role:
+    fields:
+    - roleId
+    - uuid
+    - name
+    - description
+    - inheritsRoles
+    - privileges
+    relations:
+    - to: Privilege
+      kind: many-to-many
+      via: privileges
+    - to: Role
+      kind: many-to-many
+      via: inheritsRoles
+  Privilege:
+    fields:
+    - privilegeId
+    - uuid
+    - name
+    - description
+  AuthenticationScheme:
+    fields:
+    - name
+    - className
+  UserSecurityState:
+    fields:
+    - userSecurityStateId
+    - salt
+    - hashedPassword
+  Obs:
+    fields:
+    - obsId
+    - uuid
+    - person
+    - concept
+    - obsGroup
+    - obsDatetime
+    - valueNumeric
+    - valueText
+    - valueCoded
+    - valueComplex
+    - valueDate
+    - voided
+    - voidReason
+    - order
+    relations:
+    - to: Person
+      kind: many-to-one
+      via: person
+    - to: Concept
+      kind: many-to-one
+      via: concept
+    - to: Obs
+      kind: many-to-one
+      via: obsGroup
+    - to: Order
+      kind: many-to-one
+      via: order
+  Concept:
+    fields:
+    - conceptId
+    - uuid
+    - conceptClass
+    - datatype
+    - retired
+  ConceptAnswer:
+    fields:
+    - conceptAnswerId
+    - concept
+    - answerConcept
+    - sortWeight
+    relations:
+    - to: Concept
+      kind: many-to-one
+      via: concept
+    - to: Concept
+      kind: many-to-one
+      via: answerConcept
+  ObsReferenceRange:
+    fields:
+    - obsReferenceRangeId
+    - concept
+    - minValueNumeric
+    - maxValueNumeric
+    - unit
+    relations:
+    - to: Concept
+      kind: many-to-one
+      via: concept
+  Order:
+    fields:
+    - orderId
+    - uuid
+    - orderNumber
+    - patient
+    - orderType
+    - concept
+    - encounter
+    - orderer
+    - action
+    - urgency
+    - dateActivated
+    - autoExpireDate
+    - dateStopped
+    - scheduledDate
+    - fulfillerStatus
+    - previousOrder
+    - voided
+    relations:
+    - to: Patient
+      kind: many-to-one
+      via: patient
+    - to: Encounter
+      kind: many-to-one
+      via: encounter
+    - to: OrderType
+      kind: many-to-one
+      via: orderType
+    - to: Concept
+      kind: many-to-one
+      via: concept
+    - to: User
+      kind: many-to-one
+      via: orderer
+    - to: Order
+      kind: many-to-one
+      via: previousOrder
+  OrderType:
+    fields:
+    - orderTypeId
+    - name
+    - javaClass
+  OrderGroup:
+    fields:
+    - orderGroupId
+    - encounter
+    - patient
+    - orderGroupAttributes
+    relations:
+    - to: Encounter
+      kind: many-to-one
+      via: encounter
+    - to: Patient
+      kind: many-to-one
+      via: patient
+  OrderSet:
+    fields:
+    - orderSetId
+    - name
+    - encounterType
+    - retired
+    relations:
+    - to: Concept
+      kind: many-to-one
+      via: encounterType
+  OrderSetMember:
+    fields:
+    - orderSetMemberId
+    - orderSet
+    - concept
+    - orderType
+    relations:
+    - to: OrderSet
+      kind: many-to-one
+      via: orderSet
+    - to: Concept
+      kind: many-to-one
+      via: concept
+    - to: OrderType
+      kind: many-to-one
+      via: orderType
+  CareSetting:
+    fields:
+    - careSettingId
+    - name
+    - description
+  Person:
+    fields:
+    - personId
+    - uuid
+    - gender
+    - birthdate
+    - deathDate
+    - causeOfDeath
+  Patient:
+    fields:
+    - patientId
+    - uuid
+    - voided
+    - voidReason
+    - patientIdentifier
+    relations:
+    - to: Person
+      kind: one-to-one
+      via: patientId
+  PatientIdentifier:
+    fields:
+    - patientIdentifierId
+    - identifier
+    - identifierType
+    - location
+    - preferred
+    - voided
+    relations:
+    - to: Location
+      kind: many-to-one
+      via: location
+  PersonName:
+    fields:
+    - personNameId
+    - givenName
+    - familyName
+    - prefix
+    - suffix
+    - preferred
+  Address:
+    fields:
+    - personAddressId
+    - address1
+    - address2
+    - city
+    - state
+    - country
+    - preferred
+  PersonAttribute:
+    fields:
+    - personAttributeId
+    - attributeType
+    - value
+    - voided
+  Program:
+    fields:
+    - programId
+    - uuid
+    - name
+    - description
+    - retired
+  ProgramWorkflow:
+    fields:
+    - programWorkflowId
+    - program
+    - name
+    - retired
+    relations:
+    - to: Program
+      kind: many-to-one
+      via: program
+  ProgramWorkflowState:
+    fields:
+    - programWorkflowStateId
+    - programWorkflow
+    - concept
+    - initial
+    - terminal
+    - retired
+    relations:
+    - to: ProgramWorkflow
+      kind: many-to-one
+      via: programWorkflow
+    - to: Concept
+      kind: many-to-one
+      via: concept
+  PatientProgram:
+    fields:
+    - patientProgramId
+    - uuid
+    - patient
+    - program
+    - dateEnrolled
+    - dateCompleted
+    - voided
+    - voidReason
+    relations:
+    - to: Patient
+      kind: many-to-one
+      via: patient
+    - to: Program
+      kind: many-to-one
+      via: program
+  PatientState:
+    fields:
+    - patientStateId
+    - patientProgram
+    - programWorkflowState
+    - startDate
+    - endDate
+    - voided
+    relations:
+    - to: PatientProgram
+      kind: many-to-one
+      via: patientProgram
+    - to: ProgramWorkflowState
+      kind: many-to-one
+      via: programWorkflowState
+  ConceptStateConversion:
+    fields:
+    - conceptStateConversionId
+    - programWorkflow
+    - triggerConcept
+    - sourceState
+    - targetState
+    relations:
+    - to: ProgramWorkflow
+      kind: many-to-one
+      via: programWorkflow
+    - to: Concept
+      kind: many-to-one
+      via: triggerConcept
+    - to: ProgramWorkflowState
+      kind: many-to-one
+      via: sourceState
+    - to: ProgramWorkflowState
+      kind: many-to-one
+      via: targetState
+  Visit:
+    fields:
+    - visitId
+    - uuid
+    - patient
+    - visitType
+    - startDatetime
+    - stopDatetime
+    - voided
+    - voidReason
+    relations:
+    - to: Patient
+      kind: many-to-one
+      via: patient
+    - to: VisitType
+      kind: many-to-one
+      via: visitType
+  VisitType:
+    fields:
+    - visitTypeId
+    - name
+    - description
+    - retired
+  Encounter:
+    fields:
+    - encounterId
+    - uuid
+    - visit
+    - patient
+    - encounterType
+    - encounterDatetime
+    - location
+    - formData
+    relations:
+    - to: Visit
+      kind: many-to-one
+      via: visit
+    - to: Patient
+      kind: many-to-one
+      via: patient
+    - to: Concept
+      kind: many-to-one
+      via: encounterType
+    - to: Location
+      kind: many-to-one
+      via: location
+  EncounterProvider:
+    fields:
+    - encounterProviderId
+    - encounter
+    - provider
+    - encounterRole
+    relations:
+    - to: Encounter
+      kind: many-to-one
+      via: encounter
+    - to: User
+      kind: many-to-one
+      via: provider
+  HealthcareFacility:
+    fields:
+    - locationId
+    - name
+    - facilityType
+    relations:
+    - to: Location
+      kind: one-to-one
+      via: locationId
+  Location:
+    fields:
+    - locationId
+    - uuid
+    - name
+    - parentLocation
+    - retired
+    relations:
+    - to: Location
+      kind: many-to-one
+      via: parentLocation
+  VisitAttribute:
+    fields:
+    - visitAttributeId
+    - attributeType
+    - value
+    - voided
+contracts:
+  rest_api:
+    kind: http
+    producer: patients
+    consumers:
+    - visits
+    - observations
+    - orders
+    - programs
+    - access
+    rules:
+    - PTY-R01
+    - PTY-R02
+    - PTY-R03
+    - PTY-R04
+    - PTY-R05
+    - PTY-R06
+    - PTY-R07
+    - PTY-R08
+    - PTY-R09
+    - PTY-R10
+    - PTY-R11
+    - VST-R01
+    - VST-R02
+    - VST-R03
+    - VST-R04
+    - VST-R05
+    - VST-R06
+    - VST-R07
+    - VST-R08
+    - VST-R09
+    - VST-R10
+    - VST-R11
+    - OBS-R01
+    - OBS-R02
+    - OBS-R03
+    - OBS-R04
+    - OBS-R05
+    - OBS-R06
+    - OBS-R07
+    - OBS-R08
+    - OBS-R09
+    - OBS-R10
+    - OBS-R11
+    - OBS-R12
+    - ORD-R01
+    - ORD-R02
+    - ORD-R03
+    - ORD-R04
+    - ORD-R05
+    - ORD-R06
+    - ORD-R07
+    - ORD-R08
+    - ORD-R09
+    - ORD-R10
+    - ORD-R11
+    - ORD-R12
+    - ORD-R13
+    - ORD-R14
+    - PRG-R01
+    - PRG-R02
+    - PRG-R03
+    - PRG-R04
+    - PRG-R05
+    - PRG-R06
+    - PRG-R07
+    - PRG-R08
+    - PRG-R09
+    - PRG-R10
+    - ACL-R01
+    - ACL-R02
+    - ACL-R03
+    - ACL-R04
+    - ACL-R05
+    - ACL-R06
+    - ACL-R07
+    - ACL-R08
+    - ACL-R09
+    - ACL-R10
+    - ACL-R11
+  privilege_check:
+    kind: http
+    producer: access
+    consumers:
+    - patients
+    - visits
+    - observations
+    - orders
+    - programs
+    rules:
+    - ACL-R01
+    - ACL-R02
+    - ACL-R03
+    - ACL-R04
+    - ACL-R05
+    - ACL-R06
+    - ACL-R07
+    - ACL-R08
+    - ACL-R09
+    - ACL-R10
+    - ACL-R11
+  order_encounter_link:
+    kind: http
+    producer: orders
+    consumers:
+    - visits
+    - observations
+    rules:
+    - ORD-R01
+    - ORD-R02
+    - ORD-R03
+    - ORD-R04
+    - ORD-R05
+    - ORD-R06
+    - ORD-R07
+    - ORD-R08
+    - ORD-R09
+    - ORD-R10
+    - ORD-R11
+    - ORD-R12
+    - ORD-R13
+    - ORD-R14
+    - VST-R01
+    - VST-R02
+    - VST-R03
+    - VST-R04
+    - VST-R05
+    - OBS-R01
+    - OBS-R02
+    - OBS-R03
+  program_state_machine:
+    kind: event
+    producer: programs
+    consumers:
+    - patients
+    idempotency: patient state transitions are idempotent per patientProgram+state+startDate tuple
+    on_failure: state conversion failure leaves the patient program in its prior state and is logged
+    rules:
+    - PRG-R01
+    - PRG-R02
+    - PRG-R03
+    - PRG-R04
+    - PRG-R05
+    - PRG-R06
+    - PRG-R07
+    - PRG-R08
+    - PRG-R09
+    - PRG-R10
+    - PTY-R01
+    - PTY-R02
+  observation_value_storage:
+    kind: job
+    producer: observations
+    consumers:
+    - patients
+    - orders
+    idempotency: obs ids are unique; voided observations keep their original values
+    on_failure: failed observation save rolls back the DAO transaction; complex-value file creation is retried lazily on read (NF01)
+    rules:
+    - OBS-R01
+    - OBS-R02
+    - OBS-R03
+    - OBS-R04
+    - OBS-R05
+    - OBS-R06
+    - OBS-R07
+    - OBS-R08
+    - OBS-R09
+    - OBS-R10
+    - OBS-R11
+    - OBS-R12
+external:
+- PostgreSQL/MySQL/MariaDB database
+- Memcached session cache
+- OAuth2/OpenID Connect identity providers
+- optional module UIs (appointments, forms, billing)
+structure:
+- 'api: REST web services and controllers'
+- 'omod: core module services and DAOs'
+- 'omodext: optional modules'
+- 'liquibase: database migrations'
+- 'webapp: admin and clinician UIs'

@@ -1,0 +1,73 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: healing
+prefix: HEAL
+summary: Erasure-coded storage integrity - disk pools, quorum reads, checksum verification, automatic healing of lost or corrupt objects.
+patterns: [embedded-queue]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: healTaskChannel
+      producer: queueHealTask
+      consumer: backgroundHealRoutines
+    evidence: ["cmd/background-heal-ops.go", "cmd/global-heal.go", "cmd/data-scanner.go"]
+    note: "heal tasks flow through an in-process channel consumed by background heal routines; the data scanner feeds healing work"
+entities:                   # Entity: [fields]
+  ErasureSet: [id, disks, parityBlocks, dataBlocks]
+  Disk: [endpoint, state, format, capacity, usedSpace]
+  ObjectShard: [bucket, object, versionId, partIndex, disk, checksum, size]
+  HealTask: [id, bucket, object, status, startedAt, finishedAt]
+  DiskFormat: [version, compatible]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Disk: "ok -> degraded -> failed -> offline"
+  HealTask: "queued -> running -> completed | failed"
+  ObjectShard: "written -> missing | corrupt -> healed"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  root_admin: [heal_start, heal_stop, heal_status, disk_add, disk_remove, disk_info]
+  iam_user: [na: healing and disk operations are admin-only actions]
+  service_account: [na: healing and disk operations are admin-only actions]
+  anonymous: [na: no anonymous access to healing or admin endpoints]
+rules:
+  HEAL-R01: Objects are stored as data and parity shards spread across the disks of an erasure set; reads succeed when a quorum of shards is available and missing shards are reconstructed on the fly.
+  HEAL-R02: Every object version carries xl.meta metadata listing each part with its size and checksum, so integrity can be verified per part.
+  HEAL-R03: A checksum mismatch detected during read or scan marks the shard corrupt and triggers healing that rewrites it from surviving shards.
+  HEAL-R04: When a disk goes offline, its shards are treated as missing; objects remain readable until the number of available shards drops below the erasure quorum.
+  HEAL-R05: A disk whose format version is incompatible with the server cannot join the pool and is rejected with a format error instead of risking data corruption.
+  HEAL-R06: Healing runs automatically in the background and can also be triggered per bucket/object by an admin; heal status reports not started, running, stopped or finished.
+  HEAL-R07: A heal sequence is aborted when its results are not consumed for 24 hours, and its state is retained for 10 minutes after completion.
+  HEAL-R08: The background scanner walks buckets in randomized order and skips disks currently being healed, so no single set is always scanned first.
+  HEAL-R09: Disks are classified as online, offline, read-only or healing; read operations prefer online disks over disks being scanned or healed.
+  HEAL-R10: When all disks of an erasure set are unavailable, objects in that set return errors instead of partial data.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  HEAL-UC01:
+    priority: P1
+    story: Object remains readable after one disk fails
+    rules: [HEAL-R01, HEAL-R04]
+    acceptance:
+      - "Given an object striped across 4 disks with parity, when one disk goes offline, then GET still succeeds by reconstructing the missing shard"
+      - "Given enough disks offline that quorum is lost, when GET is attempted, then it fails with an erasure/read-quorum error"
+  HEAL-UC02:
+    priority: P1
+    story: Corrupt shard is detected and healed automatically
+    rules: [HEAL-R02, HEAL-R03, HEAL-R06]
+    acceptance:
+      - "Given a bit-flipped shard, when a read verifies checksums, then the object is flagged and the healer rewrites the shard from parity"
+  HEAL-UC03:
+    priority: P2
+    story: Admin inspects healing progress
+    rules: [HEAL-R06, HEAL-R07]
+    acceptance:
+      - "Given a running heal, when heal status is queried, then it reports running with per-object results"
+      - "Given no status consumption for 24h, when the timeout hits, then the sequence is aborted"
+  HEAL-UC04:
+    priority: P2
+    story: Admin replaces a failed disk with a new one
+    rules: [HEAL-R05, HEAL-R09]
+    acceptance:
+      - "Given a new disk formatted with an incompatible version, when it joins the pool, then it is rejected"
+      - "Given a healthy replacement disk, when it is added, then missing shards are rebuilt onto it"
+edge_cases:                 # "situation -> HEAL-R01" (each one points to a rule)
+  - "Read hits corrupt shard while quorum still available -> HEAL-R03"
+  - "All disks of one erasure set offline -> HEAL-R10"
+  - "Heal status consumer stalls past the unconsumed timeout -> HEAL-R07"
+  - "Disk with older xl format plugged into newer server -> HEAL-R05"

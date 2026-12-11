@@ -1,0 +1,84 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: bookmarks
+prefix: BM
+summary: Bookmark lifecycle covering link/text/asset types, URL dedup, re-save semantics, quotas, sources and post-creation job fan-out.
+patterns: [polymorphic-relation, embedded-queue]
+pattern_details:
+  polymorphic-relation:
+    roles:
+      base: bookmarks
+      discriminator: bookmarks.type
+      targets: [bookmarkLinks, bookmarkTexts, bookmarkAssets]
+    evidence: ["packages/db/schema.ts", "packages/shared/types/bookmarks.ts"]
+    note: "a bookmark row's type field (LINK/TEXT/ASSET) selects which typed content table holds the payload"
+  embedded-queue:
+    roles:
+      queue: [LinkCrawlerQueue, OpenAIQueue, SearchIndexingQueue]
+      worker: [crawlerWorker, inferenceWorker, searchWorker]
+    evidence: ["packages/shared-server/src/queues.ts", "apps/workers/workers/"]
+    note: "bookmark creation fans out crawl, inference and indexing jobs through the queue client"
+entities:                   # Entity: [fields]
+  Bookmark: [id, type, title, archived, favourited, userId, source, taggingStatus, summarizationStatus, embeddingStatus]
+  BookmarkLink: [url, crawlStatus, crawlStatusCode, crawledAt]
+  BookmarkText: [text, sourceUrl]
+  BookmarkAsset: [assetType, assetId, fileName, sourceUrl]
+states: "na: archived and favourited are orthogonal boolean flags, not a lifecycle"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  user: [create, read, update, archive, favourite, delete]
+  collaborator: [read_via_shared_list, add_to_shared_list_when_editor]
+  admin: [set_quotas, purge_over_quota]
+  anonymous: [na: bookmarks are never public; only lists can be]
+rules:
+  BM-R01: "Bookmark types are link (requires url), text (requires text up to 100000 chars) and asset (requires an owned assetId whose contentType is image or pdf); title max 1000 and note max 50000 chars."
+  BM-R02: "Creating a link bookmark dedups by exact URL per user; a repeat save returns alreadyExists true, unarchives the bookmark, bumps it to the top of the list and overwrites only the fields the caller supplied."
+  BM-R03: Sources rss and import are exempt from re-save side effects; a duplicate from them returns the existing bookmark untouched as a no-op.
+  BM-R04: Bookmark creation checks the user's bookmark quota inside the same DB transaction as the insert; exceeding it rejects with FORBIDDEN.
+  BM-R05: Every bookmark may record a source (api, web, extension, cli, mobile, singlefile, rss, import) identifying which client created it.
+  BM-R06: archived and favourited are independent boolean flags defaulting to false; archived bookmarks are hidden from the default listing depending on the user's archiveDisplayBehaviour setting.
+  BM-R07: "The createdAt field exposed by the API is actually lastSavedAt (bumped on every save); the immutable first-creation timestamp is exposed as firstCreatedAt."
+  BM-R08: New bookmarks start with taggingStatus, summarizationStatus and embeddingStatus set to pending; every type eventually gets a summarization job.
+  BM-R09: "After creation, crawl, embed, tag, summarize jobs and a bookmarkAdded webhook are enqueued; sustained high creation rates route these jobs to low-priority queues."
+  BM-R10: Bookmark creation is rate-limited to 30 requests per minute per user.
+  BM-R11: "A bookmark is accessible to its owner and to any user who can view at least one list containing it; everyone else receives NOT_FOUND."
+  BM-R12: Deleting a bookmark cascades to its link/text/asset content rows, tag and highlight joins, list memberships and owned assets.
+  BM-R13: crawlPriority accepts low or normal so bulk imports do not starve interactive saves of crawler capacity.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  BM-UC01:
+    priority: P1
+    story: User saves a link bookmark from the browser extension
+    rules: [BM-R01, BM-R02, BM-R05, BM-R09]
+    acceptance:
+      - "Given a new URL, when createBookmark runs with type link, then a bookmark plus bookmarkLink row are created and crawl jobs are enqueued"
+      - "Given the same URL saved again from the extension, when createBookmark runs, then alreadyExists is true and the bookmark is unarchived and bumped to top"
+  BM-UC02:
+    priority: P1
+    story: RSS worker re-imports an already-saved item
+    rules: [BM-R03]
+    acceptance:
+      - "Given a bookmark created from source rss, when the feed re-delivers the same URL, then the existing bookmark is returned unchanged"
+  BM-UC03:
+    priority: P2
+    story: User saves a text note and an uploaded file
+    rules: [BM-R01]
+    acceptance:
+      - "Given text over 100000 chars, when creating a text bookmark, then it is rejected"
+      - "Given an asset whose contentType is not image or pdf, when creating an asset bookmark, then it is rejected as unsupported"
+  BM-UC04:
+    priority: P2
+    story: Collaborator views a bookmark through a shared list
+    rules: [BM-R11]
+    acceptance:
+      - "Given a bookmark in a list the user can view, when they fetch it, then it is returned"
+      - "Given a bookmark in no shared list, when a non-owner fetches it, then NOT_FOUND is returned"
+  BM-UC05:
+    priority: P3
+    story: Admin purges bookmarks of a user over quota
+    rules: [BM-R04]
+    acceptance:
+      - "Given a user at bookmarkQuota, when another bookmark is created, then it is rejected with FORBIDDEN"
+edge_cases:
+  - "Duplicate URL from interactive source vs rss/import -> BM-R02, BM-R03"
+  - "Title exactly 1000 chars -> BM-R01"
+  - "Creation burst over 30 in 5 minutes -> BM-R09"
+# Answers: "yes ID[, ID]" (cite rule BM-R01, NF01, A01 or D01) | "na: reason" | "?" (pending)

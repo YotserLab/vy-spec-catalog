@@ -1,0 +1,75 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: events
+prefix: EVT
+summary: "BPMN events in Zeebe: message correlation by name and key with TTL, signal broadcast, timers, errors and escalation handling."
+patterns: [state-machine, repository]
+pattern_details:
+  state-machine:
+    roles:
+      context: MessageSubscriptionIntent
+      states: [MessageSubscriptionIntent]
+    evidence: ["zeebe/engine/src/main/java/io/camunda/zeebe/engine/processing/message/", "zeebe/protocol/src/main/java/io/camunda/zeebe/protocol/record/intent/MessageSubscriptionIntent.java"]
+    note: "message subscriptions and timers transition open -> correlated/expired via dedicated processors and scheduled checks"
+  repository:
+    roles:
+      message: DbMessageState
+      subscription: DbMessageSubscriptionState
+      timer: DbTimerInstanceState
+    evidence: ["zeebe/engine/src/main/java/io/camunda/zeebe/engine/state/message/", "zeebe/engine/src/main/java/io/camunda/zeebe/engine/state/instance/DbTimerInstanceState.java"]
+    note: "published messages, subscriptions and timer instances stored in engine state column families"
+entities:                   # Entity: [fields]
+  Message: [name, correlation_key, time_to_live, message_id, variables, tenant_id]
+  MessageSubscription: [element_instance_key, message_name, correlation_key, open]
+  Signal: [signal_name, variables, tenant_id]
+  Timer: [due_date, target_element_instance_key, repetitions, element_id]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Message: "published -> correlated | expired"
+  Timer: "created -> triggered | canceled | suspended -> resumed"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  process_developer: [publish_message, open_message_subscription, declare_message_start, declare_timer, throw_error]
+  tenant_api_token: [publish_message, correlate_message, broadcast_signal]
+  job_worker: [correlate_message_via_job]
+rules:
+  EVT-R01: A message is published with a name, a correlation key, variables and a time-to-live; subscriptions match on name and correlation key.
+  EVT-R02: When a published message correlates to an open subscription, the subscribed element (typically a receive task or event-based gateway) is triggered with the message variables.
+  EVT-R03: A message that cannot correlate is buffered until its TTL expires and is then discarded.
+  EVT-R04: A message start event can start a process instance when a message with its name and correlation key is published; pending start requests track deduplication and expiry.
+  EVT-R05: Message correlation can cross partitions, using correlation-key locks so concurrent publishers and subscribers stay consistent.
+  EVT-R06: A signal is broadcast by name to all subscribed catch or boundary signal events across instances of the tenant.
+  EVT-R07: A timer records a due date and target element instance; when the due date passes, a TRIGGER command fires the timer's element.
+  EVT-R08: Timers support repetitions and are suspended and resumed together with their process instance.
+  EVT-R09: An error thrown by a job or raised by an element triggers error boundary events on the matching scope; an unhandled error raises an incident.
+  EVT-R10: Escalation events propagate to a parent scope when a child scope cannot handle them, following the BPMN escalation hierarchy.
+  EVT-R11: Event subprocesses and boundary events register subscriptions when their scope activates and close them when it completes or terminates.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  EVT-UC01:
+    priority: P1
+    story: Process waits on a message that arrives later and continues
+    rules: [EVT-R01, EVT-R02, EVT-R03]
+    acceptance:
+      - "Given a receive task subscribed to name payment with correlation key order-1, when a message with that name and key is published, then the receive task completes with the message variables"
+      - "Given no subscription matches, when a message is published, then it is buffered until its TTL expires"
+  EVT-UC02:
+    priority: P1
+    story: Incoming message starts a new process instance via message start event
+    rules: [EVT-R04, EVT-R05]
+    acceptance:
+      - "Given a process with a message start event, when a matching message is published, then a new instance starts with the message variables"
+  EVT-UC03:
+    priority: P2
+    story: Timer fires after a delay and triggers a boundary event
+    rules: [EVT-R07, EVT-R08]
+    acceptance:
+      - "Given an intermediate timer with a due date, when the due date passes, then the timer triggers and the process continues on the timer path"
+  EVT-UC04:
+    priority: P3
+    story: Signal broadcasts to all subscribed instances
+    rules: [EVT-R06]
+    acceptance:
+      - "Given several instances wait on signal name shutdown, when the signal is broadcast, then every matching subscription is triggered"
+edge_cases:               # "situation -> EVT-R01" (each one points to a rule)
+- "Message published before subscription opens -> EVT-R03"
+- "Message TTL expires uncorrelated -> EVT-R03"
+- "Unhandled error with no boundary event -> EVT-R09"
+- "Timer due while instance is suspended -> EVT-R08"

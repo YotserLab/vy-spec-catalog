@@ -1,0 +1,121 @@
+# Technical plan for outline (upstream outline/outline).
+stack:
+  api: "Node.js Koa REST API with Sequelize ORM against PostgreSQL"
+  frontend: "React SPA served as web app plus desktop/mobile clients consuming the same API"
+  database: "PostgreSQL"
+  cache_queue: "Redis for caching and Bull background job queues"
+  storage: "S3-compatible object storage for attachments"
+  realtime: "websocket/Yjs channel for collaborative editing (outside extraction scope)"
+  mail: "SMTP for transactional email notifications"
+decisions:
+  D01:
+    decision: "Collections as the permission boundary with membership join tables"
+    because: "NF01 requires server-side cancan-style policy checks; collections and their memberships are the unit of access"
+    rejected: "per-document ACLs or folder-only permissions"
+    accepted_loss: "fine-grained sharing requires collection-level moves"
+    revisit_when: "per-document permissions become a product requirement"
+  D02:
+    decision: "Soft delete and archive via timestamp columns"
+    because: "NF02 requires recoverable deletion and archival semantics"
+    rejected: "hard deletes with separate recycle-bin service"
+    accepted_loss: "queries must always filter deletedAt/archivedAt"
+    revisit_when: "storage growth from soft-deleted rows becomes a problem"
+  D03:
+    decision: "Monotonic revision counter plus collaborator union on every edit"
+    because: "NF03 defines revisionCount increments and collaboratorIds union as the edit contract"
+    rejected: "revision-only history without a live counter"
+    accepted_loss: "every save writes a Revision row"
+    revisit_when: "edit frequency makes revision storage cost dominate"
+  D04:
+    decision: "Share links as first-class revocable tokens with expiry and scope flags"
+    because: "visitor access without accounts needs revocation, expiration and child-document control"
+    rejected: "unlisted public URLs or per-document ad-hoc tokens"
+    accepted_loss: "share state is another entity to keep consistent"
+    revisit_when: "share analytics or finer scopes are required"
+  D05:
+    decision: "PostgreSQL + Sequelize with Redis for cache and Bull queues"
+    because: "matches the upstream stack and keeps a single relational source of truth"
+    rejected: "document database or embedded queue"
+    accepted_loss: "operational footprint of Postgres plus Redis"
+    revisit_when: "constraints forbid running Redis alongside Postgres"
+data_model:
+  Collection:
+    fields: ["id", "urlId", "name", "content", "description", "icon", "color", "index", "permission", "sharing", "commenting", "templateManagement", "sort", "documentStructure", "ownerId", "archivedAt", "deletedAt", "teamId"]
+    relations:
+      - {to: CollectionMembership, kind: one-to-many, via: collectionId}
+      - {to: CollectionGroupMembership, kind: one-to-many, via: collectionId}
+      - {to: Document, kind: one-to-many, via: collectionId}
+      - {to: Share, kind: one-to-many, via: collectionId}
+  CollectionMembership:
+    fields: ["id", "collectionId", "userId", "permission"]
+    relations:
+      - {to: Collection, kind: many-to-one, via: collectionId}
+  CollectionGroupMembership:
+    fields: ["id", "collectionId", "groupId", "permission"]
+    relations:
+      - {to: Collection, kind: many-to-one, via: collectionId}
+  Document:
+    fields: ["id", "urlId", "title", "content", "text", "revisionCount", "publishedAt", "archivedAt", "deletedAt", "parentDocumentId", "collectionId", "template", "templateId", "fullWidth", "collaboratorIds", "previousTitles", "lastModifiedById", "createdById", "teamId", "createdAt", "updatedAt"]
+    relations:
+      - {to: Collection, kind: many-to-one, via: collectionId}
+      - {to: Document, kind: many-to-one, via: parentDocumentId}
+      - {to: Document, kind: many-to-one, via: templateId}
+      - {to: Revision, kind: one-to-many, via: documentId}
+      - {to: Share, kind: one-to-many, via: documentId}
+  Revision:
+    fields: ["id", "documentId", "title", "text", "createdAt", "userId"]
+    relations:
+      - {to: Document, kind: many-to-one, via: documentId}
+  Share:
+    fields: ["id", "urlId", "published", "includeChildDocuments", "revokedAt", "revokedById", "expiresAt", "lastAccessedAt", "views", "domain", "allowIndexing", "allowSubscriptions", "showLastUpdated", "showTOC", "title", "iconUrl", "documentId", "collectionId", "teamId", "userId"]
+    relations:
+      - {to: Document, kind: many-to-one, via: documentId}
+      - {to: Collection, kind: many-to-one, via: collectionId}
+contracts:
+  rest_api:
+    kind: http
+    producer: documents
+    consumers: [collections, shares, "Web client", "Desktop app"]
+    idempotency: "document updates are optimistic-concurrency saves; retries return the same revision"
+    rules: [DOC-R01, DOC-R04, COL-R03]
+  share_link_access:
+    kind: http
+    producer: shares
+    consumers: [documents, "Visitor browser"]
+    idempotency: "read-only public resolution; revocation and expiry checked on every access"
+    rules: [SHR-R02, SHR-R05, DOC-R08]
+  collection_permission_check:
+    kind: http
+    producer: collections
+    consumers: [documents]
+    idempotency: "pure policy evaluation per request per NF01"
+    rules: [COL-R05, COL-R08, DOC-R02]
+  background_tasks:
+    kind: job
+    producer: collections
+    consumers: ["Redis (Bull queue)"]
+    idempotency: "jobs keyed by entity id; re-enqueue is deduplicated by queue state"
+    on_failure: "failed jobs retried by Bull with backoff; poison jobs land in failed set for inspection"
+    rules: [COL-R10, DOC-R06]
+  notification_email:
+    kind: job
+    producer: documents
+    consumers: ["SMTP server"]
+    idempotency: "one notification per event id; retries do not duplicate sends"
+    on_failure: "send failure retried by queue; persistent failure logged without blocking the edit"
+    rules: [DOC-R07]
+external:
+  - "PostgreSQL"
+  - "Redis (Bull queue)"
+  - "S3-compatible storage"
+  - "SMTP server"
+  - "OIDC/SSO provider"
+  - "Web client"
+  - "Desktop app"
+  - "Visitor browser"
+  - "Yjs websocket server"
+structure:
+  - "server/ Node.js Koa API"
+  - "web/ React app"
+  - "shared/ common types"
+  - "docker-compose.yml deployment"

@@ -1,0 +1,391 @@
+stack:
+  api: gRPC/HTTP proxy layer with language SDKs for clients
+  coordinators: rootcoord, datacoord, querycoord and indexcoord roles for metadata, segments, queries and index builds
+  workers: datanode for ingest/search and indexnode for index construction
+  storage: object storage segments as source of truth plus WAL and a message stream
+  metadata: etcd for cluster and collection metadata
+  index: HNSW, IVF, PQ, SCANN and other vector index frameworks
+decisions:
+  D01:
+    decision: Coordinator roles plus datanode/indexnode workers
+    because: ingest, query and index build scale independently across node roles
+    rejected: monolithic single-node engine
+    accepted_loss: operational complexity of multiple coordinator processes
+    revisit_when: small deployments prefer the standalone profile
+  D02:
+    decision: Object storage as source of truth with WAL and message stream
+    because: durability and shared storage let any node serve any segment
+    rejected: replica-only local storage
+    accepted_loss: object storage latency on segment reads
+    revisit_when: local NVMe caching absorbs the read path
+  D03:
+    decision: Read consistency expressed as guarantee timestamps
+    because: NF02 offers Strong, Bounded (default 60s grace) and Eventually levels
+    rejected: single mandatory strong consistency
+    accepted_loss: bounded level permits a staleness window
+    revisit_when: regulation demands strict serializable reads
+  D04:
+    decision: RBAC with users, roles, privilege groups and grants
+    because: security domain separates role membership from object-level privileges
+    rejected: single admin token model
+    accepted_loss: grant management overhead
+    revisit_when: tenant-per-cluster isolation is preferred
+data_model:
+  Collection:
+    fields:
+    - name
+    - description
+    - fields
+    - num_partitions
+    - ttl
+    - consistency_level
+    - load_status
+    relations:
+    - to: Field
+      kind: one-to-many
+      via: fields
+    - to: Partition
+      kind: one-to-many
+      via: name
+    - to: SearchRequest
+      kind: one-to-many
+      via: name
+    - to: InsertRequest
+      kind: one-to-many
+      via: collection
+    - to: UpsertRequest
+      kind: one-to-many
+      via: collection
+    - to: DeleteRequest
+      kind: one-to-many
+      via: collection
+    - to: QueryRequest
+      kind: one-to-many
+      via: collection
+  Field:
+    fields:
+    - name
+    - data_type
+    - is_primary_key
+    - auto_id
+    - is_partition_key
+    - is_clustering_key
+    - is_dynamic
+    - nullable
+    - default_value
+    - index_params
+    relations:
+    - to: Index
+      kind: one-to-many
+      via: index_params
+  Database:
+    fields:
+    - name
+    relations: []
+  Index:
+    fields:
+    - field_name
+    - index_type
+    - metric_type
+    - params
+    - build_state
+    relations:
+    - to: Field
+      kind: many-to-one
+      via: field_name
+    - to: VectorField
+      kind: one-to-one
+      via: field_name
+  VectorField:
+    fields:
+    - data_type
+    - dimension
+    relations:
+    - to: Index
+      kind: many-to-one
+      via: field_name
+  Partition:
+    fields:
+    - name
+    - collection
+    - state
+    - num_rows
+    relations:
+    - to: Collection
+      kind: many-to-one
+      via: collection
+    - to: InsertRequest
+      kind: one-to-many
+      via: name
+    - to: UpsertRequest
+      kind: one-to-many
+      via: name
+    - to: DeleteRequest
+      kind: one-to-many
+      via: name
+  PartitionKey:
+    fields:
+    - field_name
+    - num_partitions
+    relations:
+    - to: Field
+      kind: many-to-one
+      via: field_name
+  SearchRequest:
+    fields:
+    - collection
+    - anns_field
+    - data
+    - limit
+    - offset
+    - filter_expr
+    - output_fields
+    - consistency_level
+    - params
+    relations:
+    - to: Collection
+      kind: many-to-one
+      via: collection
+  QueryRequest:
+    fields:
+    - collection
+    - expr
+    - output_fields
+    - consistency_level
+    relations:
+    - to: Collection
+      kind: many-to-one
+      via: collection
+  SearchResult:
+    fields:
+    - ids
+    - fields_data
+    - scores
+    - topks
+    relations: []
+  User:
+    fields:
+    - name
+    - password
+    - role_names
+    relations:
+    - to: Role
+      kind: many-to-many
+      via: role_names
+  Role:
+    fields:
+    - name
+    - privilege_group
+    - privileges
+    relations:
+    - to: PrivilegeGroup
+      kind: many-to-one
+      via: privilege_group
+  PrivilegeGroup:
+    fields:
+    - name
+    - privileges
+    relations: []
+  Grant:
+    fields:
+    - role
+    - object
+    - privilege
+    relations:
+    - to: Role
+      kind: many-to-one
+      via: role
+  InsertRequest:
+    fields:
+    - collection
+    - fields_data
+    - idempotency_key
+    - partition
+    relations:
+    - to: Collection
+      kind: many-to-one
+      via: collection
+    - to: Partition
+      kind: many-to-one
+      via: partition
+  UpsertRequest:
+    fields:
+    - collection
+    - fields_data
+    - update_fields
+    - json_paths
+    relations:
+    - to: Collection
+      kind: many-to-one
+      via: collection
+    - to: Partition
+      kind: many-to-one
+      via: partition
+  DeleteRequest:
+    fields:
+    - collection
+    - primary_keys
+    - filter_expr
+    - partition
+    relations:
+    - to: Collection
+      kind: many-to-one
+      via: collection
+    - to: Partition
+      kind: many-to-one
+      via: partition
+  WriteResult:
+    fields:
+    - insert_count
+    - delete_count
+    - upserted_count
+    - timestamp
+    relations: []
+contracts:
+  write-vectors:
+    kind: queue
+    producer: client-sdks
+    consumers:
+    - writes
+    idempotency: InsertRequest carries idempotency_key; upserts are naturally idempotent
+    on_failure: client retries; WAL replay recovers acknowledged writes after crash
+    rules:
+    - WRT-R01
+    - WRT-R02
+    - WRT-R03
+    - WRT-R04
+    - WRT-R05
+    - WRT-R06
+    - WRT-R07
+    - WRT-R08
+    - WRT-R09
+    - WRT-R10
+    - WRT-R11
+    - WRT-R12
+    - WRT-R13
+    - WRT-R14
+    - WRT-R15
+  search-vectors:
+    kind: http
+    producer: client-sdks
+    consumers:
+    - queries
+    idempotency: ANN search is read-only at a consistency level
+    on_failure: unloaded partitions rejected unless auto-load enabled (NF01)
+    rules:
+    - QRY-R01
+    - QRY-R02
+    - QRY-R03
+    - QRY-R04
+    - QRY-R05
+    - QRY-R06
+    - QRY-R07
+    - QRY-R08
+    - QRY-R09
+    - QRY-R10
+    - QRY-R11
+    - QRY-R12
+    - QRY-R13
+    - QRY-R14
+  manage-schema:
+    kind: http
+    producer: client-sdks
+    consumers:
+    - collections
+    - indexes
+    - partitions
+    idempotency: DDL operations are idempotent where the engine supports create-if-not-exists
+    on_failure: invalid schema rejected with field-level error
+    rules:
+    - COL-R01
+    - COL-R02
+    - COL-R03
+    - COL-R04
+    - COL-R05
+    - COL-R06
+    - COL-R07
+    - COL-R08
+    - COL-R09
+    - COL-R10
+    - COL-R11
+    - COL-R12
+    - COL-R13
+    - COL-R14
+    - COL-R15
+    - IDX-R01
+    - IDX-R02
+    - IDX-R03
+    - IDX-R04
+    - IDX-R05
+    - IDX-R06
+    - IDX-R07
+    - IDX-R08
+    - IDX-R09
+    - IDX-R10
+    - IDX-R11
+    - IDX-R12
+    - IDX-R13
+    - IDX-R14
+    - PAR-R01
+    - PAR-R02
+    - PAR-R03
+    - PAR-R04
+    - PAR-R05
+    - PAR-R06
+    - PAR-R07
+    - PAR-R08
+    - PAR-R09
+    - PAR-R10
+    - PAR-R11
+    - PAR-R12
+    - PAR-R13
+    - PAR-R14
+  authorize:
+    kind: http
+    producer: security
+    consumers:
+    - collections
+    - writes
+    - queries
+    idempotency: privilege check per request against role grants
+    on_failure: insufficient privilege rejected before execution
+    rules:
+    - SEC-R01
+    - SEC-R02
+    - SEC-R03
+    - SEC-R04
+    - SEC-R05
+    - SEC-R06
+    - SEC-R07
+    - SEC-R08
+    - SEC-R09
+    - SEC-R10
+    - SEC-R11
+    - SEC-R12
+  persist-segments:
+    kind: queue
+    producer: writes
+    consumers:
+    - object-storage
+    - message-stream
+    idempotency: segment flush is idempotent by segment id
+    on_failure: WAL replay and message stream redelivery recover unflushed data
+    rules:
+    - WRT-R01
+    - WRT-R05
+    - WRT-R08
+    - WRT-R09
+    - WRT-R10
+    - WRT-R11
+    - WRT-R12
+    - WRT-R13
+    - WRT-R14
+    - WRT-R15
+external:
+- client-sdks
+- object-storage
+- message-stream
+- etcd
+structure:
+- spec/
+- dist/ artifacts generated by catalog tooling

@@ -1,0 +1,177 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  runtime: "Node.js monorepo: packages/server (Express app) + packages/saltcorn-data"
+  database: "PostgreSQL via node-postgres, with per-tenant schemas and row-level security"
+  frontend: "Server-rendered pages via craft.js page builder plus React admin UI (saltcorn-sbadmin2)"
+  plugins: "live-plugin-manager loads npm, git and local plugins server-side in the tenant request context"
+  storage: "local filesystem or S3-compatible object store behind a per-tenant FileStore abstraction"
+  jobs: "in-process node-cron scheduled jobs for cron actions and notifications"
+decisions:
+  D01:
+    decision: "Serve UI, REST API, plugins and scheduled jobs from a single Node/Express process"
+    because: "Upstream is one monorepo whose packages/server is a single Express application; docker-compose runs one app container plus Postgres"
+    rejected: "Splitting domains into independently deployed services (microservices)"
+    accepted_loss: "All tenants and domains share one release cadence and process"
+    revisit_when: "Upstream extracts a service or introduces a second runtime"
+  D02:
+    decision: "Isolate tenants by PostgreSQL schema and enforce ownership via RLS with transaction-local GUCs"
+    because: "NF02 and NF05: multi-tenant mode gives each tenant its own schema and RLS policies evaluate the requesting user set per transaction"
+    rejected: "Shared-schema tenancy relying only on application-level filters"
+    accepted_loss: "Schema-per-tenant limits horizontal sharding options"
+    revisit_when: "Upstream adds a shared-schema tenancy mode or external DB-per-tenant"
+  D03:
+    decision: "Extend the platform through plugins loaded at runtime instead of growing core features"
+    because: "PLG-R05: plugins provide field types, actions, viewtemplates, auth methods, storage and authorize hooks; PLG-R07 runs plugin code inside the tenant request context"
+    rejected: "Hard-coding every extension point into the core codebase"
+    accepted_loss: "Plugin code executes in-process, so a misbehaving plugin can affect the whole app"
+    revisit_when: "Upstream sandboxes plugins or moves them to a separate runtime"
+  D04:
+    decision: "Store files on local disk or S3 behind a per-tenant FileStore abstraction"
+    because: "FIL-R02 records s3_store per file and TEN-R06 scopes file metadata per tenant; FIL-R06 can serve direct S3 links"
+    rejected: "Mandating a single object-storage backend"
+    accepted_loss: "Two storage code paths must stay behaviorally equivalent"
+    revisit_when: "Upstream adds a third storage backend or removes local disk"
+data_model:
+  User:
+    fields: [id, email, password, role_id, language, verified_on, reset_password_token, reset_password_expiry, api_token]
+    relations:
+      - {to: Role, kind: many-to-one, via: role_id}
+      - {to: ApiToken, kind: one-to-many, via: user_id}
+      - {to: Tenant, kind: many-to-one, via: tenant}
+  Role:
+    fields: [id, role]
+    relations:
+      - {to: User, kind: one-to-many, via: role_id}
+  ApiToken:
+    fields: [user_id, token]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Tenant:
+    fields: [schema, config, fixed_configuration]
+    relations:
+      - {to: TenantSession, kind: one-to-many, via: tenant}
+      - {to: User, kind: one-to-many, via: tenant}
+  TenantSession:
+    fields: [session_id, tenant]
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenant}
+  Table:
+    fields: [id, name, min_role_read, min_role_write, ownership_field_id, ownership_formula, rls_enabled]
+    relations:
+      - {to: Field, kind: one-to-many, via: table_id}
+      - {to: View, kind: one-to-many, via: table_id}
+      - {to: Trigger, kind: one-to-many, via: table_id}
+  Field:
+    fields: [id, table_id, name, type, required, is_unique, attributes, input_type]
+    relations:
+      - {to: Table, kind: many-to-one, via: table_id}
+  TableConstraint:
+    fields: [table_id, type, columns]
+    relations:
+      - {to: Table, kind: many-to-one, via: table_id}
+  View:
+    fields: [id, name, table_id, viewtemplate, min_role, is_public, configuration]
+    relations:
+      - {to: Table, kind: many-to-one, via: table_id}
+      - {to: ViewTemplate, kind: many-to-one, via: viewtemplate}
+  ViewTemplate:
+    fields: [name, get_view, post_view]
+    relations:
+      - {to: PageGroup, kind: one-to-many, via: default_view_template}
+  Page:
+    fields: [id, name, title, min_role, layout, page_group, is_home]
+    relations:
+      - {to: PageGroup, kind: many-to-one, via: page_group}
+  PageGroup:
+    fields: [id, name, default_view_template, members]
+    relations:
+      - {to: MenuItem, kind: one-to-many, via: location}
+  MenuItem:
+    fields: [name, type, label, url, location, device_targeting]
+  Trigger:
+    fields: [id, name, table_id, when_trigger, action, channel, min_role]
+    relations:
+      - {to: Table, kind: many-to-one, via: table_id}
+      - {to: Workflow, kind: many-to-one, via: action}
+  Workflow:
+    fields: [name, steps]
+    relations:
+      - {to: WorkflowStep, kind: one-to-many, via: steps}
+  WorkflowStep:
+    fields: [step_action_name, configuration, order]
+    relations:
+      - {to: Action, kind: many-to-one, via: step_action_name}
+  Action:
+    fields: [name, type, run]
+  File:
+    fields: [id, filename, mime_type, size_kb, location, s3_store, min_role_read, created_at]
+    relations:
+      - {to: FileStore, kind: many-to-one, via: s3_store}
+  FileStore:
+    fields: [type, path_or_bucket]
+    relations:
+      - {to: File, kind: one-to-many, via: location}
+  Notification:
+    fields: [id, user_id, message, read, created_at]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  EventLog:
+    fields: [id, event, user, table, row, created_at]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+  ScheduledJob:
+    fields: [name, cron, action]
+    relations:
+      - {to: Action, kind: many-to-one, via: action}
+  Plugin:
+    fields: [name, version, location, source, dependencies, is_fixed]
+  Pack:
+    fields: [name, tables, views, pages, plugins]
+    relations:
+      - {to: Plugin, kind: one-to-many, via: plugins}
+contracts:
+  table_data_api:
+    kind: http
+    producer: tables
+    consumers: [api_clients]
+    idempotency: "Row reads are side-effect free; writes are validated per field type and bound as parameters (TAB-R07, TAB-R10)"
+    rules: [TAB-R01, TAB-R03, TAB-R05, TAB-R07, TAB-R10]
+  plugin_endpoints:
+    kind: http
+    producer: plugins
+    consumers: [external_http_clients]
+    idempotency: "Plugin-defined routes run inside the tenant request context, so tenant schema and role checks apply to every call (PLG-R07)"
+    rules: [PLG-R05, PLG-R07, VW-R04]
+  tenant_auth_api:
+    kind: http
+    producer: users
+    consumers: [tenancy, api_clients]
+    idempotency: "Login and session resolution are side-effect free; password reset tokens are single-use UUIDs stored hashed (USR-R04)"
+    rules: [USR-R01, USR-R04, USR-R05, USR-R06, TEN-R04]
+  file_storage:
+    kind: http
+    producer: files
+    consumers: [s3_object_storage]
+    idempotency: "Uploads are content-addressed by tenant file record; S3 objects may carry min_role_read metadata (FIL-R04)"
+    rules: [FIL-R02, FIL-R04, FIL-R06, TEN-R06]
+  trigger_events:
+    kind: event
+    producer: tables
+    consumers: [actions, notifications]
+    idempotency: "Each trigger run is logged with trigger name, action and row identity, making replays traceable (ACT-R05, NTF-R04)"
+    on_failure: "A failing action is logged and the workflow stops on step failure; the row write itself is not rolled back (ACT-R04, ACT-R05)"
+    rules: [ACT-R01, ACT-R02, ACT-R03, ACT-R04, ACT-R05, NTF-R04]
+  notification_email:
+    kind: job
+    producer: notifications
+    consumers: [smtp_server]
+    idempotency: "Notifications are per-user records with read state; the optional email is a side channel keyed to the notification (NTF-R01, NTF-R02)"
+    on_failure: "Email delivery failure does not remove the in-app notification; crash and error reports go to the crash log (NTF-R02, NTF-R07)"
+    rules: [NTF-R01, NTF-R02, NTF-R06, NTF-R07]
+external:
+  - api_clients
+  - external_http_clients
+  - s3_object_storage
+  - smtp_server
+  - npm_registry
+structure: "packages/server (Express app, plugins, REST API), packages/saltcorn-data (schema, RLS, file stores), packages/saltcorn-sbadmin2 (React admin UI), deploy/ (docker-compose examples)"

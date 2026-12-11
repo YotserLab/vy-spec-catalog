@@ -1,0 +1,92 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: notifications
+prefix: NTF
+summary: Notification types, per-topic/category watch levels, auto-subscription reasons, read state, consolidation and email digests.
+patterns: [observer, embedded-queue]
+pattern_details:
+  observer:
+    roles:
+      subject: [Notification, PostAlerter]
+      listeners: ["WebHookEventType notification_created subscribers", DiscourseEvent.on]
+    evidence: ["app/models/notification.rb", "app/services/post_alerter.rb", "app/models/web_hook_event_type.rb", "lib/discourse_event.rb"]
+    note: "notification rows emit :notification_created after commit; web hooks and plugins subscribe via DiscourseEvent.on"
+  embedded-queue:
+    roles:
+      broker: "Sidekiq via Jobs::Base"
+      jobs: [deliver_push_notification, deliver_untrusted_push_notifications, user_email, delete_inaccessible_notifications]
+      consolidator: Notifications::ConsolidateNotifications
+    evidence: ["app/jobs/regular/", "app/services/notifications/consolidate_notifications.rb"]
+    note: "push and email delivery plus consolidation run as background jobs inside the app"
+entities:
+  Notification:
+  - id
+  - user_id
+  - notification_type
+  - topic_id
+  - post_number
+  - data
+  - read
+  - created_at
+  TopicUser:
+  - user_id
+  - topic_id
+  - notification_level
+  - notifications_reason_id
+  - last_read_post_number
+  - bookmarked
+  CategoryUser:
+  - user_id
+  - category_id
+  - notification_level
+  - email_avoided_categories
+states:
+  Notification: unread -> read
+  TopicUser: muted -> regular -> tracking -> watching -> watching_first_post
+permissions:
+  member: [receive_notifications, set_watch_levels, mark_read]
+  moderator: [receive_moderation_notifications]
+rules:
+  NTF-R01: Notification types cover mentions, replies, quotes, edits, likes, private messages, invites, badges, posts, links, custom types, watching_first_post, topic reminders, post approvals, bookmark reminders, reactions, votes and membership requests.
+  NTF-R02: Watch levels are ordered muted(0), regular(1), tracking(2), watching(3) and watching_first_post(4); topics store the level per user in TopicUser and categories in CategoryUser.
+  NTF-R03: An auto-notification only changes a stored level when the current level sits above regular and below the computed level, so muted or regular entries are never lifted by this path and explicit higher choices are preserved.
+  NTF-R04: Creating a topic or interacting with one auto-assigns watch levels with recorded reasons such as created_topic, user_interacted, auto_watch_category, auto_track_category and auto_mute_category.
+  NTF-R05: High-priority notification types (private_message, bookmark_reminder) are separated from normal-priority types for digest and ordering purposes.
+  NTF-R06: Reading a topic advances last_read_post_number and marks its notifications read; notifications can also be marked read individually or in bulk.
+  NTF-R07: Watching_first_post notifies only about the first post of a topic; muted topics and muted categories produce no notifications.
+  NTF-R08: Repeated likes on the same target are consolidated into liked_consolidated notifications to reduce noise, and reply notifications can be consolidated with a count.
+  NTF-R09: Email delivery frequency is controlled per user through email-level options, choosing between immediate, digest and never for each notification category.
+  NTF-R10: Mention notifications include group_mentioned and group_message_summary variants that reach group members who can see the target.
+  NTF-R11: Notification emails and the in-app list respect category-level email avoidance lists so users can mute noisy categories per channel.
+use_cases:
+  NTF-UC01:
+    priority: P1
+    story: Member replies and watchers get notified
+    rules: [NTF-R02, NTF-R04, NTF-R06]
+    acceptance:
+    - "Given a user watches a topic, when someone replies, then a replied notification is created and reading the topic marks it read"
+    - "Given a user muted the topic, when a reply arrives, then no notification is created"
+  NTF-UC02:
+    priority: P1
+    story: User is mentioned in a post
+    rules: [NTF-R01, NTF-R06]
+    acceptance:
+    - "Given a member is @mentioned in a visible post, when the post is created, then a mentioned notification is delivered to them"
+  NTF-UC03:
+    priority: P2
+    story: User controls watch level per topic
+    rules: [NTF-R02, NTF-R03, NTF-R07]
+    acceptance:
+    - "Given a user sets a topic to watching_first_post, when the second post arrives, then no notification is sent while the first post did notify"
+    - "Given auto-watch logic computes a higher level, when the user had explicitly chosen tracking, then the explicit choice is preserved per the raise-only rule"
+  NTF-UC04:
+    priority: P3
+    story: Likes are consolidated
+    rules: [NTF-R08]
+    acceptance:
+    - "Given a post receives many likes in a short window, when notifications are generated, then they are consolidated into a single liked_consolidated entry with a count"
+edge_cases:
+  - "Muted category suppression -> NTF-R07, NTF-R11"
+  - "Explicit watch choice vs auto-raise -> NTF-R03"
+  - "Notification for deleted or hidden target -> NTF-R06"
+  - "Email digest vs immediate -> NTF-R09"

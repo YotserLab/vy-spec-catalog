@@ -1,0 +1,79 @@
+domain: orders
+prefix: ORD
+summary: Default order process, checkout prerequisites, placement, cancellation, fulfillment progression and post-payment modification.
+patterns: [state-machine]
+pattern_details:
+  state-machine:
+    roles:
+      context: "Order"
+      states: ["AddingItems", "ArrangingPayment", "PaymentAuthorized", "PaymentSettled", "Cancelled", "Fulfilled", "Shipped", "Delivered"]
+    evidence: ["packages/core/src/service/helpers/order-state-machine/order-state-machine.ts", "packages/core/src/common/finite-state-machine/finite-state-machine.ts", "packages/core/src/service/helpers/order-state-machine/order-state.ts"]
+    note: "order states and legal transitions are declared in a StateMachineConfig consumed by a generic FiniteStateMachine with onTransitionStart/onTransitionEnd hooks"
+entities:
+  Order: [id, code, state, active, customer_id, totalWithTax, orderPlacedAt, shippingLines, payments, lines]
+  OrderLine: [id, order_id, productVariant_id, quantity, orderPlacedQuantity]
+  OrderModification: [id, order_id, payment_id, refund_id, isSettled]
+  Fulfillment: [id, state, lines]
+states:
+  Order: "Created -> AddingItems | Draft; AddingItems -> ArrangingPayment | Cancelled; ArrangingPayment -> PaymentAuthorized | PaymentSettled; PaymentSettled -> PartiallyShipped | Shipped -> PartiallyDelivered | Delivered; PaymentAuthorized or PaymentSettled -> Modifying -> ArrangingAdditionalPayment; any nonterminal allowed state -> Cancelled"
+permissions:
+  customer: [add_items, arrange_payment, read_own]
+  administrator: [create_draft, modify, cancel, transition, read]
+  app: [transition, read]
+  system: [place, allocate, write_history]
+rules:
+  ORD-R01: "The default initial order state is Created, which may become an active customer order in AddingItems or a staff Draft."
+  ORD-R02: "Order contents may be modified only while the order is in AddingItems or Draft state."
+  ORD-R03: "An active AddingItems order may transition only to ArrangingPayment or Cancelled under the default process."
+  ORD-R04: "Transition to ArrangingPayment requires at least one order line when the default contents check is enabled."
+  ORD-R05: "Transition to ArrangingPayment requires an associated customer when the default customer check is enabled."
+  ORD-R06: "Transition to ArrangingPayment requires at least one shipping line and every chosen shipping method must still be eligible after price recalculation when shipping is required."
+  ORD-R07: "Transition to ArrangingPayment rejects orders containing product variants or products that have been soft-deleted."
+  ORD-R08: "Before payment arrangement the order prices, promotions, taxes and shipping prices are recalculated; an ineligible selected shipping method is rejected rather than silently replaced."
+  ORD-R09: "Transition to ArrangingPayment requires each line quantity to fit saleable stock when the default stock check is enabled."
+  ORD-R10: "Transition to PaymentAuthorized requires totalWithTax to be covered by Authorized or Settled payments and at least one Authorized payment."
+  ORD-R11: "Transition to PaymentSettled requires totalWithTax to be covered by Settled payments."
+  ORD-R12: "Leaving ArrangingPayment for PaymentAuthorized or PaymentSettled triggers stock allocation under the default allocation strategy."
+  ORD-R13: "When the configured placement strategy first accepts an active order, active becomes false, orderPlacedAt is set, each line stores orderPlacedQuantity, an OrderPlacedEvent is published and seller orders are split."
+  ORD-R14: "Cancellation after ArrangingPayment is forbidden unless all order lines are already cancelled; cancellation always ends active checkout behavior."
+  ORD-R15: "PartiallyShipped or Shipped states require matching fulfillment items in shipped state, and PartiallyDelivered or Delivered require matching fulfillment items in delivered state."
+use_cases:
+  ORD-UC01:
+    priority: P1
+    story: Customer prepares checkout for payment
+    rules: [ORD-R03, ORD-R04, ORD-R05, ORD-R06, ORD-R08, ORD-R09]
+    acceptance:
+      - "Given lines, customer, eligible shipping and sufficient stock, when transition to ArrangingPayment runs, then it succeeds after recalculation"
+      - "Given the chosen shipping method became ineligible, when transition runs, then it is rejected without silently changing the method"
+  ORD-UC02:
+    priority: P1
+    story: Payment authorization places the order
+    rules: [ORD-R10, ORD-R12, ORD-R13]
+    acceptance:
+      - "Given authorized payments cover totalWithTax, when the order enters PaymentAuthorized, then stock is allocated and placement metadata is recorded"
+  ORD-UC03:
+    priority: P1
+    story: Fulfillment moves the order through shipping states
+    rules: [ORD-R15]
+    acceptance:
+      - "Given only some items are in shipped fulfillments, when transition is evaluated, then PartiallyShipped is allowed but Shipped is not"
+      - "Given all items are delivered, when transition is evaluated, then Delivered is allowed"
+  ORD-UC04:
+    priority: P1
+    story: Administrator cancels a pre-payment order
+    rules: [ORD-R03, ORD-R14]
+    acceptance:
+      - "Given an ArrangingPayment order, when cancellation is requested, then it may enter Cancelled"
+      - "Given a PaymentSettled order with uncancelled lines, when cancellation is requested, then it is rejected"
+  ORD-UC05:
+    priority: P2
+    story: Administrator edits a paid order
+    rules: [ORD-R02, ORD-R15]
+    acceptance:
+      - "Given PaymentSettled, when modification starts, then the order can enter Modifying"
+      - "Given ordinary AddingItems checkout, when modification starts through the customer cart flow, then normal line editing applies instead"
+edge_cases:
+  - "Variant deleted after customer added it to cart -> ORD-R07"
+  - "Shipping method eligibility changes because cart total changed -> ORD-R08"
+  - "Stock is sufficient at display time but insufficient at payment transition -> ORD-R09"
+  - "Authorized and settled payments both exist -> ORD-R10"

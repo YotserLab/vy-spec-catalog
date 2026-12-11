@@ -1,0 +1,150 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Python 3 Flask monolith with SQLAlchemy ORM and Alembic migrations; modules under indico/modules"
+  database: "PostgreSQL single database; uniqueness enforced by partial indexes filtered on is_deleted"
+  async: "Celery workers for background tasks; optional Redis-backed cache"
+  frontend: "server-rendered Jinja templates with jQuery/legacy JS modules"
+  payments: "pluggable provider plugins invoked over HTTP per event"
+decisions:
+  D01:
+    decision: "Keep Indico as one Flask monolith organized in modules"
+    because: "events, categories, registrations, payments and schedule share one ACL and protection model; splitting would duplicate it"
+    rejected: "per-domain services or a microservice split"
+    accepted_loss: "scaling is vertical and every module shares one release cycle"
+    revisit_when: "constraints require independent scaling of registration traffic"
+  D02:
+    decision: "Soft-delete rows with is_deleted and enforce uniqueness through partial indexes"
+    because: "NF01 requires historical registrations and events to remain while new duplicates are blocked"
+    rejected: "hard deletes plus audit-only history"
+    accepted_loss: "every unique constraint must remember the is_deleted filter"
+    revisit_when: "storage growth from soft-deleted rows becomes a problem"
+  D03:
+    decision: "Resolve protection through an inheritance chain (public, inheriting, protected) on categories and events"
+    because: "EVN-R04/CAT-R02 need one predictable rule for visibility without copying settings per object"
+    rejected: "per-object permission flags duplicated down the tree"
+    accepted_loss: "effective protection requires walking ancestors"
+    revisit_when: "category trees grow deep enough to need materialized paths"
+  D04:
+    decision: "Abstract payment providers behind plugins exposing a common transaction state machine"
+    because: "PAY-R01 to PAY-R10 keep provider specifics out of registration logic"
+    rejected: "hardcoded support for a single payment provider"
+    accepted_loss: "each provider needs a plugin implementing the full state machine"
+    revisit_when: "providers converge on a common API (e.g. all PSP-agnostic protocols)"
+data_model:
+  Principal:
+    fields: [type, id, name]
+    relations: []
+  EventRole:
+    fields: [id, event_id, code, name, color]
+    relations:
+    - {to: Event, kind: many-to-one, via: event_id}
+  CategoryRole:
+    fields: [id, category_id, code, name]
+    relations:
+    - {to: Category, kind: many-to-one, via: category_id}
+  Category:
+    fields: [id, parent_id, title, description, protection_mode, is_deleted, event_creation_mode]
+    relations:
+    - {to: Category, kind: many-to-one, via: parent_id}
+  EventMoveRequest:
+    fields: [id, event_id, category_id, state]
+    relations:
+    - {to: Event, kind: many-to-one, via: event_id}
+    - {to: Category, kind: many-to-one, via: category_id}
+  Event:
+    fields: [id, type, title, description, start_dt, end_dt, timezone, location, category_id, series_id, visibility, protection_mode, is_deleted]
+    relations:
+    - {to: Category, kind: many-to-one, via: category_id}
+    - {to: EventSeries, kind: many-to-one, via: series_id}
+    - {to: Event, kind: one-to-many, via: series_id}
+  EventSeries:
+    fields: [id, title, organizer]
+    relations:
+    - {to: Event, kind: one-to-many, via: series_id}
+  PaymentTransaction:
+    fields: [id, registration_id, provider, status, amount, currency, data, pending_since, completed_at]
+    relations:
+    - {to: Registration, kind: many-to-one, via: registration_id}
+  RegistrationForm:
+    fields: [id, event_id, title, is_participation, start_dt, end_dt, modification_mode, modification_end_dt, registration_limit, require_login, require_user, require_captcha, moderation_enabled, publish_registrations_public, publish_registrations_participants, publish_registration_count, publish_checkin_enabled, private, uuid, base_price, currency, tickets_enabled, retention_period, is_purged, is_deleted]
+    relations:
+    - {to: Event, kind: many-to-one, via: event_id}
+    - {to: RegistrationFormItem, kind: one-to-many, via: form_id}
+  RegistrationFormItem:
+    fields: [id, form_id, type, personal_data_type, title, is_enabled, is_required, position, price, places_limit]
+    relations:
+    - {to: RegistrationForm, kind: many-to-one, via: form_id}
+    - {to: RegistrationData, kind: one-to-many, via: item_id}
+  Registration:
+    fields: [id, uuid, friendly_id, event_id, registration_form_id, user_id, transaction_id, state, email, first_name, last_name, checked_in, checked_in_dt, visibility, is_deleted]
+    relations:
+    - {to: Event, kind: many-to-one, via: event_id}
+    - {to: RegistrationForm, kind: many-to-one, via: registration_form_id}
+    - {to: PaymentTransaction, kind: many-to-one, via: transaction_id}
+    - {to: RegistrationData, kind: one-to-many, via: registration_id}
+  RegistrationData:
+    fields: [id, registration_id, field_id, item_id, data, price]
+    relations:
+    - {to: Registration, kind: many-to-one, via: registration_id}
+    - {to: RegistrationFormItem, kind: many-to-one, via: item_id}
+  ContributionType:
+    fields: [id, event_id, name, description, is_private]
+    relations:
+    - {to: Event, kind: many-to-one, via: event_id}
+    - {to: Contribution, kind: one-to-many, via: contribution_type_id}
+  Contribution:
+    fields: [id, event_id, contribution_type_id, title, description, track_id, session_id, session_block_id, abstract_id, is_deleted]
+    relations:
+    - {to: Event, kind: many-to-one, via: event_id}
+    - {to: ContributionType, kind: many-to-one, via: contribution_type_id}
+    - {to: SessionBlock, kind: many-to-one, via: session_block_id}
+  SessionBlock:
+    fields: [id, event_id, session_id, title, description, location]
+    relations:
+    - {to: Event, kind: many-to-one, via: event_id}
+    - {to: TimetableEntry, kind: one-to-many, via: session_block_id}
+  TimetableEntry:
+    fields: [id, event_id, type, start_dt, duration, parent_id, session_block_id, contribution_id, break_id]
+    relations:
+    - {to: Event, kind: many-to-one, via: event_id}
+    - {to: SessionBlock, kind: many-to-one, via: session_block_id}
+    - {to: Contribution, kind: many-to-one, via: contribution_id}
+    - {to: Break, kind: many-to-one, via: break_id}
+    - {to: TimetableEntry, kind: many-to-one, via: parent_id}
+  Break:
+    fields: [id, event_id, title, description, color]
+    relations:
+    - {to: Event, kind: many-to-one, via: event_id}
+contracts:
+  registration_checkout:
+    kind: screen
+    producer: registrations
+    consumers: [registrants]
+    idempotency: "unique (user,email) per form plus places_limit make duplicate submits safe (REG-R04, REG-R10)"
+    rules: [REG-R04, REG-R05, REG-R10]
+  payment_provider_calls:
+    kind: http
+    producer: payments
+    consumers: [payment_providers]
+    idempotency: "provider complete/cancel actions are state-guarded so replays cannot double-charge (PAY-R03, PAY-R04)"
+    rules: [PAY-R01, PAY-R03, PAY-R09, PAY-R10]
+  background_tasks:
+    kind: job
+    producer: registrations
+    consumers: [registrations]
+    idempotency: "tasks carry registration ids; resending a notification is an acceptable duplicate"
+    on_failure: "Celery retries failed tasks; permanent failures are logged"
+    rules: [REG-R05, REG-R12]
+  api_access:
+    kind: http
+    producer: access
+    consumers: [api_clients]
+    idempotency: "per-user API keys and OAuth tokens resolve to the same effective user"
+    rules: [ACC-R12]
+external:
+- payment_providers
+- api_clients
+- registrants
+structure:
+- indico/modules
+- indico/core

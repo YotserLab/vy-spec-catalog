@@ -1,0 +1,173 @@
+domain: actions
+prefix: ACT
+summary: Actions workflow runs and jobs, runner registration and scoping, label-based dispatch, approvals for fork pull requests and scoped variables.
+patterns: [embedded-queue, state-machine]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: ActionRunJob
+      options: JobQueueOptions
+      workers: [ActionRunner, ActionTask]
+    evidence: ["models/actions/run_job_queue.go", "models/actions/task.go"]
+    note: "jobs with status waiting and no task_id form the dispatch queue; runners claim them into tasks"
+  state-machine:
+    roles:
+      states: [StatusWaiting, StatusRunning, StatusBlocked, StatusCancelling, StatusSuccess, StatusFailure, StatusCancelled, StatusSkipped]
+      transitions: [IsDone, IsWaiting, statusUpdated]
+    evidence: ["models/actions/status.go", "models/actions/run_job.go"]
+    note: "run/job Status is a typed enum; updates are guarded by IsWaiting/IsDone and an optimistic-lock version column"
+entities:
+  ActionRun:
+  - id
+  - repo_id
+  - index
+  - title
+  - workflow_id
+  - schedule_id
+  - ref
+  - commit_sha
+  - trigger_user_id
+  - is_fork_pull_request
+  - need_approval
+  - approved_by
+  - event
+  - event_payload
+  - trigger_event
+  - status
+  - version
+  - workflow_repo_id
+  - workflow_commit_sha
+  - workflow_ref
+  - is_scoped_run
+  - latest_attempt_id
+  ActionRunJob:
+  - id
+  - run_id
+  - repo_id
+  - job_id
+  - runs_on
+  - runs_on_group
+  - status
+  - task_id
+  - started
+  - stopped
+  ActionTask:
+  - id
+  - job_id
+  - runner_id
+  - status
+  ActionRunner:
+  - id
+  - uuid
+  - name
+  - owner_id
+  - repo_id
+  - description
+  - base
+  - repo_range
+  - token_hash
+  - agent_labels
+  - group_id
+  - ephemeral
+  - is_disabled
+  - last_online
+  ActionRunnerToken:
+  - id
+  - token
+  - owner_id
+  - repo_id
+  - is_active
+  ActionRunnerGroup:
+  - id
+  - owner_id
+  - name
+  - includes_all_repositories
+  ActionVariable:
+  - id
+  - owner_id
+  - repo_id
+  - name
+  - data
+states:
+  ActionRun: waiting -> running -> success | failure | cancelled | skipped | blocked
+permissions:
+  repo_admin:
+  - manage_repo_runners
+  - manage_repo_variables
+  - approve_fork_runs
+  - dispatch_workflows
+  org_owner:
+  - manage_org_runners
+  - manage_org_variables
+  site_admin:
+  - manage_global_runners
+  - manage_global_variables
+rules:
+  ACT-R01: A workflow run is created per trigger event with an index unique per repository, the triggering ref and commit, and the webhook event that caused it.
+  ACT-R02: Run and job status moves through waiting, running and blocked to a done state of success, failure, cancelled or skipped.
+  ACT-R03: Runs triggered by fork pull requests or untrusted users can be flagged as needing approval and run with limited permissions until a permitted user approves them.
+  ACT-R04: The run records which repository and commit its workflow file came from; a pull_request_target run reads the workflow from the default branch of the base repository.
+  ACT-R05: A job declares runs_on labels or a runner group; a job with neither a group nor labels matches no runner and is never dispatched.
+  ACT-R06: Runners are scoped to a repository, an owner or the whole instance; a registration token exists per scope and creating a new one deactivates all older tokens of that scope.
+  ACT-R07: A runner only picks waiting jobs in its scope whose labels are all satisfied by its agent labels; claiming is atomic so competing runners do not share a job.
+  ACT-R08: A disabled runner picks no jobs; an ephemeral runner gets at most one task and is deleted once that task finishes.
+  ACT-R09: A claimed job whose task payload fails to build or whose request is cancelled is released back to the waiting queue instead of staying claimed.
+  ACT-R10: When the repository Actions unit is disabled, waiting jobs of that repository are cancelled at claim time.
+  ACT-R11: Rerunning a run creates a new attempt and resets the run start and stop fields to mirror the latest attempt.
+  ACT-R12: Run status updates use a version field as an optimistic lock so concurrent updates cannot silently overwrite each other.
+  ACT-R13: Variables are scoped to the instance, an owner or a repository with the name unique within its scope; a variable must never set both owner and repository ids.
+  ACT-R14: Runner groups restrict which repositories a group of runners may serve, either through an all-repositories flag or explicit repo grants.
+  ACT-R15: A runner is treated as offline when its last heartbeat is older than one minute.
+use_cases:
+  ACT-UC01:
+    priority: P1
+    story: Push triggers a workflow run with dispatchable jobs
+    rules:
+    - ACT-R01
+    - ACT-R02
+    - ACT-R05
+    acceptance:
+    - Given a push to the repository, when the workflow event fires, then a run with the next per-repo index and its jobs is created
+    - Given a job without runs_on labels and no group, when runners poll, then it is never dispatched
+  ACT-UC02:
+    priority: P1
+    story: Runner registers and picks a labelled job
+    rules:
+    - ACT-R06
+    - ACT-R07
+    acceptance:
+    - Given a new registration token for a repository, when it is issued, then previous tokens of that scope are inactive
+    - Given a runner whose labels satisfy the job runs_on list, when it polls, then it claims the job atomically
+    - Given two runners polling the same job, when both claim, then only one wins and the other takes the next job
+  ACT-UC03:
+    priority: P1
+    story: Fork pull request waits for approval
+    rules:
+    - ACT-R03
+    acceptance:
+    - Given a run from a fork pull request flagged need approval, when nobody approves, then it stays blocked
+    - Given a permitted user approving, when the run resumes, then approved_by records that user
+  ACT-UC04:
+    priority: P2
+    story: Ephemeral runner executes exactly one task
+    rules:
+    - ACT-R08
+    - ACT-R09
+    acceptance:
+    - Given an ephemeral runner whose task finished, when it polls again, then it receives an error and is removed
+    - Given a claimed task whose payload cannot be built, when dispatch fails, then the job returns to waiting
+  ACT-UC05:
+    priority: P2
+    story: Scoped variables configure workflow environments
+    rules:
+    - ACT-R13
+    - ACT-R14
+    acceptance:
+    - Given an owner-level and a repo-level variable with the same name, when the job resolves variables, then the more specific scope wins without colliding in storage
+    - Given a variable with both owner and repository set, when it is stored, then it is rejected
+edge_cases:
+- Two runners race to claim the last waiting job -> ACT-R07
+- A request cancelled between claim and payload delivery strands nothing -> ACT-R09
+- The Actions unit is disabled while jobs wait -> ACT-R10
+- A job without labels can never be picked up -> ACT-R05
+- A runner that stops heartbeating is considered offline after one minute -> ACT-R15

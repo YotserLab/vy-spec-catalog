@@ -1,0 +1,168 @@
+domain: invoices
+prefix: INV
+summary: Invoice composition, numbering, lifecycle, totals, payment attempts, overdue state and voiding.
+entities:
+  Invoice:
+  - id
+  - organization_id
+  - customer_id
+  - billing_entity_id
+  - invoice_type
+  - status
+  - payment_status
+  - tax_status
+  - number
+  - sequential_id
+  - billing_entity_sequential_id
+  - issuing_date
+  - payment_due_date
+  - currency
+  - fees_amount_cents
+  - coupons_amount_cents
+  - taxes_amount_cents
+  - credit_notes_amount_cents
+  - total_amount_cents
+  - total_due_amount_cents
+  - payment_attempts
+  - payment_overdue
+  - ready_for_payment_processing
+  Fee:
+  - id
+  - organization_id
+  - invoice_id
+  - subscription_id
+  - charge_id
+  - fee_type
+  - payment_status
+  - units
+  - events_count
+  - amount_cents
+  - taxes_amount_cents
+  - total_amount_cents
+  - precise_amount_cents
+  - pay_in_advance_event_transaction_id
+  - properties
+  Payment:
+  - id
+  - organization_id
+  - payable_type
+  - payable_id
+  - payment_provider_id
+  - payment_method_id
+  - amount_cents
+  - amount_currency
+  - status
+  - payable_payment_status
+  - provider_payment_id
+  InvoiceSubscription:
+  - id
+  - invoice_id
+  - subscription_id
+  - timestamp
+  - invoicing_reason
+  - recurring
+states:
+  Invoice: generating -> draft -> finalized -> voided | draft -> deleted | pending -> finalized | open -> finalized | closed
+  Payment: pending -> processing -> succeeded | failed | refunded
+permissions:
+  admin:
+  - create_one_off
+  - refresh_draft
+  - finalize
+  - void
+  - regenerate
+  finance_operator:
+  - view
+  - retry_payment
+  - mark_overdue
+  - void
+  api_client:
+  - create_one_off
+  - refresh_draft
+  - finalize
+  - retry_payment
+  customer:
+  - view
+  - pay
+rules:
+  INV-R01: Invoice types are exactly subscription, add_on, credit, one_off, advance_charges, progressive_billing and contract.
+  INV-R02: The invoice state machine allows only draft to finalized, draft to deleted and finalized to voided transitions.
+  INV-R03: Before finalization the invoice number is the billing entity document prefix plus -DRAFT; finalization replaces it with a generated
+    customer or billing-entity sequence.
+  INV-R04: Per-customer invoice numbers format the customer sequential id and invoice sequential id as three digits; per-entity numbers include
+    year-month and a three-digit billing entity sequence.
+  INV-R05: Billing-entity sequential ids are generated under a transaction-scoped advisory lock with a 10 second timeout and skip ids already
+    present on generated invoices.
+  INV-R06: fees_amount_cents is the sum of fee amount cents, subtotal excluding taxes is fees minus progressive billing credits and coupons, and
+    total is subtotal including taxes minus credit notes.
+  INV-R07: Invoice total_amount_cents is validated as greater than or equal to zero.
+  INV-R08: A zero-fee invoice is finalized only when the customer setting is finalize or inherits a billing entity setting of finalize; otherwise
+    it becomes closed.
+  INV-R09: A payment-gated subscription invoice stays open while its total is positive or its tax status is pending.
+  INV-R10: Refreshing a subscription draft destroys and recreates its fees and invoice subscriptions, resets taxes and totals, and only proceeds
+    while the invoice is draft.
+  INV-R11: When total_amount_cents is not positive, payment processing marks invoice payment_status succeeded without calling a provider.
+  INV-R12: A real payment attempt increments payment_attempts and creates or reuses one pending payment for the invoice total due amount.
+  INV-R13: Payment retry is forbidden for draft, voided or payment-succeeded invoices and while the invoice is not ready for payment processing.
+  INV-R14: An invoice can be marked payment overdue only when finalized, not payment-succeeded, past its payment due date and without a lost dispute.
+  INV-R15: Voiding is limited to finalized invoices; without credit-note generation it recredits active wallets for outbound wallet transactions
+    and cancels any pending or processing provider payment.
+use_cases:
+  INV-UC01:
+    priority: P1
+    story: Billing engine creates and finalizes a subscription invoice
+    rules:
+    - INV-R02
+    - INV-R03
+    - INV-R04
+    - INV-R06
+    - INV-R08
+    - INV-R09
+    acceptance:
+    - Given a draft invoice with positive fees, when finalization runs, then its number changes from draft form to a sequential final number
+    - Given a zero-fee invoice and customer setting finalize, when final status is chosen, then the invoice is finalized
+    - Given a payment-gated positive invoice, when final status is chosen, then it remains open rather than finalized
+  INV-UC02:
+    priority: P1
+    story: Finance operator retries collection for a finalized unpaid invoice
+    rules:
+    - INV-R11
+    - INV-R12
+    - INV-R13
+    acceptance:
+    - Given a finalized invoice ready for processing with a positive total, when retry is requested, then payment_attempts increments and a provider
+      payment is created
+    - Given a draft invoice, when retry is requested, then it is rejected as invalid_status
+    - Given a zero-total invoice, when payment processing runs, then payment_status becomes succeeded without a provider call
+  INV-UC03:
+    priority: P1
+    story: Finance operator voids an incorrect finalized invoice
+    rules:
+    - INV-R02
+    - INV-R15
+    acceptance:
+    - Given a finalized invoice paid partly with wallet credits, when it is voided without generating a credit note, then outbound wallet transactions
+      are recredited to active wallets
+    - Given a draft invoice, when void is requested, then the state machine rejects the transition
+  INV-UC04:
+    priority: P2
+    story: Finance operator marks a finalized invoice overdue
+    rules:
+    - INV-R14
+    acceptance:
+    - Given a finalized unpaid invoice whose due date passed, when overdue marking runs, then payment_overdue becomes true and an invoice.payment_overdue
+      webhook is emitted
+    - Given the due date is in the future, when overdue marking runs, then it is rejected
+  INV-UC05:
+    priority: P2
+    story: Billing operator refreshes a draft after plan usage changed
+    rules:
+    - INV-R10
+    acceptance:
+    - Given a draft subscription invoice, when refresh runs, then old fee rows are replaced and totals are recalculated
+    - Given a finalized invoice, when refresh is requested, then no recalculation occurs
+edge_cases:
+- Concurrent invoice finalization competes for billing entity sequence generation -> INV-R05
+- Another payment settles the invoice while a retry is being created -> INV-R12
+- Voiding an invoice with an open provider payment cancels collection -> INV-R15
+- Tax provider pending prevents a gated invoice from being treated as zero amount -> INV-R09

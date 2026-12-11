@@ -1,0 +1,153 @@
+# Technical plan for the Quickwit extraction (Rust search engine).
+stack:
+  language: "Rust workspace of quickwit-* crates in a single binary"
+  storage: "Tantivy segments bundled into immutable self-describing .split files on object storage"
+  metastore: "PostgreSQL via sqlx, or file-based metastore on object storage"
+  cluster: "chitchat UDP gossip for membership; gRPC control plane for scheduling"
+  api: "REST + gRPC ingest/query endpoints plus an Elasticsearch-compatible API"
+  ingest: "WAL shards with pluggable queue and file sources"
+decisions:
+  D01:
+    decision: "Run every node service (ingester, indexer, searcher, janitor, metastore client) inside one Rust binary selected by configuration."
+    because: "Upstream ships a single binary hosting all services; constraints.infra_allowed budgets a single-node or multi-node cluster of that binary."
+    rejected: "Separate per-service binaries per node role"
+    accepted_loss: "All services share one release train and resource envelope per node."
+    revisit_when: "If operators need independent scaling or upgrades per service."
+  D02:
+    decision: "Persist index data as immutable .split files on object storage and keep only metadata in the metastore."
+    because: "SPL-R02 and NF03 require durable, cheap-to-GC split storage; constraints.infra_allowed mandates an object-store or filesystem backend and forbids other RDBMS engines."
+    rejected: "Storing index segments inside the metastore relational database"
+    accepted_loss: "Object-store latency on the read path and a hard dependency on object storage."
+    revisit_when: "If object storage cost or latency dominates the workload."
+  D03:
+    decision: "Route ingest through WAL shards assigned by the control plane before documents reach the indexing pipeline."
+    because: "ING-R04, ING-R10 and ING-R11 decouple ingest from indexing and give per-shard ordering via publish positions (IND-R07)."
+    rejected: "Synchronous direct indexing on the ingest path"
+    accepted_loss: "Two-phase commit complexity plus WAL storage overhead per shard."
+    revisit_when: "If ingest volumes drop enough for synchronous indexing."
+  D04:
+    decision: "Use the chitchat gossip protocol for cluster membership instead of an external consensus or coordination service."
+    because: "The cluster domain only needs eventually-consistent membership and failure detection; constraints.infra_forbidden rules out extra coordination infrastructure beyond metastore and object storage."
+    rejected: "etcd/ZooKeeper-backed membership"
+    accepted_loss: "Membership state is eventually consistent and can lag during partitions."
+    revisit_when: "If deployments need strongly consistent membership for compliance reasons."
+data_model:
+  ClusterMember:
+    fields: [node_id, addr, services, state]
+  MetastoreBackend:
+    fields: [kind, uri, connection]
+  NodeService:
+    fields: [service_name, enabled]
+  IndexConfig:
+    fields: [index_id, doc_mapping, indexing_settings, search_settings, retention_policy, partition_key]
+    relations:
+      - {to: DocMapping, kind: one-to-one, via: doc_mapping}
+      - {to: RetentionPolicy, kind: one-to-one, via: retention_policy}
+      - {to: IndexTemplate, kind: one-to-many, via: index_config}
+  DocMapping:
+    fields: [mode, fields, tokenizers, timestamp_field, partition_key, doc_mapping_uid]
+  IndexTemplate:
+    fields: [template_id, index_pattern, index_config]
+    relations:
+      - {to: IndexConfig, kind: many-to-one, via: index_config}
+  RetentionPolicy:
+    fields: [period, evaluation_schedule, jitter]
+  IndexingPipeline:
+    fields: [actors, workbench]
+  IndexingPlan:
+    fields: [index_uid, tasks, assignments]
+    relations:
+      - {to: IndexConfig, kind: many-to-one, via: index_uid}
+  MergePlan:
+    fields: [candidate_splits, merge_operations]
+    relations:
+      - {to: Split, kind: many-to-many, via: candidate_splits}
+  IngestRequest:
+    fields: [index_id, docs, commit_mode]
+    relations:
+      - {to: IndexConfig, kind: many-to-one, via: index_id}
+  Shard:
+    fields: [shard_id, source_id, ingester_id, state, publish_position]
+    relations:
+      - {to: SourceConfig, kind: many-to-one, via: source_id}
+  SourceConfig:
+    fields: [source_id, source_type, params, enabled]
+  SearchRequest:
+    fields: [query, index_ids, start_timestamp, end_timestamp, start_offset, max_hits, sort_by, aggs]
+    relations:
+      - {to: IndexConfig, kind: many-to-many, via: index_ids}
+  SearchResponse:
+    fields: [hits, num_hits, elapsed_time_micros]
+  ScrollContext:
+    fields: [ulid, split_metadatas, partial_doc_cache, start_offset]
+    relations:
+      - {to: Split, kind: many-to-many, via: split_metadatas}
+  Split:
+    fields: [split_id, index_uid, state, num_docs, time_range, parent_split_ids, delete_opstamp]
+    relations:
+      - {to: IndexConfig, kind: many-to-one, via: index_uid}
+      - {to: Split, kind: many-to-many, via: parent_split_ids}
+  SplitFile:
+    fields: [footer, hotcache, bundle_ranges, trailer]
+    relations:
+      - {to: Split, kind: one-to-one, via: split}
+  DeleteTask:
+    fields: [opstamp, query, splits_applied]
+    relations:
+      - {to: Split, kind: many-to-many, via: splits_applied}
+contracts:
+  ingest-rest:
+    kind: http
+    producer: "Data producer"
+    consumers: [ingest]
+    idempotency: "NDJSON batches are re-parseable; commit modes control durability (ING-R02)"
+    rules: [ING-R01, ING-R02, ING-R06]
+  ingest-wal-handoff:
+    kind: queue
+    producer: ingest
+    consumers: [indexing]
+    idempotency: "WAL writes flush to OS before ack; publish positions order splits per shard (ING-R05, IND-R07)"
+    on_failure: "Unavailable shards are reassigned by the control plane; unflushed WAL entries are replayed (ING-R10)"
+    rules: [ING-R04, ING-R05, ING-R10, ING-R11, IND-R01]
+  split-publish:
+    kind: event
+    producer: indexing
+    consumers: [splits]
+    idempotency: "Sequencer assigns publish positions so split ordering stays consistent (IND-R07)"
+    on_failure: "Failed publishes retry; staged splits are GC'd after a 24h grace period (SPL-R07)"
+    rules: [IND-R06, IND-R07, SPL-R01]
+  split-storage:
+    kind: http
+    producer: splits
+    consumers: ["Object storage"]
+    idempotency: "Split files are immutable once staged; staged uploads are idempotent by split id (SPL-R02)"
+    rules: [SPL-R02, SPL-R05, SPL-R07]
+  metastore-access:
+    kind: http
+    producer: "Metastore backend"
+    consumers: [indexes, ingest, indexing, splits, search]
+    idempotency: "Metastore writes are transactional per index/shard operation (IDX-R01, ING-R11)"
+    rules: [IDX-R01, ING-R11, SPL-R01, SPL-R08]
+  search-fanout:
+    kind: http
+    producer: search
+    consumers: [cluster]
+    idempotency: "Queries are read-only; leaf results merge deterministically by sort key (SRC-R05, SRC-R07)"
+    rules: [SRC-R01, SRC-R02, SRC-R03, SRC-R10, SRC-R11]
+  queue-sources:
+    kind: queue
+    producer: ["Kafka", "Amazon Kinesis", "Apache Pulsar", "Amazon SQS", "Google Pub/Sub"]
+    consumers: [ingest]
+    idempotency: "Each source tracks offsets/checkpoints independently per ING-R09"
+    on_failure: "Source connectors retry with backoff; shard state machine isolates unhealthy ingesters (ING-R10)"
+    rules: [ING-R09, ING-R10]
+external:
+  - "Data producer"
+  - "Kafka"
+  - "Amazon Kinesis"
+  - "Apache Pulsar"
+  - "Amazon SQS"
+  - "Google Pub/Sub"
+  - "Object storage"
+  - "Metastore backend"
+structure: "na: upstream Rust workspace layout (quickwit-*/ crates) already mirrors the domain split"

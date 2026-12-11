@@ -1,0 +1,93 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "TypeScript monorepo (packages/core composables, packages/middleware, Nuxt modules)"
+  state: "Vue 3 Composition API composables backed by shared refs keyed by name"
+  integrations: "pluggable platform API factories (axios/GraphQL clients per commerce backend)"
+  middleware: "Express server exposing POST /:integrationName/:functionName as a generic bridge"
+  ssr: "Nuxt modules for storefront themes, locale redirects and shared-state hydration"
+decisions:
+  D01:
+    decision: "Keep the SDK headless: every commerce operation delegates to a pluggable platform API factory"
+    because: "NF04 requires backend-agnostic behavior; catalog, cart, checkout and account rules all terminate in integration calls"
+    rejected: "bundling business rules of any specific commerce backend into core"
+    accepted_loss: "the SDK alone cannot render a storefront; themes and integrations must be composed by the consumer"
+    revisit_when: "a reference backend becomes part of the distributed package"
+  D02:
+    decision: "Store composable state in shared refs keyed by composable id"
+    because: "NF01 gives every useX() call one observable state and lets SSR hydrate the same refs"
+    rejected: "per-call local state or a global store library"
+    accepted_loss: "state is module-scoped, so tests and multi-store setups must manage keys carefully"
+    revisit_when: "multi-tenant storefronts need isolated state namespaces"
+  D03:
+    decision: "Never throw platform errors to callers; capture them in per-operation error slots and reset loading flags"
+    because: "NF02 keeps UI flows resilient when backends fail or return partial data"
+    rejected: "letting axios/Apollo exceptions propagate to components"
+    accepted_loss: "callers must check error slots instead of try/catch"
+    revisit_when: "a typed error contract replaces the slot pattern"
+  D04:
+    decision: "Forward an optional customQuery verbatim to the platform layer on every operation"
+    because: "NF03 lets integrations expose backend-specific parameters without changing the SDK surface"
+    rejected: "normalizing all backend params into one agnostic schema"
+    accepted_loss: "type safety for backend-specific keys is the integration's responsibility"
+    revisit_when: "a generated typed params layer covers all supported backends"
+  D05:
+    decision: "Bridge HTTP calls through a generic Express middleware route POST /:integrationName/:functionName"
+    because: "PLT-R04..R06 show upstream exposes one middleware that dispatches to configured integrations with normalized error-to-status mapping"
+    rejected: "per-endpoint REST routes or a GraphQL gateway in the middleware"
+    accepted_loss: "the middleware is a thin dispatcher and offers no request validation of its own"
+    revisit_when: "middleware needs auth, rate limiting or schema validation"
+data_model:
+  Customer: {fields: [id, email, firstName, lastName, isAuthenticated]}
+  ShippingAddress: {fields: [id, firstName, lastName, street, city, postcode, country, phone, isDefault]}
+  BillingAddress: {fields: [id, firstName, lastName, street, city, postcode, country, vatId, isDefault]}
+  Wishlist: {fields: [id, items], relations: [{to: Product, kind: many-to-many, via: items}]}
+  OrderHistoryEntry: {fields: [id, number, status, totals, placed_at], relations: [{to: Order, kind: one-to-one, via: number}]}
+  PasswordReset: {fields: [resetPasswordResult, setNewPasswordResult]}
+  Cart: {fields: [id, items, coupons, totals, currency], relations: [{to: CartItem, kind: one-to-many, via: items}]}
+  CartItem: {fields: [id, product, quantity, price, subtotal], relations: [{to: Product, kind: many-to-one, via: product}]}
+  Product: {fields: [id, name, sku, price, stock, categories, variants, images], relations: [{to: Category, kind: many-to-many, via: categories}]}
+  Category: {fields: [id, name, slug, children, products_count], relations: [{to: Category, kind: one-to-many, via: children}]}
+  FacetResult: {fields: [data, filters, pagination, sort]}
+  ContentPage: {fields: [id, slug, title, body, type]}
+  StoreConfig: {fields: [storeCode, currency, locale, defaultLanguage]}
+  Review: {fields: [id, product_id, rating, title, comment, author], relations: [{to: Product, kind: many-to-one, via: product_id}]}
+  Order: {fields: [id, number, items, totals, status, placed_at], relations: [{to: ShippingDetails, kind: one-to-one, via: shipping}, {to: BillingDetails, kind: one-to-one, via: billing}, {to: ShippingMethodState, kind: one-to-one, via: shippingMethod}]}
+  ShippingDetails: {fields: [firstName, lastName, street, city, postcode, country, phone]}
+  BillingDetails: {fields: [firstName, lastName, street, city, postcode, country, vatId]}
+  ShippingMethodState: {fields: [methods, selected, price, carrier]}
+  ApiClient: {fields: [api, client, settings, extensions]}
+  Integration: {fields: [name, apiClient, configuration, extensions, customQueries], relations: [{to: ApiClient, kind: many-to-one, via: apiClient}]}
+  MiddlewareServer: {fields: [routes, helmet, cors], relations: [{to: Integration, kind: many-to-many, via: routes}]}
+  LocaleRedirect: {fields: [path, targetLocale, redirectPath]}
+contracts:
+  platform_api_calls:
+    kind: http
+    producer: platform
+    consumers: [catalog, cart, orders, account]
+    idempotency: "mutations are delegated verbatim; idempotency is the platform backend's responsibility, the SDK only replaces state with the returned object"
+    rules: [CAT-R02, CAT-R03, CAT-R04, CRT-R02, CRT-R03, CRT-R05, ORD-R01, ORD-R02, ORD-R03, ACC-R02, ACC-R05, ACC-R06, ACC-R08, ACC-R09]
+  custom_query_escape_hatch:
+    kind: http
+    producer: platform
+    consumers: [catalog, cart]
+    idempotency: "customQuery is forwarded unchanged on every call, so retry semantics equal the underlying platform call"
+    rules: [CAT-R05, CRT-R08]
+  integration_extension_hooks:
+    kind: event
+    producer: platform
+    consumers: ["integration extensions (hooks)"]
+    idempotency: "hooks wrap each invocation once; extensions must be idempotent if the platform call is retried"
+    on_failure: "hook errors propagate into the operation's error slot like any platform failure"
+    rules: [PLT-R02, PLT-R03]
+  middleware_dispatch:
+    kind: http
+    producer: platform
+    consumers: ["external storefront HTTP clients via middleware"]
+    idempotency: "POST dispatch forwards the body as a single-element array when non-iterable; retries hit the platform with the same payload"
+    rules: [PLT-R04, PLT-R05, PLT-R06, PLT-R07]
+external:
+  - "platform backends (Magento, Shopify, Vendure, custom integrations)"
+  - "external storefront HTTP clients via middleware"
+  - "integration extensions (hooks)"
+  - "accepted-languages / locale cookies (browser-provided i18n signals)"
+structure: "packages/core (factories + composables), packages/middleware (Express bridge), nuxt-module and nuxt-theme-module for storefront integration"

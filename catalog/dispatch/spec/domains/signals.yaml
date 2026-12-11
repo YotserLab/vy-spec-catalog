@@ -1,0 +1,83 @@
+domain: signals
+prefix: SIG
+summary: Detection signals ingested from external systems, filtered by snooze/deduplicate rules and optionally converted into cases.
+patterns: [plugin-architecture, strategy, embedded-queue]
+pattern_details:
+  plugin-architecture:
+    roles:
+      port: SignalConsumerPlugin
+      method: consume
+      impls: [signal_consumer, signal_enrichment plugin types]
+    evidence: ["src/dispatch/plugins/bases/signal_consumer.py", "src/dispatch/plugins/bases/signal_enrichment.py"]
+    note: "external detection systems feed signal instances through consumer plugin hooks"
+  strategy:
+    roles:
+      context: filter_signal
+      strategy: SignalFilter
+      impls: [filter_snooze, filter_dedup]
+    evidence: ["src/dispatch/signal/service.py", "src/dispatch/database/service.py"]
+    note: "each filter row declares an action (snooze/deduplicate) selecting the matching algorithm; JSON expressions compile into SQLAlchemy queries via apply_filters"
+  embedded-queue:
+    roles:
+      loop: main_processing_loop
+      jobs: [process_organization_signals, process_signal_batch]
+      scheduler: Scheduler
+    evidence: ["src/dispatch/signal/flows.py", "src/dispatch/scheduler.py"]
+    note: "unprocessed signal instances polled and batched inside the app via schedule + ThreadPool"
+entities:
+  Signal: [id, name, description, variant, externalId, createCase, caseTypeId, casePriorityId, caseSeverityId, conversationTarget, oncallServiceId, entityTypes, filters, workflows, engagements, tags]
+  SignalInstance: [id, signalId, caseId, projectId, raw, filterAction, canary, conversationTarget, caseTypeId, casePriorityId, oncallServiceId, engagementThreadTs, entities, createdAt]
+  SignalFilter: [id, name, expression, mode, action, expiration, window, projectId]
+  SignalEngagement: [id, name, description, message, requireMfa, entityTypeId, creatorId]
+states:
+  SignalInstance: "ingested -> filtered -> cased"
+permissions:
+  org_admin: [create, read, update, delete, manage_filters, manage_engagements]
+  org_member: [read, create_instances]
+  external_sender: [create_instances]
+rules:
+  SIG-R01: A signal instance id must be a valid UUIDv4 when provided in the raw payload; invalid formats are rejected with an error naming the signal.
+  SIG-R02: Signal filters have a mode (active or inactive) and an action; inactive filters are skipped entirely.
+  SIG-R03: A snooze filter marks the instance snoozed when its expression matches the instance entities; an absent expression snoozes regardless of entity.
+  SIG-R04: A snoozed instance never proceeds to case creation and never participates in deduplication.
+  SIG-R05: Deduplication attaches the new instance to the case of an earlier instance of the same signal whose entities match the filter expression and whose creation falls inside the filter window.
+  SIG-R06: Without any deduplicate filter, instances of the same signal are deduplicated against a default 1-hour lookback window.
+  SIG-R07: "Canary instances are stored but skip filtering consequences: they are exempt from snooze/deduplicate matching and never create cases."
+  SIG-R08: A signal only creates a case when its createCase flag is enabled; otherwise the instance is stored without side effects.
+  SIG-R09: Instance-level case type, priority, severity, conversation target and on-call service override the signal's own defaults, which in turn override the case type defaults.
+  SIG-R10: When the resolved on-call service returns an email, that user becomes the case assignee; otherwise the current user or case-type fallback applies.
+  SIG-R11: A deduplicated instance that lands on a case with a conversation updates the signal message at most once per 5 seconds per case.
+  SIG-R12: Signal, filter and engagement names are unique per project.
+  SIG-R13: Signal engagements can require MFA before an identity engages with the signal.
+use_cases:
+  SIG-UC01:
+    priority: P1
+    story: External system sends a detection alert that becomes a new case
+    rules: [SIG-R01, SIG-R08, SIG-R09, SIG-R10, SIG-R12]
+    acceptance:
+      - "Given a signal with createCase enabled, when a valid instance arrives, then a case is created in status new linked to the instance"
+      - "Given a raw id that is not UUIDv4, when the instance is created, then it is rejected with a format error"
+  SIG-UC02:
+    priority: P1
+    story: Repeated alerts for the same entity are deduplicated into one case
+    rules: [SIG-R05, SIG-R06, SIG-R11]
+    acceptance:
+      - "Given an earlier instance of the same signal with matching entities inside the window, when a duplicate arrives, then it is attached to the existing case with filterAction deduplicate"
+      - "Given no deduplicate filter configured, when two instances arrive within one hour, then the second deduplicates against the default window"
+  SIG-UC03:
+    priority: P2
+    story: Admin snoozes noisy signals for a maintenance window
+    rules: [SIG-R02, SIG-R03, SIG-R04]
+    acceptance:
+      - "Given an active snooze filter matching the entity, when an instance arrives, then it is stored with filterAction snooze and no case is created"
+      - "Given the same filter set to inactive mode, when an instance arrives, then the filter is ignored"
+  SIG-UC04:
+    priority: P3
+    story: Canary signal validates the pipeline without side effects
+    rules: [SIG-R07]
+    acceptance:
+      - "Given a canary instance, when it is processed, then it is stored but creates no case and is excluded from dedup matching"
+edge_cases:
+  - "Dedup filter whose window has expired since the last matching instance -> SIG-R05"
+  - "Snooze filter without expression matching every entity -> SIG-R03"
+  - "Instance overriding case priority while signal defines none -> SIG-R09"

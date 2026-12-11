@@ -1,0 +1,70 @@
+domain: files
+prefix: FIL
+summary: Files are uploaded in base64 chunks into per-share storage (local disk or S3), downloaded through share tokens and scanned by ClamAV.
+patterns: [strategy, embedded-queue]
+pattern_details:
+  strategy:
+    roles:
+      context: FileService
+      strategy: storage service interface (create/get/remove/deleteAllFiles)
+      impls: [LocalFileService, S3FileService]
+    evidence: ["backend/src/file/file.service.ts", "backend/src/file/local.service.ts", "backend/src/file/s3.service.ts"]
+    note: "provider chosen per share via storageProvider, falling back to s3.enabled config"
+  embedded-queue:
+    roles:
+      queue: JobsService
+      jobs: [deleteExpiredShares, deleteExpiredReverseShares, deleteStaleUncompletedShares, deleteTmpChunkFiles]
+    evidence: ["backend/src/jobs/jobs.service.ts"]
+    note: "@nestjs/schedule cron jobs purge expired shares, stale uploads and orphan chunks"
+entities:
+  File: [id, name, size, shareId, createdAt]
+states:
+  File: "uploading (.tmp-chunk) -> stored -> deleted"
+permissions:
+  member: [upload_to_own_share, delete_own_share_files]
+  admin: [delete_any_share_files]
+  anonymous: [download_with_share_token]
+rules:
+  FIL-R01: Uploads arrive as base64 chunks; each chunk index must equal the expected index computed from bytes already on disk.
+  FIL-R02: Uploads are rejected when the share is already completed or when global or reverse-share size limits would be exceeded.
+  FIL-R03: Free disk space is verified before appending each chunk; insufficient space aborts the upload.
+  FIL-R04: The last chunk renames the temp file and creates the File record with the real byte size.
+  FIL-R05: Each share stores files under a directory keyed by share id; the storage provider (LOCAL or S3) is recorded on the share.
+  FIL-R06: Downloads stream the file with Content-Disposition attachment (or inline when requested) and a Content-Security-Policy sandbox header.
+  FIL-R07: File and zip access requires the same share token rules as viewing the share.
+  FIL-R08: Deleting a share, a reverse share or a user deletes every stored file of the affected shares.
+  FIL-R09: Temporary .tmp-chunk files older than 1 day are purged by a daily cron job.
+  FIL-R10: After share completion an asynchronous ClamAV scan removes infected shares entirely when malware is found.
+use_cases:
+  FIL-UC01:
+    priority: P1
+    story: Member uploads a large file in chunks
+    rules: [FIL-R01, FIL-R04]
+    acceptance:
+      - "Given sequential chunks, when the last chunk arrives, then the temp file is renamed and a File record exists"
+      - "Given a chunk arriving out of order, when it is received, then it is rejected with the expected index"
+  FIL-UC02:
+    priority: P1
+    story: Visitor downloads a file from a share
+    rules: [FIL-R06, FIL-R07]
+    acceptance:
+      - "Given a valid share token, when a file is requested, then it streams with attachment disposition and sandbox CSP"
+      - "Given no share token on a protected share, when a file is requested, then access is denied"
+  FIL-UC03:
+    priority: P2
+    story: Upload respects size limits and disk space
+    rules: [FIL-R02, FIL-R03]
+    acceptance:
+      - "Given the share size limit reached, when another chunk arrives, then it is rejected with 413"
+      - "Given insufficient disk space, when a chunk arrives, then the upload fails"
+  FIL-UC04:
+    priority: P2
+    story: Malicious upload is neutralized after completion
+    rules: [FIL-R10]
+    acceptance:
+      - "Given ClamAV enabled and an infected file, when the scan runs after completion, then all share files are deleted and the share is marked removed"
+edge_cases:
+  - "Chunk index mismatch mid-upload -> FIL-R01"
+  - "Empty file (zero-byte) upload -> FIL-R04"
+  - "S3-enabled instance must not build local zips -> FIL-R05"
+  - "Orphaned .tmp-chunk cleanup -> FIL-R09"

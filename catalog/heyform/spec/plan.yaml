@@ -1,0 +1,195 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "NestJS (TypeScript) modular monolith in pnpm monorepo packages/server"
+  frontend: "React SPA (packages/webapp) + embeddable form-renderer package"
+  database: "MongoDB or PostgreSQL behind shared repository interfaces (DATABASE_DIALECT switch)"
+  cache_queue: "Redis for sessions, per-form submission locks and Bull job queues"
+  storage: "local disk or S3-compatible object storage for uploads and replay payloads"
+  jobs: "Bull queues with deterministic job ids, retry/backoff (NF06)"
+  integrations: "per-app modules under apps/ (Google Sheets, OAuth2 providers, Privatus Analytics, generic webhook)"
+decisions:
+  D01:
+    decision: "Keep MongoDB and PostgreSQL repositories behind the same interfaces selected by DATABASE_DIALECT."
+    because: "Self-hosters run either database; the dual-repository pattern (NF04) avoids forcing a migration."
+    rejected: "Single database engine or ORM abstraction layer."
+    accepted_loss: "Two repository implementations per entity must be kept in sync."
+    revisit_when: "One dialect is dropped upstream or a third engine is requested."
+  D02:
+    decision: "Serialize submission writes per form with a Redis lock and enforce quotas against the stored count."
+    because: "Quota and per-choice limits must be exact under concurrent respondents (NF01, SUB-R07)."
+    rejected: "Read-then-write without locking or approximate counters."
+    accepted_loss: "A hot form serializes its submissions, bounding write throughput per form."
+    revisit_when: "Sharding or a dedicated counter store becomes necessary at scale."
+  D03:
+    decision: "Deliver integrations and notifications asynchronously via Bull queues after the submission is stored."
+    because: "Third-party latency must not block the respondent (NF03, INT-R02)."
+    rejected: "Synchronous webhook/HTTP calls inside the submit request."
+    accepted_loss: "Deliveries are eventually consistent and need retry/reconnect handling (INT-R03)."
+    revisit_when: "A delivery SLA tighter than queue latency is required."
+  D04:
+    decision: "Store only hashes of API keys and form passwords; verify Stripe webhooks by signature before mutating state."
+    because: "Secrets must never be recoverable from the database or spoofable (NF02, API-R01, PAY-R05)."
+    rejected: "Storing plaintext credentials or skipping webhook signature checks."
+    accepted_loss: "Key/password recovery is impossible; rotation requires issuing new secrets."
+    revisit_when: "A compliance regime demands auditable secret rotation."
+data_model:
+  ApiKey:
+    fields: ["id: string", "ownerId: ref User", "tokenHash: string", "tokenPrefix: string", "tokenSuffix: string", "name: string", "scopes: list", "workspaceAccess: enum", "workspaces: list", "projects: list", "expiresAt: datetime", "lastUsedAt: datetime"]
+    relations:
+      - {to: User, kind: many-to-one, via: ownerId}
+  WorkspaceApiAccess:
+    fields: ["workspaceId: ref Workspace", "scopes: list", "projectIds: list"]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+  Form:
+    fields: ["id: string", "teamId: ref Workspace", "projectId: ref Project", "memberId: ref User", "name: string", "description: string", "kind: enum", "interactiveMode: enum", "fields: json", "draftFields: json", "logics: json", "draftLogics: json", "variables: json", "hiddenFields: json", "translations: json", "settings: json", "themeSettings: json", "stripeAccount: string", "status: enum", "version: int", "publishedAt: datetime", "fieldsUpdatedAt: datetime", "retentionAt: datetime", "suspended: bool"]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: teamId}
+      - {to: Project, kind: many-to-one, via: projectId}
+      - {to: User, kind: many-to-one, via: memberId}
+      - {to: Submission, kind: one-to-many, via: formId}
+  FormField:
+    fields: ["id: string", "kind: enum", "title: string", "properties: json", "layout: json", "validations: json"]
+  App:
+    fields: ["uniqueId: string", "name: string", "category: string", "status: enum", "authType: enum", "clientId: string", "redirectUri: string"]
+  Integration:
+    fields: ["id: string", "formId: ref Form", "appId: ref App", "config: json", "connectionId: ref IntegrationConnection", "apiKey: encrypted", "apiKeyHint: string", "status: enum"]
+    relations:
+      - {to: Form, kind: many-to-one, via: formId}
+      - {to: App, kind: many-to-one, via: appId}
+      - {to: IntegrationConnection, kind: many-to-one, via: connectionId}
+      - {to: IntegrationRecord, kind: one-to-many, via: integrationId}
+  IntegrationConnection:
+    fields: ["id: string", "teamId: ref Workspace", "provider: string", "accountId: string", "scopes: list", "tokenVersion: int"]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: teamId}
+  IntegrationRecord:
+    fields: ["integrationId: ref Integration", "submissionId: ref Submission", "status: enum", "attempts: int", "deliveredAt: datetime"]
+    relations:
+      - {to: Integration, kind: many-to-one, via: integrationId}
+      - {to: Submission, kind: many-to-one, via: submissionId}
+  StripeAccount:
+    fields: ["accountId: string", "email: string", "chargesEnabled: bool"]
+  PaymentIntent:
+    fields: ["id: string", "amount: int", "currency: string", "status: enum", "metadata: json"]
+  PaymentAnswer:
+    fields: ["submissionId: ref Submission", "fieldId: ref FormField", "amount: int", "currency: string", "billingDetails: json", "pendingPaymentIntentId: string", "paymentIntentId: string"]
+    relations:
+      - {to: Submission, kind: many-to-one, via: submissionId}
+      - {to: FormField, kind: many-to-one, via: fieldId}
+  Project:
+    fields: ["id: string", "teamId: ref Workspace", "name: string", "ownerId: ref User", "createdAt: datetime"]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: teamId}
+      - {to: User, kind: many-to-one, via: ownerId}
+      - {to: ProjectMember, kind: one-to-many, via: projectId}
+      - {to: Form, kind: one-to-many, via: projectId}
+  ProjectMember:
+    fields: ["projectId: ref Project", "memberId: ref User"]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+      - {to: User, kind: many-to-one, via: memberId}
+  Submission:
+    fields: ["id: string", "formId: ref Form", "teamId: ref Workspace", "title: string", "category: string", "status: enum", "answers: json", "hiddenFields: json", "variables: json", "ip: string", "language: string", "userAgent: string", "startAt: datetime", "endAt: datetime", "pseudonymId: string"]
+    relations:
+      - {to: Form, kind: many-to-one, via: formId}
+      - {to: Workspace, kind: many-to-one, via: teamId}
+  SubmissionIpLimit:
+    fields: ["formId: ref Form", "ip: string", "count: int", "expiredAt: datetime"]
+    relations:
+      - {to: Form, kind: many-to-one, via: formId}
+  User:
+    fields: ["id: string", "email: string", "name: string", "passwordHash: string", "emailVerified: bool", "isBlocked: bool", "isDeletionScheduled: bool", "deletionScheduledAt: datetime", "lang: string", "socialAccounts: json"]
+    relations:
+      - {to: Session, kind: one-to-many, via: userId}
+      - {to: ApiKey, kind: one-to-many, via: ownerId}
+      - {to: WorkspaceMember, kind: one-to-many, via: memberId}
+  Session:
+    fields: ["userId: ref User", "deviceId: string", "lastSeenAt: datetime", "expiresAt: datetime"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  VerificationCode:
+    fields: ["key: string", "code: string", "expiresAt: datetime"]
+  Workspace:
+    fields: ["id: string", "name: string", "ownerId: ref User", "ownerIds: list", "inviteCode: string", "inviteCodeExpireAt: datetime", "removeBranding: bool", "settings: json"]
+    relations:
+      - {to: User, kind: many-to-one, via: ownerId}
+      - {to: Project, kind: one-to-many, via: teamId}
+      - {to: WorkspaceMember, kind: one-to-many, via: teamId}
+      - {to: WorkspaceInvitation, kind: one-to-many, via: teamId}
+      - {to: Form, kind: one-to-many, via: teamId}
+      - {to: Submission, kind: one-to-many, via: teamId}
+  WorkspaceMember:
+    fields: ["teamId: ref Workspace", "memberId: ref User", "role: enum", "lastSeenAt: datetime"]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: teamId}
+      - {to: User, kind: many-to-one, via: memberId}
+  WorkspaceInvitation:
+    fields: ["teamId: ref Workspace", "email: string", "expiresAt: datetime"]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: teamId}
+contracts:
+  public-form-read:
+    kind: http
+    producer: forms
+    consumers: [submissions]
+    idempotency: "form opens are counted but idempotent per open token"
+    rules: "FRM-R03, FRM-R06, SUB-R01"
+  submission-create:
+    kind: http
+    producer: submissions
+    consumers: [forms, payments, integrations]
+    idempotency: "server-side validation and per-form lock make retries safe (SUB-R03, SUB-R07)"
+    rules: "SUB-R02, SUB-R03, SUB-R05, SUB-R07"
+  integration-delivery:
+    kind: queue
+    producer: submissions
+    consumers: [integrations]
+    idempotency: "one delivery job per active integration per submission (INT-R02)"
+    on_failure: "integration moves to needs_reconnect; held records resend after reconnect (INT-R03, INT-R04)"
+    rules: "INT-R02, INT-R03, INT-R04, INT-R06"
+  stripe-webhook:
+    kind: http
+    producer: Stripe
+    consumers: [payments]
+    idempotency: "webhook signature verified; payment answer marked paid only for matching succeeded intent (PAY-R04, PAY-R05)"
+    rules: "PAY-R04, PAY-R05"
+  stripe-oauth-connect:
+    kind: http
+    producer: payments
+    consumers: [Stripe]
+    idempotency: "OAuth callback binds the connected account once charges are enabled (PAY-R01)"
+    rules: "PAY-R01"
+  integration-oauth:
+    kind: http
+    producer: integrations
+    consumers: [Google, Slack]
+    idempotency: "OAuth grants stored as IntegrationConnection with token versioning (INT-R05)"
+    rules: "INT-R03, INT-R05"
+  ai-translation:
+    kind: job
+    producer: forms
+    consumers: [OpenAI]
+    idempotency: "50 jobs/hour/user and /workspace budget; deterministic job ids dedupe (FRM-R11)"
+    on_failure: "budget exhaustion rejects the request; translations recompute on field change (FRM-R12)"
+    rules: "FRM-R11, FRM-R12"
+  scoped-rest-api:
+    kind: http
+    producer: api-access
+    consumers: [workspaces, projects, forms, submissions]
+    idempotency: "Bearer ak-heyform key auth; every endpoint enforces its scope (API-R02, API-R04)"
+    rules: "API-R02, API-R03, API-R04, API-R08"
+  mcp-tools:
+    kind: http
+    producer: api-access
+    consumers: [workspaces, projects, forms, submissions]
+    idempotency: "same operations as REST; destructive tools require explicit confirmation (API-R07)"
+    rules: "API-R07"
+external:
+  - Stripe
+  - Google
+  - Slack
+  - Google Sheets
+  - Privatus Analytics
+  - OpenAI
+structure: "pnpm monorepo: packages/server (NestJS), packages/webapp (React), packages/form-renderer, packages/embed, packages/shared-types-enums"

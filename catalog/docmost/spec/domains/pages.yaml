@@ -1,0 +1,104 @@
+domain: pages
+prefix: PAG
+summary: Nested wiki pages with fractional ordering, collaborative content, soft deletion, locking and per-page restrictions.
+patterns: [category-tree, soft-delete, observer, repository, embedded-queue]
+pattern_details:
+  category-tree:
+    roles:
+      node: Page
+      edge: parentPageId
+      traversal: "withRecursive('ancestors', ...) CTE"
+    evidence: ["apps/server/src/database/repos/page/page-permission.repo.ts", "apps/server/src/database/repos/page/page.repo.ts"]
+    note: "recursive ancestor walk enforces restrictions on ALL restricted ancestors"
+  soft-delete:
+    roles:
+      field: deletedAt
+      flag: deletedById
+      filter: ".where('deletedAt', 'is', null)"
+    evidence: ["apps/server/src/database/repos/page/page.repo.ts"]
+    note: "queries exclude deleted rows; restore clears deletedAt via dedicated repo path"
+  observer:
+    roles:
+      subject: PageService
+      listeners: [PageListener]
+    evidence: ["apps/server/src/core/page/services/page.service.ts", "apps/server/src/database/listeners/page.listener.ts", "apps/server/src/common/events/event.contants.ts"]
+    note: "PAGE_CREATED/UPDATED/DELETED/SOFT_DELETED/RESTORED emitted via @nestjs/event-emitter, consumed by @OnEvent listeners"
+  repository:
+    roles:
+      abstraction: [PageRepo, PagePermissionRepo, PageHistoryRepo]
+      backend: Kysely
+    evidence: ["apps/server/src/database/repos/page/"]
+    note: "one repo class per aggregate wraps typed SQL builders"
+  embedded-queue:
+    roles:
+      broker: BullMQ
+      queues: [EMAIL_QUEUE, ATTACHMENT_QUEUE, GENERAL_QUEUE]
+      processor: GeneralQueueProcessor
+      jobs: [backlinks.task]
+    evidence: ["apps/server/src/integrations/queue/queue.module.ts", "apps/server/src/integrations/queue/processors/general-queue.processor.ts", "apps/server/src/integrations/queue/tasks/backlinks.task.ts"]
+    note: "backlink maintenance and other page jobs run on BullMQ queues inside the NestJS app"
+entities:
+  Page: [id, slugId, title, icon, coverPhoto, position, content, ydoc, textContent, parentPageId, spaceId, creatorId, lastUpdatedById, deletedById, isLocked, createdAt, updatedAt, deletedAt]
+  PageHistory: [id, pageId, content, title, version, lastUpdatedById, createdAt]
+  PagePermission: [id, pageId, userId, groupId, role, addedById]
+states:
+  Page: "active -> locked | trashed (locked blocks editing while active; trashed is soft deleted and restorable)"
+permissions:
+  admin: [create, edit, move, delete, restore, lock, manage_permissions]
+  member: [create, edit, move, delete_by_space_role]
+rules:
+  PAG-R01: Page position is a fractional-index string generated with jitter; the first page in a scope gets position a0 and each new page is appended after the current maximum using collation-C ordering.
+  PAG-R02: Positions are scoped per parent page - siblings under the same parent or root pages share one ordering sequence.
+  PAG-R03: The parent page of a new page must exist, not be deleted and belong to the same space, otherwise creation fails as not found.
+  PAG-R04: Every page has a slugId unique across the whole workspace-independent installation, used in public URLs instead of the uuid.
+  PAG-R05: Pages store three forms of content - the ProseMirror JSON document, a binary Yjs document for collaboration and extracted plain text feeding the full-text search vector.
+  PAG-R06: Deleting a page soft deletes it with deletedAt and records the deleting user; child pages cascade with it.
+  PAG-R07: Moving a page carries along its trashed descendants, which keep their own parents inside the moved subtree.
+  PAG-R08: The page creator is automatically added as a watcher of the new page.
+  PAG-R09: A page can be access-restricted to specific users and groups with reader or writer roles; writers of a restricted page can add new users to its permission list.
+  PAG-R10: Restrictions cascade - accessing a page requires permission on every restricted ancestor, and restricting a page copies the restriction to descendants without their own.
+  PAG-R11: Page permission roles are reader (view content and descendants) and writer (edit content, descendants and manage permission membership).
+  PAG-R12: Every content edit is versioned into the page history table.
+use_cases:
+  PAG-UC01:
+    priority: P1
+    story: Member creates a nested page in a space
+    rules: [PAG-R01, PAG-R02, PAG-R03, PAG-R08]
+    acceptance:
+      - "Given an empty space, when the first page is created, then its position is a0"
+      - "Given a parent in another space, when creating a child, then creation fails as not found"
+  PAG-UC02:
+    priority: P1
+    story: Members reorder pages without renumbering
+    rules: [PAG-R01, PAG-R02]
+    acceptance:
+      - "Given pages a0 and a1, when a page is inserted between them, then it receives a fractional key sorting between the two"
+  PAG-UC03:
+    priority: P1
+    story: Member trashes a page tree and restores it
+    rules: [PAG-R06, PAG-R07]
+    acceptance:
+      - "Given a page with children, when trashed, then the children are soft deleted with it"
+  PAG-UC04:
+    priority: P1
+    story: Confidential page is restricted to two users
+    rules: [PAG-R09, PAG-R10, PAG-R11]
+    acceptance:
+      - "Given a restricted page, when an unlisted member opens it, then access is denied"
+      - "Given a restricted parent, when a child is created, then the child inherits the restriction"
+  PAG-UC05:
+    priority: P2
+    story: Editors keep full history of page edits
+    rules: [PAG-R12, PAG-R05]
+    acceptance:
+      - "Given three sequential edits, when history is listed, then three versions exist"
+  PAG-UC06:
+    priority: P3
+    story: Writer of restricted page delegates access
+    rules: [PAG-R11]
+    acceptance:
+      - "Given a writer on a restricted page, when adding a reader, then the new user can view the page and its descendants"
+edge_cases:
+  - "Creating a child under a deleted parent fails -> PAG-R03"
+  - "User with writer on child but no access to restricted grandparent is denied -> PAG-R10"
+  - "Trashed descendants follow a moved parent keeping their internal structure -> PAG-R07"

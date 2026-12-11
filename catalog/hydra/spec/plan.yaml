@@ -1,0 +1,128 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go service (Ory Hydra v2) built on the fosite OAuth2/OIDC framework"
+  storage: "SQL persistence via pop/sqlxx (PostgreSQL, MySQL, CockroachDB) or memory DSN for dev"
+  crypto: "AEAD for challenges/verifiers plus JWK key management for token signing"
+  api: "HTTP/REST endpoints only: /oauth2/auth, /oauth2/token, /oauth2/introspect, /oauth2/revoke, /userinfo, admin client APIs"
+  frontend: "none - login and consent UIs are external applications (constraints.infra_forbidden)"
+decisions:
+  D01:
+    decision: "Delegate authentication and consent to operator-configured external apps via login_challenge/consent_challenge redirects."
+    because: "Hydra is an authorization server, not an identity provider; external apps own credentials and UX (CON-R01..R03)."
+    rejected: "Built-in login forms or a bundled user database."
+    accepted_loss: "Operators must deploy and secure the login/consent apps; consent skip logic must be replicated carefully (CON-R06)."
+    revisit_when: "A managed identity offering removes the need for external apps."
+  D02:
+    decision: "Persist every flow (login, consent, device) as an explicit state machine record in SQL storage."
+    because: "Challenges must be single-use, survive restarts and be auditable (CON-R10, CON-R12, NF03)."
+    rejected: "Cookie-only or in-memory flow state."
+    accepted_loss: "Every authorize request writes a flow row; storage grows with abandoned flows."
+    revisit_when: "Flow volume makes storage cost dominate."
+  D03:
+    decision: "Redeem authorization codes and rotate refresh tokens inside storage transactions."
+    because: "Double redemption or racing refreshes must never double-issue tokens (TOK-R06, TOK-R08, NF02)."
+    rejected: "Check-then-act token validation outside a transaction."
+    accepted_loss: "Token-store writes serialize per transaction scope."
+    revisit_when: "Token throughput requires a different consistency model."
+  D04:
+    decision: "Store client secrets, refresh tokens and verifiers hashed or encrypted at rest."
+    because: "Token material is a bearer credential; DB exposure must not leak usable secrets (NF01)."
+    rejected: "Plaintext secret storage for operational simplicity."
+    accepted_loss: "Secret rotation requires overlap windows (rotated_secrets, CLI-R07)."
+    revisit_when: "HSM-backed key management becomes mandatory."
+data_model:
+  Client:
+    fields: ["id: string", "secret: encrypted", "rotated_secrets: list", "redirect_uris: list", "grant_types: list", "response_types: list", "scopes: list", "audience: list", "public: bool", "token_endpoint_auth_method: enum", "jwks_uri: string", "jwks: json", "request_uris: list", "request_object_signing_alg: string", "response_modes: list"]
+    relations:
+      - {to: AuthorizeRequest, kind: one-to-many, via: client_id}
+      - {to: Flow, kind: one-to-many, via: client_id}
+      - {to: AccessToken, kind: one-to-many, via: client_id}
+      - {to: RefreshToken, kind: one-to-many, via: client_id}
+      - {to: AuthorizationCode, kind: one-to-many, via: client_id}
+      - {to: OIDCClient, kind: one-to-one, via: id}
+  OIDCClient:
+    fields: ["subject_type: enum", "sector_identifier_uri: string"]
+  AuthorizeRequest:
+    fields: ["client_id: ref Client", "redirect_uri: string", "response_type: string", "response_mode: string", "scope: string", "audience: string", "state: string", "nonce: string", "code_challenge: string", "code_challenge_method: string", "prompt: string", "max_age: int", "login_hint: string", "id_token_hint: string", "acr_values: string", "request_uri: string", "request_object: string"]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+  Flow:
+    fields: ["id: string", "request_url: string", "client_id: ref Client", "requested_scope: string", "requested_audience: string", "subject: string", "session_id: ref LoginSession", "state: enum", "login_challenge: string", "login_csrf: string", "consent_challenge: string", "consent_csrf: string", "consent_skip: bool", "consent_remember: bool", "consent_remember_for: int", "login_remember: bool", "device_challenge_id: string"]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+      - {to: LoginSession, kind: many-to-one, via: session_id}
+  LoginSession:
+    fields: ["id: string", "subject: string", "authenticated_at: datetime", "expires_at: datetime"]
+    relations:
+      - {to: Flow, kind: one-to-many, via: session_id}
+  IDToken:
+    fields: ["iss: string", "sub: string", "aud: string", "exp: datetime", "iat: datetime", "auth_time: datetime", "nonce: string", "at_hash: string", "acr: string", "amr: list"]
+  UserInfo:
+    fields: ["sub: string", "name: string", "email: string", "email_verified: bool", "preferred_username: string"]
+  AccessToken:
+    fields: ["id: string", "client_id: ref Client", "subject: string", "scopes: list", "audience: list", "expires_at: datetime"]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+  RefreshToken:
+    fields: ["id: string", "signature: string", "client_id: ref Client", "scopes: list", "audience: list", "issued_at: datetime", "expires_at: datetime"]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+  AuthorizationCode:
+    fields: ["signature: string", "client_id: ref Client", "redirect_uri: string", "scopes: list", "code_challenge: string", "nonce: string"]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+contracts:
+  authorize-endpoint:
+    kind: http
+    producer: client applications
+    consumers: [authorize]
+    idempotency: "authorize creates or resumes a persisted Flow; PAR request objects are single-use (AUT-R07)"
+    rules: "AUT-R01, AUT-R02, AUT-R03, AUT-R04, AUT-R05, AUT-R06, AUT-R07, AUT-R08, AUT-R09, AUT-R10, AUT-R11, AUT-R12"
+  login-consent-orchestration:
+    kind: http
+    producer: consent
+    consumers: [login application, consent application]
+    idempotency: "challenges and verifiers are single-use; flow states survive restarts (CON-R10, CON-R12)"
+    on_failure: "rejecting login or consent aborts the flow with an OAuth2 error redirect (CON-R11)"
+    rules: "CON-R01, CON-R02, CON-R03, CON-R04, CON-R05, CON-R06, CON-R07, CON-R08, CON-R09, CON-R10, CON-R11, CON-R12"
+  token-endpoint:
+    kind: http
+    producer: client applications
+    consumers: [tokens]
+    idempotency: "codes redeem once inside a transaction; refresh rotation detects reuse and revokes the family (TOK-R06, TOK-R08)"
+    on_failure: "reuse of an inactive refresh token returns invalid_grant and revokes the family (TOK-R08)"
+    rules: "TOK-R01, TOK-R02, TOK-R03, TOK-R04, TOK-R05, TOK-R06, TOK-R07, TOK-R08, TOK-R09, TOK-R10, TOK-R11, TOK-R14"
+  token-introspection-revocation:
+    kind: http
+    producer: API consumers
+    consumers: [tokens]
+    idempotency: "introspection requires client authentication; revocation is client-scoped (TOK-R12, TOK-R13)"
+    rules: "TOK-R12, TOK-R13"
+  userinfo-endpoint:
+    kind: http
+    producer: end users
+    consumers: [oidc]
+    idempotency: "userinfo requires a valid access token with openid scope and returns only allowed claims (OIDC-R07)"
+    rules: "OIDC-R01, OIDC-R02, OIDC-R03, OIDC-R04, OIDC-R05, OIDC-R06, OIDC-R07, OIDC-R08, OIDC-R09"
+  client-administration:
+    kind: http
+    producer: resource owners
+    consumers: [clients]
+    idempotency: "client declarations bound every request; dynamic registration subject to server policy (CLI-R01, CLI-R11)"
+    rules: "CLI-R01, CLI-R02, CLI-R03, CLI-R04, CLI-R05, CLI-R06, CLI-R07, CLI-R08, CLI-R09, CLI-R10, CLI-R11"
+  device-authorization:
+    kind: http
+    producer: client applications
+    consumers: [consent, tokens]
+    idempotency: "device flows never skip consent; device_code grant issues tokens after explicit authorization (CON-R07, TOK-R01)"
+    on_failure: "device authorization expiry or denial returns OAuth2 errors to the client (CON-R11)"
+    rules: "CON-R07, TOK-R01, TOK-R14"
+external:
+  - client applications
+  - login application
+  - consent application
+  - API consumers
+  - end users
+  - resource owners
+  - resource servers
+structure: "Go module: cmd/ (serve), consent/, flow/, fosite/, persistence/sql/, driver/, internal/httpclient/"

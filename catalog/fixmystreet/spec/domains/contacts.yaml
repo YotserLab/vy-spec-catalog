@@ -1,0 +1,89 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: contacts
+prefix: CON
+summary: "Reporting bodies and category contacts: the routing directory that decides which authority receives each report, per-body Open311 or email send configuration, contact lifecycle states and change history."
+patterns: [strategy, embedded-queue, state-machine, category-tree, soft-delete]
+pattern_details:
+  strategy:
+    roles:
+      context: FixMyStreet::Queue::Item::Report
+      strategy: send_method
+      impls: [FixMyStreet::SendReport::Email, FixMyStreet::SendReport::Open311, FixMyStreet::SendReport::Noop, FixMyStreet::SendReport::Blackhole, FixMyStreet::SendReport::Refused, FixMyStreet::SendReport::Triage]
+    evidence: ["perllib/FixMyStreet/Queue/Item/Report.pm", "perllib/FixMyStreet/SendReport.pm", "perllib/FixMyStreet/SendReport/"]
+    note: "sender class is resolved per body as FixMyStreet::SendReport::<send_method>"
+  embedded-queue:
+    roles:
+      queue: send_state unprocessed rows
+      worker: FixMyStreet::Script::SendDaemon
+      item: FixMyStreet::Queue::Item::Report
+    evidence: ["perllib/FixMyStreet/Script/SendDaemon.pm", "perllib/FixMyStreet/Queue/Item/Report.pm"]
+    note: "daemon polls problems with SELECT ... FOR UPDATE SKIP LOCKED and marks send_state processing/sent"
+  state-machine:
+    roles:
+      context: Contact
+      states: [unconfirmed, confirmed, inactive, staff, deleted]
+    evidence: ["perllib/FixMyStreet/DB/Result/Contact.pm", "perllib/FixMyStreet/DB/ResultSet/Contact.pm"]
+    note: "only confirmed contacts are used for routing; send_state runs unprocessed->processing->sent/acknowledged"
+  category-tree:
+    roles:
+      composite: Body
+      leaf: child bodies
+    evidence: ["perllib/FixMyStreet/DB/Result/Body.pm"]
+    note: "bodies nest through a self-referencing parent column"
+  soft-delete:
+    roles:
+      entity: Body
+      flag: deleted
+    evidence: ["perllib/FixMyStreet/DB/Result/Body.pm"]
+    note: "bodies carry a deleted flag instead of being removed"
+entities:
+  Body: [id, name, parent, endpoint, jurisdiction, api_key, send_method, cobrand, send_comments, comment_user_id, suppress_alerts, can_be_devolved, send_extended_statuses, fetch_problems, convert_latlong, deleted, extra]
+  Contact: [id, body_id, category, email, state, editor, whenedited, note, extra, non_public, endpoint, jurisdiction, api_key, send_method]
+  ContactHistory: [contact_id, body_id, category, email, state, editor, whenedited, note]
+states:
+  Contact: unconfirmed -> confirmed -> inactive | staff | deleted
+permissions:
+  admin: [manage_bodies, manage_contacts, view_contact_history]
+rules:
+  CON-R01: Each contact binds one reporting body to one category and stores the destination email plus per-contact Open311 endpoint, jurisdiction and API key overrides.
+  CON-R02: A contact's state moves through unconfirmed, confirmed, inactive, staff and deleted; only confirmed contacts are used for report routing.
+  CON-R03: Every insert or update of a contact automatically writes a row into contacts_history with editor, timestamp, note and state, giving a full audit trail of routing changes.
+  CON-R04: A body declares how reports reach it through send_method, choosing between Open311 API, email senders and noop-style handling, with per-contact overrides.
+  CON-R05: Bodies can be nested through a parent reference, can suppress alerts for their problems, can be marked non-deletable devolved recipients and can opt into fetching problems or converting coordinates.
+  CON-R06: A contact flagged prefer_if_multiple wins routing when several bodies match the same category and location, narrowing delivery to that single contact.
+  CON-R07: The front end can exclude specific bodies from delivery for a report, and if filtering would leave no bodies the report is stored without routing.
+  CON-R08: Contacts marked non_public make matching categories produce non-public reports that never appear in public listings or alerts.
+  CON-R09: Bodies assigned the Noop send method, or devolved bodies whose contact uses Noop, are skipped by the report-sending job entirely.
+  CON-R10: A contact can require extra Open311 fields per category, stored as JSON metadata consulted when building the outgoing service request.
+  CON-R11: Outgoing reports and updates carry a send_state lifecycle of unprocessed, processing, then sent or acknowledged, or skipped, with failures recorded as send_fail_count, send_fail_reason and send_fail_timestamp.
+  CON-R12: The send job retries failures with backoff, waiting 5 minutes after the first failure and 30 minutes after subsequent ones, and resets rows stuck in processing back to unprocessed.
+  CON-R13: Delivery uses pluggable senders per body chosen by send_method, including Open311 API and email variants, and failures are tracked per body id so partial delivery is visible.
+use_cases:
+  CON-UC01:
+    priority: P1
+    story: Report is routed to the right authority contacts
+    rules: [CON-R01, CON-R02, CON-R06, CON-R07]
+    acceptance:
+      - "Given a report category and location, when contacts are matched, then bodies_str contains the ids of the matching confirmed contacts' bodies"
+      - "Given two bodies match but one contact prefers_if_multiple, when routing runs, then only that body's contact is used"
+      - "Given the reporter excludes a body, when routing runs, then that body is dropped from delivery"
+  CON-UC02:
+    priority: P1
+    story: Admin maintains the contact directory with full history
+    rules: [CON-R02, CON-R03, CON-R04, CON-R10]
+    acceptance:
+      - "Given an admin edits a contact email or state, when saved, then a history row records the change with editor and note"
+      - "Given a contact in state inactive, when reports are routed, then it is not used"
+      - "Given a body with Open311 send method, when a report is sent, then the per-body endpoint, jurisdiction and API key are used"
+  CON-UC03:
+    priority: P2
+    story: Noop and devolved bodies never receive reports
+    rules: [CON-R05, CON-R09]
+    acceptance:
+      - "Given a body with send_method Noop, when the send job queries unsent reports, then reports routed only to it are excluded"
+      - "Given a devolved body contact using Noop, when reports are routed to that category, then they are skipped"
+edge_cases:
+- A category existing for a body but lacking contact details is recorded in bodies_missing rather than silently dropped -> CON-R01
+- prefer_if_multiple exists so parishes can win over a same-named parent council contact -> CON-R06
+- Contact state deleted removes it from routing while preserving history rows -> CON-R03

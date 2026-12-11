@@ -1,0 +1,62 @@
+domain: webhooks
+prefix: WHK
+summary: Outgoing webhook subscriptions per server — event selection, signed delivery, retry schedule and delivery log.
+patterns: [outbox]
+pattern_details:
+  outbox:
+    roles:
+      outbox: WebhookRequest
+      dispatcher: ProcessWebhookRequestsJob
+      sender: WebhookDeliveryService
+    evidence: ["app/models/webhook_request.rb", "app/lib/worker/jobs/process_webhook_requests_job.rb", "app/services/webhook_delivery_service.rb"]
+    note: "events persisted as locked rows then delivered with retry_after backoff"
+entities:
+  Webhook: [id, uuid, serverId, name, url, enabled, sign, allEvents, lastUsedAt, createdAt, updatedAt]
+  WebhookEvent: [id, webhookId, event, createdAt]
+  WebhookRequest: [id, uuid, serverId, webhookId, event, url, payload, attempts, error, retryAfter, lockedBy, lockedAt, createdAt]
+states:
+  WebhookRequest: "pending -> delivered (destroyed on success) | retry scheduled (retryAfter) | failed permanently after 5 attempts"
+permissions:
+  org_admin: [create, edit, enable, disable, delete]
+  org_member: [create, edit, enable, disable, delete]
+rules:
+  WHK-R01: A webhook subscribes to one or more of the fixed event types — MessageSent, MessageDelayed, MessageDeliveryFailed, MessageHeld, MessageBounced, MessageLinkClicked, MessageLoaded, DomainDNSError — or to all events via the allEvents flag which replaces the per-event list.
+  WHK-R02: Webhook URLs must be valid http or https URLs; disabled webhooks stop receiving deliveries but keep their configuration.
+  WHK-R03: Every webhook delivery POSTs a JSON payload containing event, timestamp, payload and a request uuid; when signing is enabled the request carries a signature so receivers can verify authenticity.
+  WHK-R04: Only 2xx responses count as success; on success the request record is destroyed and the webhook's lastUsedAt is updated.
+  WHK-R05: Failed deliveries retry up to 5 attempts with fixed backoff intervals of 2, 3, 6, 10 and 15 minutes; each attempt is recorded in the message database webhook log with status code, truncated body and will-retry flag.
+  WHK-R06: After the 5th failed attempt the request is marked failed permanently and is no longer retried.
+  WHK-R07: Server-level events SendLimitApproaching and SendLimitExceeded are triggered to all enabled webhooks regardless of the subscribed event list semantics used for message events.
+  WHK-R08: Webhook requests are claimed by workers via locking (lockedBy/lockedAt) so concurrent workers never deliver the same request twice.
+  WHK-R09: Delivery attempts have a 5-second HTTP timeout; the recorded response body is truncated before storage.
+use_cases:
+  WHK-UC01:
+    priority: P1
+    story: Admin subscribes a webhook to message delivery events
+    rules: [WHK-R01, WHK-R02, WHK-R03]
+    acceptance:
+      - "Given an enabled webhook for 'MessageSent', when a message is delivered, then a signed POST is sent to the webhook URL with the event payload"
+      - "Given allEvents enabled, when any supported event fires, then the webhook receives it"
+  WHK-UC02:
+    priority: P1
+    story: Endpoint is down and deliveries retry with backoff
+    rules: [WHK-R04, WHK-R05, WHK-R06]
+    acceptance:
+      - "Given the webhook URL returns 500, when delivery is attempted, then the request is rescheduled 2 minutes later and attempt count increments"
+      - "Given 5 failed attempts, when the last retry fails, then the request is marked failed and not retried again"
+  WHK-UC03:
+    priority: P2
+    story: Server approaches its send limit
+    rules: [WHK-R07]
+    acceptance:
+      - "Given send volume crosses 90% of the limit, when the event triggers, then enabled webhooks receive SendLimitApproaching with volume and limit payload"
+  WHK-UC04:
+    priority: P3
+    story: Admin inspects webhook delivery history
+    rules: [WHK-R05, WHK-R09]
+    acceptance:
+      - "Given several attempts on a webhook, when the admin views deliveries, then each attempt shows event, URL, attempt number, status code and truncated response body"
+edge_cases:
+  - "Webhook returns 204 -> WHK-R04 (counts as success, request destroyed)"
+  - "Webhook disabled while requests are pending -> WHK-R02 (no new deliveries; pending retries still recorded)"
+  - "Endpoint returns non-2xx on attempt 5 -> WHK-R06 (permanent failure, no further retry)"

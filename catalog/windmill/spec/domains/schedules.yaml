@@ -1,0 +1,76 @@
+domain: schedules
+prefix: SCH
+summary: Cron-driven recurring execution of scripts and flows with timezone resolution, pause, overlap control, retries and completion handlers.
+entities:
+  Schedule: [workspace_id, path, schedule, timezone, enabled, script_path, is_flow, args, edited_by, edited_at, email, permissioned_as, error, on_failure, on_failure_times, on_failure_exact, on_failure_extra_args, on_recovery, on_recovery_times, on_recovery_extra_args, on_success, on_success_extra_args, retry, no_flow_overlap, tag, paused_until, cron_version, dynamic_skip, labels, late_run_streak, missed_occurrences, last_missed_at]
+  ScheduledOccurrence: [job_id, schedule_path, runnable_path, scheduled_for, args, trigger_kind, parent_job]
+states:
+  Schedule: "disabled -> enabled -> disabled | paused | error; paused -> enabled"
+  ScheduledOccurrence: "queued -> running -> success | failure | canceled | skipped_overlap"
+permissions:
+  workspace_admin: [create, edit, enable, disable, delete]
+  author: [create, edit, enable, disable, delete]
+  operator: [view_allowed, run_target_allowed]
+  api_client: [create_scoped, edit_scoped, toggle_scoped]
+  worker: [execute_occurrence, chain_next_occurrence]
+rules:
+  SCH-R01: A schedule path is unique per workspace, and managed paths under the reserved ducklake-maintenance prefix cannot be created, edited, deleted or toggled through the schedule API.
+  SCH-R02: The cron expression is validated before create or edit is written, and the configured timezone is used to compute each next occurrence before it is stored in UTC.
+  SCH-R03: A schedule target must parse as a workspace script or flow path and is stored in canonical form without a leading slash.
+  SCH-R04: Schedules default to enabled on creation, but a schedule written into a fork workspace is always created disabled even if the request asked for enabled.
+  SCH-R05: In community edition, on_recovery and on_success handlers are rejected, and on_failure_times greater than 1 is rejected as enterprise-only.
+  SCH-R06: Retry JSON is parsed and validated before a schedule is saved; invalid retry configuration is rejected instead of failing every future tick.
+  SCH-R07: A dynamic skip handler must be an existing, non-archived, non-deleted script at schedule creation or edit time.
+  SCH-R08: When a dynamic skip handler exists, the occurrence runs it first with scheduled_for and continues only when the handler returns boolean true; any other result stops the occurrence.
+  SCH-R09: Enabling or disabling a schedule deletes its queued non-running top-level occurrences; enabling then immediately computes and pushes the next occurrence.
+  SCH-R10: Enabling a schedule resets late_run_streak, missed_occurrences and last_missed_at.
+  SCH-R11: A future occurrence is deduplicated by workspace, schedule path, exact UTC timestamp, target path and root schedule trigger; an already queued identical occurrence is not inserted again.
+  SCH-R12: A future paused_until moves the next computation to that instant; once paused_until is in the past it is cleared and scheduling resumes from now.
+  SCH-R13: With no_flow_overlap true, a scheduled flow stops successfully before step 0 when another running root job for the same schedule and target exists, then schedules the next iteration.
+  SCH-R14: Native retries of scheduled scripts carry the schedule trigger through the retry chain, but failure, success and recovery handlers run only from the terminal attempt.
+  SCH-R15: Missed chained occurrences are counted up to 1000 per detection pass, and a critical alert is raised when 3 consecutive runs start or finish late.
+use_cases:
+  SCH-UC01:
+    priority: P1
+    story: Author schedules a script to run every day in a chosen timezone
+    rules: [SCH-R01, SCH-R02, SCH-R03, SCH-R04, SCH-R11]
+    acceptance:
+      - "Given a valid cron expression, timezone Europe/Paris and target path, when the author creates the schedule, then it is enabled by default outside forks"
+      - "Given an invalid cron expression, when the author saves, then validation rejects it before insertion"
+      - "Given the same occurrence timestamp is already queued, when the scheduler pushes again, then no duplicate job is inserted"
+  SCH-UC02:
+    priority: P1
+    story: Operator pauses and resumes a recurring schedule without stale pending jobs
+    rules: [SCH-R09, SCH-R10, SCH-R12]
+    acceptance:
+      - "Given a queued future occurrence, when the schedule is disabled, then that non-running occurrence is deleted"
+      - "Given a future paused_until, when the next occurrence is computed, then it starts from the pause end instead of now"
+      - "Given the schedule is re-enabled, when the update commits, then missed-run counters are reset"
+  SCH-UC03:
+    priority: P1
+    story: Long-running flow does not overlap with its next cron occurrence
+    rules: [SCH-R13]
+    acceptance:
+      - "Given no_flow_overlap true and an older occurrence still running, when the new flow reaches step 0, then it stops successfully with an overlap message"
+      - "Given no other running occurrence, when the new flow reaches step 0, then normal step execution continues"
+  SCH-UC04:
+    priority: P2
+    story: Operations team conditionally skips occurrences with a dynamic handler
+    rules: [SCH-R07, SCH-R08]
+    acceptance:
+      - "Given a missing dynamic skip script, when the schedule is created, then validation rejects it"
+      - "Given the handler returns false for one datetime, when that occurrence starts, then the target script or flow does not run"
+      - "Given the handler returns true, when that occurrence starts, then the target runs with the schedule arguments"
+  SCH-UC05:
+    priority: P2
+    story: Schedule retries a flaky script without firing duplicate completion handlers
+    rules: [SCH-R06, SCH-R14]
+    acceptance:
+      - "Given a retry policy with attempts remaining, when a scheduled script fails, then a native retry is queued with the same schedule trigger"
+      - "Given a non-terminal failed attempt, when it completes, then on_failure and on_recovery handlers are not fired"
+      - "Given the terminal attempt succeeds, when it completes, then recovery or success handling evaluates the whole occurrence"
+edge_cases:
+  - "Schedule created in a fork remains disabled even when the source schedule was enabled -> SCH-R04"
+  - "Database clock moves backwards and the next computation uses the previous cutoff plus one second -> SCH-R02"
+  - "More than 1000 occurrences were missed in one delayed chain, and detection caps the counted walk at 1000 -> SCH-R15"
+  - "A user tries to cancel the future tick job directly and is told to cancel the schedule -> JOB-R07"

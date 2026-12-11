@@ -1,0 +1,86 @@
+domain: jobs_queues
+prefix: JOB
+summary: Durable enqueueing, routing, claiming, cancellation, retry, completion and recovery of script and flow executions.
+patterns: [embedded-queue]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: "Postgres queue tables"
+      workers: ["windmill-worker", "agent workers"]
+    evidence: ["backend/windmill-queue/src/jobs.rs", "backend/windmill-worker/", "backend/migrations/20220123221903_first.up.sql"]
+    note: "jobs are queued in Postgres tables and pulled by the application's own worker processes; no external broker is required for the core job queue"
+entities:
+  Job: [id, workspace_id, runnable_id, runnable_path, kind, script_lang, args, parent_job, root_job, flow_step_id, trigger, trigger_kind, permissioned_as, created_by, tag, priority, timeout, cache_ttl, concurrent_limit, concurrency_time_window_s, same_worker, created_at]
+  QueueEntry: [id, workspace_id, scheduled_for, started_at, running, canceled_by, canceled_reason, suspend, suspend_until, tag, priority, worker, runnable_settings_handle]
+  CompletedJob: [id, workspace_id, started_at, duration_ms, result, status, canceled_by, canceled_reason, flow_status, memory_peak, worker, completed_at, retries]
+  JobPerms: [job_id, email, username, is_admin, is_operator, groups, folders, workspace_id, end_user_email, job_token_scopes]
+states:
+  QueueEntry: "queued -> running -> completed | canceled; queued -> suspended -> queued; running -> requeued_zombie -> running"
+  CompletedJob: "completion_recorded -> terminal_success | terminal_failure | terminal_canceled | terminal_skipped"
+permissions:
+  workspace_admin: [run, cancel, inspect, manage_queue]
+  author: [run, cancel_own_workspace_allowed, inspect_allowed]
+  operator: [run_allowed, inspect_allowed]
+  api_client: [push_scoped, cancel_scoped, inspect_scoped]
+  worker: [claim, execute, complete, heartbeat]
+rules:
+  JOB-R01: Pushing a job writes the job row, permission snapshot, runtime row and queue entry in one database transaction.
+  JOB-R02: A caller-supplied job id that already exists is rejected; otherwise the server generates a ULID-derived UUID for the job.
+  JOB-R03: A queue entry defaults scheduled_for to the current time and starts as not running unless an internal same-worker or pre-running path explicitly marks it running.
+  JOB-R04: Job arguments are serialized to jsonb only after stripping NUL escapes, and caller-controlled reserved module or temporary-script reference arguments are removed outside their legitimate preview context.
+  JOB-R05: A job token's effective scopes are the intersection of the runnable's scopes and the scope ceiling of the job or client that created it; a child can never widen its creator's token.
+  JOB-R06: Positive concurrency limits are active, while zero or negative limits are disabled; when a key is full the default action is to queue for a later slot, with an explicit fail mode failing immediately.
+  JOB-R07: Cancellation is rejected across workspaces and for future schedule ticks; cancellation of a job recursively marks descendants, including pending native retries, and force cancellation starts at the highest parent.
+  JOB-R08: Completing a job deletes its queue row and inserts or updates its completed row atomically; terminal status is canceled when cancellation exists, otherwise skipped, then success, otherwise failure.
+  JOB-R09: A running root flow or root flow preview with a positive timeout is canceled once started_at plus timeout has passed; single-step flows instead use their script timeout.
+  JOB-R10: A failed top-level script or hub script with retry attempts left enqueues a deterministic child retry after the policy delay, capped at 6 hours; cancellation, flow steps and exhausted attempts never retry.
+  JOB-R11: Retry constant attempts run first at their fixed delay, then exponential attempts use multiplier times seconds raised to the attempt exponent with optional bounded random jitter.
+  JOB-R12: A retry_if expression is evaluated against the failure result and job input; if it cannot be evaluated as true, no retry is enqueued.
+  JOB-R13: A non-flow job not pinned to the same worker whose runtime ping is stale beyond the zombie threshold is requeued up to 3 times, then completed as failure with the zombie reason.
+  JOB-R14: A same-worker job is not requeued after its worker dies; once the worker has no ping for 60 seconds, the job is failed as unrecoverable.
+  JOB-R15: On hosted cloud free usage, non-premium users and workspaces are limited to 1000 monthly executions and 1000 jobs in queue, excluding dependency-type jobs and privileged system identities.
+use_cases:
+  JOB-UC01:
+    priority: P1
+    story: API client starts a script run and a worker completes it exactly once
+    rules: [JOB-R01, JOB-R02, JOB-R03, JOB-R08]
+    acceptance:
+      - "Given valid runnable input, when the client pushes the job, then job, permissions, runtime and queue rows exist after one commit"
+      - "Given a due queue entry, when two workers poll concurrently, then only one claims it because locked rows are skipped"
+      - "Given a successful execution, when the worker reports completion, then the queue row disappears and the completed status is success"
+  JOB-UC02:
+    priority: P1
+    story: Workspace member cancels a flow run and its children
+    rules: [JOB-R07, JOB-R08]
+    acceptance:
+      - "Given a running flow with child steps, when the member cancels it, then descendants are marked canceled before completion"
+      - "Given a queue entry for a future cron tick, when cancellation is attempted, then the API tells the caller to cancel the schedule instead"
+      - "Given a canceled execution, when completion is written, then its status is canceled even if the worker produced a result"
+  JOB-UC03:
+    priority: P1
+    story: Unreliable script benefits from bounded native retries
+    rules: [JOB-R10, JOB-R11, JOB-R12]
+    acceptance:
+      - "Given constant attempts 2 and seconds 30, when the first attempt fails, then retry attempt 1 is scheduled 30 seconds later"
+      - "Given a retry_if expression evaluating false, when the script fails, then no retry is enqueued"
+      - "Given a computed backoff above 6 hours, when the retry is scheduled, then the delay is capped at 6 hours"
+  JOB-UC04:
+    priority: P2
+    story: Operator observes recovery of a worker crash
+    rules: [JOB-R13, JOB-R14]
+    acceptance:
+      - "Given a non-flow job with no ping for more than 60 seconds, when the monitor runs, then it is requeued while fewer than 3 zombie restarts occurred"
+      - "Given the third failed zombie restart, when the monitor runs again, then the job is completed as failure"
+      - "Given a same-worker job whose worker is dead for 60 seconds, when the monitor runs, then it is failed rather than requeued"
+  JOB-UC05:
+    priority: P2
+    story: Team prevents concurrent executions of the same critical operation
+    rules: [JOB-R06]
+    acceptance:
+      - "Given concurrent_limit 1 on one concurrency key and one active execution, when another job is pulled, then it waits for a later slot by default"
+      - "Given on_concurrency_limit fail, when the key is full, then the newly admitted attempt completes immediately as failed"
+edge_cases:
+  - "Worker dies after pushing retry but before finalizing the failed attempt, and the deterministic retry id prevents a duplicate retry -> JOB-R10"
+  - "Cancellation lands while completion is being written, and the queue row's final cancellation state wins -> JOB-R08"
+  - "A job containing NUL characters in input is accepted after sanitization instead of failing the whole push -> JOB-R04"
+  - "Free cloud user already has 1000 queued jobs and the next push is rejected -> JOB-R15"

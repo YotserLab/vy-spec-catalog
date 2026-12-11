@@ -1,0 +1,191 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Java 21, Maven multi-module build"
+  framework: "Spring (DI, MVC) + Hibernate/JPA; tools may add JSF, Wicket or Thymeleaf"
+  runtime: "Apache Tomcat servlet container"
+  data: "relational database via Hibernate (Oracle, PostgreSQL, MySQL, Derby supported)"
+  frontend: "Lit webcomponents plus Bootstrap 5; legacy JSF/Wicket/Velocity in older tools"
+  services: "kernel-api/kernel-impl service interfaces with pluggable providers"
+decisions:
+  D01:
+    decision: "Expose kernel capabilities (users, authz, sessions, email) as service interfaces with pluggable providers"
+    because: "NF03 requires DbUser, LDAP and other providers to coexist behind common interfaces."
+    rejected: "Direct database access from tools and controllers"
+    accepted_loss: "provider indirection adds a lookup layer on hot paths"
+    revisit_when: "provider count outgrows the service registry"
+  D02:
+    decision: "Model authorization as realm-scoped AuthzGroup/Role/Member records evaluated per request via unlockCheck"
+    because: "NF02 makes permission evaluation the hot path; AUT-R05/AUT-R10 define allowed/denied/unlock semantics."
+    rejected: "Static permission files or per-tool ad-hoc checks"
+    accepted_loss: "every request pays a permission evaluation cost"
+    revisit_when: "caching proves insufficient for large realms"
+  D03:
+    decision: "Represent sites as ordered pages with tool placements and exactly one home page"
+    because: "SIT-R04/R05 define the page/tool layout that all tools plug into."
+    rejected: "Flat list of tools without page structure"
+    accepted_loss: "site layout is rigid compared to free-form dashboards"
+    revisit_when: "never: the page model is the LMS navigation backbone"
+  D04:
+    decision: "Pass request-scoped state explicitly through parameters and DTOs, never via ThreadLocal or singleton fields"
+    because: "NF04 requires thread-safe checks on pooled servlet threads; leaking state corrupts other requests."
+    rejected: "ThreadLocal-bound user/site context"
+    accepted_loss: "service signatures carry more parameters"
+    revisit_when: "never: correctness on pooled threads is non-negotiable"
+  D05:
+    decision: "Back site membership with the site's authorization realm rather than a separate membership table"
+    because: "MEM-R01 makes realm membership the single source; group-level grants compose via nested realms (AUT-R12)."
+    rejected: "Parallel membership store synced with authz groups"
+    accepted_loss: "membership queries must go through the authz service"
+    revisit_when: "roster performance demands a denormalized view"
+data_model:
+  Site:
+    fields: ["id: string", "title: string", "type: enum", "published: bool", "joinable: bool", "joinerRole: string", "pubView: bool", "softDeleted: bool", "pages: list", "groups: list", "members: list", "properties: map"]
+    relations:
+      - {to: SitePage, kind: one-to-many, via: pages}
+      - {to: ToolConfiguration, kind: one-to-many, via: tools}
+      - {to: SiteGroup, kind: one-to-many, via: groups}
+      - {to: SiteMember, kind: one-to-many, via: members}
+      - {to: AuthzGroup, kind: one-to-one, via: id}
+      - {to: VisitDecision, kind: one-to-many, via: siteId}
+      - {to: JoinRequest, kind: one-to-many, via: siteId}
+  SitePage:
+    fields: ["id: string", "title: string", "tools: list", "layout: string", "pageCategory: string", "isHome: bool"]
+    relations:
+      - {to: Site, kind: many-to-one, via: site}
+      - {to: ToolConfiguration, kind: one-to-many, via: pageId}
+  ToolConfiguration:
+    fields: ["id: string", "toolId: string", "commonId: string", "pageId: string", "pageOrder: int"]
+    relations:
+      - {to: SitePage, kind: many-to-one, via: pageId}
+  AuthzGroup:
+    fields: ["id: string", "realmType: enum", "members: map", "roles: map"]
+    relations:
+      - {to: Role, kind: one-to-many, via: roles}
+      - {to: Member, kind: one-to-many, via: members}
+      - {to: Site, kind: one-to-one, via: id}
+      - {to: SecurityAdvisor, kind: one-to-many, via: resource}
+  Role:
+    fields: ["id: string", "realm: string", "functions: list", "description: string"]
+    relations:
+      - {to: AuthzGroup, kind: many-to-one, via: realm}
+      - {to: Member, kind: one-to-many, via: roleId}
+      - {to: SiteMember, kind: one-to-many, via: roleId}
+  Member:
+    fields: ["userId: string", "roleId: string", "provider: string"]
+    relations:
+      - {to: Role, kind: many-to-one, via: roleId}
+      - {to: User, kind: many-to-one, via: userId}
+  SecurityAdvisor:
+    fields: ["function: string", "resource: string", "decision: enum"]
+    relations:
+      - {to: AuthzGroup, kind: many-to-one, via: resource}
+  SiteMember:
+    fields: ["userId: string", "roleId: string", "siteId: string"]
+    relations:
+      - {to: Site, kind: many-to-one, via: siteId}
+      - {to: Role, kind: many-to-one, via: roleId}
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: MembershipChange, kind: one-to-many, via: targetUserId}
+  SiteGroup:
+    fields: ["id: string", "siteId: string", "title: string", "members: list", "roles: list"]
+    relations:
+      - {to: Site, kind: many-to-one, via: siteId}
+      - {to: SiteMember, kind: one-to-many, via: members}
+      - {to: Role, kind: many-to-many, via: roles}
+  MembershipChange:
+    fields: ["actorId: string", "targetUserId: string", "siteId: string", "action: string"]
+    relations:
+      - {to: Site, kind: many-to-one, via: siteId}
+      - {to: User, kind: many-to-one, via: targetUserId}
+  VisitDecision:
+    fields: ["userId: string", "siteId: string", "result: enum", "function: string", "role: string"]
+    relations:
+      - {to: Site, kind: many-to-one, via: siteId}
+      - {to: User, kind: many-to-one, via: userId}
+  JoinRequest:
+    fields: ["userId: string", "siteId: string", "joinerRole: string", "joinerGroup: string"]
+    relations:
+      - {to: Site, kind: many-to-one, via: siteId}
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: SiteGroup, kind: many-to-one, via: joinerGroup}
+  User:
+    fields: ["id: string", "eid: string", "displayId: string", "firstName: string", "lastName: string", "email: string", "type: string", "providerId: string"]
+    relations:
+      - {to: UserEdit, kind: one-to-one, via: userId}
+      - {to: UserPreferences, kind: one-to-one, via: userId}
+      - {to: SiteMember, kind: one-to-many, via: userId}
+      - {to: Member, kind: one-to-many, via: userId}
+      - {to: MembershipChange, kind: one-to-many, via: targetUserId}
+  UserEdit:
+    fields: ["userId: string", "lockedFields: list", "sessionUserId: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  UserPreferences:
+    fields: ["userId: string", "locale: string", "timezone: string", "type: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  AuthenticationEvidence:
+    fields: ["type: enum", "principal: string", "credentials: map"]
+    relations:
+      - {to: User, kind: many-to-one, via: principal}
+contracts:
+  permission-evaluation:
+    kind: http
+    producer: authz
+    consumers: [sites, site-visit, membership, users]
+    idempotency: "checks are read-only evaluations per request; no side effects (AUT-R05, NF02)"
+    rules: [AUT-R05, AUT-R10, VIS-R01, VIS-R02]
+  ldap-user-directory:
+    kind: http
+    producer: "LDAP directory"
+    consumers: [users]
+    idempotency: "directory lookups are read-only; JIT provisioning creates the internal user once (USR-R14)"
+    rules: [USR-R02, USR-R12, USR-R14]
+  membership-update:
+    kind: event
+    producer: membership
+    consumers: [authz, sites]
+    idempotency: "role assignment is atomic per realm; MembershipChange records actor, target and action"
+    on_failure: "a failed membership write rolls back so no partial role relationship remains"
+    rules: [MEM-R01, MEM-R03, MEM-R10, AUT-R09]
+  site-join-flow:
+    kind: event
+    producer: site-visit
+    consumers: [membership]
+    idempotency: "join assigns the configured joiner role once; re-join after unjoin starts fresh (VIS-R04, MEM-R08)"
+    on_failure: "join rolls back entirely; the user is not left half-joined"
+    rules: [VIS-R04, VIS-R05, VIS-R08, MEM-R02]
+  site-creation:
+    kind: http
+    producer: sites
+    consumers: [membership, authz, site-visit]
+    idempotency: "template cloning is deterministic per template id; edit lock prevents concurrent modification (SIT-R13)"
+    rules: [SIT-R03, SIT-R04, SIT-R07, SIT-R13]
+  join-notification:
+    kind: event
+    producer: site-visit
+    consumers: ["SMTP server"]
+    idempotency: "notification is sent at most once per join event"
+    on_failure: "email failure does not roll back the join; it is logged and retried by policy"
+    rules: [VIS-R07]
+  audit-trail:
+    kind: event
+    producer: authz
+    consumers: ["audit log"]
+    idempotency: "denied visits and membership events append audit records keyed by user, site and function"
+    on_failure: "audit write failure is logged; the permission decision itself stands"
+    rules: [VIS-R11, MEM-R10, AUT-R05]
+external:
+  - "LDAP directory"
+  - "SMTP server"
+  - "audit log"
+  - "Sakai tools (gradebook, assignments and other tool modules)"
+  - "relational database"
+  - "Tomcat servlet container"
+structure:
+  - "kernel (kernel-api, kernel-impl, kernel-util, kernel-storage-util)"
+  - "membership (site service, authz service, user directory service)"
+  - "site-visit (visit and join logic)"
+  - "user services (DbUserService, LDAP provider, preferences)"
+  - "tool modules (gradebookng, assignment, etc. — out of scope)"
+  - "webcomponents (Lit frontend components)"

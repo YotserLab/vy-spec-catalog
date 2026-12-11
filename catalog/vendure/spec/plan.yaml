@@ -1,0 +1,83 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "NestJS/TypeScript GraphQL API (vendure-core) serving storefront and admin clients through one schema"
+  state: "configurable finite-state machines owning legal order and payment transitions"
+  persistence: "TypeORM repositories on a SQL database (PostgreSQL or MySQL)"
+  async: "Vendure EventBus (in-process or Redis transport) plus scheduled jobs for order side effects"
+  stock: "per-variant per-location stock levels with allocation rows and a signed adjustment ledger"
+decisions:
+  D01:
+    decision: "Model order and payment lifecycles as configurable finite-state machines with explicit transition guards"
+    because: "NF01 requires serialized, auditable transitions; upstream OrderProcess and PaymentProcess define states, guards and onTransition hooks this way"
+    rejected: "free-form status flags updated ad hoc by services"
+    accepted_loss: "custom processes must re-declare transition tables instead of inheriting implicit behavior"
+    revisit_when: "a workflow engine replaces the built-in state machine for order/payment"
+  D02:
+    decision: "Expose a single GraphQL schema for both storefront and admin clients, scoped by channel and permission"
+    because: "upstream vendure exposes one API surface; storefront checkout and admin operations share order/payment resolvers"
+    rejected: "separate REST endpoints per domain"
+    accepted_loss: "clients must handle a larger schema and channel-scoped field visibility"
+    revisit_when: "a second API surface (e.g. REST) becomes a first-class requirement"
+  D03:
+    decision: "Publish domain events (OrderPlacedEvent, StockShortfallEvent) through the EventBus so plugins react after commit"
+    because: "NF01 keeps transition writes atomic; side effects like order splitting and seller notifications run asynchronously on subscribers"
+    rejected: "synchronous side effects inside the transition transaction"
+    accepted_loss: "event subscribers are eventually consistent and must tolerate replay"
+    revisit_when: "strictly synchronous post-transition hooks become required"
+  D04:
+    decision: "Lock stock-level rows pessimistically inside transactions for allocation and manual adjustment"
+    because: "NF02 requires no lost updates when payment allocation races with warehouse stock edits"
+    rejected: "optimistic locking or read-modify-write without row locks"
+    accepted_loss: "high-contention stock locations serialize allocation work"
+    revisit_when: "measured contention makes lock waits a bottleneck"
+data_model:
+  Order: {fields: [id, code, state, active, customer_id, totalWithTax, orderPlacedAt, shippingLines, payments, lines], relations: [{to: OrderLine, kind: one-to-many, via: lines}, {to: Payment, kind: one-to-many, via: payments}, {to: OrderModification, kind: one-to-many, via: modifications}]}
+  OrderLine: {fields: [id, order_id, productVariant_id, quantity, orderPlacedQuantity], relations: [{to: Order, kind: many-to-one, via: order_id}, {to: ProductVariant, kind: many-to-one, via: productVariant_id}, {to: Allocation, kind: one-to-many, via: allocations}]}
+  OrderModification: {fields: [id, order_id, payment_id, refund_id, isSettled], relations: [{to: Order, kind: many-to-one, via: order_id}, {to: Payment, kind: many-to-one, via: payment_id}, {to: Refund, kind: many-to-one, via: refund_id}]}
+  Fulfillment: {fields: [id, state, lines], relations: [{to: OrderLine, kind: many-to-many, via: lines}]}
+  Payment: {fields: [id, order_id, amount, state, method, transactionId, metadata, refunds], relations: [{to: Order, kind: many-to-one, via: order_id}, {to: Refund, kind: one-to-many, via: refunds}]}
+  Refund: {fields: [id, payment_id, amount, state, transactionId], relations: [{to: Payment, kind: many-to-one, via: payment_id}]}
+  ProductVariant: {fields: [id, trackInventory, useGlobalOutOfStockThreshold, outOfStockThreshold, stockOnHand, stockAllocated], relations: [{to: StockLevel, kind: one-to-many, via: stockLevels}, {to: Allocation, kind: one-to-many, via: allocations}, {to: StockAdjustment, kind: one-to-many, via: adjustments}]}
+  StockLevel: {fields: [id, productVariant_id, stockLocation_id, stockOnHand, stockAllocated], relations: [{to: ProductVariant, kind: many-to-one, via: productVariant_id}, {to: Allocation, kind: one-to-many, via: allocations}]}
+  Allocation: {fields: [id, orderLine_id, productVariant_id, stockLocation_id, quantity], relations: [{to: OrderLine, kind: many-to-one, via: order_line_id}, {to: ProductVariant, kind: many-to-one, via: productVariant_id}, {to: StockLevel, kind: many-to-one, via: stockLocation_id}]}
+  StockAdjustment: {fields: [id, productVariant_id, stockLocation_id, quantity], relations: [{to: ProductVariant, kind: many-to-one, via: productVariant_id}]}
+contracts:
+  storefront_graphql_api:
+    kind: http
+    producer: orders
+    consumers: ["storefront clients (GraphQL)"]
+    idempotency: "order mutations are guarded by state-machine legality so repeated calls are rejected once state advanced"
+    rules: [ORD-R01, ORD-R03, ORD-R04, ORD-R05, ORD-R06, ORD-R08, ORD-R09, PAY-R06]
+  admin_graphql_api:
+    kind: http
+    producer: payments
+    consumers: ["admin dashboard (GraphQL)"]
+    idempotency: "admin transitions and stock adjustments are idempotent only within the same request; retries need explicit re-check of state"
+    rules: [PAY-R05, PAY-R07, PAY-R11, PAY-R12, PAY-R13, INV-R08, INV-R09]
+  order_placed_event:
+    kind: event
+    producer: orders
+    consumers: ["plugin subscribers (VendureEventBus)"]
+    idempotency: "published once per placement; subscribers must tolerate at-least-once redelivery"
+    on_failure: "subscriber failures are logged and retried by the event bus without rolling back the committed order transition"
+    rules: [ORD-R13]
+  stock_shortfall_event:
+    kind: event
+    producer: inventory
+    consumers: ["plugin subscribers (VendureEventBus)"]
+    idempotency: "emitted once per allocation run that cannot cover a tracked line"
+    on_failure: "delivery failure leaves the capped allocation committed and the shortfall visible in logs/metrics"
+    rules: [INV-R13]
+  payment_method_plugin_call:
+    kind: http
+    producer: payments
+    consumers: ["payment gateway providers (via payment method plugins)"]
+    idempotency: "each plugin defines its own transactionId semantics; core stores the returned state"
+    on_failure: "handler errors map to payment state Error while unexpected exceptions propagate to the caller"
+    rules: [PAY-R02, PAY-R05, PAY-R14, PAY-R15]
+external:
+  - "storefront clients (GraphQL)"
+  - "admin dashboard (GraphQL)"
+  - "payment gateway providers (via payment method plugins)"
+  - "plugin subscribers (VendureEventBus)"
+structure: "vendure-core packages: order, payment, stock and event modules with TypeORM entities and GraphQL resolvers"

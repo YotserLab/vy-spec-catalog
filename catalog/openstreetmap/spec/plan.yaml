@@ -1,0 +1,496 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: Ruby on Rails monolith serving API 0.6, web UI and diary/notes/traces controllers
+  database: PostgreSQL + PostGIS for nodes, ways, relations, notes, diary, traces and users
+  cache: Memcached for sessions, blocks and hot lookups
+  import: osm2pgsql and osm2pgsql-based bulk importers for planet/minutely diffs
+  frontend: MapLibre GL JS map UI plus ERB/JS assets
+  auth: Doorkeeper OAuth2 provider plus session login
+decisions:
+  D01:
+    decision: Model map data as versioned nodes, ways and relations uploaded inside atomic changesets
+    because: ELM/CHG rules require optimistic versioning, per-element history and transactional multi-element edits
+    rejected: unversioned CRUD or per-element independent commits
+    accepted_loss: every edit bumps versions and history tables grow fast
+    revisit_when: storage or replication cost of full history becomes dominant
+  D02:
+    decision: Process GPX trace uploads asynchronously with bulk point inserts
+    because: TRC/NF03 rules require large imports not to block requests; points insert in 1000-row slices
+    rejected: synchronous trace parsing in the request
+    accepted_loss: traces appear after a delay and import failures need status tracking
+    revisit_when: import latency or failure observability becomes a user-facing problem
+  D03:
+    decision: Keep a single Rails monolith for API and site instead of splitting services
+    because: USR/NOT/DIA rules share user state, moderation and blocking logic across controllers
+    rejected: separate microservices per feature area
+    accepted_loss: all features deploy together and scale as one unit
+    revisit_when: a subsystem (e.g. traces or notes) needs independent scaling
+  D04:
+    decision: Implement moderation as role-gated hiding flags rather than deletion
+    because: NOT/DIA/TRC/USR rules require reversible hiding of notes, diary entries and comments
+    rejected: hard delete on moderation action
+    accepted_loss: hidden content remains in storage and queries must filter it
+    revisit_when: legal takedown requirements demand physical removal
+data_model:
+  Changeset:
+    fields:
+    - id
+    - user_id
+    - created_at
+    - closed_at
+    - min_lat
+    - max_lat
+    - min_lon
+    - max_lon
+    - num_changes
+    - tags
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: ChangesetComment
+      kind: one-to-many
+      via: changeset_id
+    - to: Node
+      kind: one-to-many
+      via: changeset_id
+    - to: Way
+      kind: one-to-many
+      via: changeset_id
+    - to: Relation
+      kind: one-to-many
+      via: changeset_id
+    - to: OldElement
+      kind: one-to-many
+      via: changeset_id
+  ChangesetComment:
+    fields:
+    - id
+    - changeset_id
+    - author_id
+    - body
+    - visible
+    relations:
+    - to: Changeset
+      kind: many-to-one
+      via: changeset_id
+    - to: User
+      kind: many-to-one
+      via: author_id
+  ChangesetSubscription:
+    fields:
+    - changeset_id
+    - user_id
+    relations:
+    - to: Changeset
+      kind: many-to-one
+      via: changeset_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+  DiaryEntry:
+    fields:
+    - id
+    - user_id
+    - title
+    - body
+    - language_code
+    - latitude
+    - longitude
+    - visible
+    - body_format
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: DiaryComment
+      kind: one-to-many
+      via: diary_entry_id
+    - to: DiaryEntrySubscription
+      kind: one-to-many
+      via: diary_entry_id
+  DiaryComment:
+    fields:
+    - id
+    - diary_entry_id
+    - user_id
+    - body
+    - visible
+    relations:
+    - to: DiaryEntry
+      kind: many-to-one
+      via: diary_entry_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+  DiaryEntrySubscription:
+    fields:
+    - diary_entry_id
+    - user_id
+    relations:
+    - to: DiaryEntry
+      kind: many-to-one
+      via: diary_entry_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+  Node:
+    fields:
+    - id
+    - version
+    - latitude
+    - longitude
+    - changeset_id
+    - visible
+    - timestamp
+    - tags
+    relations:
+    - to: Changeset
+      kind: many-to-one
+      via: changeset_id
+  Way:
+    fields:
+    - id
+    - version
+    - node_refs
+    - changeset_id
+    - visible
+    - timestamp
+    - tags
+    relations:
+    - to: Changeset
+      kind: many-to-one
+      via: changeset_id
+    - to: Node
+      kind: many-to-many
+      via: node_refs
+  Relation:
+    fields:
+    - id
+    - version
+    - members
+    - changeset_id
+    - visible
+    - timestamp
+    - tags
+    relations:
+    - to: Changeset
+      kind: many-to-one
+      via: changeset_id
+  OldElement:
+    fields:
+    - element_id
+    - version
+    - changeset_id
+    - visible
+    - timestamp
+  Note:
+    fields:
+    - id
+    - latitude
+    - longitude
+    - status
+    - closed_at
+    - description
+    - user_id
+    - user_ip
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: NoteComment
+      kind: one-to-many
+      via: note_id
+    - to: NoteSubscription
+      kind: one-to-many
+      via: note_id
+  NoteComment:
+    fields:
+    - id
+    - note_id
+    - author_id
+    - author_ip
+    - body
+    - event
+    - visible
+    relations:
+    - to: Note
+      kind: many-to-one
+      via: note_id
+    - to: User
+      kind: many-to-one
+      via: author_id
+  NoteSubscription:
+    fields:
+    - note_id
+    - user_id
+    relations:
+    - to: Note
+      kind: many-to-one
+      via: note_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+  Trace:
+    fields:
+    - id
+    - user_id
+    - name
+    - description
+    - visibility
+    - visible
+    - inserted
+    - size
+    - timestamp
+    - latitude
+    - longitude
+    - tags
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: Tracepoint
+      kind: one-to-many
+      via: gpx_id
+  Tracepoint:
+    fields:
+    - id
+    - gpx_id
+    - latitude
+    - longitude
+    - altitude
+    - timestamp
+    - trackid
+    relations:
+    - to: Trace
+      kind: many-to-one
+      via: gpx_id
+  User:
+    fields:
+    - id
+    - email
+    - display_name
+    - status
+    - data_public
+    - terms_agreed
+    - created_at
+    relations:
+    - to: UserRole
+      kind: one-to-many
+      via: user_id
+    - to: UserBlock
+      kind: one-to-many
+      via: user_id
+    - to: UserMute
+      kind: many-to-many
+      via: muted_user_id
+    - to: DiaryEntry
+      kind: one-to-many
+      via: user_id
+    - to: Note
+      kind: one-to-many
+      via: user_id
+    - to: Trace
+      kind: one-to-many
+      via: user_id
+    - to: Changeset
+      kind: one-to-many
+      via: user_id
+  UserRole:
+    fields:
+    - user_id
+    - role
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+  UserBlock:
+    fields:
+    - id
+    - user_id
+    - creator_id
+    - reason
+    - ends_at
+    - needs_view
+    - deactivates_at
+    - revoker_id
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: User
+      kind: many-to-one
+      via: creator_id
+    - to: User
+      kind: many-to-one
+      via: revoker_id
+  UserMute:
+    fields:
+    - user_id
+    - muted_user_id
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: User
+      kind: many-to-one
+      via: muted_user_id
+contracts:
+  osm_api_diff_upload:
+    kind: http
+    producer: changesets
+    consumers:
+    - map-elements
+    rules:
+    - CHG-R01
+    - CHG-R02
+    - CHG-R03
+    - CHG-R04
+    - CHG-R05
+    - CHG-R06
+    - CHG-R07
+    - CHG-R08
+    - CHG-R09
+    - CHG-R10
+    - CHG-R11
+    - ELM-R01
+    - ELM-R02
+    - ELM-R03
+    - ELM-R04
+    - ELM-R05
+    - ELM-R06
+    - ELM-R07
+    - ELM-R08
+    - ELM-R09
+    - ELM-R10
+    - ELM-R11
+    - ELM-R12
+  element_read_api:
+    kind: http
+    producer: map-elements
+    consumers:
+    - changesets
+    - notes
+    rules:
+    - ELM-R01
+    - ELM-R02
+    - ELM-R03
+    - ELM-R04
+    - ELM-R05
+    - ELM-R06
+    - ELM-R07
+    - ELM-R08
+    - ELM-R09
+    - ELM-R10
+    - ELM-R11
+    - ELM-R12
+    - CHG-R01
+    - CHG-R02
+    - NOT-R01
+    - NOT-R02
+  note_lifecycle:
+    kind: http
+    producer: notes
+    consumers:
+    - users
+    - map-elements
+    rules:
+    - NOT-R01
+    - NOT-R02
+    - NOT-R03
+    - NOT-R04
+    - NOT-R05
+    - NOT-R06
+    - NOT-R07
+    - NOT-R08
+    - NOT-R09
+    - NOT-R10
+    - USR-R01
+    - USR-R02
+    - USR-R03
+    - USR-R04
+    - USR-R05
+    - USR-R06
+    - USR-R07
+    - USR-R08
+    - USR-R09
+    - USR-R10
+    - USR-R11
+    - USR-R12
+  diary_and_comments:
+    kind: http
+    producer: diary
+    consumers:
+    - users
+    rules:
+    - DIA-R01
+    - DIA-R02
+    - DIA-R03
+    - DIA-R04
+    - DIA-R05
+    - DIA-R06
+    - DIA-R07
+    - DIA-R08
+    - DIA-R09
+    - USR-R01
+    - USR-R02
+    - USR-R03
+  gpx_upload_import:
+    kind: job
+    producer: traces
+    consumers:
+    - traces
+    - users
+    idempotency: trace import is keyed by trace id; re-importing the same GPX updates rather than duplicates points
+    on_failure: failed import marks the trace not inserted/hidden and notifies the owner; partial slices are rolled back
+    rules:
+    - TRC-R01
+    - TRC-R02
+    - TRC-R03
+    - TRC-R04
+    - TRC-R05
+    - TRC-R06
+    - TRC-R07
+    - TRC-R08
+    - TRC-R09
+    - TRC-R10
+    - TRC-R11
+    - USR-R01
+    - USR-R02
+  user_block_moderation:
+    kind: http
+    producer: users
+    consumers:
+    - notes
+    - diary
+    - traces
+    - map-elements
+    rules:
+    - USR-R01
+    - USR-R02
+    - USR-R03
+    - USR-R04
+    - USR-R05
+    - USR-R06
+    - USR-R07
+    - USR-R08
+    - USR-R09
+    - USR-R10
+    - USR-R11
+    - USR-R12
+    - NOT-R01
+    - NOT-R02
+    - DIA-R01
+    - TRC-R01
+external:
+- PostgreSQL/PostGIS database
+- Memcached cache
+- OAuth2 consumers (editors, apps via Doorkeeper)
+- osm2pgsql replication importers
+- Nominatim/search and tile rendering (out of scope)
+structure:
+- 'app/controllers/api: OSM API 0.6 endpoints'
+- 'app/controllers: site, diary, notes, traces'
+- 'app/models: AR entities and changeset logic'
+- 'lib/osm: XML diff parsing and replication'
+- 'config: database, memcached, oauth settings'

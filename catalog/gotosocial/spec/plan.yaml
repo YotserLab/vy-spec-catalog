@@ -1,0 +1,118 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go single binary exposing a Mastodon-compatible REST API, streaming API and ActivityPub endpoints"
+  database: "bun ORM over PostgreSQL (pgdialect) or SQLite (sqlitedialect) selected by config"
+  federation: "ActivityPub via HTTPSigned inbox/outbox; remote delivery and media fetch run on async worker queues (NF02)"
+  media: "filesystem or S3-compatible object storage (MinIO) for attachments, avatars, headers and emoji"
+  realtime: "websocket streaming for home/public/list timelines and notifications"
+decisions:
+  D01:
+    decision: "Model every federated object with a public ActivityPub URI plus ULID-style sortable local ids (NF01)"
+    because: "federation is the product core; remote actors address objects by URI while local queries stay index-friendly"
+    rejected: "sequential integer ids exposed as public identifiers or URI-less internal objects"
+    accepted_loss: "every entity carries both an id and a uri/url triple, increasing schema width"
+    revisit_when: "ActivityPub addressing requirements change or a second federation protocol is added"
+  D02:
+    decision: "Deliver outbound activities and fetch remote objects through asynchronous worker queues instead of synchronous remote calls"
+    because: "NF02 requires federation failures to never block local writes; FED-R06/R07 define signed delivery with backoff"
+    rejected: "synchronous HTTP delivery inside the request path"
+    accepted_loss: "remote state is eventually consistent; followers may see posts seconds late"
+    revisit_when: "latency requirements demand synchronous fan-out for specific activity types"
+  D03:
+    decision: "Authenticate inbound federation with per-actor HTTP signatures verified against the actor's public key (NF04)"
+    because: "remote instances have no local accounts; signature verification is the only trust anchor before any state change (FED-R02)"
+    rejected: "shared secrets, IP allowlists or unauthenticated inbox acceptance"
+    accepted_loss: "key fetching and rotation for remote actors adds a dereference dependency on the hot path"
+    revisit_when: "a WebFinger/actor-resolution cache redesign or signature algorithm changes require it"
+  D04:
+    decision: "Ship one Mastodon-compatible client API alongside the native ActivityPub surface"
+    because: "the vision targets existing fediverse clients; STA and TIM rules mirror Mastodon semantics such as visibility levels and cursors"
+    rejected: "a bespoke client protocol requiring new apps"
+    accepted_loss: "API compatibility surface must track Mastodon de-facto behavior, constraining internal refactors"
+    revisit_when: "the fediverse client ecosystem converges on a different API contract"
+  D05:
+    decision: "Support both PostgreSQL and SQLite through bun dialects for a single-binary self-hosted deployment (constraints.infra_allowed)"
+    because: "small instances want zero-dependency SQLite while larger ones need Postgres; bun abstracts both"
+    rejected: "PostgreSQL-only or a separate embedded mode"
+    accepted_loss: "queries must stay within the dialect intersection; SQLite loses some concurrency and features"
+    revisit_when: "a required query feature is only expressible in one dialect"
+data_model:
+  Account: {fields: [id, username, display_name, note, note_raw, fields, locked, avatar_media_attachment_id, header_media_attachment_id, local, suspended_at, moved_to_uri, remote_url], relations: [{to: MediaAttachment, kind: many-to-one, via: avatar_media_attachment_id}, {to: MediaAttachment, kind: many-to-one, via: header_media_attachment_id}]}
+  User: {fields: [id, email, account_id, created_at], relations: [{to: Account, kind: many-to-one, via: account_id}]}
+  Application: {fields: [id, name, client_id, client_secret, redirect_uris]}
+  Activity: {fields: [id, type, actor_uri, object_uri, received_at]}
+  Tombstone: {fields: [uri, deleted_at]}
+  Relay: {fields: [uri, inbox_uri, subscribed]}
+  MediaAttachment: {fields: [id, uri, url, type, remote_url, content_type, size, description, blurhash, thumbnail_uri, status_ids, avatar_of, header_of], relations: [{to: Status, kind: many-to-many, via: status_ids}, {to: Account, kind: many-to-one, via: avatar_of}, {to: Account, kind: many-to-one, via: header_of}]}
+  Emoji: {fields: [id, uri, shortcode, image_uri, category]}
+  Follow: {fields: [id, uri, account_id, target_account_id, flags], relations: [{to: Account, kind: many-to-one, via: account_id}, {to: Account, kind: many-to-one, via: target_account_id}]}
+  FollowRequest: {fields: [id, uri, account_id, target_account_id, created_at], relations: [{to: Account, kind: many-to-one, via: account_id}, {to: Account, kind: many-to-one, via: target_account_id}]}
+  AccountMute: {fields: [id, account_id, target_account_id, notifications], relations: [{to: Account, kind: many-to-one, via: account_id}, {to: Account, kind: many-to-one, via: target_account_id}]}
+  AccountBlock: {fields: [id, account_id, target_account_id], relations: [{to: Account, kind: many-to-one, via: account_id}, {to: Account, kind: many-to-one, via: target_account_id}]}
+  DomainBlock: {fields: [id, account_id, domain], relations: [{to: Account, kind: many-to-one, via: account_id}]}
+  List: {fields: [id, title, owner_account_id], relations: [{to: Account, kind: many-to-one, via: owner_account_id}]}
+  Filter: {fields: [id, account_id, phrase, contexts, whole_word], relations: [{to: Account, kind: many-to-one, via: account_id}]}
+  Status: {fields: [id, uri, url, content, text, content_warning, visibility, language, created_at, edited_at, in_reply_to_id, boost_of_id, thread_id, poll_id, attachment_ids, tag_ids, mention_ids, emoji_ids, link_ids, flags], relations: [{to: Status, kind: many-to-one, via: in_reply_to_id}, {to: Status, kind: many-to-one, via: boost_of_id}, {to: Status, kind: many-to-one, via: thread_id}, {to: Poll, kind: many-to-one, via: poll_id}]}
+  StatusEdit: {fields: [id, status_id, content, created_at], relations: [{to: Status, kind: many-to-one, via: status_id}]}
+  Poll: {fields: [id, options]}
+  ScheduledStatus: {fields: [id, status, scheduled_at, processed_at], relations: [{to: Status, kind: many-to-one, via: status}]}
+  Marker: {fields: [id, account_id, timeline, last_read_id, last_read_at], relations: [{to: Account, kind: many-to-one, via: account_id}]}
+contracts:
+  activitypub_inbox_delivery:
+    kind: http
+    producer: "remote fediverse instances"
+    consumers: [federation]
+    idempotency: "signature verification and blocked-actor checks run before any state change; malformed activities are rejected atomically (FED-R02 to FED-R04)"
+    rules: [FED-R02, FED-R03, FED-R04, FED-R09]
+  outbound_activity_delivery:
+    kind: queue
+    producer: federation
+    consumers: ["remote instance inboxes"]
+    idempotency: "activities carry unique URIs; retries with backoff are safe because receivers deduplicate by activity id"
+    on_failure: "failed deliveries retry with backoff; permanent failures are recorded as federation errors without blocking local actions (FED-R07)"
+    rules: [FED-R06, FED-R07, FED-R08, FED-R10]
+  remote_object_dereference:
+    kind: job
+    producer: federation
+    consumers: [statuses, media, "remote fediverse instances"]
+    idempotency: "fetched remote objects are cached locally by URI; refetches update the same record"
+    on_failure: "dereference failures are recorded as federation errors; statuses keep stubs and media leaves placeholders (FED-R05, MED-R07)"
+    rules: [FED-R05, FED-R12, MED-R07]
+  client_api_reads:
+    kind: http
+    producer: "api clients"
+    consumers: [timelines, statuses, social-graph, media]
+    idempotency: "na: reads are naturally idempotent; cursors make pagination resumable (TIM-R06)"
+    rules: [TIM-R01, TIM-R06, TIM-R07, TIM-R08, STA-R06]
+  status_publish_pipeline:
+    kind: http
+    producer: statuses
+    consumers: [social-graph, federation, media]
+    idempotency: "status creation is atomic per request; boosts and favourites are idempotent toggles (STA-R10, STA-R11)"
+    rules: [STA-R01, STA-R06, STA-R08, STA-R09, STA-R12, STA-R13]
+  media_upload_processing:
+    kind: job
+    producer: media
+    consumers: [media, statuses]
+    idempotency: "thumbnail/blurhash generation is recomputable from the stored original; orphan pruning is a periodic sweep (MED-R03, MED-R10)"
+    on_failure: "processing failures leave the attachment without thumbnail; remote fetch failures leave a stub (MED-R07)"
+    rules: [MED-R01, MED-R02, MED-R03, MED-R05, MED-R10]
+  oauth2_authorization:
+    kind: http
+    producer: accounts
+    consumers: ["third-party OAuth2 client apps"]
+    idempotency: "na: standard OAuth2 authorize/token exchange semantics"
+    rules: [ACC-R14]
+external:
+  - "remote fediverse instances"
+  - "remote instance inboxes"
+  - "api clients"
+  - "third-party OAuth2 client apps"
+  - "relay services"
+  - "S3-compatible object storage"
+structure:
+  - "internal/: application, config, workers and API wiring"
+  - "internal/api/: REST, streaming and admin endpoints"
+  - "internal/federation/: ActivityPub inbox/outbox, signatures and dereferencing"
+  - "internal/storage/: bun models, migrations and media backends"
+  - "cmd/gotosocial: single binary entry point"

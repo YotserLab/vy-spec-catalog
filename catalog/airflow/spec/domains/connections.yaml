@@ -1,0 +1,96 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: connections
+prefix: CON
+summary: "Connections, variables and secrets backends: credential storage, templating, secret resolution order, connection testing and masking."
+patterns: [chain-of-responsibility, strategy, factory]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      handlers: [EnvironmentVariablesBackend, LocalFilesystemBackend, MetastoreBackend]
+      requesters: [Connection.get_connection_from_secrets, Variable.get_variable_from_secrets]
+      registration: initialize_secrets_backends
+    evidence: ["airflow-core/src/airflow/secrets/", "airflow-core/src/airflow/configuration.py", "airflow-core/src/airflow/models/connection.py"]
+    note: "configured secrets_backend_list is iterated in order until one backend returns the value"
+  strategy:
+    roles:
+      strategy: BaseSecretsBackend
+      impls: [EnvironmentVariablesBackend, LocalFilesystemBackend, MetastoreBackend]
+    evidence: ["airflow-core/src/airflow/secrets/base_secrets.py"]
+    note: "custom backends are plugged in through the secrets.backend config class path"
+  factory:
+    roles:
+      factory: "Connection.get_hook"
+      registry: "ProvidersManager().hooks"
+      product: "provider-registered hook class per conn_type"
+    evidence: ["airflow-core/src/airflow/models/connection.py", "airflow-core/src/airflow/providers_manager.py"]
+    note: "conn_type maps to a hook class name discovered from provider metadata, imported and instantiated"
+entities:
+  Connection:
+  - conn_id
+  - conn_type
+  - host
+  - schema
+  - login
+  - password
+  - port
+  - extra
+  Variable:
+  - key
+  - val
+  - description
+  SecretBackend:
+  - name
+  - backend_type
+  - priority
+states:
+  Connection: absent -> configured -> tested -> configured
+  Variable: absent -> set -> updated -> deleted
+permissions:
+  operator: [create_connection, edit_connection, delete_connection, manage_variables]
+  dag_author: [use_connection, use_variable]
+  viewer: [read_metadata]
+rules:
+  CON-R01: A connection is identified by conn_id plus conn_type and stores host, schema, login, password, port and a free-form extra JSON field.
+  CON-R02: Variable keys are unique case-sensitive strings holding arbitrary string values that tasks render through templating.
+  CON-R03: Secret resolution consults an ordered chain of configured secrets backends, returning the first match for a requested key.
+  CON-R04: Supported secret sources include the metastore, environment variables and provider backends such as vault-style stores.
+  CON-R05: Connection fields and variable values are rendered as Jinja templates at task runtime, not at definition time.
+  CON-R06: Saving a connection in the UI offers a connection test that validates reachability and credentials before persisting.
+  CON-R07: Deleting a connection or variable removes it permanently; there is no soft-delete or recovery path.
+  CON-R08: Sensitive fields such as passwords are masked in API responses and never echoed back in plaintext.
+  CON-R09: A task references a connection or variable by name; a missing reference fails the task when the template renders.
+  CON-R10: Connection extra JSON holds provider-specific options that hooks read at execution time.
+  CON-R11: Variables can be fetched as JSON via templating helpers so tasks can consume structured configuration.
+use_cases:
+  CON-UC01:
+    priority: P1
+    story: Operator stores a database credential as a connection
+    rules:
+    - CON-R01
+    - CON-R06
+    - CON-R08
+    acceptance:
+    - Given a new postgres connection, when the operator saves it after a successful test, then tasks can resolve it by conn_id and conn_type
+  CON-UC02:
+    priority: P1
+    story: Task renders a variable into its configuration
+    rules:
+    - CON-R02
+    - CON-R05
+    - CON-R09
+    acceptance:
+    - Given a variable api_url, when a task renders its arguments, then the value is substituted and a missing variable fails the task
+  CON-UC03:
+    priority: P2
+    story: Secrets resolve from an external backend ahead of the metastore
+    rules:
+    - CON-R03
+    - CON-R04
+    acceptance:
+    - Given a backend chain with an external store first, when a key exists in both, then the external store value wins
+edge_cases:
+- Connection test fails -> CON-R06
+- Secret key absent in every backend -> CON-R03
+- Variable value contains Jinja syntax -> CON-R05
+- Extra field has invalid JSON -> CON-R01

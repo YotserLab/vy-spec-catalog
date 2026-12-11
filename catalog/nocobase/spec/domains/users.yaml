@@ -1,0 +1,78 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: users
+prefix: USR
+summary: User account administration, role scopes, invitations and session lifecycle.
+patterns: [state-machine, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      context: plugins\app-plugin-users invitations + user status
+      states: [pending, accepted, revoked, expired]
+    evidence: ["plugins/app-plugin-users/server/invitations/store.ts", "plugins/app-plugin-users/server/invitations/rules.ts", "plugins/app-plugin-users/server/invitations/service.ts"]
+    note: "invitations and user enable/disable follow explicit status transitions with token-hash guards"
+  embedded-queue:
+    roles:
+      queue: libs\queue + libs\jobs
+      workers: [plugins\app-plugin-scheduler, plugins\app-plugin-mail]
+    evidence: ["libs/queue", "libs/jobs", "plugins/app-plugin-scheduler"]
+    note: "background work (mail, scheduled jobs) processed by in-process queue workers"
+entities:
+  User: [id, email, status, role_scopes, sessions]
+  UserInvitation: [id, email, token_hash, role_scopes, expires_at, status, accepted_user_id]
+  RoleScope: [key, selection, required_on_create]
+states:
+  User: "active -> disabled -> deleted"
+  UserInvitation: "pending -> accepted | expired | revoked"
+permissions:
+  admin: [read, invite, create, update, disable, delete, enable, assign_role, reset_password, revoke_sessions]
+rules:
+  USR-R01: User administration exposes the actions read, invite, create, update, disable, delete, enable, assign-role, reset-password and revoke-sessions.
+  USR-R02: A user cannot delete their own account; self-deletion is rejected with a conflict error.
+  USR-R03: Disabling a user asserts every permission-set constraint and removes the user subject from every permission set.
+  USR-R04: Disabling, enabling, password reset and role changes are serialized inside a transaction that locks the user row for administration.
+  USR-R05: Deleting a user requires every registered role scope to support the deletion hooks; otherwise the operation is rejected as not configured.
+  USR-R06: Invitation emails are trimmed, lower-cased, de-duplicated and format-validated, with at most 50 addresses per batch.
+  USR-R07: Only a SHA-256 hash of the invitation token is stored; the raw token travels only inside the invitation link.
+  USR-R08: An invitation stays valid for seven days and resending rotates the token and starts a new validity period.
+  USR-R09: Only a pending, unexpired invitation can be opened or accepted; accepted, revoked or expired ones are rejected.
+  USR-R10: An existing account must authenticate before accepting an invitation addressed to it.
+  USR-R11: "Role scope values are validated per scope: single-selection scopes require a non-empty string and multi-selection scopes require unique non-empty strings."
+  USR-R12: Role scopes marked required on create must be supplied when creating a user.
+  USR-R13: Unknown user ids in administration calls return a not-found error.
+  USR-R14: Changing a user's role scopes notifies the permission-set service so cached authorizations are refreshed.
+  USR-R15: Sensitive account flows such as password reset issue single-use tokens and throttle repeated attempts per address.
+use_cases:
+  USR-UC01:
+    priority: P1
+    story: Admin invites new users by email
+    rules: [USR-R06, USR-R07, USR-R08, USR-R09]
+    acceptance:
+      - "Given valid email addresses, when the admin invites, then invitations are created and links delivered"
+      - "Given an expired invitation, when the invitee opens it, then acceptance is rejected"
+  USR-UC02:
+    priority: P1
+    story: Admin disables a user account
+    rules: [USR-R03, USR-R04]
+    acceptance:
+      - "Given an active user, when the admin disables them, then the account can no longer act and loses permission-set membership"
+      - "Given a concurrent administration call, when it runs, then it waits on the user lock"
+  USR-UC03:
+    priority: P2
+    story: Admin assigns role scopes to a user
+    rules: [USR-R11, USR-R12, USR-R14]
+    acceptance:
+      - "Given a required role scope, when creating a user without it, then creation is rejected"
+      - "Given a valid scope value, when it is replaced, then permission sets are notified of the change"
+  USR-UC04:
+    priority: P2
+    story: User accepts an invitation for an existing account
+    rules: [USR-R09, USR-R10]
+    acceptance:
+      - "Given a pending invitation for an email with an existing account, when the user is not signed in, then acceptance requires sign-in first"
+      - "Given a signed-in matching account, when the invitation is accepted, then the role scopes are applied once"
+edge_cases:
+  - "Invitation resent after partial mail failure -> USR-R08"
+  - "Admin deletes own account -> USR-R02"
+  - "Role scope receives duplicate values in multi-selection -> USR-R11"
+  - "Disable last user able to administer -> USR-R03"

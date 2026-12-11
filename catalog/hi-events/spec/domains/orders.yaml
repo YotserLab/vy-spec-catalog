@@ -1,0 +1,156 @@
+domain: orders
+prefix: ORD
+summary: Public checkout orders that reserve stock for a configurable timeout, complete on payment or instantly when free, support offline payment, cancellation, abandonment and partial refunds.
+patterns: [repository, state-machine, observer, embedded-queue, cache, value-object, soft-delete]
+pattern_details:
+  repository:
+    roles:
+      port: OrderRepositoryInterface
+      impl: OrderRepository
+      binder: RepositoryServiceProvider
+    evidence: ["backend/app/Repository/Interfaces/OrderRepositoryInterface.php", "backend/app/Repository/Eloquent/OrderRepository.php", "backend/app/Providers/RepositoryServiceProvider.php"]
+    note: "interfaces bound to Eloquent implementations in RepositoryServiceProvider"
+  state-machine:
+    roles:
+      entity: Order
+      enum: OrderStatus
+      states: [RESERVED, COMPLETED, CANCELLED, AWAITING_OFFLINE_PAYMENT, ABANDONED]
+      side_enums: [OrderPaymentStatus, OrderRefundStatus]
+    evidence: ["backend/app/DomainObjects/Status/OrderStatus.php", "backend/app/DomainObjects/Status/OrderPaymentStatus.php", "backend/app/DomainObjects/Status/OrderRefundStatus.php"]
+    note: "transitions guarded by OrderReservationLapseGuard on reserved_until"
+  observer:
+    roles:
+      subject: [OrderStatusChangedEvent, OrderEvent]
+      listeners: [CreateInvoiceListener, SendOrderDetailsEmailListener, UpdateEventStatsListener, ResolveWaitlistEntryOnOrderCompletedListener, WebhookEventListener]
+    evidence: ["backend/app/Events/OrderStatusChangedEvent.php", "backend/app/Listeners/Order/", "backend/app/Providers/EventServiceProvider.php"]
+    note: "wired via EventServiceProvider.domainEventMap plus listener discovery; fans out to queued listeners and webhook delivery"
+  embedded-queue:
+    roles:
+      jobs: [SendOrderDetailsEmailJob, DispatchOrderWebhookJob, DispatchAttendeeWebhookJob, DispatchCheckInWebhookJob]
+      queue: laravel-queue
+    evidence: ["backend/app/Jobs/Order/", "backend/app/Events/Dispatcher.php"]
+    note: "Dispatcher wraps Illuminate queue and event buses; listeners implement ShouldQueue"
+  cache:
+    roles:
+      cache: PublicOrderQuantityLimiter
+      backend: CacheRepository
+      key: order quantity reservations
+    evidence: ["backend/app/Services/Domain/Order/PublicOrderQuantityLimiter.php"]
+    note: "live reservation counts cached with cache->lock()->block() around rechecks"
+  value-object:
+    roles:
+      type: MoneyValue
+    evidence: ["backend/app/Values/MoneyValue.php"]
+    note: "amount+currency carried as a MoneyValue"
+  soft-delete:
+    roles:
+      entity: Order
+      trait: SoftDeletes
+    evidence: ["backend/app/Models/Order.php"]
+entities:
+  Order:
+  - id
+  - event_id
+  - short_id
+  - public_id
+  - session_id
+  - status
+  - payment_status
+  - refund_status
+  - reserved_until
+  - currency
+  - promo_code_id
+  - total_before_additions
+  - total_tax
+  - total_fee
+  - total_gross
+  - total_refunded
+  OrderItem:
+  - id
+  - order_id
+  - product_id
+  - product_price_id
+  - quantity
+  - price
+  - total_gross
+  - purchase_status
+  OrderRefund:
+  - id
+  - order_id
+  - amount
+  - status
+states:
+  Order: 'reserved -> awaiting_offline_payment | completed | cancelled | abandoned'
+  OrderItem: 'awaiting_payment -> sold | cancelled'
+  OrderRefund: 'pending -> refunded | partially_refunded | failed'
+permissions:
+  organizer:
+  - view
+  - edit
+  - cancel
+  - mark_as_paid
+  - refund
+  buyer:
+  - create
+  - complete
+  - abandon
+  - view_own
+  - report_offline_payment
+rules:
+  ORD-R01: Creating an order requires the event to be live (or the caller authorized for unpublished events), revalidates every requested quantity against live availability per occurrence inside a transaction with the event locked, and rejects the order when any line exceeds availability.
+  ORD-R02: A new checkout deletes the buyer session's previous reserved orders that have no payment link before creating the new reserved order.
+  ORD-R03: The created order starts as reserved with reserved_until equal to now plus the event's configured order timeout in minutes, and its currency is copied from the event.
+  ORD-R04: Prices are always computed server-side from the product's configured prices and promo code; client-supplied prices are not trusted for public checkout.
+  ORD-R05: Order totals are the sum of line items where each line records unit price after discount plus taxes, fees and platform fee; total_gross is the payable amount in event currency.
+  ORD-R06: Completing an order that requires no payment creates attendees, marks items sold, updates stock counters and finishes the order as completed in one transaction after re-validating occurrence purchasability.
+  ORD-R07: Completing an order that requires payment leaves it awaiting payment; a confirmed payment marks payment_status PAYMENT_RECEIVED, status COMPLETED, activates attendees and notifies the buyer.
+  ORD-R08: An order awaiting offline payment can be marked as paid by authorized staff after the organizer confirms receipt; this flips the latest invoice to paid, activates attendees and sends the order summary.
+  ORD-R09: Completing a reserved order after reserved_until has passed is rejected with an expired-order error once a small grace window elapses, releasing the held stock.
+  ORD-R10: A buyer can abandon their own reserved order by short id plus session identifier; the order becomes abandoned and its reserved stock is released.
+  ORD-R11: Cancelling an order sets it cancelled, cancels its attendees, releases reserved stock, reverts waitlist offers bound to it and sends a cancellation email; when requested and refundable, the remaining gross minus already refunded is refunded.
+  ORD-R12: Refunds accept a partial amount; refund status is refunded when cumulative refunds reach total gross, otherwise partially_refunded, and offline refunds are recorded manually by staff.
+  ORD-R13: Public checkout enforces a per-client-IP budget of live reserved ticket quantity per event over a rolling 30-day window, rejecting orders that would exceed it.
+  ORD-R14: Orders created from a waitlist offer are reserved with an offer expiry equal to the earlier of the waitlist offer timeout and the order's reserved_until.
+  ORD-R15: A payment link created for an order protects it from session cleanup; reserved orders without a payment link are the only ones replaced on a new checkout.
+use_cases:
+  ORD-UC01:
+    priority: P1
+    story: Buyer checks out tickets for a live event
+    rules: [ORD-R01, ORD-R02, ORD-R03, ORD-R04, ORD-R05]
+    acceptance:
+    - Given 5 available tickets, when the buyer orders 3, then a reserved order exists with reserved_until set and line prices computed server-side
+    - Given an existing unpaid reserved order in the same session, when the buyer checks out again, then the old order is deleted first
+  ORD-UC02:
+    priority: P1
+    story: Free order completes instantly
+    rules: [ORD-R06]
+    acceptance:
+    - Given a free product order, when checkout completes, then attendees are created, stock is decremented and the order is completed
+  ORD-UC03:
+    priority: P1
+    story: Paid order completes after Stripe confirms payment
+    rules: [ORD-R07, ORD-R09]
+    acceptance:
+    - Given a reserved paid order, when the payment succeeds before reserved_until, then the order becomes completed and attendees activate
+    - Given the same order after reserved_until, when completion is attempted, then it is rejected as expired
+  ORD-UC04:
+    priority: P1
+    story: Organizer confirms an offline bank transfer and marks the order paid
+    rules: [ORD-R08, ORD-R11]
+    acceptance:
+    - Given an order awaiting offline payment, when staff marks it paid, then the invoice becomes paid, attendees activate and the buyer is emailed
+    - Given the same order, when staff cancels with refund, then attendees are cancelled, stock released and the remaining amount refunded
+  ORD-UC05:
+    priority: P2
+    story: Buyer abandons checkout
+    rules: [ORD-R10, ORD-R15]
+    acceptance:
+    - Given a reserved order with a payment link, when the buyer abandons it, then it becomes abandoned but is not deleted by a later checkout
+  ORD-UC06:
+    priority: P2
+    story: Partial refund on a completed order
+    rules: [ORD-R12]
+    acceptance:
+    - Given a completed order of 100.00 with 30.00 already refunded, when staff refunds 40.00, then refund status becomes partially_refunded
+
+edge_cases: []

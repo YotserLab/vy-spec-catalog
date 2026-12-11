@@ -1,0 +1,111 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: pipelines
+prefix: PIP
+summary: Pipeline lifecycle from forge webhook events through approval gating, queueing, step execution and terminal status aggregation.
+patterns: [strategy, state-machine]
+pattern_details:
+  strategy:
+    roles:
+      context: "pipeline runtime"
+      strategy: "Backend"
+      impls: ["docker backend", "kubernetes backend", "local backend"]
+    evidence: ["pipeline/backend/types/backend.go", "pipeline/backend/docker/", "pipeline/backend/kubernetes/", "pipeline/backend/local/"]
+    note: "step execution is delegated to an interchangeable container runtime backend implementing the Backend interface"
+  state-machine:
+    roles:
+      context: "pipeline State"
+      states: ["pending", "running", "success", "failure", "canceled", "skipped"]
+    evidence: ["pipeline/state/state.go", "server/model/"]
+    note: "pipeline, workflow and step lifecycles are tracked as explicit status values updated through the state package"
+entities:                   # Entity: [fields]
+  Pipeline:
+  - id
+  - number
+  - repo_id
+  - forge_id
+  - event
+  - status
+  - message
+  - commit
+  - branch
+  - ref
+  - author
+  - from_fork
+  - pull_request_id
+  Workflow:
+  - id
+  - pipeline_id
+  - name
+  - state
+  - platform
+  Step:
+  - id
+  - workflow_id
+  - name
+  - state
+  - exit_code
+  - started
+  - finished
+states:
+  Pipeline: created -> pending -> running -> success | failure | error | killed | canceled | blocked | declined | skipped
+  Workflow: pending -> running -> success | failure | error | killed | canceled | skipped
+  Step: pending -> running -> success | failure | error | killed | skipped
+permissions:
+  developer: [trigger_pipeline, watch_status, restart_pipeline, cancel_pipeline]
+  repo_admin: [approve_pipeline, decline_pipeline, delete_pipeline]
+  forge: [create_pipeline]
+rules:
+  PIP-R01: A pipeline is created per qualifying webhook event for an active repository; the event must be one of push, pull_request, pull_request_closed, pull_request_metadata, tag, release, deploy, cron or manual.
+  PIP-R02: A commit message containing a skip directive such as [skip ci] or [ci skip] causes pipeline creation to be aborted and no pipeline is recorded for that push.
+  PIP-R03: A pipeline that needs approval is persisted with status blocked and produces no queue tasks until a user approves or declines it.
+  PIP-R04: Approving a blocked pipeline transitions it to pending so the scheduler can enqueue it; declining it transitions it to declined, a terminal state.
+  PIP-R05: Only a user with admin permission on the repository can approve or decline a blocked pipeline.
+  PIP-R06: Restarting a finished or failed pipeline creates a new pipeline number for the same commit while canceling stops running and pending steps.
+  PIP-R07: Cron and manual pipelines skip approval gating entirely and go straight to pending.
+  PIP-R08: A pipeline aggregates its child workflows and steps; the pipeline status is derived from their terminal states rather than stored independently.
+  PIP-R09: A step that exits with a non-zero code yields failure; a step that cannot start or whose config is invalid yields error.
+  PIP-R10: Pending and running pipelines occupy queue capacity; blocked, declined, canceled and terminal pipelines do not.
+  PIP-R11: Pull request pipelines record whether the source branch is a fork (from_fork) because fork pipelines are subject to approval gating and reduced secret exposure.
+  PIP-R12: Cancelling a pipeline marks running steps killed and pending steps canceled so no further work is scheduled for it.
+  PIP-R13: Each pipeline run belongs to exactly one forge and repository pair and is keyed by a monotonically increasing per-repo number.
+  PIP-R14: A failed or errored step marks its workflow failure but independent workflows may still run unless the pipeline is canceled.
+use_cases:
+  PIP-UC01:
+    priority: P1
+    story: A push to the default branch triggers a pipeline that runs to completion
+    rules:
+    - PIP-R01
+    - PIP-R02
+    - PIP-R08
+    acceptance:
+    - Given an active repo subscribed to push events, when a push webhook arrives, then a pipeline numbered N+1 is created in pending state
+    - Given a push with commit message containing skip ci, when the event is processed, then no pipeline row is created
+  PIP-UC02:
+    priority: P1
+    story: A fork pull request is held for approval before any secret-bearing step runs
+    rules:
+    - PIP-R03
+    - PIP-R04
+    - PIP-R05
+    - PIP-R07
+    - PIP-R11
+    acceptance:
+    - Given require_approval forks and a fork PR event, when the pipeline is created, then its status is blocked and no queue tasks exist
+    - Given a repo admin approves the blocked pipeline, when approval is applied, then the status becomes pending and tasks are enqueued
+  PIP-UC03:
+    priority: P2
+    story: Developer restarts a failed pipeline and inspects per-step status
+    rules:
+    - PIP-R06
+    - PIP-R08
+    - PIP-R09
+    - PIP-R14
+    acceptance:
+    - Given a pipeline whose step failed with exit code 1, when the developer restarts it, then a new pipeline number is created for the same commit
+    - Given one failing step in a multi-workflow pipeline, when it finishes, then sibling workflows continue to their own terminal states
+edge_cases:
+- A pipeline blocked forever still appears in listings with blocked status but never reaches an agent -> PIP-R03
+- Approving an already approved or non-blocked pipeline returns a bad request error -> PIP-R04
+- Manual pipelines bypass approval but still require push permission to create -> PIP-R07
+- A killed pipeline cannot be restarted in place; restart always yields a new number -> PIP-R06

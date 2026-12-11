@@ -1,0 +1,84 @@
+domain: orders
+prefix: ORD
+summary: Order checkout state machine, cart mutations, distribution validation, cancellation, resume and stock handling.
+patterns: [state-machine, strategy]
+pattern_details:
+  state-machine:
+    roles:
+      context: Spree::Order
+      machine: Spree::Order::Checkout
+      states: [cart, address, delivery, payment, confirmation, complete, canceled, awaiting_return, returned, resumed]
+    evidence: ["app/models/spree/order/checkout.rb", "app/models/spree/order.rb"]
+    note: "state_machines gem builds checkout_flow transitions; after_transition persists order.state"
+  strategy:
+    roles:
+      context: Spree::Order
+      strategy: Spree::Calculator
+      impls: [Calculator::FlatRate, Calculator::FlatPercentItemTotal, Calculator::FlexiRate, Calculator::PerItem, Calculator::PriceSack, Calculator::Weight, Calculator::None]
+    evidence: ["app/models/spree/calculator.rb", "app/models/calculator/", "config/application.rb"]
+    note: "shipping/payment calculators registered per calculable kind in load_spree_calculators initializer"
+entities:
+  Order: [id, number, state, payment_state, shipment_state, order_cycle_id, distributor_id, customer_id, user_id, email, total]
+  LineItem: [id, order_id, variant_id, quantity, price]
+  Payment: [id, order_id, amount, state]
+  Shipment: [id, order_id, state, shipping_rates]
+  StateChange: [order_id, name, previous_state, next_state]
+states:
+  Order: "cart -> address -> delivery -> payment -> confirmation -> complete | canceled | awaiting_return | returned | resumed"
+permissions:
+  shopper: [build_cart, checkout, cancel_own_order]
+  customer: [build_cart, checkout, cancel_own_order, view_order_history]
+  enterprise_manager: [view_distributor_orders, process_orders]
+  admin: [view_all_orders, cancel, resume, capture]
+  system: [finalize, sync, lock]
+rules:
+  ORD-R01: Checkout flows cart -> address -> delivery -> payment (only when payment is required or the order is zero-priced) -> confirmation -> complete.
+  ORD-R02: Entering delivery requires line items and creates proposed shipments; the transition fails when no shipping rates are available.
+  ORD-R03: Entering payment applies customer credit, and entering confirmation halts when checkout processing has no payment selected.
+  ORD-R04: Completing the order finalizes it by processing payments and updating totals; payment_state is tracked separately from order state.
+  ORD-R05: Cancellation is allowed only for completed orders not already canceled whose shipment_state is nil, ready, backorder or pending; it voids checkout payments and cancels shipments.
+  ORD-R06: Resume is allowed only when state-change history exists; it restores shipments and payments and updates payment_state.
+  ORD-R07: An order requires a customer when required, a valid email, and on distribution checkout both an order_cycle and a distributor.
+  ORD-R08: Guest checkout is rejected when the email belongs to a registered user account.
+  ORD-R09: Changing the distribution (order cycle and distributor) is rejected unless every line item variant is distributed by that distributor in that cycle.
+  ORD-R10: "Line item mutations go through the order contents service: adding merges quantity per variant, removing destroys items at zero, empty line items are discarded and totals plus shipments are refreshed."
+  ORD-R11: Order numbers are generated as 'R' followed by 9 random digits, retried until unique.
+  ORD-R12: When billing is reused or no shipping address exists, billing address attributes are cloned onto the shipping address.
+  ORD-R13: The checkout workflow retries each 'next' transition up to 3 times on stale-object errors, selects the shipping method at delivery and persists payments at payment.
+  ORD-R14: Stock capping reduces line items to available stock, zeroes variants not distributed by the order's distributor and refreshes affected fees.
+  ORD-R15: Checkout mutations pessimistically lock the order and all its variant rows ordered by id to prevent overselling and deadlocks.
+use_cases:
+  ORD-UC01:
+    priority: P1
+    story: Shopper builds a cart and checks out through the state machine
+    rules: [ORD-R01, ORD-R02, ORD-R10, ORD-R13]
+    acceptance:
+      - "Given a cart with items, when the shopper advances, then state moves address -> delivery with proposed shipments"
+      - "Given no shipping rates, when advancing to delivery, then the transition fails with an error"
+      - "Given items in cart, when a variant is added twice, then quantities merge into one line item"
+  ORD-UC02:
+    priority: P1
+    story: Shopper places an order for a chosen distribution
+    rules: [ORD-R03, ORD-R04, ORD-R07, ORD-R09]
+    acceptance:
+      - "Given an order cycle and distributor, when checkout completes, then the order reaches complete state with processed payments"
+      - "Given a line item not distributed by the chosen distributor, when distribution is assigned, then validation fails"
+  ORD-UC03:
+    priority: P2
+    story: Customer cancels or resumes a completed order
+    rules: [ORD-R05, ORD-R06]
+    acceptance:
+      - "Given a completed order with shippable state, when canceled, then payments in checkout are voided and shipments canceled"
+      - "Given a canceled order with state history, when resumed, then shipments and payments are restored"
+  ORD-UC04:
+    priority: P2
+    story: System caps stock and prevents overselling during checkout
+    rules: [ORD-R14, ORD-R15]
+    acceptance:
+      - "Given insufficient stock, when quantities are capped, then line items reduce to stock and unavailable variants are zeroed with fees recalculated"
+      - "Given concurrent checkouts, when variants are locked by id order, then no deadlock or oversell occurs"
+edge_cases:
+  - "Guest tries to order with a registered email -> ORD-R08 rejects the order"
+  - "Order with zero total -> ORD-R01 still routes through payment state"
+  - "Resume on legacy order without state changes -> ORD-R06 refuses"
+  - "Stale object during checkout transition -> ORD-R13 retries up to 3 times"

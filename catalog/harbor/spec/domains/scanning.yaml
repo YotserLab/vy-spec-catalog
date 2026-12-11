@@ -1,0 +1,107 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: scanning
+prefix: SCN
+summary: "Vulnerability and SBOM scanning: scanner registration, per-artifact and scan-all executions, job status lifecycle, report aggregation, CVE summary and allowlist filtering."
+patterns: [state-machine, embedded-queue, repository, strategy]
+pattern_details:
+  state-machine:
+    roles:
+      context: scan job
+      states: [PendingStatus, ScheduledStatus, RunningStatus, SuccessStatus, ErrorStatus, StoppedStatus]
+    evidence: ["src/common/job/models/models.go", "src/pkg/scan/job.go", "src/pkg/scan/dao/scan/model.go"]
+    note: "scan executions are jobservice jobs; reports carry per-severity counts and status"
+  embedded-queue:
+    roles:
+      scheduler: jobservice
+      jobs: [scan job, vulnerability scan, sbom scan]
+    evidence: ["src/pkg/scan/job.go", "src/pkg/scan/handler.go", "src/pkg/task/execution.go"]
+    note: "scan-all and per-artifact scans are executed by jobservice workers"
+  repository:
+    roles:
+      store: scan dao
+      impls: [pkg/scan/dao/scan, pkg/scan/dao/scanner]
+    evidence: ["src/pkg/scan/dao/scan/model.go", "src/pkg/scan/scanner/manager.go"]
+    note: "scanner registrations, scan reports and vulnerability records persist via ORM daos"
+  strategy:
+    roles:
+      context: NativeScanReportConverter
+      impls: [report converters]
+    evidence: ["src/pkg/scan/postprocessors/report_converters.go"]
+    note: "native scanner reports are converted per mime type through registered converters"
+entities:
+  Scanner:
+    - id
+    - name
+    - vendor
+    - type
+    - url
+    - auth
+    - skip_cert_verify
+    - disabled
+  ScanExecution:
+    - id
+    - trigger
+    - status
+    - start_time
+    - end_time
+  ScanReport:
+    - digest
+    - mime_type
+    - scanner
+    - report
+    - creation_time
+  CVESummary:
+    - scan_report_id
+    - severity
+    - cve_count
+    - fixable_count
+states:
+  ScanExecution: "Pending -> Running -> Success | Error | Stopped"
+permissions:
+  system_admin: [register_scanner, scan_all, stop_scan_all, configure]
+  project_admin: [scan, scan_all, stop, view_reports]
+  developer: [scan, view_reports]
+  guest: [view_reports]
+  robot: [scan]
+rules:
+  SCN-R01: Scanners are registered with name, vendor, endpoint URL, optional auth and TLS skip-verify flag; at least one enabled scanner is required to scan.
+  SCN-R02: A scan targets one artifact and one capability type; the default capability is vulnerability and SBOM is a second supported type.
+  SCN-R03: Scan executions move through Pending, Running, Success, Error and Stopped statuses tracked by the jobservice execution record.
+  SCN-R04: Scan-all creates one execution that iterates every artifact in scope; stopping it marks remaining work Stopped without failing completed reports.
+  SCN-R05: Scan reports are stored per artifact digest and mime type, tagged with the producing scanner vendor.
+  SCN-R06: The vulnerability summary aggregates CVE counts by severity and computes fixable counts per artifact across scanner reports.
+  SCN-R07: CVEs listed in the project CVE allowlist are excluded or flagged as ignored in vulnerability summaries.
+  SCN-R08: Scan completion, failure and stop each emit SCANNING_COMPLETED, SCANNING_FAILED or SCANNING_STOPPED notification events.
+  SCN-R09: Triggering an identical scan while one is already running for the same artifact is deduplicated so only one scan job executes.
+  SCN-R10: SBOM scans produce a software bill of materials report stored alongside vulnerability reports for the same artifact.
+use_cases:
+  SCN-UC01:
+    priority: P1
+    story: Developer triggers an on-demand scan of a pushed image
+    rules: [SCN-R02, SCN-R03, SCN-R05]
+    acceptance:
+      - "Given artifact sha256:abc in project apps, when a developer requests a vulnerability scan, then an execution is created and its status transitions Pending to Running to Success"
+  SCN-UC02:
+    priority: P1
+    story: Admin runs scan-all after onboarding many images
+    rules: [SCN-R04, SCN-R08]
+    acceptance:
+      - "Given 50 artifacts across projects, when scan-all is triggered, then one execution scans each artifact and emits completion events per result"
+  SCN-UC03:
+    priority: P2
+    story: Admin allowlists a CVE to hide a false positive
+    rules: [SCN-R06, SCN-R07]
+    acceptance:
+      - "Given CVE-2024-1234 added to the project allowlist, when the vulnerability summary is computed, then that CVE is excluded from counts"
+  SCN-UC04:
+    priority: P3
+    story: Admin registers a second scanner vendor
+    rules: [SCN-R01, SCN-R05]
+    acceptance:
+      - "Given a new scanner endpoint, when registered and enabled, then its reports appear tagged with its vendor name"
+edge_cases:
+  - "Scan-all stopped mid-run -> SCN-R04"
+  - "Scan with no enabled scanner -> SCN-R01"
+  - "Duplicate scan while one is running -> SCN-R09"
+  - "SBOM report requested on non-OCI artifact -> SCN-R10"

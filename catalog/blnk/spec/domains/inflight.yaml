@@ -1,0 +1,99 @@
+domain: inflight
+prefix: HOLD
+summary: Inflight transactions that reserve balance, with commit (full or partial), void and automatic expiry.
+patterns: [embedded-queue, state-machine]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: Queue
+      tasks: [EnqueueInflightAction, queueInflightExpiry, QueueInflightCommit]
+      backend: asynq
+    evidence: ["queue.go", "transaction_inflight.go"]
+    note: "inflight expiry and commit scheduled as asynq tasks; workers resolve queued legs idempotently"
+  state-machine:
+    roles:
+      context: Transaction
+      states: [StatusQueued, StatusInflight, StatusCommit, StatusVoid]
+      guard: IsInflightTransaction
+    evidence: ["transaction.go", "transaction_inflight.go"]
+    note: "status constants drive inflight hold to commit or void transitions"
+entities:
+  InflightTransaction:
+  - transaction_id
+  - parent_transaction
+  - source
+  - destination
+  - amount
+  - precise_amount
+  - currency
+  - reference
+  - status
+  - inflight_expires_at
+  - inflight_commit_date
+  - meta_data
+  BalanceHold:
+  - balance_id
+  - inflight_balance
+  - inflight_credit_balance
+  - inflight_debit_balance
+states:
+  InflightTransaction: inflight -> committed | void | expired
+permissions:
+  api_developer:
+  - create_inflight_transaction
+  - commit_inflight
+  - void_inflight
+  finance_ops:
+  - query_inflight_transactions
+rules:
+  HOLD-R01: An inflight transaction reserves funds on the source balance immediately, increasing inflight debit balance without moving committed balance.
+  HOLD-R02: Committing an inflight transaction applies the held amount to committed balances; partial commits are supported and the remainder stays held.
+  HOLD-R03: Voiding an inflight transaction releases the reservation and restores available balance without moving committed funds.
+  HOLD-R04: Only transactions in inflight status can be committed or voided; terminal transactions reject further actions.
+  HOLD-R05: An inflight transaction may carry an expiry timestamp; when it passes, a scheduled worker voids the hold automatically.
+  HOLD-R06: An inflight transaction may carry a commit date that schedules automatic commit at that time.
+  HOLD-R07: A queued inflight reservation uses placeholder legs; commit and void resolve to the real inflight legs and never release balance twice.
+  HOLD-R08: Commit and void actions are idempotent per action id, so retries replay the recorded outcome instead of double-applying.
+  HOLD-R09: The reserved amount cannot exceed the source balance available after other inflight and queued debits, subject to the same overdraft rules as normal transactions.
+  HOLD-R10: Inflight transactions can split across multiple destinations like regular transactions.
+  HOLD-R11: Committing more than the remaining held amount is rejected.
+use_cases:
+  HOLD-UC01:
+    priority: P1
+    story: Developer authorizes a card payment as an inflight hold then commits it
+    rules:
+    - HOLD-R01
+    - HOLD-R02
+    acceptance:
+    - Given a balance of 100, when a 30 inflight transaction is created, then committed balance stays 100 but available balance drops to 70
+    - Given the hold, when it is committed, then the balance becomes 70 committed and the hold is released
+  HOLD-UC02:
+    priority: P1
+    story: Merchant voids an authorization that will not settle
+    rules:
+    - HOLD-R03
+    - HOLD-R04
+    acceptance:
+    - Given an inflight hold of 30 on balance 100, when it is voided, then available balance returns to 100 and committed balance is unchanged
+    - Given a committed transaction, when void is attempted, then it is rejected because it is not inflight
+  HOLD-UC03:
+    priority: P2
+    story: Authorization expires automatically
+    rules:
+    - HOLD-R05
+    - HOLD-R07
+    acceptance:
+    - Given an inflight transaction with expiry at T, when T passes, then the expiry worker voids the hold and releases the reservation exactly once
+  HOLD-UC04:
+    priority: P2
+    story: Partial capture of an authorization
+    rules:
+    - HOLD-R02
+    - HOLD-R11
+    acceptance:
+    - Given an inflight hold of 100, when a commit of 60 is requested, then 60 is applied and 40 remains held
+    - Given remaining hold of 40, when a commit of 50 is requested, then it is rejected
+edge_cases:
+- Commit exceeding remaining held amount -> HOLD-R11
+- Duplicate void after expiry worker ran -> HOLD-R07, HOLD-R08
+- New debit while hold outstanding -> HOLD-R09

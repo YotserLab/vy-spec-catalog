@@ -1,0 +1,73 @@
+domain: workers
+prefix: WRK
+summary: Worker processes, execution tags, dedicated routing, heartbeats, concurrency and operational safety limits.
+entities:
+  Worker: [worker, worker_instance, worker_group, started_at, ping_at, ip, jobs_executed, custom_tags, dedicated_worker, wm_version, current_job_id, current_job_workspace_id, vcpus, memory, occupancy_rate, memory_usage, job_isolation, draining]
+  WorkerGroup: [name, config, worker_tags, priority_tags, paused, fairness_reserve]
+  WorkerTagAssignment: [job_id, tag, workspace_id, language, dedicated_worker, runnable_path]
+states:
+  Worker: "starting -> online -> draining | offline"
+  WorkerTagAssignment: "assigned -> claimed | waiting_for_tagged_worker"
+permissions:
+  workspace_admin: [configure_dedicated_runnable, inspect_workers]
+  author: [select_allowed_tag]
+  operator: [inspect_allowed]
+  api_client: [run_with_scoped_tag]
+  worker: [heartbeat, claim_tagged_jobs, execute, report_metrics]
+rules:
+  WRK-R01: A worker claims only due jobs whose tag belongs to one of its configured priority tag groups; empty tag groups are skipped and pull no work.
+  WRK-R02: Within a tag group the next job is chosen by descending priority with null priority last, then earliest scheduled_for, using a locked-row skip so concurrent workers do not claim the same row.
+  WRK-R03: Claiming a job atomically marks it running, preserves its first started_at, clears suspend_until, writes the claiming worker name and refreshes the runtime ping.
+  WRK-R04: Suspended flow jobs are polled before normal due jobs and become claimable only when their required resume count is satisfied or their suspend_until deadline has passed.
+  WRK-R05: Script jobs route by default to their language tag, flow-like jobs to flow, dependency jobs to dependency, and jobs without a language or specific kind to deno or other defaults.
+  WRK-R06: A runnable marked dedicated_worker routes to a workspace-and-path dedicated tag only when it has no restricted job token scopes; a restricted job intentionally runs on regular language workers.
+  WRK-R07: Only workspace admins can enable dedicated worker execution because dedicated processes start with a workspace admin token.
+  WRK-R08: Native mode forces 8 worker loops in one process; outside native mode NUM_WORKERS greater than 1 falls back to 1 unless an explicit unsafe acknowledgement is set.
+  WRK-R09: The standard worker loop sends a main-loop heartbeat about every 5 seconds carrying tags, resource capacity, occupancy, current job and jobs executed.
+  WRK-R10: The job execution timeout ceiling defaults to 900 seconds on hosted cloud and 604800 seconds (7 days) on self-hosted instances unless the environment overrides it.
+  WRK-R11: EXIT_AFTER_N_JOBS, when set positive, shuts the worker process down after that many main-loop jobs so the supervisor recreates it; zero or unset disables the behavior.
+  WRK-R12: Enterprise workspace fairness excludes workspaces representing at least 50 percent of worker activity over the rolling window from statistically selected pull queries, but falls back to capped work rather than idling workers.
+  WRK-R13: Worker identity is stable when WORKER_SUFFIX is configured; two processes must not share it because the suffix controls reclamation of the worker_ping row.
+use_cases:
+  WRK-UC01:
+    priority: P1
+    story: Worker picks the highest-priority due job it can execute
+    rules: [WRK-R01, WRK-R02, WRK-R03]
+    acceptance:
+      - "Given two due jobs with priorities 10 and 1 in the worker tag, when the worker polls, then the priority 10 job is claimed first"
+      - "Given two workers polling the same queue, when one row is locked, then the other worker skips it and claims another row"
+      - "Given a job is claimed, when the update commits, then running is true and the worker field names the claimant"
+  WRK-UC02:
+    priority: P1
+    story: Administrator isolates a sensitive script on dedicated workers
+    rules: [WRK-R06, WRK-R07]
+    acceptance:
+      - "Given an unrestricted dedicated script, when it is pushed, then its queue tag is the workspace-specific dedicated tag"
+      - "Given the same script with restricted job token scopes, when it is pushed, then it is routed to regular language workers instead"
+      - "Given a non-admin author, when they attempt to deploy it as dedicated, then permission is denied"
+  WRK-UC03:
+    priority: P1
+    story: Operator understands worker capacity and liveness
+    rules: [WRK-R09, WRK-R13]
+    acceptance:
+      - "Given an online worker, when 5 seconds elapse, then a fresh ping row reports occupancy and current job metadata"
+      - "Given a worker restarting with the same suffix, when it starts, then it reclaims its previous worker_ping row"
+  WRK-UC04:
+    priority: P2
+    story: Deployment chooses safe worker concurrency
+    rules: [WRK-R08]
+    acceptance:
+      - "Given native mode, when the process starts, then it uses 8 worker loops"
+      - "Given NUM_WORKERS 4 outside native mode without acknowledgement, when the process starts, then it falls back to 1"
+  WRK-UC05:
+    priority: P2
+    story: Platform prevents one workspace from monopolizing enterprise workers
+    rules: [WRK-R12]
+    acceptance:
+      - "Given one overloaded workspace and eligible work elsewhere, when fairness selects the filtered query, then the overloaded workspace is excluded"
+      - "Given only capped workspace jobs remain, when the filtered query finds nothing, then the worker uses the standard query rather than idling"
+edge_cases:
+  - "A job is queued for a tag no configured worker serves and remains waiting indefinitely -> WRK-R01"
+  - "A worker restart with a reused suffix collides with a still-running process and corrupts liveness ownership -> WRK-R13"
+  - "A short job finishes between heartbeats and the main-loop ping still reports the last pulled job slot -> WRK-R09"
+  - "A dedicated script with token restrictions silently leaves the dedicated pool by design -> WRK-R06"

@@ -1,0 +1,125 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: articles
+prefix: ART
+summary: Articles and posts - types, publishing and scheduling, automod scoring, spam marking, editing rights and publication management.
+patterns: [observer, state-machine, cache, strategy]
+pattern_details:
+  observer:
+    roles:
+      subject: Article callbacks
+      listeners: [bust_cache workers, score_calc_worker, generate_embedding_worker, notification services]
+    evidence: ["app/models/article.rb", "app/workers/articles/", "app/services/notifications.rb"]
+    note: "after_commit/after_save callbacks fan out to Sidekiq workers for cache busting, scoring and embeddings"
+  state-machine:
+    roles:
+      context: Article
+      states: [draft, scheduled, published, unpublished, archived]
+    evidence: ["app/models/article.rb", "app/services/articles/unpublish.rb"]
+    note: "published flag plus published_at schedule visibility; admin_update bypasses published_at immutability"
+  cache:
+    roles:
+      cache: Rails.cache counter_culture
+      invalidation: BustCache workers
+    evidence: ["app/models/article.rb", "app/workers/articles/bust_cache_worker.rb"]
+    note: "comments/reactions/page_views counters are cached columns refreshed via workers"
+  strategy:
+    roles:
+      context: feed selection
+      strategy: feed algorithm
+      impls: [Articles::Feeds::Curated, Articles::Feeds::Latest, Articles::Feeds::Tag, Articles::Feeds::Timeframe, Articles::Feeds::EngagementCandidates]
+    evidence: ["app/services/articles/feeds/"]
+    note: "each feed type is a callable service returning ranked article sets"
+entities:
+  Article:
+  - id
+  - user_id
+  - organization_id
+  - title
+  - body_markdown
+  - processed_html
+  - published
+  - published_at
+  - type_of
+  - automod_label
+  - marked_as_spam_at
+  - canonical_url
+  - tag_list
+  - score
+  - featured
+  - archived
+  - discussion_lock
+  - nth_published_by_author
+  - comments_count
+  - reactions_count
+  - page_views_count
+  - video_source_url
+  - subforem_id
+  CoAuthorInvitation:
+  - id
+  - article_id
+  - user_id
+  - status
+states:
+  Article: draft -> scheduled -> published -> unpublished
+permissions:
+  member: [create_article_in_good_standing, edit_own_article, destroy_own_article]
+  trusted: [moderate_articles_not_own]
+  tag_moderator: [adjust_tags_on_eligible_articles]
+  moderator: [feature_unpublish_mark_spam_articles]
+  administrator: [manage_all_articles]
+rules:
+  ART-R01: Articles have a type_of of full_post, status or fullscreen_embed; status posts derive their title from content and restrict body edits once published.
+  ART-R02: An article is publicly visible only when published is true and published_at is not in the future, so future-dated articles act as scheduled posts.
+  ART-R03: published_at is immutable once an article has been published (60-second tolerance), while drafts and scheduled articles may set future dates and feed-imported articles may set past dates.
+  ART-R04: Each article carries an automod_label whose AUTOMOD_SCORE_ADJUSTMENTS map label to score deltas from -10 for clear spam to +20 for great on-topic content.
+  ART-R05: Articles marked_as_spam cannot be published; marking requires elevated users and sets marked_as_spam_at, after which the article is excluded from search indexing.
+  ART-R06: Title length limits vary by type_of and a blank title on a status post defaults to "[Boost]".
+  ART-R07: Article creation requires a user in good standing (not spam or suspended), is denied in the root subforem and becomes admin-only when limit_post_creation_to_admins is enabled.
+  ART-R08: Update and destroy are allowed for the author, the organization admin, any admin or super admin; manage-level actions additionally require the article to be published and not scheduled.
+  ART-R09: Featuring, unpublishing and moderator actions on articles are restricted to elevated users (any admin or super moderator) and never apply to the author's own article for moderation.
+  ART-R10: canonical_url must be unique among published articles and must not contain whitespace.
+  ART-R11: Organization co-authors credited on an article must all be active members of that organization or validation fails.
+  ART-R12: A discussion_lock on an article rejects new comments on it.
+  ART-R13: nth_published_by_author records the author's publication ordinal, incrementing for each published article in the subforem.
+  ART-R14: Mass-assigning video_source_url is restricted to an allowlist of linked-video URL patterns.
+  ART-R15: Comment, reaction and page-view counters on articles are maintained by counter caches rather than recomputed per request.
+use_cases:
+  ART-UC01:
+    priority: P1
+    story: Member publishes an article
+    rules: [ART-R02, ART-R03, ART-R07]
+    acceptance:
+    - "Given a member in good standing submits a published article, when saved with no published_at, then published_at defaults to now and the article becomes visible"
+    - "Given published_at is set in the future, when saved, then the article stays hidden until that time passes"
+  ART-UC02:
+    priority: P1
+    story: Member schedules a post for later
+    rules: [ART-R02, ART-R03]
+    acceptance:
+    - "Given a draft with a future published_at, when time passes the date, then the published scope includes it automatically"
+    - "Given a published article, when someone tries to change published_at beyond 60 seconds, then validation rejects it"
+  ART-UC03:
+    priority: P2
+    story: Moderator marks spam and unpublishes
+    rules: [ART-R05, ART-R08, ART-R09]
+    acceptance:
+    - "Given an elevated user marks an article as spam, when saved, then marked_as_spam_at is set and publishing is blocked"
+    - "Given a regular member tries the same action on another's article, when attempted, then it is denied"
+  ART-UC04:
+    priority: P2
+    story: Trusted user moderates comments on an article
+    rules: [ART-R08, ART-R12]
+    acceptance:
+    - "Given a trusted user who is not the author, when they moderate the article, then allowed while the author's own article is excluded from self-moderation"
+  ART-UC05:
+    priority: P3
+    story: Author adds organization co-authors
+    rules: [ART-R11]
+    acceptance:
+    - "Given an author invites org members as co-authors, when all invitees are active org members, then validation passes; otherwise it fails with invalid_coauthor"
+edge_cases:
+  - "Status-type body edit after publish -> ART-R01"
+  - "canonical_url collision on published articles -> ART-R10"
+  - "Scheduled article becoming visible -> ART-R02"
+  - "Spam-marked article publish attempt -> ART-R05"

@@ -1,0 +1,109 @@
+domain: outputs
+prefix: OU
+summary: Output delivery — per-output metric buffers, batch transactions, retry and partial-write semantics, serializers and per-output persisters.
+patterns: [plugin-architecture, strategy]
+pattern_details:
+  plugin-architecture:
+    roles:
+      registry: outputs.RegisteredOutputs
+      plugins: [outputs.Add]
+    evidence: ["plugins/outputs/registry.go"]
+    note: "output plugins self-register by name and are instantiated from config"
+  strategy:
+    roles:
+      context: Agent
+      strategy: telegraf.Output
+      impls: [influxdb, kafka, file]
+    evidence: ["output.go", "plugins/outputs/"]
+    note: "outputs share the Connect/Write/Close interface; buffering wraps any output"
+entities:
+  RunningOutput:
+  - plugin
+  - buffer
+  - batch_size
+  - buffer_limit
+  - flush_interval
+  - flush_jitter
+  - name_override
+  - startup_error_behavior
+  MetricBuffer:
+  - strategy
+  - metrics
+  - capacity
+  Transaction:
+  - batch
+  - accept
+  - reject
+  - keep
+  Serializer:
+  - format
+  - config
+  Persister:
+  - output_id
+  - state
+states:
+  RunningOutput: configured -> connecting -> flushing -> failed -> stopped
+  Transaction: open -> accepted | rejected | kept
+  MetricBuffer: accepting -> full | draining
+permissions:
+  operator:
+  - configure_outputs
+  - tune_buffers
+  - view_output_metrics
+  plugin_author:
+  - implement_output
+  - implement_serializer
+rules:
+  OU-R01: Each output keeps its own buffer; metrics are added until the buffer reaches metric_batch_size, default 1000.
+  OU-R02: metric_buffer_limit defaults to 10000 metrics and must be at least twice the batch size; overflow drops incoming metrics with a warning.
+  OU-R03: buffer_strategy selects in-memory, disk spool or disk write-through buffering per output.
+  OU-R04: On each flush the output writes batches of up to batch_size inside a transaction; metrics added during a write are sent next cycle.
+  OU-R05: A failed write without partial error keeps the whole batch for the next flush; only one write is in flight per output.
+  OU-R06: A PartialWriteError lets the output plugin mark accepted and rejected metric indexes; accepted metrics leave the buffer, rejected ones retry.
+  OU-R07: Flush interval per output defaults to agent.flush_interval; flush_jitter adds random delay per output.
+  OU-R08: name_override, name_prefix and name_suffix rewrite metric names per output, and output filters select which metrics enter the buffer.
+  OU-R09: Serializers convert metrics to wire formats such as influx line protocol, prometheus, JSON, Graphite, CSV and msgpack.
+  OU-R10: "startup_error_behavior controls connect failures: error aborts, retry tolerates retryable startup errors, ignore disables the output."
+  OU-R11: Outputs may register a persister that stores per-output state such as offsets across restarts.
+  OU-R12: Aggregating outputs collect metrics via Add and emit them as a batch on Push during flush instead of buffering each metric.
+use_cases:
+  OU-UC01:
+    priority: P1
+    story: Operator ships metrics to a database in batches
+    rules:
+    - OU-R01
+    - OU-R04
+    - OU-R09
+    acceptance:
+    - Given metrics flowing to an output, when the buffer reaches batch_size, then a batch is written without waiting for flush_interval
+    - Given a serializer configured, when the batch writes, then metrics convert to the wire format
+  OU-UC02:
+    priority: P1
+    story: Output endpoint is down and metrics survive until it recovers
+    rules:
+    - OU-R05
+    - OU-R06
+    - OU-R11
+    acceptance:
+    - Given a write failure, when the next flush runs, then the kept batch retries
+    - Given a partial write error, when indexes are marked, then only rejected metrics are resent
+  OU-UC03:
+    priority: P2
+    story: Operator survives restarts without losing queued metrics
+    rules:
+    - OU-R03
+    - OU-R11
+    acceptance:
+    - Given disk buffer strategy, when the agent restarts, then buffered metrics are still delivered
+  OU-UC04:
+    priority: P3
+    story: Operator isolates a broken output
+    rules:
+    - OU-R10
+    - OU-R08
+    acceptance:
+    - Given startup_error_behavior ignore, when connect fails at startup, then other outputs continue unaffected
+edge_cases:
+- Buffer overflow drops new metrics and logs a warning rather than blocking inputs -> OU-R02
+- Metrics added during an in-flight write wait for the next batch -> OU-R04
+- Non-retryable startup error aborts agent startup regardless of retry behavior -> OU-R10

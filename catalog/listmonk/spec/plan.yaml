@@ -1,0 +1,116 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go single binary (Echo v5 HTTP, sqlx + goyesql queries, koanf config)"
+  db: "PostgreSQL only; schema managed by embedded goyesql migrations via --install/--upgrade"
+  smtp: "smtppool connection pool for all outbound mail (campaigns, opt-in, transactional)"
+  sending: "campaign manager scans due campaigns; messenger workers push at configured rate with resumable cursors (NF01, NF03)"
+  inbound: "signed public links for opt-in/unsubscribe/preferences; per-provider bounce webhooks plus POP3 mailbox scanning"
+decisions:
+  D01:
+    decision: "Campaign sending is cursor-resumable via max_subscriber_id/last_subscriber_id persisted on the campaign row"
+    because: "NF03 requires surviving restarts and pauses without resending; DB cursors keep progress transactional with send bookkeeping"
+    rejected: "in-memory offsets or external queue brokers (rejected: no NF requires a broker; cursors make resume state inspectable and crash-safe)"
+    accepted_loss: "cursor granularity is subscriber-id ordered; reordering mid-campaign can skip or repeat edge cases"
+    revisit_when: "campaign sizes or send latency make cursor polling a bottleneck"
+  D02:
+    decision: "Bounce handling records the event and applies threshold actions in a single SQL statement per bounce"
+    because: "NF02 forbids partial state; counting prior bounces plus applying unsubscribe/blocklist/delete atomically avoids races between concurrent webhook and scanner events"
+    rejected: "multi-step application logic with intermediate commits (rejected: NF02 requires atomicity per event)"
+    accepted_loss: "complex per-type threshold logic is compressed into SQL; harder to unit test than Go code"
+    revisit_when: "bounce rules outgrow what a single statement can express"
+  D03:
+    decision: "Public subscriber links are cryptographically signed URLs; tracking pixels and click links are stored rows keyed by campaign/link/subscriber"
+    because: "SUB-R07 requires unforgeable opt-in links, and CMP-R11 needs durable per-subscriber tracking that survives subscriber deletion via null FKs"
+    rejected: "session-based subscriber auth or cascade-deleting tracking rows (rejected: signed URLs need no accounts; CMP-R11 requires surviving analytics)"
+    accepted_loss: "signed links cannot be revoked individually; tracking rows accumulate after subscriber deletion"
+    revisit_when: "link revocation or GDPR-style tracking purge becomes a requirement"
+  D04:
+    decision: "Audience selection resolves opt-in status per list type at send time (confirmed-only for double opt-in, non-unsubscribed for single)"
+    because: "CMP-R06 defines different semantics per opt-in mode and campaign type; resolving at send keeps lists editable without rewriting audiences"
+    rejected: "materialized audience snapshots per campaign (rejected: CMP-R06 evaluates live subscription status; snapshots would go stale)"
+    accepted_loss: "audience can shift between scheduling and sending as subscriptions change"
+    revisit_when: "campaigns need frozen audiences for audit or A/B reproducibility"
+data_model:
+  Subscriber:
+    fields: [id, uuid, email, name, attribs, status, created_at, updated_at]
+    relations:
+      - {to: Subscription, kind: one-to-many, via: subscriber_id}
+      - {to: Bounce, kind: one-to-many, via: subscriber_id}
+  List:
+    fields: [id, uuid, name, type, optin, status, tags, description, created_at, updated_at]
+    relations:
+      - {to: Subscription, kind: one-to-many, via: list_id}
+      - {to: CampaignList, kind: one-to-many, via: list_id}
+  Subscription:
+    fields: [subscriber_id, list_id, meta, status, created_at, updated_at]
+    relations:
+      - {to: Subscriber, kind: many-to-one, via: subscriber_id}
+      - {to: List, kind: many-to-one, via: list_id}
+  Campaign:
+    fields: [id, uuid, name, subject, from_email, body, content_type, type, status, send_at, messenger, template_id, to_send, sent, max_subscriber_id, last_subscriber_id, archive, archive_slug, started_at, created_at]
+    relations:
+      - {to: CampaignList, kind: one-to-many, via: campaign_id}
+      - {to: CampaignView, kind: one-to-many, via: campaign_id}
+      - {to: LinkClick, kind: one-to-many, via: campaign_id}
+      - {to: Bounce, kind: one-to-many, via: campaign_id}
+  CampaignList:
+    fields: [campaign_id, list_id, list_name]
+    relations:
+      - {to: Campaign, kind: many-to-one, via: campaign_id}
+      - {to: List, kind: many-to-one, via: list_id}
+  CampaignView:
+    fields: [id, campaign_id, subscriber_id, created_at]
+    relations:
+      - {to: Campaign, kind: many-to-one, via: campaign_id}
+      - {to: Subscriber, kind: many-to-one, via: subscriber_id}
+  Link:
+    fields: [id, uuid, url, created_at]
+    relations: []
+  LinkClick:
+    fields: [id, campaign_id, link_id, subscriber_id, created_at]
+    relations:
+      - {to: Campaign, kind: many-to-one, via: campaign_id}
+      - {to: Link, kind: many-to-one, via: link_id}
+      - {to: Subscriber, kind: many-to-one, via: subscriber_id}
+  Bounce:
+    fields: [id, subscriber_id, campaign_id, type, source, meta, created_at]
+    relations:
+      - {to: Subscriber, kind: many-to-one, via: subscriber_id}
+      - {to: Campaign, kind: many-to-one, via: campaign_id}
+  BounceAction:
+    fields: [type, count, action]
+    relations: []
+contracts:
+  campaign_send:
+    kind: queue
+    producer: campaigns
+    consumers: ["SMTP relay", bounces]
+    idempotency: "per-subscriber progress resumes via last_subscriber_id cursor; already-processed subscribers are not resent (CMP-R09)"
+    on_failure: "send errors are counted per pipe and auto-pause the campaign at the configured max; worker restarts resume from the persisted cursor (CMP-R08, CMP-R09, NF03)"
+    rules: [CMP-R05, CMP-R06, CMP-R07, CMP-R08, CMP-R09, CMP-R14]
+  bounce_ingest:
+    kind: http
+    producer: ["bounce webhook providers", "mailbox scanner"]
+    consumers: [bounces]
+    idempotency: "recording is a single atomic statement; already-blocklisted or over-threshold subscribers stop accruing bounce rows (BNC-R03, BNC-R05)"
+    rules: [BNC-R01, BNC-R03, BNC-R04, BNC-R05, BNC-R06, BNC-R08, BNC-R09]
+  public_links:
+    kind: http
+    producer: subscriptions
+    consumers: [subscriber]
+    idempotency: "opt-in, unsubscribe and preferences links are signed URLs; repeated submits are idempotent on subscription status (SUB-R07, SUB-R08)"
+    rules: [SUB-R05, SUB-R06, SUB-R07, SUB-R08]
+  tracking_pixels:
+    kind: http
+    producer: campaigns
+    consumers: ["email clients"]
+    idempotency: "open tracking inserts one campaign view row per pixel hit; anonymized mode records non-individual counts only (CMP-R11, CMP-R12)"
+    rules: [CMP-R11, CMP-R12, CMP-R13]
+  admin_api:
+    kind: http
+    producer: [subscriptions, campaigns, bounces]
+    consumers: ["admin SPA", "REST API clients"]
+    idempotency: "entity writes validate status transitions and unique email per SUB-R01/CMP-R02"
+    rules: [SUB-R01, SUB-R02, SUB-R03, SUB-R12, CMP-R01, CMP-R02, CMP-R04]
+external: ["SMTP relay", "bounce webhook providers", "mailbox scanner", "subscriber", "email clients", "admin SPA", "REST API clients"]
+structure: "na: cataloged spec, not a source tree; upstream is a Go project (cmd/, internal/ managers and tx)"

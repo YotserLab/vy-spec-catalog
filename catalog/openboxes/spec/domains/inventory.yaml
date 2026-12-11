@@ -1,0 +1,139 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: inventory
+prefix: INV
+summary: Stock ledger, inventory levels with reorder thresholds, availability-to-promise, adjustments and
+  cycle counts.
+patterns: [event-sourcing, embedded-queue, command]
+pattern_details:
+  event-sourcing:
+    roles:
+      log: Transaction
+      entries: [TransactionEntry]
+      projection: InventoryItem
+    evidence: ["grails-app/domain/org/pih/warehouse/inventory/Transaction.groovy", "grails-app/domain/org/pih/warehouse/inventory/TransactionEntry.groovy", "grails-app/domain/org/pih/warehouse/inventory/InventoryItem.groovy"]
+    note: "quantity on hand is transient, derived by summing DEBIT/CREDIT ledger entries"
+  embedded-queue:
+    roles:
+      queue: org.pih.warehouse.jobs
+      workers: [RefreshInventorySnapshotJob, RefreshTransactionFactJob, RefreshProductAvailabilityJob, CalculateHistoricalQuantityJob]
+    evidence: ["grails-app/jobs/org/pih/warehouse/jobs/"]
+    note: "Grails/Quartz jobs refresh snapshots and facts inside the app"
+  command:
+    roles:
+      invoker: StockMovementController
+      command: [StockMovementParamsCommand, StockMovementItemsParamsCommand, StockMovementItemParamsCommand]
+      receiver: StockMovementService
+    evidence: ["grails-app/controllers/org/pih/warehouse/core/StockMovementParamsCommand.groovy", "grails-app/controllers/org/pih/warehouse/inventory/StockMovementController.groovy"]
+    note: "stock movement payloads captured as Validateable command objects"
+entities:
+  Inventory:
+  - id
+  - location
+  - product
+  InventoryItem:
+  - id
+  - inventory
+  - lot_number
+  - expiration_date
+  - quantity_on_hand
+  InventoryLevel:
+  - inventory
+  - product
+  - min_quantity
+  - reorder_quantity
+  - max_quantity
+  - preferred_bin_location
+  Transaction:
+  - id
+  - transaction_number
+  - transaction_date
+  - transaction_type
+  - location
+  TransactionEntry:
+  - transaction
+  - inventory_item
+  - quantity
+  - transaction_code
+  CycleCount:
+  - id
+  - location
+  - status
+  - date_created
+  CycleCountItem:
+  - cycle_count
+  - inventory_item
+  - counted_quantity
+  - status
+states:
+  CycleCount: "requested -> counting -> counted -> investigating -> ready_to_review -> reviewed -> completed | canceled"
+  CycleCountItem: "ready_to_count -> counting -> counted -> investigating -> ready_to_review -> reviewed -> approved | rejected | canceled"
+permissions:
+  inventory_manager:
+  - create
+  - update
+  - delete
+  - adjust
+  - count
+  requestor:
+  - view
+  fulfiller:
+  - view
+  receiver:
+  - view
+rules:
+  INV-R01: Every stock change is written as transaction entries with a debit or credit code per inventory
+    item; quantity on hand is the sum of entries for that item.
+  INV-R02: Inventory is tracked per location+product+lot/expiration combination as an inventory item.
+  INV-R03: Quantity available to promise equals quantity on hand minus quantity committed to outgoing
+    shipments at the same location and product.
+  INV-R04: An inventory level per inventory+product may define min, reorder and max quantities plus a
+    preferred bin location and a replenishment source.
+  INV-R05: "Stock status is derived from thresholds - below min, below reorder, below/above max, in stock,
+    out of stock or never in stock."
+  INV-R06: Inter-location transfers require quantity greater than zero and not exceeding quantity on hand
+    at the source.
+  INV-R07: Cycle counts follow the workflow requested -> counting -> counted -> investigating ->
+    ready_to_review -> reviewed -> completed, with cancellation allowed before completion.
+  INV-R08: Counted quantities that differ from the ledger generate adjustment entries when the count is
+    approved.
+  INV-R09: Stock adjustments require a reason and are recorded as adjustment transactions with before and
+    after quantities.
+  INV-R10: Negative quantities are retained in the ledger for data quality purposes but excluded from
+    bin-level availability display.
+  INV-R11: Expiration and lot-controlled products track lot numbers and expiration dates on inventory
+    items, enabling expiry-based alerts and recall.
+use_cases:
+  INV-UC01:
+    priority: P1
+    story: Manager records stock received into a location
+    rules: [INV-R01, INV-R02]
+    acceptance:
+    - "Given a receipt, when stock is received, then credit transaction entries increase quantity on hand
+      per inventory item"
+  INV-UC02:
+    priority: P1
+    story: Requestor sees available-to-promise quantity
+    rules: [INV-R03]
+    acceptance:
+    - "Given on-hand 100 and 30 committed to shipments, when availability is queried, then 70 is
+      returned"
+  INV-UC03:
+    priority: P2
+    story: Manager runs a cycle count and posts adjustments
+    rules: [INV-R07, INV-R08, INV-R09]
+    acceptance:
+    - "Given a counted discrepancy, when the count is approved, then an adjustment transaction reconciles
+      the ledger"
+  INV-UC04:
+    priority: P2
+    story: Manager transfers stock between bin locations
+    rules: [INV-R06, INV-R01]
+    acceptance:
+    - "Given sufficient on-hand quantity, when a transfer executes, then debit and credit entries move
+      stock between items"
+edge_cases:
+- "Transfer quantity exceeds on hand -> INV-R06"
+- "Count finds negative ledger quantity -> INV-R10"
+- "Reorder threshold reached after issue -> INV-R04, INV-R05"
+- "Expired lot still on hand -> INV-R11"

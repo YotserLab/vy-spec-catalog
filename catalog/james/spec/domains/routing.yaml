@@ -1,0 +1,95 @@
+domain: routing
+prefix: RTE
+summary: SMTP ingress rules and the mailet pipeline that routes accepted mail to local mailboxes or remote MTAs, with bounces for failures.
+patterns: [chain-of-responsibility, state-machine, embedded-queue, factory, ports-and-adapters]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      chain: [AbstractStateMailetProcessor, MailetProcessorImpl]
+      handler: [Matcher, Mailet]
+    evidence: ["server/mailet/mailetcontainer-impl/src/main/java/org/apache/james/mailetcontainer/lib/AbstractStateMailetProcessor.java", "server/mailet/mailetcontainer-impl/src/main/java/org/apache/james/mailetcontainer/impl/MailetProcessorImpl.java", "mailet/api/src/main/java/org/apache/mailet/Mailet.java", "mailet/api/src/main/java/org/apache/mailet/Matcher.java"]
+    note: "each processor runs matcher/mailet pairs in order (LocalDelivery, RemoteDelivery, DSNBounce) until a mailet ends processing or the mail moves to the next processor state"
+  state-machine:
+    roles:
+      context: Mail
+      states: [root, error, ghost, transport]
+      transitions: [AbstractStateMailetProcessor, JamesMailSpooler]
+    evidence: ["mailet/api/src/main/java/org/apache/mailet/Mail.java", "server/mailet/mailetcontainer-impl/src/main/java/org/apache/james/mailetcontainer/impl/JamesMailSpooler.java"]
+    note: "Mail.getState names the processor that owns the mail; a mailet sets the next state, GHOST ends processing"
+  embedded-queue:
+    roles:
+      queue: [MailQueue, ManageableMailQueue]
+      worker: JamesMailSpooler
+      jobs: [MailQueueItem]
+    evidence: ["server/queue/queue-api/src/main/java/org/apache/james/queue/api/MailQueueFactory.java", "server/mailet/mailetcontainer-impl/src/main/java/org/apache/james/mailetcontainer/impl/JamesMailSpooler.java"]
+    note: "accepted mail is enqueued and dequeued by the spooler inside the server for processing"
+  factory:
+    roles:
+      factory: MailQueueFactory
+      products: [MemoryMailQueueFactory, JMSMailQueueFactory, ActiveMQMailQueueFactory, RabbitMQMailQueueFactory]
+    evidence: ["server/queue/queue-api/src/main/java/org/apache/james/queue/api/MailQueueFactory.java"]
+  ports-and-adapters:
+    roles:
+      port: [MailQueue, MailQueueFactory]
+      adapters: [queue-memory, queue-jms, queue-activemq, queue-pulsar, queue-rabbitmq]
+    evidence: ["server/queue/"]
+    note: "queue backend swapped per deployment: in-memory, JMS, ActiveMQ, Pulsar or RabbitMQ"
+entities:
+  SMTPSession: [remoteIP, heloName, mailFrom, rcptToList, relayingAllowed, authenticatedUser]
+  Mail: [sender, recipients, attributes]
+  MailetProcessor: [name, matchers, mailets]
+states:
+  Mail: "accepted (queued) -> delivered locally | relayed remotely | bounced | failed (after retries exhausted)"
+permissions:
+  administrator: [configure_pipeline, configure_relay]
+  remote_mta: [submit_mail, relay_when_allowed]
+  user: [authenticate_then_relay]
+rules:
+  RTE-R01: During SMTP RCPT TO, a recipient on a hosted domain is always accepted; a recipient on a remote domain is accepted only when the session is allowed to relay — by client IP in the relay list or by successful SMTP AUTH.
+  RTE-R02: When relaying is not allowed, RCPT TO for a non-local recipient is rejected — 'relaying denied' (550) for sessions that never attempted AUTH, or 'Authentication Required' when AUTH was announced but the session is still unauthorized; MAIL FROM and DATA are never reached for that recipient.
+  RTE-R03: Fast-fail checks can reject sessions before DATA — resolvable HELO/EHLO, reverse DNS matching HELO, valid sender domain, maximum recipients, duplicate recipient suppression, DNS blacklists and spam traps.
+  RTE-R04: Accepted mail enters the queue and passes through the mailet pipeline (recipient rewrite, matchers, LocalDelivery for local recipients, RemoteDelivery for remote ones).
+  RTE-R05: LocalDelivery appends each message to the recipient's INBOX mailbox after running the user's Sieve script and honoring subaddress folder directives; it retries per its configured retry count on mailbox errors.
+  RTE-R06: RemoteDelivery resolves the recipient domain's MX records (falling back to configured gateway hosts tried in order), attempts delivery with configurable delay patterns and retries, and marks the message for lowest priority on DNS-problem retries when enabled.
+  RTE-R07: When remote delivery retries are exhausted, the failed recipients go to a bounce processor (the default is a DSN bounce message to the sender); on partial delivery, success and bounce processors each handle their recipient subset.
+  RTE-R08: Loop prevention stops a message that would re-enter the same processing path; messages identified as already processed are not re-delivered.
+  RTE-R09: A message whose sender or recipients fail address validation during SMTP dialogue is rejected with a 5xx reply before queueing.
+  RTE-R10: NotifySender/NotifyPostmaster mailets send notification emails when delivery permanently fails or when configured conditions match; DSNBounce generates delivery status notifications.
+use_cases:
+  RTE-UC01:
+    priority: P1
+    story: Remote MTA delivers mail for a hosted user
+    rules: [RTE-R01, RTE-R04, RTE-R05]
+    acceptance:
+      - "Given recipient 'alice@example.com' on a hosted domain, when an external MTA submits the message, then RCPT TO is accepted and the mail is appended to Alice's INBOX"
+  RTE-UC02:
+    priority: P1
+    story: Local user sends mail to an external address after SMTP AUTH
+    rules: [RTE-R01, RTE-R02, RTE-R06]
+    acceptance:
+      - "Given an unauthenticated session from a non-relay IP, when RCPT TO 'someone@gmail.com' is issued, then it is rejected as relaying denied"
+      - "Given the same session after successful AUTH, when RCPT TO 'someone@gmail.com' is issued, then it is accepted and later relayed via MX lookup"
+  RTE-UC03:
+    priority: P2
+    story: Remote delivery fails permanently and sender gets a bounce
+    rules: [RTE-R06, RTE-R07, RTE-R10]
+    acceptance:
+      - "Given all MX hosts refuse delivery after maxRetries, when retries are exhausted, then a DSN bounce is generated for the failed recipients"
+      - "Given 2 of 3 recipients delivered, when the third fails permanently, then only the failed recipient is bounced"
+  RTE-UC04:
+    priority: P2
+    story: Spam trap or blacklisted sender is rejected fast
+    rules: [RTE-R03]
+    acceptance:
+      - "Given the connecting IP is on a configured DNS blacklist, when the session starts, then it is rejected before MAIL FROM"
+  RTE-UC05:
+    priority: P3
+    story: Mail loops back to the same server
+    rules: [RTE-R08]
+    acceptance:
+      - "Given a message already processed once re-enters the pipeline, when the loop-prevention matcher runs, then the message is dropped instead of re-delivered"
+edge_cases:
+  - "Recipient domain hosted but user does not exist -> RTE-R04 pipeline continues to rewrite/bounce handling"
+  - "Relay allowed by IP but recipient local -> RTE-R01 (accepted as local regardless)"
+  - "All gateway hosts fail -> RTE-R06 (message bounced after gateway exhaustion)"
+  - "Duplicate RCPT TO for same address -> RTE-R03 (duplicate suppressed by fast-fail hook)"

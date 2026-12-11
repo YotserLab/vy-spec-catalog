@@ -1,0 +1,274 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Ruby on Rails monolith composed of decidim-* module engines sharing ActiveRecord models"
+  database: "PostgreSQL"
+  cache_queue: "Redis (optional) for caching and ActiveJob backends"
+  frontend: "Webpack-built assets with ERB templates and Cells components"
+  jobs: "ActiveJob with async or sidekiq adapters for notifications and imports"
+decisions:
+  D01:
+    decision: "One Rails monolith of decidim-* module engines sharing models and organization scoping"
+    because: "NF01 requires every record scoped to one organization; shared ActiveRecord models enforce that in one place and constraints.infra_allowed lists a single relational datastore"
+    rejected: "A separate deployable service per participatory component"
+    accepted_loss: "Modules couple through shared models, slowing independent releases"
+    revisit_when: "a single module needs independent scaling beyond the monolith"
+  D02:
+    decision: "PostgreSQL as the single datastore with counter caches and row-level locks on vote/order writes"
+    because: "NF02 counter caches and NF03 with_lock require transactional guarantees that constraints.infra_allowed provides through PostgreSQL"
+    rejected: "Denormalized read replicas or eventual-consistency counters for votes"
+    accepted_loss: "Vertical scaling ceiling on the primary database"
+    revisit_when: "vote or order throughput exceeds single-primary capacity under constraints.infra_allowed"
+  D03:
+    decision: "Participatory spaces modeled as sibling types sharing one access_mode enum and role/member tables"
+    because: "SPA-R12 requires identical visibility semantics across processes, assemblies and conferences"
+    rejected: "Separate hierarchies and permission models per space type"
+    accepted_loss: "Polymorphic space references complicate queries"
+    revisit_when: "space types diverge in access or lifecycle semantics"
+  D04:
+    decision: "Votes, orders and follows rely on database uniqueness plus row locks instead of application-level queues"
+    because: "NF03 mandates with_lock during checkout and vote writes; constraints forbid exotic infrastructure for core flows"
+    rejected: "Asynchronous vote aggregation pipelines"
+    accepted_loss: "Write contention surfaces as lock waits under spikes"
+    revisit_when: "lock contention becomes measurable in production traces"
+data_model:
+  ParticipatoryProcess:
+    fields: [id, slug, title, subtitle, short_description, description, published_at, start_date, end_date, private_space, access_mode, is_transparent, hero_image, scope_id]
+    relations:
+      - {to: ParticipatoryProcessPhase, kind: one-to-many, via: participatory_process_id}
+      - {to: Component, kind: one-to-many, via: participatory_space_id}
+      - {to: Member, kind: one-to-many, via: participatory_space_id}
+      - {to: ParticipatorySpaceRole, kind: one-to-many, via: participatory_space_id}
+  Assembly:
+    fields: [id, title, slug, published_at, private_space, access_mode, is_transparent]
+    relations:
+      - {to: Component, kind: one-to-many, via: participatory_space_id}
+  Conference:
+    fields: [id, title, slug, published_at]
+    relations:
+      - {to: Component, kind: one-to-many, via: participatory_space_id}
+  Initiative:
+    fields: [id, title, state, signature_type, signature_start_date, signature_end_date, published_at]
+    relations:
+      - {to: Component, kind: one-to-many, via: participatory_space_id}
+      - {to: Member, kind: one-to-many, via: participatory_space_id}
+  ParticipatorySpaceRole:
+    fields: [user_id, participatory_space_id, role]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  ParticipatoryProcessPhase:
+    fields: [participatory_process_id, title, position, active]
+    relations:
+      - {to: ParticipatoryProcess, kind: many-to-one, via: participatory_process_id}
+  Component:
+    fields: [participatory_space_id, manifest_name, published_at]
+    relations:
+      - {to: Budget, kind: one-to-many, via: decidim_component_id}
+      - {to: Proposal, kind: one-to-many, via: component_id}
+      - {to: ProposalStatus, kind: one-to-many, via: component_id}
+      - {to: Meeting, kind: one-to-many, via: component}
+      - {to: Election, kind: one-to-many, via: component_id}
+  Member:
+    fields: [user_id, participatory_space_id, published]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Budget:
+    fields: [id, title, description, weight, total_budget, decidim_component_id, scope_id, scope_type_id]
+    relations:
+      - {to: Component, kind: many-to-one, via: decidim_component_id}
+      - {to: Project, kind: one-to-many, via: budget_id}
+      - {to: Order, kind: one-to-many, via: budget_id}
+  Order:
+    fields: [budget_id, user_id, checked_out_at, total_projects, total_budget]
+    relations:
+      - {to: Budget, kind: many-to-one, via: budget_id}
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: LineItem, kind: one-to-many, via: order_id}
+  Project:
+    fields: [budget_id, title, description, budget_amount, selected_at, comments_count, projects_count]
+    relations:
+      - {to: Budget, kind: many-to-one, via: budget_id}
+      - {to: LineItem, kind: one-to-many, via: project_id}
+  LineItem:
+    fields: [order_id, project_id, amount]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Project, kind: many-to-one, via: project_id}
+  Election:
+    fields: [id, title, description, component_id, published_at, start_at, end_at, published_results_at, results_availability, votes_count, allow_census_check_before_start, census_settings]
+    relations:
+      - {to: Component, kind: many-to-one, via: component_id}
+      - {to: Question, kind: one-to-many, via: election_id}
+      - {to: Voter, kind: one-to-many, via: election_id}
+  Question:
+    fields: [election_id, body, question_type, max_votable_options]
+    relations:
+      - {to: Election, kind: many-to-one, via: election_id}
+      - {to: ResponseOption, kind: one-to-many, via: question_id}
+      - {to: Vote, kind: one-to-many, via: question_id}
+  ResponseOption:
+    fields: [question_id, title, votes_count]
+    relations:
+      - {to: Question, kind: many-to-one, via: question_id}
+      - {to: Vote, kind: one-to-many, via: response_option_id}
+  Voter:
+    fields: [election_id, data]
+    relations:
+      - {to: Election, kind: many-to-one, via: election_id}
+  Vote:
+    fields: [question_id, response_option_id, voter_uid]
+    relations:
+      - {to: Question, kind: many-to-one, via: question_id}
+      - {to: ResponseOption, kind: many-to-one, via: response_option_id}
+  Meeting:
+    fields: [id, title, description, start_time, end_time, type_of_meeting, registration_type, private_meeting, transparent, published_at, closed_at, withdrawn_at, closing_visible, attendees_count, location, online_url]
+    relations:
+      - {to: Component, kind: many-to-one, via: component}
+      - {to: Registration, kind: one-to-many, via: meeting_id}
+      - {to: Invite, kind: one-to-many, via: meeting_id}
+      - {to: Agenda, kind: one-to-one, via: meeting_id}
+  Registration:
+    fields: [meeting_id, user_id, code, status, public_participation]
+    relations:
+      - {to: Meeting, kind: many-to-one, via: meeting_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  Invite:
+    fields: [meeting_id, user_id]
+    relations:
+      - {to: Meeting, kind: many-to-one, via: meeting_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  Agenda:
+    fields: [meeting_id, title, items]
+    relations:
+      - {to: Meeting, kind: many-to-one, via: meeting_id}
+  Report:
+    fields: [id, user_id, decidim_moderation_id, reason]
+    relations:
+      - {to: Moderation, kind: many-to-one, via: decidim_moderation_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  Moderation:
+    fields: [id, decidim_reportable_id, decidim_reportable_type, decidim_participatory_space_id, hidden_at, reported_content, report_count]
+    relations:
+      - {to: Report, kind: one-to-many, via: decidim_moderation_id}
+      - {to: UserModeration, kind: one-to-many, via: user_id}
+  UserModeration:
+    fields: [user_id, blocked]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  UserBlock:
+    fields: [user_id, blocked_user_id]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: User, kind: many-to-one, via: blocked_user_id}
+  Proposal:
+    fields: [id, title, body, component_id, published_at, status_published_at, withdrawn_at, proposal_status_id, proposal_votes_count, comments_count, likes_count, undecided]
+    relations:
+      - {to: Component, kind: many-to-one, via: component_id}
+      - {to: ProposalStatus, kind: many-to-one, via: proposal_status_id}
+      - {to: ProposalVote, kind: one-to-many, via: proposal_id}
+      - {to: ProposalNote, kind: one-to-many, via: proposal_id}
+      - {to: Amendment, kind: one-to-many, via: decidim_amendable_id}
+  ProposalStatus:
+    fields: [token, name, component_id, gamified]
+    relations:
+      - {to: Component, kind: many-to-one, via: component_id}
+      - {to: Proposal, kind: one-to-many, via: proposal_status_id}
+  ProposalVote:
+    fields: [proposal_id, author_id, temporary]
+    relations:
+      - {to: Proposal, kind: many-to-one, via: proposal_id}
+      - {to: User, kind: many-to-one, via: author_id}
+  Coauthorship:
+    fields: [user_id, resource_id, resource_type, coauthorable_type, coauthorable_id]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Proposal, kind: many-to-one, via: coauthorable_id}
+  ProposalNote:
+    fields: [proposal_id, author_id, body]
+    relations:
+      - {to: Proposal, kind: many-to-one, via: proposal_id}
+      - {to: User, kind: many-to-one, via: author_id}
+  Amendment:
+    fields: [id, state, decidim_amendable_id, decidim_emendation_id, decidim_user_id]
+    relations:
+      - {to: User, kind: many-to-one, via: decidim_user_id}
+  User:
+    fields: [id, email, name, nickname, admin, blocked, official, roles, decidim_organization_id, locale, tos_agreement, accepted_tos_version, invited_by_id, invitation_accepted_at, password_updated_at]
+    relations:
+      - {to: Identity, kind: one-to-many, via: user_id}
+      - {to: Authorization, kind: one-to-many, via: user_id}
+      - {to: Notification, kind: one-to-many, via: user_id}
+      - {to: Follow, kind: one-to-many, via: user_id}
+      - {to: Like, kind: one-to-many, via: user_id}
+  Authorization:
+    fields: [user_id, name, metadata]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Identity:
+    fields: [user_id, provider, uid]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Follow:
+    fields: [user_id, followable_id, followable_type]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Like:
+    fields: [user_id, likeable_id, likeable_type]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Notification:
+    fields: [user_id, resource_id, resource_type, event_name]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+contracts:
+  space-scoping:
+    kind: http
+    producer: spaces
+    consumers: [proposals, meetings, budgets, elections]
+    idempotency: "components inherit space publication and access_mode; reads repeat safely (SPA-R01, SPA-R03)"
+    rules: "Components inside a space inherit organization and publication -> SPA-R01, SPA-R03, SPA-R07, PRP-R01, MTG-R01, BDG-R01, ELC-R01"
+  content-reporting:
+    kind: http
+    producer: [proposals, meetings, budgets, elections, users]
+    consumers: [moderation]
+    idempotency: "one report per user per moderation enforced by uniqueness (MOD-R01)"
+    rules: "Reportable resources file reports grouped into moderations -> MOD-R01, MOD-R02, MOD-R03, MOD-R06, MOD-R11"
+  moderation-hide:
+    kind: http
+    producer: moderation
+    consumers: [proposals, meetings, budgets, elections, users]
+    idempotency: "hide/unhide only flips hidden_at; repeated calls are no-ops (MOD-R04, MOD-R05)"
+    rules: "Hidden resources are excluded from listings until unhidden -> MOD-R04, MOD-R05, MOD-R07, MOD-R08, MOD-R09"
+  event-notifications:
+    kind: event
+    producer: [proposals, meetings, budgets, elections, moderation]
+    consumers: [users]
+    idempotency: "one notification per user per resource event; re-fires create duplicates only if event repeats (USR-R07)"
+    on_failure: "notification write failure is logged and does not roll back the triggering content change (USR-R07)"
+    rules: "Resource events create per-user notifications marked read on view -> USR-R06, USR-R07"
+  omniauth-login:
+    kind: http
+    producer: users
+    consumers: ["OmniAuth identity providers"]
+    idempotency: "identities keyed by provider+uid so re-login resolves the same user (USR-R03)"
+    rules: "OAuth identities are stored per provider and uid -> USR-R03, USR-R09"
+  census-check:
+    kind: http
+    producer: elections
+    consumers: ["CSV census providers"]
+    idempotency: "census manifests are pluggable providers read per election; repeated checks are read-only (ELC-R10)"
+    rules: "Census-gated anonymous voting resolves voter identity -> ELC-R08, ELC-R10"
+  mail-delivery:
+    kind: job
+    producer: users
+    consumers: ["SMTP mail server"]
+    idempotency: "each notification email is generated once per notification record"
+    on_failure: "failed sends are retried by the job backend; the notification record persists regardless (USR-R07)"
+    rules: "Notification preferences gate email delivery per type -> USR-R07"
+external:
+  - OmniAuth identity providers
+  - SMTP mail server
+  - Elasticsearch (optional search)
+  - CSV census providers
+structure:
+  - "decidim-*/ module engines under the Rails app"
+  - "db/migrate organization-scoped schema"

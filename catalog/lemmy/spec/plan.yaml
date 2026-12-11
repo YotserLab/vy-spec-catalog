@@ -1,0 +1,211 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "lemmy_api Axum REST/JSON endpoints over lemmy_db Diesel models (Rust)"
+  db: "PostgreSQL single database; pictrs sidecar for images; SMTP for mail"
+  federation: "ActivityPub over plain HTTP inboxes with a DB-backed per-instance send queue (NF05)"
+  background: "scheduled tasks for rank recompute, ban/block expiry, scheduled posts and content purge (NF02, NF04)"
+decisions:
+  D01:
+    decision: "Single Rust backend (lemmy_api + lemmy_server) serving both the web API and ActivityPub federation, with PostgreSQL as the only datastore"
+    because: "Multi-row writes must be atomic across domains (NF03), which a shared database transaction model guarantees; splitting into microservices would force distributed transactions for no federation benefit"
+    rejected: "microservices split per domain (rejected: NF03 favors one transactional store); separate federation service (rejected: federation shares the same tables and actor keys)"
+    accepted_loss: "API and federation share one deployable, so scaling and release coupling are coarser"
+    revisit_when: "federation or API load requires independent scaling beyond what vertical growth provides"
+  D02:
+    decision: "Federation outbound delivery uses a Postgres-backed per-instance queue with bounded workers instead of an external message broker"
+    because: "NF05 requires bounded per-target-instance concurrency and durable retry state; SentActivity and FederationQueueState rows already model exactly that, and an external broker adds operational cost with no NF requirement"
+    rejected: "Kafka/RabbitMQ/Redis queue (rejected: no NF mandates a broker; DB queue keeps federation state inspectable and transactional with content writes)"
+    accepted_loss: "Queue throughput is limited by database polling; backoff is coarse-grained"
+    revisit_when: "queue latency or worker throughput becomes a measured bottleneck under federation load"
+  D03:
+    decision: "Content aggregates (score, counts, ranks) are denormalized onto post/comment/community/person rows and maintained by DB triggers plus a 10-minute batch recompute"
+    because: "NF04 and VOT-R07 require cheap reads of scores and ranks; trigger maintenance avoids write amplification in request handlers"
+    rejected: "computing ranks at read time (rejected: VOT-R08..R13 formulas over every row would not meet listing performance expectations)"
+    accepted_loss: "denormalized values can drift between trigger updates and batch recompute"
+    revisit_when: "drift causes user-visible ranking errors not corrected by the batch job"
+  D04:
+    decision: "All federation traffic is ActivityPub JSON over signed HTTPS inboxes; remote objects are cached as local rows keyed by ap_id"
+    because: "ActivityPub is the federation protocol the ecosystem speaks; caching objects locally (FED-R05 dedup, FED-R09 federation_pending) keeps reads fast and offline-tolerant"
+    rejected: "custom federation protocol or event-sourced replication (rejected: no NF requires either; interoperability demands ActivityPub)"
+    accepted_loss: "remote content availability depends on refetching; deleted remote objects may linger"
+    revisit_when: "a supported federation protocol other than ActivityPub emerges in the ecosystem"
+data_model:
+  Person:
+    fields: [id, name, display_name, avatar, banner, bio, ap_id, local, public_key, private_key, inbox_url, bot_account, deleted, instance_id, matrix_user_id, post_count, post_score, comment_count, comment_score]
+    relations:
+      - {to: Instance, kind: many-to-one, via: instance_id}
+  LocalUser:
+    fields: [id, person_id, password_encrypted, email, email_verified, accepted_application, admin, show_nsfw, totp_2fa_secret, totp_2fa_enabled, private_messages_enabled, invited_by_local_user_id, default_listing_type, default_post_sort_type, default_comment_sort_type, interface_language]
+    relations:
+      - {to: Person, kind: many-to-one, via: person_id}
+      - {to: LocalUser, kind: many-to-one, via: invited_by_local_user_id}
+  LoginToken:
+    fields: [token, user_id, published_at, ip, user_agent, feed_only]
+    relations:
+      - {to: LocalUser, kind: many-to-one, via: user_id}
+  LocalUserInvite:
+    fields: [id, token, local_user_id, max_uses, uses_count, expires_at, published_at]
+    relations:
+      - {to: LocalUser, kind: many-to-one, via: local_user_id}
+  RegistrationApplication:
+    fields: [id, local_user_id, answer, admin_id, deny_reason, published_at]
+    relations:
+      - {to: LocalUser, kind: many-to-one, via: local_user_id}
+      - {to: LocalUser, kind: many-to-one, via: admin_id}
+  OAuthProvider:
+    fields: [id, display_name, issuer, client_id, auto_verify_email, account_linking_enabled, enabled, use_pkce, username_claim]
+    relations: []
+  OAuthAccount:
+    fields: [oauth_provider_id, local_user_id, oauth_user_id]
+    relations:
+      - {to: OAuthProvider, kind: many-to-one, via: oauth_provider_id}
+      - {to: LocalUser, kind: many-to-one, via: local_user_id}
+  PasswordResetRequest:
+    fields: [id, token, local_user_id, published_at]
+    relations:
+      - {to: LocalUser, kind: many-to-one, via: local_user_id}
+  Community:
+    fields: [id, name, title, summary, sidebar, icon, banner, nsfw, removed, deleted, local_removed, ap_id, local, public_key, private_key, inbox_url, followers_url, moderators_url, featured_url, posting_restricted_to_mods, visibility, instance_id, subscribers, subscribers_local, post_upvotes, post_downvotes, comment_upvotes, comment_downvotes]
+    relations:
+      - {to: Instance, kind: many-to-one, via: instance_id}
+  CommunityActions:
+    fields: [person_id, community_id, followed_at, follow_state, follow_approver_id, follow_activity_id, blocked_at, became_moderator_at, received_ban_at, ban_expires_at, notifications]
+    relations:
+      - {to: Person, kind: many-to-one, via: person_id}
+      - {to: Community, kind: many-to-one, via: community_id}
+      - {to: Person, kind: many-to-one, via: follow_approver_id}
+  CommunityLanguage:
+    fields: [community_id, language_id]
+    relations:
+      - {to: Community, kind: many-to-one, via: community_id}
+  MultiCommunity:
+    fields: [id, creator_id, name, ap_id, local, deleted, subscribers, subscribers_local]
+    relations:
+      - {to: Person, kind: many-to-one, via: creator_id}
+  Post:
+    fields: [id, name, url, body, creator_id, community_id, removed, locked, deleted, nsfw, ap_id, local, language_id, featured_community, featured_local, published_at, scheduled_publish_time_at, newest_comment_time_at, newest_comment_time_necro_at, comments, score, upvotes, downvotes, hot_rank, hot_rank_active, controversy_rank, scaled_rank, federation_pending, thumbnail_url, alt_text]
+    relations:
+      - {to: Person, kind: many-to-one, via: creator_id}
+      - {to: Community, kind: many-to-one, via: community_id}
+  Comment:
+    fields: [id, creator_id, post_id, community_id, content, path, removed, deleted, locked, distinguished, ap_id, local, language_id, published_at, score, upvotes, downvotes, child_count, hot_rank, controversy_rank, federation_pending]
+    relations:
+      - {to: Person, kind: many-to-one, via: creator_id}
+      - {to: Post, kind: many-to-one, via: post_id}
+      - {to: Community, kind: many-to-one, via: community_id}
+      - {to: Comment, kind: one-to-many, via: path}
+  PostActions:
+    fields: [person_id, post_id, read_at, saved_at, voted_at, hidden_at, vote_is_upvote, notifications, read_comments_at, read_comments_amount]
+    relations:
+      - {to: Person, kind: many-to-one, via: person_id}
+      - {to: Post, kind: many-to-one, via: post_id}
+  CommentActions:
+    fields: [person_id, comment_id, voted_at, saved_at, vote_is_upvote]
+    relations:
+      - {to: Person, kind: many-to-one, via: person_id}
+      - {to: Comment, kind: many-to-one, via: comment_id}
+  PrivateMessage:
+    fields: [id, creator_id, recipient_id, content, deleted, removed, deleted_by_recipient, ap_id, local, published_at]
+    relations:
+      - {to: Person, kind: many-to-one, via: creator_id}
+      - {to: Person, kind: many-to-one, via: recipient_id}
+  Instance:
+    fields: [id, domain, software, version, published_at, updated_at]
+    relations: []
+  FederationAllowList:
+    fields: [id, instance_id, published_at, updated_at]
+    relations:
+      - {to: Instance, kind: many-to-one, via: instance_id}
+  FederationBlockList:
+    fields: [id, instance_id, expires_at, published_at, updated_at]
+    relations:
+      - {to: Instance, kind: many-to-one, via: instance_id}
+  ReceivedActivity:
+    fields: [ap_id, published_at]
+    relations: []
+  SentActivity:
+    fields: [id, ap_id, data, sensitive, actor_type, actor_apub_id, send_all_instances, send_community_followers_of, send_inboxes, published_at]
+    relations: []
+  FederationQueueState:
+    fields: [id, instance_id, last_successful_id, last_successful_published_time_at, fail_count, last_retry_at]
+    relations:
+      - {to: Instance, kind: many-to-one, via: instance_id}
+      - {to: SentActivity, kind: many-to-one, via: last_successful_id}
+  Report:
+    fields: [id, creator_id, target_id, target_kind, original_content, reason, resolved, resolver_id, violates_instance_rules, conclusion, published_at]
+    relations:
+      - {to: Person, kind: many-to-one, via: creator_id}
+      - {to: Person, kind: many-to-one, via: resolver_id}
+  Modlog:
+    fields: [id, kind, is_revert, mod_id, reason, target_person_id, target_community_id, target_post_id, target_comment_id, target_instance_id, expires_at, bulk_action_parent_id, child_count, published_at]
+    relations:
+      - {to: Person, kind: many-to-one, via: mod_id}
+      - {to: Modlog, kind: many-to-one, via: bulk_action_parent_id}
+  InstanceActions:
+    fields: [person_id, instance_id, received_ban_at, ban_expires_at, blocked_communities_at, blocked_persons_at]
+    relations:
+      - {to: Person, kind: many-to-one, via: person_id}
+      - {to: Instance, kind: many-to-one, via: instance_id}
+  CommunityBan:
+    fields: [person_id, community_id, received_ban_at, ban_expires_at]
+    relations:
+      - {to: Person, kind: many-to-one, via: person_id}
+      - {to: Community, kind: many-to-one, via: community_id}
+  Vote:
+    fields: [person_id, item_id, item_kind, vote_is_upvote, voted_at]
+    relations:
+      - {to: Person, kind: many-to-one, via: person_id}
+  PersonActions:
+    fields: [person_id, target_id, followed_at, blocked_at, follow_pending, noted_at, note, voted_at, upvotes, downvotes]
+    relations:
+      - {to: Person, kind: many-to-one, via: person_id}
+  RankStats:
+    fields: [score, upvotes, downvotes, hot_rank, hot_rank_active, controversy_rank, scaled_rank, interactions_month]
+    relations: []
+contracts:
+  federation_inbox:
+    kind: http
+    producer: "remote ActivityPub instances"
+    consumers: [federation]
+    idempotency: "deduplicated by activity ap_id; a repeated id cannot be inserted (FED-R05)"
+    rules: [FED-R01, FED-R05, FED-R06, FED-R08, FED-R15]
+  federation_outbox:
+    kind: queue
+    producer: federation
+    consumers: ["remote ActivityPub instances"]
+    idempotency: "each SentActivity row is one queued delivery keyed by ap_id; retries reuse the same row"
+    on_failure: "exponential backoff 1.25^(fail_count-1) capped at one day, unbounded retries; dead or disallowed instances get no workers (FED-R07, FED-R13)"
+    rules: [FED-R07, FED-R09, FED-R10, FED-R13]
+  account_api:
+    kind: http
+    producer: accounts
+    consumers: ["lemmy-ui client"]
+    idempotency: "registration rejects duplicate names and emails; login is stateless per request (ACC-R05, ACC-R09)"
+    rules: [ACC-R01, ACC-R04, ACC-R05, ACC-R09, ACC-R10]
+  oauth_login:
+    kind: http
+    producer: "OAuth identity providers"
+    consumers: [accounts]
+    idempotency: "authorization code is single-use at the provider; account link by verified email only (ACC-R12)"
+    rules: [ACC-R11, ACC-R12]
+  email_notifications:
+    kind: job
+    producer: accounts
+    consumers: ["SMTP relay"]
+    idempotency: "verification state lives on LocalUser.email_verified; resend regenerates a token"
+    on_failure: "a failed send leaves verify_email_sent pending and the resend endpoint retries (ACC-R08)"
+    rules: [ACC-R07, ACC-R08]
+  content_api:
+    kind: http
+    producer: content
+    consumers: ["lemmy-ui client"]
+    idempotency: "post/comment create is guarded by honeypot and uniqueness; edits are creator-only (CNT-R05, CNT-R08)"
+    rules: [CNT-R01, CNT-R05, CNT-R07, CNT-R08, CNT-R09]
+  pictrs_media:
+    kind: http
+    producer: "pictrs image server"
+    consumers: [content, communities, accounts]
+    idempotency: "image references are stored URLs; deleted content purges associated images (MOD-R12)"
+    rules: [MOD-R12, CNT-R15]
+external: ["remote ActivityPub instances", "OAuth identity providers", "SMTP relay", "pictrs image server", "lemmy-ui client"]
+structure: "na: cataloged spec, not a source tree; upstream layout is crates/ (lemmy_api, lemmy_server, lemmy_db) plus lemmy-ui frontend"

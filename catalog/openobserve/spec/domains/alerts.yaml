@@ -1,0 +1,89 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: alerts
+prefix: ALT
+summary: "Alert rules evaluated on schedules or real time that notify destinations and manage incidents, downtimes and muting."
+patterns: [state-machine, strategy, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      context: openobserve_core::alerts::lifecycle
+      states: [config::meta::alerts::ack::AckAction, openobserve_core::alerts::ack]
+      transitions: [openobserve_core::alerts::recovery, openobserve_core::alerts::downtimes]
+    evidence: ["src/core/src/alerts/lifecycle.rs", "src/config/src/meta/alerts/ack.rs", "src/core/src/alerts/recovery.rs"]
+    note: "firing-cycle hooks drive clear/view/enable transitions and Slack outbox marking"
+  strategy:
+    roles:
+      context: openobserve_core::alerts::notifications::send
+      strategy: config::meta::destinations::DestinationType
+      impls: [Http, Email, Sns, SlackApp]
+    evidence: ["src/config/src/meta/destinations.rs", "src/core/src/alerts/notifications/send.rs"]
+    note: "destination type enum selects notification transport per alert"
+  embedded-queue:
+    roles:
+      queue: infra::scheduler::scheduled_jobs
+      workers: [jobs::job::scheduler, jobs::job::downtimes, jobs::job::incidents]
+      claim: "FOR UPDATE SKIP LOCKED"
+    evidence: ["src/infra/src/scheduler/postgres.rs", "src/jobs/src/job/scheduler.rs"]
+    note: "alert evaluation and housekeeping jobs claimed via row locks inside the app"
+entities:
+  Alert:
+    - name
+    - org_id
+    - stream_name
+    - query_condition
+    - trigger_condition
+    - destinations
+    - enabled
+    - creates_incident
+  Incident:
+    - alert_id
+    - state
+    - timeline
+    - assignee
+  Downtime:
+    - scope
+    - schedule
+    - status
+  Destination:
+    - type
+    - config
+    - credentials
+states:
+  Alert: "created -> enabled -> firing -> resolved -> disabled"
+  Incident: "open -> acknowledged -> resolved"
+permissions:
+  org_admin: [manage_alerts, manage_destinations, manage_downtimes, manage_incidents]
+  editor: [manage_alerts, manage_destinations, manage_downtimes, manage_incidents]
+  viewer: [view_alerts, view_incidents]
+  service_account: [manage_alerts, view_alerts]
+  root_admin: [manage_all_alerts]
+rules:
+  ALT-R01: An alert defines a query condition (SQL query over a stream) and a trigger condition (evaluation frequency, threshold, silence period).
+  ALT-R02: Alerts evaluate on a fixed frequency (minutes or cron) or in real-time mode over incoming data.
+  ALT-R03: When the trigger condition matches, the alert fires and notifies its configured destinations such as email, Slack, PagerDuty or webhook.
+  ALT-R04: Alerts can automatically create incidents that track state, timeline events and support acknowledge and resolve transitions.
+  ALT-R05: Recovery notifications are sent when the condition clears, controlled by notify_on_recovery and keep_firing_for settings.
+  ALT-R06: Downtimes and mute windows suppress notifications for matching alerts during scheduled one-time or recurring periods.
+  ALT-R07: Notification destinations are org-level resources with type-specific configs; credentials are stored encrypted.
+  ALT-R08: Warning, firing and recovery levels can route to different destination sets.
+  ALT-R09: Alert definitions are versioned and record owner, last_edited_by and updated_at.
+  ALT-R10: Evaluation persists last triggered and last satisfied timestamps per alert for staleness and flapping detection.
+  ALT-R11: Composite alerts combine child alerts with their own trigger logic and deduplicate notifications.
+use_cases:
+  ALT-UC01:
+    priority: P1
+    story: Editor creates an alert on error count and gets notified
+    rules: [ALT-R01, ALT-R02, ALT-R03, ALT-R07]
+    acceptance:
+      - "Given an editor and a Slack destination, when an alert on error count crosses its threshold at the next evaluation, then a notification is sent to Slack"
+  ALT-UC02:
+    priority: P2
+    story: On-call acknowledges and resolves an incident
+    rules: [ALT-R04, ALT-R06]
+    acceptance:
+      - "Given a firing alert that created an incident, when a responder acknowledges it during a scheduled downtime, then the incident state updates and notifications stay muted"
+edge_cases:
+  - "Alert fires while downtime active -> ALT-R06"
+  - "Condition flaps between evaluations -> ALT-R10"
+  - "Destination credentials missing -> ALT-R07"

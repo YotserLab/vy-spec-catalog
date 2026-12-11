@@ -1,0 +1,172 @@
+domain: revisions
+prefix: REV
+summary: Flag revision lifecycle with review cycles, publish gates, the two landing engines, deferred publishing, reverts and stranded-merge recovery.
+patterns: [state-machine, adapter]
+pattern_details:
+  state-machine:
+    roles:
+      context: FeatureRevision
+      states: [draft, pending-review, approved, changes-requested, published]
+      guards: [governanceGates, landAuthority, featureDraftAuthority]
+    evidence: ["packages/back-end/src/models/FeatureRevisionModel.ts", "packages/back-end/src/revisions/"]
+    note: "status transitions gated by authority checks before a revision may land"
+  adapter:
+    roles:
+      port: EntityRevisionAdapter
+      impls: [saved-group.adapter, sdk-connection.adapter, config.adapter, constant.adapter]
+    evidence: ["packages/back-end/src/revisions/EntityRevisionAdapter.ts", "packages/back-end/src/revisions/adapters/"]
+    note: "per-entity adapters expose draft and land operations to the shared revision engine"
+entities:
+  FeatureRevision:
+  - organization
+  - feature_id
+  - version
+  - status
+  - base_version
+  - target
+  - comment
+  - published_by
+  - review_cycle
+  - auto_publish_on_approval
+  - scheduled_publish_at
+  - date_created
+  - date_updated
+  GenericRevision:
+  - id
+  - organization
+  - target
+  - status
+  - changes
+  - base_version
+  - review_cycle
+  ReviewVerdict:
+  - reviewer
+  - decision
+  - review_cycle
+  - date_created
+states:
+  FeatureRevision: draft -> pending_review -> approved -> merged
+  GenericRevision: draft -> pending_review -> approved -> merged
+permissions:
+  admin:
+  - publish_all_revisions
+  - bypass_approval
+  - revert_features
+  experimenter:
+  - create_revision
+  - submit_for_review
+  - review_revision
+  - publish_revision
+  engineer:
+  - create_revision
+  - submit_for_review
+  - review_revision
+  - publish_revision
+  - revert_features
+  project_admin:
+  - create_revision
+  - submit_for_review
+  - publish_revision
+  - bypass_approval
+  viewer:
+  - view_revisions
+rules:
+  REV-R01: A proposed change to a live flag becomes a feature revision addressed by organization, feature_id and a monotonically increasing
+    version, carrying a full target snapshot of rules, environment settings, prerequisites and base config.
+  REV-R02: Revision status moves draft to pending_review to approved or changes_requested, then to merged on publish or discarded on close;
+    verdicts can flip between approved and changes_requested, and recall returns the revision to draft.
+  REV-R03: Every return into the review group increments review_cycle and verdicts bind to the cycle they were formed in, so a stale approval
+    from a retracted round can never satisfy a resubmitted draft.
+  REV-R04: When the organization requires review, publishing demands an approval verdict on the current review_cycle unless the caller holds
+    the bypass approval policy for that flag family.
+  REV-R05: Authority is judged on two different bases; draft, review, recall and discard actions check the revision's target snapshot while
+    publish, revert, archive and rebase actions check the live entity with an explicit scope.
+  REV-R06: The feature engine lands by writing the guarded feature first, updating satellites, re-fencing on the feature's date_updated and
+    claiming the revision merged last, registering a rewind at each step.
+  REV-R07: The feature writer requires a compare-and-swap on date_updated; a lost CAS or a stale baseline aborts the publish with a conflict,
+    nothing written and the revision reopened.
+  REV-R08: Before writing, landing asserts the live entity is unchanged since the caller read it and that this revision is still the newest
+    merged one; a newer landing invalidates older pending publishes.
+  REV-R09: On mid-landing failure, compensation restores satellites and the entity only if live still holds what this publish wrote, and the
+    revision is reopened last so an open draft never coexists with its already-landed state.
+  REV-R10: The generic engine for configs, constants and saved groups claims merged first then writes the entity; a crash strands a claimed
+    revision with unchanged live state and republish routes through stranded-merge recovery.
+  REV-R11: Stranded-merge recovery re-applies only when live still matches the revision's base; a rival landing in between refuses recovery
+    and requires a manual rebase, and bulk publishing has no automatic recovery at all.
+  REV-R12: A revision can be armed to auto-publish on approval, scheduled for a future date, or both; arming captures acknowledgment
+    fingerprints of the content, so content changed after arming cannot publish under that consent.
+  REV-R13: A changes_requested verdict disarms auto-publish and scrubs the schedule; scheduled publish failures retry with backoff and
+    terminal failure parks the schedule, emits publish_failed and leaves the draft open.
+  REV-R14: Revert builds a revision that restores a previously published state and immediately publishes it, requiring revert authority on
+    every affected environment; restored values that mismatch the value type or JSON schema return warnings that must be acknowledged.
+  REV-R15: A publish that lands dispatches change events and refreshes the SDK payload for the affected environments as the final satellite
+    step.
+use_cases:
+  REV-UC01:
+    priority: P1
+    story: Experimenter edits a flag, gets review and publishes to production
+    rules:
+    - REV-R01
+    - REV-R02
+    - REV-R04
+    - REV-R05
+    acceptance:
+    - Given an organization requiring review, when a draft is submitted, then it reaches pending_review and cannot merge before an approval
+      on the same review cycle
+    - Given an approved revision, when the publisher holds publish authority on the live flag's environments, then the publish lands and the
+      revision becomes merged
+  REV-UC02:
+    priority: P1
+    story: Two publishers race to land conflicting revisions
+    rules:
+    - REV-R07
+    - REV-R08
+    acceptance:
+    - Given two open revisions on the same flag, when both publishers act, then the second landing loses the compare-and-swap and its publish
+      aborts with nothing written
+    - Given a stale baseline read, when landing is attempted, then the conflict check refuses before any entity write
+  REV-UC03:
+    priority: P1
+    story: A landing fails halfway and heals itself
+    rules:
+    - REV-R06
+    - REV-R09
+    - REV-R11
+    acceptance:
+    - Given a feature publish that fails after the entity write, when compensation runs, then live state is restored and the revision is
+      reopened last
+    - Given a generic revision claimed merged whose entity write never landed, when it is republished, then stranded-merge recovery
+      re-applies it only if live still matches its base
+  REV-UC04:
+    priority: P2
+    story: Reviewer recalls a submitted draft and the old verdict is neutralized
+    rules:
+    - REV-R02
+    - REV-R03
+    acceptance:
+    - Given a pending_review revision that is recalled and resubmitted, when the previous approval verdict is evaluated, then it belongs to
+      the old review_cycle and cannot satisfy the new one
+  REV-UC05:
+    priority: P2
+    story: Engineer arms a draft to auto-publish on approval
+    rules:
+    - REV-R12
+    - REV-R13
+    acceptance:
+    - Given an armed revision whose content changed after arming, when approval lands, then publish refuses because the fingerprints no
+      longer match
+    - Given a scheduled publish whose job fails terminally, when retries exhaust, then the schedule is parked and the draft stays open
+  REV-UC06:
+    priority: P3
+    story: Engineer reverts a flag to a previous version
+    rules:
+    - REV-R14
+    acceptance:
+    - Given a published feature, when revert is requested, then a revision restoring the older state is created and published immediately
+    - Given a revert that would restore values violating the current JSON schema, when warnings are returned, then the caller must
+      acknowledge them to proceed
+edge_cases:
+- A verdict formed before a recall cannot approve the resubmitted cycle -> REV-R03
+- Recovery refuses when a rival revision landed between the stranded merge and the republish -> REV-R11
+- Compensation reopens the revision only after live state is restored so no open draft coexists with its landed content -> REV-R09
+- Changes-requested on an armed draft both disarms auto-publish and scrubs the scheduled date -> REV-R13

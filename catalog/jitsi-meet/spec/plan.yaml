@@ -1,0 +1,127 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  client: "React/TypeScript web app (lib-jitsi-meet) joining conferences over WebRTC"
+  signaling: "Prosody XMPP server with bundled Lua plugins (MUC rooms, lobby, auth, moderation)"
+  focus: "Jicofo conference focus component selecting media paths and tracking conferences"
+  media: "Jitsi Videobridge (JVB) forwarding WebRTC media over the Colibri protocol"
+  web: "nginx/Caddy terminating TLS and proxying HTTP components to Prosody"
+  nat: "coturn TURN/STUN relay for restrictive networks"
+  auth: "Anonymous JID login or JWT verified against the app secret or ASAP public keys"
+decisions:
+  D01:
+    decision: "XMPP/MUC as the signaling backbone instead of a custom WebSocket protocol."
+    because: "MUC provides rooms, presence, roles and affiliation primitives that the spec maps directly to conferences and participants (CN-R01, PT-R01)."
+    rejected: "A bespoke signaling server speaking a custom room protocol."
+    accepted_loss: "Presence semantics and stanza overhead constrain signaling efficiency."
+    revisit_when: "A lighter-weight protocol is needed for constrained clients or edge deployments."
+  D02:
+    decision: "Server-side enforcement of lobby admission, AV moderation and chat moderation inside Prosody plugins."
+    because: "Clients cannot be trusted to enforce membership or media rules; admin endpoints stay on internal paths (NF04, MD-R13)."
+    rejected: "Client-only enforcement of lobby and moderation rules."
+    accepted_loss: "Moderation logic is split across several Lua plugins rather than one service."
+    revisit_when: "A unified moderation service replaces the per-plugin stanza handlers."
+  D03:
+    decision: "A dedicated ASAP key pair for admin endpoints, separate from user login JWTs."
+    because: "User tokens must never authorize privileged calls such as end-meeting or kick (AU-R07); constraints.infra_forbidden excludes managed SaaS dependencies, so keys are operator-managed."
+    rejected: "Reusing participant JWTs for administrative endpoints."
+    accepted_loss: "Operators manage two key sets and cannot bind admin tokens to a room."
+    revisit_when: "A single scoped-token model with audience separation is adopted upstream."
+data_model:
+  AuthToken:
+    fields: [jwt, issuer, audience, expires_at]
+    relations: []
+  Session:
+    fields: [jid, auth_method, claims, resumed]
+    relations:
+      - {to: Occupant, kind: one-to-one, via: jid}
+  SystemToken:
+    fields: [key_pair, scope, room_binding]
+    relations: []
+  Conference:
+    fields: [room_jid, name, created_by, max_occupants, password_protected, state]
+    relations:
+      - {to: Occupant, kind: one-to-many, via: occupants}
+      - {to: BreakoutRoom, kind: one-to-many, via: breakout_rooms}
+      - {to: LobbyRoom, kind: one-to-one, via: lobby_room}
+  Occupant:
+    fields: [nick, real_jid, role, affiliation, display_name]
+    relations:
+      - {to: ParticipantRole, kind: one-to-one, via: occupant_jid}
+      - {to: MediaState, kind: one-to-many, via: media_states}
+  BreakoutRoom:
+    fields: [name, occupants, main_room]
+    relations:
+      - {to: Conference, kind: many-to-one, via: main_room}
+  LobbyRoom:
+    fields: [room_jid, paired_main_room, state]
+    relations:
+      - {to: Conference, kind: one-to-one, via: paired_main_room}
+      - {to: LobbyRequest, kind: one-to-many, via: requests}
+  LobbyRequest:
+    fields: [occupant_jid, display_name, state]
+    relations:
+      - {to: LobbyRoom, kind: many-to-one, via: lobby_room}
+  AvWhitelist:
+    fields: [media_type, moderator_jids, approved_jids, start_muted]
+    relations:
+      - {to: Conference, kind: many-to-one, via: room}
+  ParticipantRole:
+    fields: [occupant_jid, affiliation, role, features]
+    relations:
+      - {to: Occupant, kind: many-to-one, via: occupant_jid}
+  MediaState:
+    fields: [participant, audio_muted, video_muted, desktop_muted]
+    relations:
+      - {to: ParticipantRole, kind: many-to-one, via: participant}
+contracts:
+  muc_signaling:
+    kind: event
+    producer: conference
+    consumers: [participants, moderation]
+    idempotency: "Join/leave presence is token-bucket rate limited per room with bounded queues so bursts do not flood state (CN-R12, NF01)."
+    on_failure: "Excess joins are rejected and presence updates beyond the queue bounds are deferred or dropped rather than blocking the room (CN-R12)."
+    rules: [CN-R01, CN-R02, CN-R05, CN-R06, CN-R12, PT-R02, PT-R10]
+  jwt_login:
+    kind: http
+    producer: authn
+    consumers: [conference, participants]
+    idempotency: "The same JWT yields the same session claims; malformed or unverifiable tokens are rejected before claim checks (AU-R02, AU-R09)."
+    on_failure: "na: synchronous token verification; failures reject the join, they do not retry."
+    rules: [AU-R01, AU-R02, AU-R03, AU-R04, AU-R05, AU-R06, AU-R08, AU-R10, AU-R11]
+  admin_endpoints:
+    kind: http
+    producer: conference
+    consumers: ["Trusted backend services (jicofo, JaaS)"]
+    idempotency: "System tokens authorize each admin call independently and are intentionally not bound to a room (AU-R07)."
+    on_failure: "na: synchronous authenticated calls; unauthorized or malformed requests are rejected."
+    rules: [AU-R07, CN-R08, CN-R09, CN-R13]
+  lobby_admission:
+    kind: event
+    producer: moderation
+    consumers: [conference, participants]
+    idempotency: "Each lobby admit or deny decision is applied once to the occupant state and recorded on the LobbyRequest (MD-R05)."
+    on_failure: "Denied join attempts are redirected to the lobby room; non-member joins are rejected with a reference to it (MD-R02, MD-R05)."
+    rules: [MD-R01, MD-R02, MD-R04, MD-R05]
+  av_moderation:
+    kind: event
+    producer: moderation
+    consumers: [participants]
+    idempotency: "Whitelists are seeded once when moderation is enabled per media type; re-approving an occupant is a no-op (MD-R06, MD-R07)."
+    on_failure: "Disabling moderation clears the whitelist and restores the previous start-muted value, so no participant stays stuck muted (MD-R08)."
+    rules: [MD-R06, MD-R07, MD-R08, PT-R06]
+  chat_moderation:
+    kind: event
+    producer: moderation
+    consumers: [participants, conference]
+    idempotency: "Moderation, retraction and correction are honored only from the moderator role or the message author and mutate the stored history entry (MD-R09, MD-R10, MD-R11)."
+    on_failure: "Requests from non-privileged occupants are ignored; the history entry remains unchanged (MD-R09, MD-R12, MD-R13)."
+    rules: [MD-R09, MD-R10, MD-R11, MD-R12, MD-R13, PT-R09]
+external:
+  - "Trusted backend services (jicofo, JaaS)"
+  - "ASAP public key server for JWT verification"
+  - "coturn TURN/STUN relay for media transport"
+structure:
+  react/features: "conference UI, lobby, chat and moderation surfaces"
+  modules/prosody-plugins-mod*: "auth, lobby, av-moderation, message-moderation and token plugins"
+  prosody-plugins: "MUC and lobby support plugins"
+  package.json: "build and dependency manifest for the web app"

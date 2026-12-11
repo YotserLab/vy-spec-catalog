@@ -1,0 +1,112 @@
+domain: query
+prefix: QRY
+summary: Read path where the query-frontend splits and caches requests, queriers fan out to ingesters and store-gateways under per-tenant limits, and results are merged and returned.
+patterns: [chain-of-responsibility, cache]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      handler: MetricsQueryMiddleware
+      chain: MergeMetricsQueryMiddlewares
+    evidence: ["pkg/frontend/querymiddleware/roundtrip.go", "pkg/frontend/querymiddleware/split_and_cache.go", "pkg/frontend/querymiddleware/querysharding.go"]
+    note: "each query passes a fixed middleware chain (split, cache, shard, limits) until the downstream handler answers"
+  cache:
+    roles:
+      cache: results_cache
+      store: results cache backend
+    evidence: ["pkg/frontend/querymiddleware/results_cache.go", "pkg/frontend/querymiddleware/generic_query_cache.go"]
+    note: "split query results are cached per interval and shard key"
+entities:
+  QueryRequest:
+  - tenant_id
+  - query
+  - time_range
+  - step
+  - shard_count
+  QuerySplit:
+  - interval
+  - shard
+  - cache_key
+  QueryResult:
+  - series
+  - stats
+  QueryLimit:
+  - max_chunks_per_query
+  - max_fetched_series_per_query
+  - max_blocks_per_store_request
+  - max_query_lookback
+  - max_query_parallelism
+  BlockIndex:
+  - tenant_id
+  - block_id
+  - loaded
+states:
+  QueryRequest: received -> split -> dispatched -> merged -> cached | rejected | limited
+  BlockIndex: unloaded -> loading -> loaded | evicted
+permissions:
+  tenant_reader:
+  - query_metrics
+  - remote_read
+  - list_series
+  operator:
+  - configure_query_limits
+  - configure_cache
+rules:
+  QRY-R01: The query-frontend splits range queries into sub-queries by time interval and PromQL-sharded queries by shard count, then merges the partial results.
+  QRY-R02: A single query fans out to ingesters for in-memory head data and to store-gateways for persisted blocks, merging series from both sources.
+  QRY-R03: A query fetching more chunks than the per-tenant chunk limit, or more series or bytes than configured, is rejected or truncated according to the enforced limit.
+  QRY-R04: Requests asking for data older than the tenant's max query lookback are clamped to the allowed window instead of failing, when the limit is configured.
+  QRY-R05: A store-gateway request references at most the configured number of blocks per call, splitting larger fan-outs into multiple requests.
+  QRY-R06: The number of split or partial sub-queries scheduled in parallel for one input query is capped by the tenant's max query parallelism.
+  QRY-R07: Identical queries are served from the results cache when enabled, keyed by tenant, query and time parameters, with cache TTL configurable per tenant.
+  QRY-R08: Instant, range and remote-read queries all enforce the tenant's retention boundary so data older than retention is never returned.
+  QRY-R09: Store-gateways load block indexes lazily on first access and keep them cached until memory pressure or index changes evict them.
+  QRY-R10: A query against a tenant with federation enabled merges results across all tenant IDs carried in the request, applying per-tenant limits independently.
+  QRY-R11: Metadata queries for series, label names and label values are served by dedicated paths honoring the same lookback and tenant scoping.
+  QRY-R12: Querier workers pull evaluation work from a scheduler queue so frontend replicas stay stateless and work is distributed across the querier pool.
+use_cases:
+  QRY-UC01:
+    priority: P1
+    story: Tenant runs a range query spanning head and block data
+    rules:
+    - QRY-R01
+    - QRY-R02
+    acceptance:
+    - Given a 7-day range query, when the frontend splits it, then sub-queries run in parallel and merge into one result covering ingester and block data
+  QRY-UC02:
+    priority: P1
+    story: Oversized query is bounded by tenant limits
+    rules:
+    - QRY-R03
+    - QRY-R05
+    - QRY-R06
+    acceptance:
+    - Given a query estimated to fetch too many chunks, when executed, then it is rejected under the chunk limit
+    - Given a store request needing 50 blocks, when max per request is 20, then it is split into multiple gateway calls
+  QRY-UC03:
+    priority: P2
+    story: Cached repeat query returns fast
+    rules:
+    - QRY-R07
+    acceptance:
+    - Given an identical range query repeated within TTL, when issued again, then the cached result is returned without re-evaluation
+  QRY-UC04:
+    priority: P2
+    story: Federated query merges tenants
+    rules:
+    - QRY-R10
+    acceptance:
+    - Given federation enabled, when a query carries two tenant IDs, then results from both are merged
+  QRY-UC05:
+    priority: P3
+    story: Lookback clamps old queries
+    rules:
+    - QRY-R04
+    - QRY-R08
+    acceptance:
+    - Given max query lookback of 30d, when a query asks for 90d, then only the last 30d is queried
+edge_cases:
+- Query split producing more parallelism than allowed -> QRY-R06
+- Block index evicted mid-query -> QRY-R09
+- Query beyond retention but inside lookback -> QRY-R08
+- Empty result from one federated tenant -> QRY-R10
+- Cache key collision across tenants -> QRY-R07

@@ -1,0 +1,70 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: ingestion
+prefix: ING
+summary: "Write paths that accept telemetry over HTTP/gRPC endpoints, persist to the write-ahead log and route records into typed streams."
+patterns: [adapter, embedded-queue]
+pattern_details:
+  adapter:
+    roles:
+      adapter: [api::ingest::request::logs::otlp_utf8, api::ingest::request::logs::loki, api::ingest::request::metrics::ingest, api::ingest::request::datadog]
+      adaptee: openobserve_core::ingestion::ingestion_service
+      target: normalized stream records
+    evidence: ["src/api/ingest/src/request/logs/otlp_utf8.rs", "src/api/ingest/src/request/logs/loki.rs", "src/api/grpc/src/handler/grpc/request/otlp.rs", "src/core/src/ingestion/ingestion_service.rs"]
+    note: "OTLP, Loki, Prometheus remote-write and Datadog payloads normalized into one ingestion path"
+  embedded-queue:
+    roles:
+      log: infra::storage::wal
+      workers: [openobserve_ingester, infra::file_list]
+      claim: "FOR UPDATE SKIP LOCKED"
+    evidence: ["src/infra/src/storage/wal.rs", "src/common/src/infra/wal.rs", "src/infra/src/file_list/postgres.rs"]
+    note: "writes persist to WAL then flush via in-app file-list jobs claimed with row locks"
+entities:
+  IngestBatch:
+    - org_id
+    - stream_name
+    - records
+    - auth
+  IngestRecord:
+    - fields
+    - _timestamp
+    - _stream
+states:
+  IngestBatch: "received -> wal_persisted -> flushed -> stored"
+permissions:
+  org_admin: [ingest_data, view_ingest_stats]
+  editor: [ingest_data, view_ingest_stats]
+  viewer: [view_ingest_stats]
+  service_account: [ingest_data]
+  ingested_client: [ingest_data]
+  root_admin: [ingest_data]
+rules:
+  ING-R01: Logs and JSON records are ingested through bulk endpoints that accept arrays of objects with an optional _timestamp in microseconds.
+  ING-R02: OpenTelemetry OTLP endpoints accept protobuf or JSON payloads for logs, metrics and traces under each organization.
+  ING-R03: Prometheus remote-write and Loki-compatible push endpoints are accepted for metrics and logs interoperability.
+  ING-R04: Every ingest request is authenticated by an org ingestion token or user credentials with write permission; unauthenticated writes are rejected.
+  ING-R05: Records are routed to the stream named in the request path; unknown fields are indexed according to the stream's settings.
+  ING-R06: HTTP and gRPC ingestion share the same write pipeline and persist to the write-ahead log before flushing to object storage.
+  ING-R07: Writes are acknowledged after WAL persistence, giving at-least-once semantics so clients can safely retry duplicates.
+  ING-R08: Pipelines attached to the target stream transform records during ingestion before indexing.
+  ING-R09: Per-org and per-token rate limits reject excess writes with a 429 status and Retry-After hint.
+  ING-R10: Records without a timestamp get a server-assigned _timestamp; supplied timestamps outside the queryable range are still stored.
+  ING-R11: Ingest rejection reasons (bad payload, auth failure, rate limit) are recorded for diagnostics without leaking other tenants' data.
+  ING-R12: gRPC streaming ingestion is used by high-throughput clients and applies the same validation as HTTP bulk ingest.
+use_cases:
+  ING-UC01:
+    priority: P1
+    story: Client bulk-posts a batch of log records to a stream
+    rules: [ING-R01, ING-R04, ING-R07]
+    acceptance:
+      - "Given a valid ingestion token, when a client posts an array of JSON records to /api/{org}/{stream}/_json, then records are WAL-persisted and acknowledged for retry safety"
+  ING-UC02:
+    priority: P1
+    story: Collector ships OTLP traces for an org
+    rules: [ING-R02, ING-R05, ING-R06]
+    acceptance:
+      - "Given OTLP protobuf traces posted to the org OTLP endpoint, when accepted, then spans land in the traces stream via the same WAL pipeline"
+edge_cases:
+  - "Empty batch or malformed JSON -> ING-R04, ING-R11"
+  - "Token valid for org A used against org B -> ING-R04"
+  - "Burst exceeding rate limit -> ING-R09"

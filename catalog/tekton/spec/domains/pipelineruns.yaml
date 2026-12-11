@@ -1,0 +1,96 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+domain: pipelineruns
+prefix: PRN
+summary: "PipelineRun execution: resolving the Pipeline, scheduling child TaskRuns across the DAG, enforcing timeouts, lifecycle control and reporting aggregated status."
+patterns: [state, factory]
+pattern_details:
+  state:
+    roles:
+      context: PipelineRun
+      states: [PipelineRunStatus conditions (Succeeded, Failed, Running, Cancelled)]
+    evidence: ["pkg/apis/pipeline/v1/pipelinerun_types.go", "pkg/reconciler/pipelinerun/pipelinerun.go"]
+    note: "aggregated run status and spec.status control modes (Cancelled, CancelledRunFinally, StoppedRunFinally) drive the lifecycle"
+  factory:
+    roles:
+      factory: Matrix expansion in pipelinerun resources
+      products: [TaskRun specs per matrix combination]
+    evidence: ["pkg/apis/pipeline/v1/matrix_types.go", "pkg/reconciler/pipelinerun/resources/apply.go"]
+    note: "matrix fan-out materializes one TaskRun per parameter combination"
+entities:
+  PipelineRun:
+    - name
+    - namespace
+    - pipeline_ref
+    - pipeline_spec
+    - params
+    - timeouts
+    - task_run_template
+    - task_run_specs
+    - workspaces
+    - artifacts
+    - status
+  PipelineRunStatus:
+    - conditions
+    - pipeline_spec
+    - task_runs
+    - child_references
+    - results
+    - finally
+  TimeoutFields:
+    - pipeline
+    - tasks
+    - finally
+states:
+  PipelineRun: "absent -> pending -> running -> succeeded | completed | failed | cancelled | timed_out"
+permissions:
+  pipeline_operator: [create, read, update, delete]
+  ci_automation: [create, read, update, delete]
+  pipeline_author: [read]
+  viewer: [read]
+rules:
+  PRN-R01: A PipelineRun references its Pipeline by pipelineRef (Pipeline or ClusterPipeline, optionally remote) or embeds a pipelineSpec; at most one may be set.
+  PRN-R02: Params supplied to the PipelineRun must satisfy the Pipeline's declared params; missing required params fail with ParameterMissing.
+  PRN-R03: timeouts.pipeline bounds the whole run and must be >= timeouts.tasks + timeouts.finally; task and finally timeouts bound their phases.
+  PRN-R04: spec.status=Cancelled cancels the run immediately; CancelledRunFinally and StoppedRunFinally let running tasks finish and still execute finally tasks.
+  PRN-R05: spec.status=PipelineRunPending postpones scheduling until the status is cleared, marking the run PipelineRunPending.
+  PRN-R06: The controller creates one child TaskRun per scheduled pipeline task (per matrix combination), named via taskRunTemplate naming and recorded in status.childReferences.
+  PRN-R07: The Succeeded condition reports reasons including Started, Running, Succeeded, Completed (with skipped tasks), Failed, Cancelled, PipelineRunPending, PipelineRunStopping and timeout variants.
+  PRN-R08: taskRunSpecs and taskRunTemplate patch fields (retries, timeout, podTemplate, stepSpecs, computeResources) on generated TaskRuns without editing the Pipeline.
+  PRN-R09: status.pipelineSpec records the resolved Pipeline definition and status.results exposes the Pipeline's declared results after completion.
+  PRN-R10: PipelineRun workspaces must bind every workspace the Pipeline declares, matching by name.
+  PRN-R11: Artifacts inputs on the PipelineRun must match names declared in the Pipeline's artifact inputs.
+  PRN-R12: A failed or skipped dependency prevents dependent tasks from scheduling; when-guarded tasks evaluate against current param and result values.
+  PRN-R13: managedBy is immutable and, when set to another controller, exempts the run from default Tekton reconciliation.
+  PRN-R14: Timeout expiry first tries to stop new scheduling; if finally tasks also exceed their timeout the run reports PipelineRunTimeoutRunningFinally.
+use_cases:
+  PRN-UC01:
+    priority: P1
+    story: Operator submits a PipelineRun and watches the DAG execute
+    rules: [PRN-R01, PRN-R02, PRN-R06, PRN-R07]
+    acceptance:
+      - "Given a PipelineRun referencing a Pipeline with params, when submitted, then child TaskRuns appear per task and the run reaches Succeeded or Completed"
+      - "Given a task skipped by a when expression, when the run finishes, then the Succeeded reason is Completed rather than Succeeded"
+  PRN-UC02:
+    priority: P1
+    story: Operator cancels a long-running PipelineRun but keeps finally cleanup
+    rules: [PRN-R04, PRN-R14]
+    acceptance:
+      - "Given CancelledRunFinally, when set, then no new tasks start, running tasks finish and finally tasks execute before the run reports cancelled"
+  PRN-UC03:
+    priority: P2
+    story: Automation overrides task retries and pod settings per run
+    rules: [PRN-R08]
+    acceptance:
+      - "Given taskRunSpecs targeting task 'build', when the PipelineRun is created, then the generated TaskRun carries the overridden retries and podTemplate"
+  PRN-UC04:
+    priority: P3
+    story: Operator holds a PipelineRun pending until approval
+    rules: [PRN-R05]
+    acceptance:
+      - "Given status PipelineRunPending, when set at creation, then no TaskRuns are created until the field is cleared"
+edge_cases:
+  - "PipelineRun sets both pipelineRef and pipelineSpec -> PRN-R01"
+  - "Required pipeline param missing -> PRN-R02"
+  - "timeouts.pipeline smaller than tasks + finally -> PRN-R03"
+  - "Referenced Pipeline does not exist -> PRN-R01"
+  - "Run cancelled while finally tasks still execute -> PRN-R14"

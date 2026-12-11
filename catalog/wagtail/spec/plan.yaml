@@ -1,0 +1,79 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  framework: "Django (Python) CMS with the Wagtail admin and explorer"
+  db: "relational database through the Django ORM (SQLite, PostgreSQL or MySQL)"
+  tree: "materialized path columns (path, depth, numchild) for page and collection trees"
+  media: "Pillow-based image processing with on-demand renditions and pluggable storage backends"
+  jobs: "scheduled task runner (admin-triggered or Celery beat) for go-live publishing"
+decisions:
+  D01:
+    decision: "Store the page tree as a materialized path with depth and child counts"
+    because: "PAG-R01..R03 need subtree queries, slug uniqueness among siblings and fast ancestor walks for permission checks (NF02)"
+    rejected: "adjacency-list parent pointers or nested-set intervals"
+    accepted_loss: "every tree move rewrites paths of the whole subtree"
+    revisit_when: "tree depth or fan-out makes path rewrites a measured bottleneck"
+  D02:
+    decision: "Keep one generic Revision model storing complete serialized JSON content for pages and opt-in snippets"
+    because: "NF01 requires any past state to be rebuilt; REV-R01/R10/R12 show pages and snippets share the same revision machinery"
+    rejected: "per-model version tables or diffs"
+    accepted_loss: "revision rows duplicate full content and grow with edit frequency"
+    revisit_when: "storage cost of full snapshots outweighs rebuild simplicity"
+  D03:
+    decision: "Model moderation as ordered workflow tasks bound to a content object, with per-task state machines and an audit log"
+    because: "WFL-R01..R07 require ordered approvals, group tasks, reject-to-needs-changes and a complete audit trail inside transactions (NF03)"
+    rejected: "a single draft/published flag or external ticketing for approvals"
+    accepted_loss: "workflows only cover content moderation, not arbitrary business processes"
+    revisit_when: "non-content objects need the same moderation engine"
+  D04:
+    decision: "Generate image renditions on demand from filter specs and cache the results"
+    because: "MED-R05 shows renditions are produced lazily per request and cached, avoiding storage of every crop upfront"
+    rejected: "eager generation of all rendition variants at upload"
+    accepted_loss: "first request per rendition pays generation latency"
+    revisit_when: "latency or storage backends require pre-warming"
+data_model:
+  MediaCollection: {fields: [name, path, depth, numchild], relations: [{to: MediaCollection, kind: many-to-one, via: parent}, {to: Image, kind: one-to-many, via: images}, {to: MediaDocument, kind: one-to-many, via: documents}]}
+  Image: {fields: [title, file, width, height, focal_x, focal_y, collection], relations: [{to: MediaCollection, kind: many-to-one, via: collection}, {to: Rendition, kind: one-to-many, via: renditions}]}
+  MediaDocument: {fields: [title, file, collection], relations: [{to: MediaCollection, kind: many-to-one, via: collection}]}
+  Rendition: {fields: [image, spec, file], relations: [{to: Image, kind: many-to-one, via: image}]}
+  Page: {fields: [path, depth, numchild, slug, title, live, expired, go_live_at, has_unpublished_changes, live_revision, owner, first_published_at, last_published_at], relations: [{to: Page, kind: many-to-one, via: parent}, {to: Revision, kind: many-to-one, via: live_revision}, {to: WorkflowState, kind: one-to-many, via: workflow_states}, {to: GroupPagePermission, kind: one-to-many, via: permissions}]}
+  Site: {fields: [hostname, port, root_page, is_default_site], relations: [{to: Page, kind: many-to-one, via: root_page}]}
+  GroupPagePermission: {fields: [group, page, permission], relations: [{to: Page, kind: many-to-one, via: page}]}
+  Revision: {fields: [id, content_type, base_content_type, object_id, content, object_str, user, created_at, approved_go_live_at]}
+  Snippet: {fields: [model, live, has_unpublished_changes, live_revision, locked_by], relations: [{to: Revision, kind: many-to-one, via: live_revision}, {to: SnippetRevision, kind: one-to-many, via: revisions}]}
+  SnippetRevision: {fields: [revision, snippet], relations: [{to: Revision, kind: many-to-one, via: revision}, {to: Snippet, kind: many-to-one, via: snippet}]}
+  Workflow: {fields: [name, states], relations: [{to: WorkflowState, kind: one-to-many, via: states}]}
+  WorkflowState: {fields: [workflow, content_object, status, current_task_state], relations: [{to: Workflow, kind: many-to-one, via: workflow}, {to: TaskState, kind: one-to-many, via: task_states}]}
+  TaskState: {fields: [task, workflow_state, status, user], relations: [{to: Task, kind: many-to-one, via: task}, {to: WorkflowState, kind: many-to-one, via: workflow_state}]}
+  Task: {fields: [name, actions, group]}
+contracts:
+  admin_http:
+    kind: http
+    producer: [pages, revisions, workflows, media, snippets]
+    consumers: ["content editors and reviewers (Wagtail admin)"]
+    idempotency: "admin actions are guarded by permission checks and state machines; repeated approve calls on a non-in-progress task are rejected"
+    rules: [PAG-R04, PAG-R05, PAG-R06, PAG-R08, PAG-R09, PAG-R10, PAG-R11, WFL-R02, WFL-R03, WFL-R06, WFL-R10, MED-R01, MED-R02, MED-R07, SNP-R01, SNP-R05, SNP-R07]
+  public_page_serving:
+    kind: http
+    producer: pages
+    consumers: ["public site visitors"]
+    idempotency: "GET requests are read-only; site resolution by hostname is deterministic per request"
+    rules: [PAG-R03, PAG-R12, PAG-R13, PAG-R14, MED-R02]
+  scheduled_publish_job:
+    kind: job
+    producer: revisions
+    consumers: [pages]
+    idempotency: "publishing a revision whose go-live time passed is idempotent: live pointer and timestamps are rewritten to the same values"
+    on_failure: "a failed scheduled publish retries on the next run; approved_go_live_at remains set until cleared"
+    rules: [REV-R05, REV-R06, REV-R07, REV-R08, REV-R09]
+  rendition_generation:
+    kind: http
+    producer: media
+    consumers: ["public site visitors", "content editors and reviewers (Wagtail admin)"]
+    idempotency: "renditions are cached by image plus spec, so repeated requests serve the same generated file"
+    rules: [MED-R04, MED-R05, MED-R08]
+external:
+  - "content editors and reviewers (Wagtail admin)"
+  - "public site visitors"
+  - "S3-compatible object storage (optional media backend)"
+  - "CDN or reverse proxy in front of the site (out of scope)"
+structure: "wagtail/ Django app (models, admin, views), wagtail/images, wagtail/documents, wagtail/contrib for optional extensions"

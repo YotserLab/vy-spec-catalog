@@ -1,0 +1,125 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  frontend: "React + TypeScript SPA with local PouchDB database"
+  sync: "PouchDB live-sync replication to remote CouchDB (offline-first, NF01)"
+  backend_current: "CouchDB document store with session auth; v2 server is a Fastify + fastify-gql GraphQL skeleton"
+  future_backend: "Fastify (Node) GraphQL API backed by MongoDB per server/docker-compose"
+  packaging: "Docker Compose dev stacks for frontend+couchdb and server+mongo"
+decisions:
+  D01:
+    decision: "Keep the clinical app offline-first: all reads/writes hit a local PouchDB database that live-syncs to CouchDB."
+    because: "Clinics have unreliable connectivity; the app must work fully offline (NF01, NF05)."
+    rejected: "Online-only REST/GraphQL client with server-side state."
+    accepted_loss: "Conflict resolution and sync lag are delegated to CouchDB rev semantics; no server-side authorization beyond session auth."
+    revisit_when: "The v2 GraphQL server matures enough to own business rules server-side."
+  D02:
+    decision: "Embed visits, diagnoses, care plans, care goals, allergies, notes and related persons inside the patient document."
+    because: "The patient aggregate is the unit of clinical context; embedding avoids joins in an offline document store (PAT-R13)."
+    rejected: "Normalizing every clinical sub-record into separate synced collections."
+    accepted_loss: "Patient documents grow large and every visit save rewrites the whole patient (PAT-R13)."
+    revisit_when: "Document size or write contention becomes a problem."
+  D03:
+    decision: "Keep labs, medications, imagings and appointments as separate relational documents linked by patient id."
+    because: "These records have independent lifecycles and are queried per patient via relational-pouch inverse queries (LAB-R07, MED-R08, IMG-R06, SCH-R08)."
+    rejected: "Embedding request records inside the patient document like visits."
+    accepted_loss: "Cross-record consistency relies on sync rather than transactions."
+    revisit_when: "Multi-record atomic updates become required."
+  D04:
+    decision: "Generate UUID v4 ids and createdAt/updatedAt client-side on every save."
+    because: "Offline clients cannot coordinate id/timestamp assignment; client stamps keep records deterministic (NF02)."
+    rejected: "Server-assigned ids and timestamps."
+    accepted_loss: "Client clocks can skew timestamps; no server-side correction in the frontend scope."
+    revisit_when: "The v2 server takes over persistence and can stamp authoritatively."
+data_model:
+  Patient:
+    fields: ["id: uuid", "code: string", "givenName: string", "familyName: string", "prefix: string", "suffix: string", "fullName: string", "sex: enum", "dateOfBirth: date", "isApproximateDateOfBirth: bool", "preferredLanguage: string", "occupation: string", "type: enum", "bloodType: string", "emails: list", "phoneNumbers: list", "addresses: list", "relatedPersons: list", "allergies: list", "diagnoses: list", "notes: list", "carePlans: list", "careGoals: list", "visits: list", "index: string", "createdAt: datetime", "updatedAt: datetime"]
+    relations:
+      - {to: Allergy, kind: one-to-many, via: allergies}
+      - {to: RelatedPerson, kind: one-to-many, via: relatedPersons}
+      - {to: Note, kind: one-to-many, via: notes}
+      - {to: Diagnosis, kind: one-to-many, via: diagnoses}
+      - {to: CarePlan, kind: one-to-many, via: carePlans}
+      - {to: CareGoal, kind: one-to-many, via: careGoals}
+      - {to: Visit, kind: one-to-many, via: visits}
+      - {to: Appointment, kind: one-to-many, via: patient}
+      - {to: Lab, kind: one-to-many, via: patient}
+      - {to: Medication, kind: one-to-many, via: patient}
+      - {to: Imaging, kind: one-to-many, via: patient}
+      - {to: Incident, kind: one-to-many, via: patient}
+  Allergy:
+    fields: ["id: uuid", "name: string"]
+  RelatedPerson:
+    fields: ["id: uuid", "patientId: ref Patient", "type: enum"]
+    relations:
+      - {to: Patient, kind: many-to-one, via: patientId}
+  Note:
+    fields: ["id: uuid", "date: datetime", "text: string", "deleted: bool"]
+  Diagnosis:
+    fields: ["id: uuid", "name: string", "diagnosisDate: date", "onsetDate: date", "abatementDate: date", "status: enum", "note: string", "visit: ref Visit"]
+    relations:
+      - {to: Visit, kind: many-to-one, via: visit}
+  CarePlan:
+    fields: ["id: uuid", "status: enum", "intent: enum", "title: string", "description: string", "startDate: date", "endDate: date", "createdOn: datetime", "diagnosisId: ref Diagnosis", "note: string"]
+    relations:
+      - {to: Diagnosis, kind: many-to-one, via: diagnosisId}
+  CareGoal:
+    fields: ["id: uuid", "status: enum", "achievementStatus: enum", "priority: enum", "description: string", "startDate: date", "dueDate: date", "createdOn: datetime", "note: string"]
+  Visit:
+    fields: ["id: uuid", "startDateTime: datetime", "endDateTime: datetime", "type: enum", "status: enum", "reason: string", "location: string", "createdAt: datetime"]
+  Appointment:
+    fields: ["id: uuid", "startDateTime: datetime", "endDateTime: datetime", "patient: ref Patient", "location: string", "reason: string", "type: string", "createdAt: datetime", "updatedAt: datetime"]
+    relations:
+      - {to: Patient, kind: many-to-one, via: patient}
+  Lab:
+    fields: ["id: uuid", "code: string", "patient: ref Patient", "type: string", "requestedBy: string", "requestedOn: datetime", "completedOn: datetime", "canceledOn: datetime", "result: string", "status: enum", "notes: string", "visitId: ref Visit", "createdAt: datetime", "updatedAt: datetime"]
+    relations:
+      - {to: Patient, kind: many-to-one, via: patient}
+      - {to: Visit, kind: many-to-one, via: visitId}
+  Medication:
+    fields: ["id: uuid", "patient: ref Patient", "medication: string", "status: enum", "intent: enum", "priority: enum", "requestedBy: string", "requestedOn: datetime", "completedOn: datetime", "canceledOn: datetime", "quantity: json", "notes: string", "createdAt: datetime", "updatedAt: datetime"]
+    relations:
+      - {to: Patient, kind: many-to-one, via: patient}
+  Imaging:
+    fields: ["id: uuid", "code: string", "patient: ref Patient", "fullName: string", "type: string", "status: enum", "visitId: ref Visit", "requestedBy: string", "requestedByFullName: string", "requestedOn: datetime", "completedOn: datetime", "canceledOn: datetime", "notes: string", "createdAt: datetime", "updatedAt: datetime"]
+    relations:
+      - {to: Patient, kind: many-to-one, via: patient}
+      - {to: Visit, kind: many-to-one, via: visitId}
+  Incident:
+    fields: ["id: uuid", "code: string", "date: date", "department: string", "category: string", "categoryItem: string", "description: string", "status: enum", "reportedBy: string", "reportedOn: datetime", "resolvedOn: datetime", "patient: ref Patient", "createdAt: datetime", "updatedAt: datetime"]
+    relations:
+      - {to: Patient, kind: many-to-one, via: patient}
+contracts:
+  couchdb-live-sync:
+    kind: event
+    producer: [patients, scheduling, labs, medications, imagings, incidents]
+    consumers: [CouchDB]
+    idempotency: "every save keeps client UUID and stamps createdAt/updatedAt; CouchDB rev gives optimistic concurrency (NF02, NF05)"
+    on_failure: "PouchDB live-sync retries replication; conflicts resolve via rev, deletes propagate (SCH-R06)"
+    rules: "PAT-R06, SCH-R04, SCH-R05, SCH-R06"
+  patient-registration:
+    kind: http
+    producer: patients
+    consumers: [CouchDB]
+    idempotency: "new patient requires givenName and validates demographics before save (PAT-R01..PAT-R04)"
+    rules: "PAT-R01, PAT-R02, PAT-R03, PAT-R04, PAT-R05, PAT-R14"
+  clinical-request-lifecycle:
+    kind: http
+    producer: [labs, medications, imagings]
+    consumers: [patients]
+    idempotency: "requests stamp requester and lifecycle timestamps; completed medication becomes read-only (MED-R06, MED-R07)"
+    rules: "LAB-R01, LAB-R02, LAB-R03, LAB-R04, MED-R01, MED-R02, MED-R06, IMG-R01, IMG-R03, IMG-R04"
+  incident-reporting:
+    kind: http
+    producer: incidents
+    consumers: [patients]
+    idempotency: "incident date cannot be future; report gets generated I-<shortid> code (INC-R02, INC-R03)"
+    rules: "INC-R01, INC-R02, INC-R03, INC-R05, INC-R06"
+  appointment-scheduling:
+    kind: http
+    producer: scheduling
+    consumers: [patients]
+    idempotency: "endDateTime must not precede startDateTime; appointments are patient-linked documents (SCH-R01, SCH-R02, SCH-R03)"
+    rules: "SCH-R01, SCH-R02, SCH-R03, SCH-R04, SCH-R08"
+external:
+  - CouchDB
+structure: "frontend/ (React+PouchDB app, nginx), server/ (Fastify GraphQL skeleton), per-service docker-compose.yml"

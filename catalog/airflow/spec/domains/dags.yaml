@@ -1,0 +1,130 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: dags
+prefix: DAG
+summary: "Dag definitions and Dag runs: schedule timetables, pause state, catchup, max active runs and tasks, run types and Dag run state computation."
+patterns: [state-machine, observer, soft-delete, plugin-architecture]
+pattern_details:
+  state-machine:
+    roles:
+      subject: DagRun
+      states: DagRunState
+      transitions: "queued -> running -> success | failed computed from task instance states"
+      grouping: [TerminalTIState, IntermediateTIState]
+    evidence: ["airflow-core/src/airflow/utils/state.py", "airflow-core/src/airflow/models/dagrun.py"]
+    note: "DagRunState is a StrEnum; the run state is derived from its task instance states"
+  observer:
+    roles:
+      subjects: [DagRun, Asset]
+      hookspecs: [on_dag_run_running, on_dag_run_success, on_dag_run_failed, on_asset_created, on_asset_changed]
+      manager: ListenerManager
+      registry: pluggy
+    evidence: ["airflow-core/src/airflow/listeners/spec/dagrun.py", "airflow-core/src/airflow/listeners/spec/asset.py", "airflow-core/src/airflow/listeners/listener.py"]
+    note: "pluggy hookspecs broadcast dag-run and asset lifecycle events to registered listener plugins"
+  soft-delete:
+    roles:
+      flag: "DagModel.is_active"
+      trigger: "dag file removed from the bundle"
+    evidence: ["airflow-core/src/airflow/models/dag.py"]
+    note: "disappearing dag files set is_active=False; the DagModel row is never deleted"
+  plugin-architecture:
+    roles:
+      hooks: [timetables, operator_extra_links, appbuilder_views, fastapi_apps]
+      registry: plugins_manager.get_timetables_plugins
+      plugin_base: AirflowPlugin
+    evidence: ["airflow-core/src/airflow/plugins_manager.py"]
+    note: "plugins register timetable classes and UI link types consumed when parsing Dags"
+entities:
+  DagModel:
+  - dag_id
+  - fileloc
+  - schedule_timetable
+  - is_paused
+  - is_active
+  - max_active_tasks
+  - max_active_runs
+  - description
+  DagRun:
+  - dag_id
+  - run_id
+  - run_type
+  - state
+  - logical_date
+  - data_interval_start
+  - data_interval_end
+  - start_date
+  - end_date
+  SerializedDag:
+  - dag_id
+  - dag_hash
+  - data
+  - created_at
+states:
+  DagRun: queued -> running -> success | failed
+  DagModel: active -> paused -> active | draining
+permissions:
+  dag_author:
+  - define_dag
+  - schedule_dag
+  operator:
+  - trigger_run
+  - pause_dag
+  - clear_run
+  viewer:
+  - read_dag
+rules:
+  DAG-R01: A Dag created through parsing is paused by default when the configuration dags_are_paused_at_creation is True, which is the default.
+  DAG-R02: A paused Dag creates no new Dag runs and schedules no task instances; unpausing resumes scheduling from the current timetable.
+  DAG-R03: A Dag run is identified by dag_id plus run_id, where run_id embeds the logical date or a manual/backfill token, and one Dag can hold many concurrent runs.
+  DAG-R04: Concurrent active Dag runs for one Dag are bounded by max_active_runs, defaulting to 16, and Dag-triggered runs are deferred once the limit is reached.
+  DAG-R05: Concurrent running task instances inside one Dag run are bounded by max_active_tasks, defaulting to 16, overridable per Dag.
+  DAG-R06: A timetable computes the next Dag run time and each Dag run covers a data interval from start to end derived from the schedule.
+  DAG-R07: When catchup is disabled only the most recent missed schedule produces a Dag run; with catchup enabled every missed schedule produces one.
+  DAG-R08: A Dag run transitions to success only when every task instance reaches a terminal state other than failed, and to failed when at least one task instance fails.
+  DAG-R09: A manual Dag run is created with run_type manual and its logical date defaults to now; backfill runs are created explicitly by the backfill command.
+  DAG-R10: A Dag file that raises during parsing produces an import error record and no serialized Dag, leaving previously stored serialized content untouched.
+  DAG-R11: An asset-triggered Dag run honors max_active_runs and is deferred when the Dag already has that many active runs.
+  DAG-R12: Dag run types are restricted to scheduled, manual, backfill, asset_triggered, dataset_triggered and task_instance.
+  DAG-R13: Pausing a Dag does not kill running task instances; it only prevents new scheduling until resumed.
+  DAG-R14: Dag ids must be valid identifiers limited to letters, digits, dots, dashes and underscores and must be unique across the deployment.
+use_cases:
+  DAG-UC01:
+    priority: P1
+    story: Dag author defines a scheduled Dag that creates runs on its timetable
+    rules:
+    - DAG-R01
+    - DAG-R06
+    - DAG-R07
+    acceptance:
+    - Given a parsed Dag file with a timetable, when parsing completes, then a serialized Dag exists and the Dag is paused by default
+    - Given an unpaused Dag with catchup disabled, when schedules are missed, then only the latest one produces a Dag run
+  DAG-UC02:
+    priority: P1
+    story: Operator triggers a manual Dag run
+    rules:
+    - DAG-R03
+    - DAG-R09
+    acceptance:
+    - Given an active Dag, when the operator requests a manual run, then a DagRun with run_type manual is created and starts queuing its tasks
+  DAG-UC03:
+    priority: P2
+    story: Operator pauses a noisy Dag to stop scheduling
+    rules:
+    - DAG-R02
+    - DAG-R13
+    acceptance:
+    - Given a Dag with queued runs, when the operator pauses it, then no new Dag runs are created and running tasks finish normally
+  DAG-UC04:
+    priority: P2
+    story: System respects run and task concurrency limits
+    rules:
+    - DAG-R04
+    - DAG-R05
+    acceptance:
+    - Given a Dag at max_active_runs active runs, when a new schedule fires, then the run is deferred until a slot frees
+    - Given a Dag run at max_active_tasks running tasks, when a new task becomes schedulable, then it waits for a free slot
+edge_cases:
+- Dag file fails to import -> DAG-R10
+- A Dag reaches max_active_runs from asset events -> DAG-R11
+- Missed schedules accumulate while a Dag was paused or down -> DAG-R07
+- A task instance is cleared while its Dag run is running -> DAG-R08

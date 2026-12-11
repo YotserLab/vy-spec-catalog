@@ -1,0 +1,249 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  frontend: "Next.js + React + TypeScript monorepo app (apps/studio) with generated route tree"
+  api_layer: "Typed Management API client; OpenAPI types generated into packages/api-types"
+  state: "TanStack Query server state with zod-validated API contracts"
+  backend_services: "External platform services (GoTrue, PostgREST, Realtime, Storage, Edge runtime, postgres-meta) reached only via APIs"
+  billing: "Stripe payment provider abstracted behind billing roles and entitlements"
+  observability: "Log/analytics backends queried through platform APIs with service-status surface"
+  deployment: "Vercel for hosted Studio; self-hostable Docker image with IS_PLATFORM feature gating (NF03)"
+decisions:
+  D01:
+    decision: "Route every platform mutation through the Management API; the UI never calls backend services directly (NF01)"
+    because: "The platform owns provisioning, billing and infra invariants; constraints.infra_forbidden bans direct database access from the dashboard"
+    rejected: "Direct calls from Studio to GoTrue, PostgREST, Storage or project databases"
+    accepted_loss: "Every operation pays an extra API hop and inherits Management API latency"
+    revisit_when: "A backend service offers an official low-latency channel the Management API cannot proxy"
+  D02:
+    decision: "Generate Management API types from the platform OpenAPI spec into packages/api-types"
+    because: "constraints.team is a product engineering team; codegen keeps the dashboard contract in sync with the platform without hand-maintained DTOs"
+    rejected: "Hand-written request/response interfaces per endpoint"
+    accepted_loss: "A codegen step and CI drift check are required on every API change"
+    revisit_when: "OpenAPI coverage gaps force manual type overrides"
+  D03:
+    decision: "Gate platform-only features behind IS_PLATFORM and entitlements so self-hosted deployments degrade gracefully (NF03)"
+    because: "The same codebase serves hosted and self-hosted Studio; constraints.infra_allowed lists both runtimes"
+    rejected: "Maintaining a separate self-hosted fork or stripping platform code at build time"
+    accepted_loss: "Feature-flag branching scattered across billing, projects and edge-function surfaces"
+    revisit_when: "Self-hosted usage justifies a dedicated minimal build"
+  D04:
+    decision: "Treat all secrets (database passwords, JWT secrets, edge function secrets, API keys) as write-only (NF04)"
+    because: "Secrets must never be re-displayed; the platform stores them and the dashboard only writes or rotates"
+    rejected: "Retrievable secret display with audit logging"
+    accepted_loss: "Lost secrets require rotation instead of recovery"
+    revisit_when: "A compliance regime mandates retrievable secrets with strong audit"
+  D05:
+    decision: "Model project lifecycle as an asynchronous state machine polled through the status endpoint (NF02)"
+    because: "Provisioning, pause, restore and upgrades take minutes; synchronous calls would time out under real infra constraints"
+    rejected: "Synchronous provisioning calls that block until the project is active"
+    accepted_loss: "UI complexity for intermediate states and polling"
+    revisit_when: "Platform provisioning becomes fast enough for synchronous UX"
+data_model:
+  Organization:
+    fields: ["id: uuid", "name: string", "slug: string", "billing_email: string", "tax_id: string", "allowed_release_channels: list"]
+    relations:
+      - {to: OrganizationMember, kind: one-to-many, via: members}
+      - {to: OrganizationInvitation, kind: one-to-many, via: invitations}
+      - {to: OrganizationRole, kind: one-to-many, via: roles}
+      - {to: Subscription, kind: one-to-one, via: subscription}
+      - {to: UsageMetric, kind: one-to-many, via: usage_metrics}
+      - {to: Invoice, kind: one-to-many, via: invoices}
+      - {to: CreditBalance, kind: one-to-one, via: credit_balance}
+      - {to: PaymentMethod, kind: one-to-many, via: payment_methods}
+      - {to: Report, kind: one-to-many, via: reports}
+      - {to: Project, kind: one-to-many, via: projects}
+  OrganizationMember:
+    fields: ["id: uuid", "organization_id: uuid FK", "user_id: uuid", "role: string"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_id}
+  OrganizationInvitation:
+    fields: ["id: uuid", "email: string", "role: string", "token: string", "expires_at: timestamp"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_id}
+  OrganizationRole:
+    fields: ["id: uuid", "name: string", "permissions: list"]
+    relations: []
+  Project:
+    fields: ["ref: string unique", "name: string", "organization_id: uuid FK", "region: string", "status: enum(coming_up,active_healthy,active_unhealthy,pausing,paused,restoring,going_down,init_failed,removed)", "database: object", "infra_compute_size: string"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_id}
+      - {to: ProjectAddon, kind: one-to-many, via: addons}
+      - {to: ProjectMember, kind: one-to-many, via: members}
+      - {to: ApiKey, kind: one-to-many, via: api_keys}
+      - {to: JwtSigningKey, kind: one-to-many, via: jwt_keys}
+      - {to: AuthUser, kind: one-to-many, via: auth_users}
+      - {to: OAuthApp, kind: one-to-many, via: oauth_apps}
+      - {to: TableDefinition, kind: one-to-many, via: tables}
+      - {to: Migration, kind: one-to-many, via: migrations}
+      - {to: Backup, kind: one-to-many, via: backups}
+      - {to: Extension, kind: one-to-many, via: extensions}
+      - {to: EdgeFunction, kind: one-to-many, via: edge_functions}
+      - {to: EdgeFunctionLog, kind: one-to-many, via: function_logs}
+      - {to: LogEntry, kind: one-to-many, via: log_entries}
+  ProjectAddon:
+    fields: ["id: uuid", "project_ref: string FK", "type: string", "variant: string"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_ref}
+  ProjectMember:
+    fields: ["id: uuid", "project_ref: string FK", "user_id: uuid", "role: string"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_ref}
+  ApiKey:
+    fields: ["id: uuid", "project_ref: string FK", "type: string", "name: string", "prefix: string", "disabled: bool"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_ref}
+  JwtSigningKey:
+    fields: ["id: uuid", "project_ref: string FK", "algorithm: string", "status: string"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_ref}
+  AuthUser:
+    fields: ["id: uuid", "project_ref: string FK", "email: string", "role: string", "banned_until: timestamp", "mfa_factors: list"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_ref}
+  AccessToken:
+    fields: ["id: uuid", "user_id: uuid FK", "name: string", "scopes: list", "expires_at: timestamp"]
+    relations:
+      - {to: AuthUser, kind: many-to-one, via: user_id}
+  OAuthApp:
+    fields: ["id: uuid", "project_ref: string FK", "client_id: string", "redirect_uris: list"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_ref}
+  Subscription:
+    fields: ["id: uuid", "organization_id: uuid FK", "plan: string", "status: string", "billing_cycle: string"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_id}
+  UsageMetric:
+    fields: ["id: uuid", "organization_id: uuid FK", "metric: string", "quantity: number", "period: string"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_id}
+  Invoice:
+    fields: ["id: uuid", "organization_id: uuid FK", "amount: decimal", "status: string", "period: string"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_id}
+  CreditBalance:
+    fields: ["id: uuid", "organization_id: uuid FK", "amount: decimal", "source: string"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_id}
+  PaymentMethod:
+    fields: ["id: uuid", "organization_id: uuid FK", "brand: string", "last4: string", "is_default: bool"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_id}
+  TableDefinition:
+    fields: ["id: uuid", "project_ref: string FK", "schema: string", "name: string", "columns: list", "constraints: list"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_ref}
+  Migration:
+    fields: ["id: uuid", "project_ref: string FK", "name: string", "statements: list", "applied_at: timestamp"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_ref}
+  Backup:
+    fields: ["id: uuid", "project_ref: string FK", "type: string", "status: string", "created_at: timestamp"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_ref}
+  Extension:
+    fields: ["id: uuid", "project_ref: string FK", "name: string", "version: string", "schema: string"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_ref}
+  EdgeFunction:
+    fields: ["id: uuid", "project_ref: string FK", "slug: string", "name: string", "status: string", "verify_jwt: bool", "version: int"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_ref}
+      - {to: EdgeFunctionSecret, kind: one-to-many, via: secrets}
+      - {to: EdgeFunctionLog, kind: one-to-many, via: logs}
+  EdgeFunctionSecret:
+    fields: ["id: uuid", "project_ref: string FK", "function_slug: string FK", "name: string"]
+    relations:
+      - {to: EdgeFunction, kind: many-to-one, via: function_slug}
+      - {to: Project, kind: many-to-one, via: project_ref}
+  EdgeFunctionLog:
+    fields: ["id: uuid", "project_ref: string FK", "function_slug: string FK", "level: string", "timestamp: timestamp"]
+    relations:
+      - {to: EdgeFunction, kind: many-to-one, via: function_slug}
+      - {to: Project, kind: many-to-one, via: project_ref}
+  LogEntry:
+    fields: ["id: uuid", "project_ref: string FK", "service: string", "level: string", "timestamp: timestamp", "message: string"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_ref}
+  Report:
+    fields: ["id: uuid", "organization_id: uuid FK", "type: string", "period: string", "data: object"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_id}
+  ServiceStatus:
+    fields: ["id: uuid", "service: string", "status: string", "incident: string"]
+    relations: []
+contracts:
+  organization_management:
+    kind: http
+    producer: "Studio dashboard"
+    consumers: ["Management API"]
+    idempotency: "Org create/update calls are idempotent per slug; invitations are single-use tokens"
+    rules: "ORG-R01 ORG-R03 ORG-R06 ORG-R10"
+  project_lifecycle:
+    kind: http
+    producer: "Studio dashboard"
+    consumers: ["Management API"]
+    idempotency: "Pause/restore/restart operations are idempotent per project ref and status"
+    rules: "PRJ-R02 PRJ-R03 PRJ-R04 PRJ-R05 PRJ-R09"
+  access_control_admin:
+    kind: http
+    producer: "Studio dashboard"
+    consumers: ["Management API", "GoTrue auth service"]
+    idempotency: "Token and key issuance is idempotent per name; secrets are write-only"
+    rules: "ACC-R03 ACC-R07 ACC-R10 ACC-R13"
+  database_studio:
+    kind: http
+    producer: "Studio dashboard"
+    consumers: ["Management API", "postgres-meta"]
+    idempotency: "Table reads and migration applies are idempotent per project ref and statement hash"
+    rules: "DBS-R01 DBS-R05 DBS-R08 DBS-R12"
+  edge_function_deploy:
+    kind: http
+    producer: "Studio dashboard"
+    consumers: ["Management API"]
+    idempotency: "Deployments are immutable versions keyed by slug; failed deploys keep the active version"
+    rules: "EFN-R01 EFN-R03 EFN-R08 EFN-R11"
+  edge_function_invocation:
+    kind: http
+    producer: "Hosted project clients"
+    consumers: ["Edge runtime gateway"]
+    idempotency: "Invocations propagate request id and auth context; verify_jwt gates execution"
+    rules: "EFN-R02 EFN-R06 EFN-R07 EFN-R14"
+  billing_management:
+    kind: http
+    producer: "Studio dashboard"
+    consumers: ["Management API", "Stripe payment provider"]
+    idempotency: "Plan changes and payment-method updates are idempotent per organization"
+    rules: "BIL-R01 BIL-R06 BIL-R09 BIL-R12"
+  observability_queries:
+    kind: http
+    producer: "Studio dashboard"
+    consumers: ["Log analytics backend"]
+    idempotency: "Log and report queries are read-only and paginated"
+    rules: "OBS-R01 OBS-R05 OBS-R09 OBS-R13"
+  studio_ui:
+    kind: screen
+    producer: "Studio dashboard"
+    consumers: ["Organization members", "CI/CD pipelines"]
+    idempotency: "Screens render server state; mutations always go through the Management API"
+    rules: "ORG-R10 PRJ-R15 ACC-R11"
+external:
+  - "Studio dashboard"
+  - "Management API"
+  - "GoTrue auth service"
+  - "PostgREST"
+  - "Realtime"
+  - "Storage service"
+  - "Edge runtime gateway"
+  - "postgres-meta"
+  - "Log analytics backend"
+  - "Stripe payment provider"
+  - "Marketplace billing provider"
+  - "Hosted project clients"
+  - "Organization members"
+  - "CI/CD pipelines"
+structure:
+  - "apps/studio: Next.js dashboard app"
+  - "packages/api-types: generated Management API types"
+  - "packages/pg-meta: Postgres introspection SQL builders"
+  - "packages/common + packages/shared-data: telemetry and static pricing/region data"
+  - "apps/lite-studio: lightweight React Router variant (out of scope)"

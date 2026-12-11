@@ -1,0 +1,221 @@
+domain: content
+prefix: CNT
+summary: Post, comment and private message lifecycle including validation, locking, scheduling, editing and deletion.
+patterns: [soft-delete, polymorphic-relation, observer]
+pattern_details:
+  soft-delete:
+    roles:
+      entities: [Post, Comment, PrivateMessage]
+      flag: deleted / removed
+    evidence: ["crates/db_schema/src/source/post.rs", "crates/db_schema/src/source/comment.rs"]
+    note: "content is flagged deleted/removed instead of hard-deleted"
+  polymorphic-relation:
+    roles:
+      relation: PostOrComment
+      targets: [ApubPost, ApubComment]
+    evidence: ["crates/apub/objects/src/objects/mod.rs", "crates/api/api_utils/src/notify.rs"]
+    note: "Either<ApubPost, ApubComment> lets votes, modlog and notifications target both types"
+  observer:
+    roles:
+      subject: Post/Comment creation
+      listeners: [NotifyData.notify_parent_creator, notify_mentions, notify_subscribers]
+    evidence: ["crates/api/api_utils/src/notify.rs"]
+    note: "after create/update, notifications fan out to parent author, mentions and subscribers"
+
+entities:
+  Post:
+  - id
+  - name
+  - url
+  - body
+  - creator_id
+  - community_id
+  - removed
+  - locked
+  - deleted
+  - nsfw
+  - ap_id
+  - local
+  - language_id
+  - featured_community
+  - featured_local
+  - published_at
+  - scheduled_publish_time_at
+  - newest_comment_time_at
+  - newest_comment_time_necro_at
+  - comments
+  - score
+  - upvotes
+  - downvotes
+  - hot_rank
+  - hot_rank_active
+  - controversy_rank
+  - scaled_rank
+  - federation_pending
+  - thumbnail_url
+  - alt_text
+  Comment:
+  - id
+  - creator_id
+  - post_id
+  - community_id
+  - content
+  - path
+  - removed
+  - deleted
+  - locked
+  - distinguished
+  - ap_id
+  - local
+  - language_id
+  - published_at
+  - score
+  - upvotes
+  - downvotes
+  - child_count
+  - hot_rank
+  - controversy_rank
+  - federation_pending
+  PostActions:
+  - person_id
+  - post_id
+  - read_at
+  - saved_at
+  - voted_at
+  - hidden_at
+  - vote_is_upvote
+  - notifications
+  - read_comments_at
+  - read_comments_amount
+  CommentActions:
+  - person_id
+  - comment_id
+  - voted_at
+  - saved_at
+  - vote_is_upvote
+  PrivateMessage:
+  - id
+  - creator_id
+  - recipient_id
+  - content
+  - deleted
+  - removed
+  - deleted_by_recipient
+  - ap_id
+  - local
+  - published_at
+states:
+  Post: published -> locked | removed | deleted
+  Comment: published -> distinguished -> locked | removed | deleted
+permissions:
+  admin:
+  - feature_local
+  - remove_any
+  - restore_any
+  - lock_any
+  moderator:
+  - feature_community
+  - remove
+  - restore
+  - lock
+  - distinguish
+  - warn
+  user:
+  - create
+  - update_own
+  - delete_own
+  - save
+  - hide
+  - mark_read
+  - report
+  - send_private_message
+  visitor:
+  - read_public
+  remote_user:
+  - create
+  - update_own
+  - delete_own
+  - send_private_message
+rules:
+  CNT-R01: A post title is 2 to 200 characters after trimming, contains no newline and has at least 2 non-invisible characters.
+  CNT-R02: A post URL is optional but when present must use the http, https or magnet scheme, be at most 2000 chars and not match the site URL blocklist.
+  CNT-R03: A post body is at most 50000 UTF-16 code units; comments, private messages, report reasons context and other body fields are at most 10000.
+  CNT-R04: Post alt text is limited to 1500 UTF-16 code units.
+  CNT-R05: Every markdown text input is checked against the site slur filter and the URL blocklist before it is stored.
+  CNT-R06: The site slur regex must compile case-insensitively and is rejected if it matches a trivial string such as "1"; an empty pattern matches nothing.
+  CNT-R07: The creator automatically upvotes their own new post or comment.
+  CNT-R08: Only the creator can edit or delete their own post or comment.
+  CNT-R09: Comments cannot be created on a deleted or removed post, under a locked post or locked parent unless the author is a mod or admin, or with a parent from a different post.
+  CNT-R10: Comment nesting is limited to 50 levels of depth.
+  CNT-R11: Comments are stored as a materialized tree path and locking a comment locks its whole subtree.
+  CNT-R12: A post in an NSFW community is forced NSFW, and any NSFW post or community is rejected when the site disallows NSFW content.
+  CNT-R13: A scheduled publish time must be in the future, non-admins can have at most 10 scheduled posts, and a scheduled post does not federate until it is published.
+  CNT-R14: A private message requires sender and recipient to have private messages enabled and is rejected when the recipient has blocked the sender.
+  CNT-R15: Deleted and removed posts and comments are hidden from listings and a daily job overwrites their text in the database.
+use_cases:
+  CNT-UC01:
+    priority: P1
+    story: User publishes a post in a community
+    rules:
+    - CNT-R01
+    - CNT-R02
+    - CNT-R05
+    - CNT-R07
+    - CNT-R12
+    acceptance:
+    - Given a valid title in an active community, when a user creates a post, then it is published and the user automatically upvotes it
+    - Given a title containing a newline, when the user submits the post, then it is rejected as invalid post title
+    - Given a URL on the site blocklist, when the user submits the post, then it is rejected as blocked url
+    - Given an NSFW community, when the user posts without the nsfw flag, then the post is stored as NSFW anyway
+  CNT-UC02:
+    priority: P1
+    story: User replies to a post or another comment
+    rules:
+    - CNT-R03
+    - CNT-R07
+    - CNT-R09
+    - CNT-R10
+    acceptance:
+    - Given an open post, when a user creates a comment, then it is appended to the tree path and the user auto-upvotes it
+    - Given a locked post and a non-mod user, when they comment, then it is rejected as locked
+    - Given a parent comment at depth 50, when a reply is attempted, then it is rejected
+    - Given a parent comment belonging to another post, when a reply references it, then creation is rejected
+  CNT-UC03:
+    priority: P1
+    story: Creator deletes their own post or comment
+    rules:
+    - CNT-R08
+    - CNT-R15
+    acceptance:
+    - Given their own post, when the creator deletes it, then it is marked deleted and hidden from listings
+    - Given another user's post, when a non-mod tries to delete it, then it is rejected as no post edit allowed
+  CNT-UC04:
+    priority: P2
+    story: User schedules a post for later publication
+    rules:
+    - CNT-R13
+    acceptance:
+    - Given a future timestamp, when a user schedules a post, then it is stored unpublished until the scheduled job publishes it
+    - Given a timestamp in the past, when a user schedules a post, then it is rejected
+    - Given 10 already scheduled posts, when a non-admin schedules another, then it is rejected
+  CNT-UC05:
+    priority: P2
+    story: User sends a private message
+    rules:
+    - CNT-R14
+    acceptance:
+    - Given sender and recipient with private messages enabled, when a message is sent, then the recipient gets a private message notification
+    - Given a recipient who blocked the sender, when a message is sent, then it is rejected
+  CNT-UC06:
+    priority: P3
+    story: Moderator locks a comment thread
+    rules:
+    - CNT-R09
+    - CNT-R11
+    acceptance:
+    - Given a comment with replies, when a mod locks it, then the whole subtree becomes locked and non-mods cannot reply anywhere under it
+edge_cases:
+- Replying to a parent comment stored in a different post is rejected -> CNT-R09
+- A user replying under a locked comment is still allowed when they are a mod or admin of that community -> CNT-R09
+- Site slur regex configured as a catch-all pattern fails site update validation -> CNT-R06
+- Scheduled post created through federation bypasses the local 10-post limit -> CNT-R13

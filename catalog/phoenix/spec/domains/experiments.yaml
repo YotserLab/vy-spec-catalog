@@ -1,0 +1,71 @@
+domain: experiments
+prefix: EXP
+summary: "Experiments pinned to dataset versions, repetitions, runs, job lifecycle with claiming/heartbeat and execution logs."
+patterns: [state-machine, embedded-queue, polymorphic-relation]
+pattern_details:
+  state-machine:
+    roles:
+      context: ExperimentJob
+      states: [RUNNING, COMPLETED, STOPPED, ERROR]
+    evidence: ["src/phoenix/db/models.py", "src/phoenix/server/api/mutations/experiment_mutations.py"]
+    note: "ExperimentJob.status CheckConstraint enumerates RUNNING/COMPLETED/STOPPED/ERROR; claimed_at NULL/not-NULL tracks ownership"
+  embedded-queue:
+    roles:
+      queue: ExperimentJob claiming/heartbeat
+      workers: [experiment_runner, experiment_sweeper]
+      handlers: [PROMPT, EVAL_ONLY job types]
+    evidence: ["src/phoenix/server/daemons/experiment_runner.py", "src/phoenix/server/daemons/experiment_sweeper.py", "src/phoenix/server/api/mutations/experiment_mutations.py"]
+    note: "jobs are claimed via claimed_at/claimed_by with heartbeat, executed and swept by in-process daemons"
+  polymorphic-relation:
+    roles:
+      base: ExperimentJob
+      identities: [ExperimentPromptTask, ExperimentEvalOnlyConfig]
+      discriminator: type (PROMPT, EVAL_ONLY)
+    evidence: ["src/phoenix/db/models.py"]
+    note: "ExperimentJob uses SQLAlchemy polymorphic_on 'type' with PROMPT/EVAL_ONLY identities"
+entities:
+  Experiment: [id, dataset_id, dataset_version_id, name, repetitions, is_ephemeral, project_name]
+  ExperimentDatasetSplit: [experiment_id, dataset_split_id]
+  ExperimentDatasetExample: [experiment_id, dataset_example_id, dataset_example_revision_id]
+  ExperimentRun: [id, experiment_id, dataset_example_id, repetition_number, trace_id, output, start_time, end_time, error]
+  ExperimentJob: [id, type, status, claimed_at, claimed_by, cooldown_until, max_concurrency]
+  ExperimentPromptTask: [id, model_provider, model_name, template, invocation_parameters, prompt_version_id, custom_provider_id]
+  ExperimentEvalOnlyConfig: [id]
+  ExperimentTag: [id, experiment_id, dataset_id, name]
+  ExperimentLog: [id, experiment_id, category, occurred_at, detail]
+states:
+  ExperimentJob: "stopped -> running -> completed | stopped | error"
+  ExperimentRun: "pending -> running -> completed | error"
+permissions:
+  member: [create experiments, start/stop jobs, retry runs]
+  viewer: [read experiments, runs, logs and annotations]
+  api_client: [create and manage experiments via REST endpoints]
+  experiment_runner: [claim jobs, execute tasks, write runs and logs]
+rules:
+  EXP-R01: "An experiment pins a dataset_id and dataset_version_id plus repetitions count; it may scope to dataset splits and specific example revisions."
+  EXP-R02: "Experiment tags are unique per (dataset_id, name) and group related experiments under a dataset."
+  EXP-R03: "An experiment run is unique per (experiment_id, dataset_example_id, repetition_number) and records trace_id, output, timings, token counts and error."
+  EXP-R04: "Experiment jobs are single-table-inheritance rows of type PROMPT (task config with model, template, invocation parameters, optional prompt version or custom provider) or EVAL_ONLY (evaluators only)."
+  EXP-R05: "Job status is RUNNING, COMPLETED, STOPPED or ERROR; a job is claimed via claimed_at/claimed_by heartbeat and stale claims time out after 2 minutes; toggles respect a cooldown and max_concurrency defaults to 10."
+  EXP-R06: "Ephemeral experiments are auto-cleaned based on updated_at and do not persist as named history."
+  EXP-R07: "Every task, eval and experiment-level event is logged as ExperimentLog rows with category TASK, EVAL or EXPERIMENT for auditability of runs."
+  EXP-R08: "A prompt task cannot set both custom_provider_id and connection config simultaneously (check constraint)."
+use_cases:
+  EXP-UC01:
+    priority: P1
+    story: Member runs a prompt experiment over a dataset version
+    rules: [EXP-R01, EXP-R03, EXP-R04, EXP-R05]
+    acceptance:
+      - "Given dataset 'qa' version 3 and repetitions 2, when the PROMPT job runs, then one run per example per repetition is created with trace links"
+      - "Given a running job, when the runner stops it, then status becomes STOPPED and pending runs halt"
+  EXP-UC02:
+    priority: P2
+    story: Member compares experiment runs via tags
+    rules: [EXP-R02, EXP-R07]
+    acceptance:
+      - "Given two experiments tagged 'baseline' and 'candidate' on the same dataset, when listed, then their runs compare per example"
+edge_cases:
+  - "Duplicate run for same repetition -> EXP-R03"
+  - "Stale claim after runner crash -> EXP-R05"
+  - "Toggle spam -> EXP-R05"
+  - "Ephemeral experiment cleanup -> EXP-R06"

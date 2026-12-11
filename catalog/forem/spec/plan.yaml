@@ -1,0 +1,130 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Ruby on Rails 8 monolith (app/models, app/services, app/controllers, Pundit policies)"
+  database: "PostgreSQL 15/16 with pgvector >= 0.8 for embeddings and pg_search for full text"
+  cache_queue: "Redis 7 / Valkey for sessions, Rails cache and Sidekiq queues"
+  jobs: "Sidekiq workers with sidekiq-cron, sidekiq-throttled and sidekiq-unique-jobs"
+  frontend: "Rails server-rendered views with Stimulus/vanilla JS bundled via jsbundling-rails"
+  authz: "Pundit policies per resource plus rolify roles behind an Authorizer facade with cached role names"
+  search: "Algolia via algoliasearch-rails; PostgreSQL pg_search fallback"
+  deploy: "Kamal + Docker single-host deploys with managed PostgreSQL/Redis/object storage options"
+decisions:
+  D01:
+    decision: "Dual authorization: Pundit policies per resource plus rolify roles exposed through an Authorizer facade"
+    because: "Object-level rules (who may edit this article) need Pundit, while community-scoped powers (trusted, tag moderators) need named roles (see NF01)"
+    rejected: "Single authorization mechanism - neither Pundit alone nor roles alone express both dimensions"
+    accepted_loss: "Two systems to keep consistent; role lookups are cached for 200 hours so revocation is delayed"
+    revisit_when: "Role revocation latency causes moderation incidents"
+  D02:
+    decision: "All heavy work (score recalculation, emails, notifications, search indexing, embeddings) runs in Sidekiq workers"
+    because: "Request paths stay fast and spam checks can be delayed without blocking publishes (see NF03)"
+    rejected: "Synchronous in-request processing - publish latency and failure coupling"
+    accepted_loss: "Eventual consistency: counters and notifications lag writes"
+    revisit_when: "Sidekiq queue latency makes moderation actions feel unresponsive"
+  D03:
+    decision: "Polymorphic associations for commentable, reactable, notifiable and followable targets"
+    because: "Articles, comments, podcast episodes, users and listings share comments, reactions and notifications without per-type join tables"
+    rejected: "Concrete per-target join tables - combinatorial duplication of identical behavior"
+    accepted_loss: "No database-level foreign keys on polymorphic columns; integrity enforced in services"
+    revisit_when: "Orphaned polymorphic references become a data-quality problem"
+  D04:
+    decision: "counter_culture maintains denormalized counters (comments_count, reactions counts, follower counts)"
+    because: "Feed and article pages cannot afford COUNT queries per row at community scale (see NF02)"
+    rejected: "Live COUNT aggregates - unbounded cost on hot read paths"
+    accepted_loss: "Counters can drift on bugs; repair requires recalculation tasks"
+    revisit_when: "Counter drift reports exceed acceptable levels"
+  D05:
+    decision: "pgvector embeddings power feed generation and are a hard database requirement"
+    because: "Upstream deploys pgvector/pgvector:pg16 with HNSW indexing as a hard prerequisite for migrations"
+    rejected: "Application-side vector store - extra moving part the Kamal deploy does not provide"
+    accepted_loss: "PostgreSQL must run the pgvector extension on every environment"
+    revisit_when: "Embedding workloads justify a dedicated vector database"
+data_model:
+  Article:
+    fields: ["id: bigint", "user_id: bigint", "organization_id: bigint", "title: string", "body_markdown: text", "processed_html: text", "published: bool", "published_at: datetime", "type_of: string", "automod_label: string", "marked_as_spam_at: datetime", "canonical_url: string", "tag_list: list", "score: int", "featured: bool", "archived: bool", "discussion_lock: bool", "nth_published_by_author: int", "comments_count: int", "reactions_count: int", "page_views_count: int", "video_source_url: string", "subforem_id: bigint"]
+    relations: [{to: User, kind: many-to-one, via: user_id}, {to: Comment, kind: one-to-many, via: commentable_id}, {to: Reaction, kind: one-to-many, via: reactable_id}, {to: Notification, kind: one-to-many, via: notifiable_id}, {to: CoAuthorInvitation, kind: one-to-many, via: article_id}]
+  CoAuthorInvitation:
+    fields: ["id: bigint", "article_id: bigint", "user_id: bigint", "status: string"]
+    relations: [{to: Article, kind: many-to-one, via: article_id}, {to: User, kind: many-to-one, via: user_id}]
+  Comment:
+    fields: ["id: bigint", "user_id: bigint", "commentable_type: string", "commentable_id: bigint", "parent_id: bigint", "ancestry: string", "body_markdown: text", "processed_html: text", "deleted: bool", "hidden_by_commentable_user: bool", "score: int", "markdown_character_count: int", "favorited_by_user_id: bigint", "receive_notifications: bool", "positive_reactions_count: int", "public_reactions_count: int", "reactions_count: int"]
+    relations: [{to: User, kind: many-to-one, via: user_id}, {to: Comment, kind: many-to-one, via: parent_id}, {to: Article, kind: many-to-one, via: commentable_id}, {to: Reaction, kind: one-to-many, via: reactable_id}, {to: Notification, kind: one-to-many, via: notifiable_id}]
+  Listing:
+    fields: ["id: bigint", "user_id: bigint", "organization_id: bigint", "classified_listing_category_id: bigint", "title: string", "body_markdown: text", "processed_html: text", "location: string", "published: bool", "slug: string", "expires_at: datetime", "bumped_at: datetime", "originally_published_at: datetime", "cached_tag_list: list"]
+    relations: [{to: User, kind: many-to-one, via: user_id}, {to: ClassifiedListingCategory, kind: many-to-one, via: classified_listing_category_id}]
+  ClassifiedListingCategory:
+    fields: ["id: bigint", "name: string", "slug: string"]
+    relations: [{to: Listing, kind: one-to-many, via: classified_listing_category_id}]
+  Role:
+    fields: ["id: bigint", "name: string", "resource_type: string", "resource_id: bigint"]
+    relations: [{to: UserRole, kind: one-to-many, via: role_id}]
+  UserRole:
+    fields: ["id: bigint", "user_id: bigint", "role_id: bigint"]
+    relations: [{to: User, kind: many-to-one, via: user_id}, {to: Role, kind: many-to-one, via: role_id}]
+  AuditLog:
+    fields: ["id: bigint", "category: string", "user_id: bigint", "data: json"]
+    relations: [{to: User, kind: many-to-one, via: user_id}]
+  FlagAppeal:
+    fields: ["id: bigint", "user_id: bigint", "appealable_type: string", "appealable_id: bigint", "status: string", "ai_recommendation: string", "resolved_by_id: bigint"]
+    relations: [{to: User, kind: many-to-one, via: user_id}]
+  ModeratorAction:
+    fields: ["id: bigint", "action_name: string", "role: string", "target_user_id: bigint", "status: string"]
+    relations: [{to: User, kind: many-to-one, via: target_user_id}]
+  Notification:
+    fields: ["id: bigint", "user_id: bigint", "organization_id: bigint", "notifiable_type: string", "notifiable_id: bigint", "action: string", "read: bool", "subforem_id: bigint", "created_at: datetime"]
+    relations: [{to: User, kind: many-to-one, via: user_id}]
+  NotificationSubscription:
+    fields: ["id: bigint", "user_id: bigint", "notifiable_type: string", "notifiable_id: bigint"]
+    relations: [{to: User, kind: many-to-one, via: user_id}]
+  Reaction:
+    fields: ["id: bigint", "user_id: bigint", "reactable_type: string", "reactable_id: bigint", "category: string", "status: string", "points: int", "created_at: datetime"]
+    relations: [{to: User, kind: many-to-one, via: user_id}, {to: ReactionCategory, kind: many-to-one, via: category}]
+  ReactionCategory:
+    fields: ["slug: string", "name: string", "position: int", "icon: string", "score: int", "privileged: bool", "published: bool"]
+    relations: [{to: Reaction, kind: one-to-many, via: category}]
+  User:
+    fields: ["id: bigint", "username: string", "email: string", "name: string", "score: int", "type_of: string", "confirmed_at: datetime", "registered_at: datetime", "current_subscriber_status: string", "cached_role_names: list"]
+    relations: [{to: Profile, kind: one-to-one, via: user_id}, {to: UsersNotificationSetting, kind: one-to-one, via: user_id}, {to: Article, kind: one-to-many, via: user_id}, {to: Comment, kind: one-to-many, via: user_id}, {to: Listing, kind: one-to-many, via: user_id}, {to: Reaction, kind: one-to-many, via: user_id}, {to: Notification, kind: one-to-many, via: user_id}, {to: Follow, kind: one-to-many, via: follower_id}, {to: UserBlock, kind: one-to-many, via: blocker_id}, {to: UserRole, kind: one-to-many, via: user_id}, {to: AuditLog, kind: one-to-many, via: user_id}]
+  Profile:
+    fields: ["user_id: bigint", "summary: text", "website_url: string", "location: string"]
+    relations: [{to: User, kind: many-to-one, via: user_id}]
+  UsersNotificationSetting:
+    fields: ["user_id: bigint", "email_newsletter: bool", "email_digest_periodic: bool", "email_comment_notifications: bool", "email_mention_notifications: bool", "email_badge_notifications: bool", "email_follower_notifications: bool", "email_unread_notifications: bool", "reaction_notifications: bool"]
+    relations: [{to: User, kind: many-to-one, via: user_id}]
+  Follow:
+    fields: ["id: bigint", "follower_type: string", "follower_id: bigint", "followable_type: string", "followable_id: bigint"]
+    relations: [{to: User, kind: many-to-one, via: follower_id}]
+  UserBlock:
+    fields: ["id: bigint", "blocker_id: bigint", "blocked_id: bigint"]
+    relations: [{to: User, kind: many-to-one, via: blocker_id}]
+contracts:
+  algolia_search_indexing:
+    kind: job
+    producer: articles
+    consumers: [Algolia]
+    idempotency: "Index records are keyed by article id; reindexing the same article overwrites the record"
+    on_failure: "Sidekiq retries failed index jobs; spam-marked articles are excluded from indexing per ART-R05"
+    rules: [ART-R05, ART-R02]
+  email_notification_delivery:
+    kind: job
+    producer: notifications
+    consumers: [SMTP mail server]
+    idempotency: "Each notification row is created once per event; delayed jobs carry the notification id"
+    on_failure: "Sidekiq retries mail jobs; users control per-channel opt-outs via UsersNotificationSetting"
+    rules: [NTF-R03, NTF-R04, NTF-R05, NTF-R06]
+  moderation_audit_trail:
+    kind: job
+    producer: moderation
+    consumers: [users]
+    idempotency: "Audit entries are append-only rows keyed by category and actor"
+    on_failure: "Audit write failures surface in logs; moderation action is not rolled back"
+    rules: [MOD-R01, MOD-R02, MOD-R13]
+external:
+  - Algolia
+  - SMTP mail server
+  - reCAPTCHA
+  - Sentry / Better Stack
+structure:
+  - app/models, app/services, app/controllers, app/policies, app/workers (Sidekiq)
+  - app/views, app/javascript (Stimulus), config/initializers, db/schema.rb
+  - config/deploy.yml (Kamal), .devcontainer

@@ -1,0 +1,92 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: contacts
+prefix: CON
+summary: Contact core records for individuals, households and organizations, their location data, dedupe rules and trash/restore lifecycle.
+patterns: [soft-delete, cache, observer, embedded-queue]
+pattern_details:
+  soft-delete:
+    roles:
+      entity: Contact
+      flag: is_deleted
+      operations: [trashContacts, restore]
+    evidence: ["CRM/Contact/BAO/Contact.php"]
+    note: "delete sets is_deleted=1 and cascades trash to related records; restore clears the flag when the access-deleted-contacts permission allows"
+  cache:
+    roles:
+      cache: [ACLContactCache, GroupContactCache, GroupNestingCache, RelationshipCache]
+      source: contact, group and relationship queries
+      invalidation: civi.dao.* and hook_civicrm_triggerInfo events
+    evidence: ["CRM/Contact/DAO/ACLContactCache.php", "CRM/Contact/BAO/GroupContactCache.php", "CRM/Contact/BAO/GroupNestingCache.php", "CRM/Contact/BAO/RelationshipCache.php"]
+    note: "denormalized caches keep ACL, group-membership and relationship lookups fast and are rebuilt on data changes"
+  observer:
+    roles:
+      subject: Contact
+      listeners: [on_hook_civicrm_post, civi.dao.* subscribers, hook_civicrm_* implementations]
+    evidence: ["CRM/Contact/BAO/Contact.php", "CRM/Core/DAO.php", "Civi/Core/CiviEventDispatcher.php", "Civi/Core/Event/PostEvent.php"]
+    note: "contact writes fire generic DAO and hook events that update caches, indexes and dedupe state"
+  embedded-queue:
+    roles:
+      queue: civicrm_queue
+      runner: CRM_Queue_Runner
+      tasks: CRM_Queue_Task batches for dedupe merges and imports
+      api: Civi Api4 Queue / QueueItem
+    evidence: ["CRM/Contact/Page/DedupeMerge.php", "CRM/Queue/Service.php", "CRM/Queue/BAO/QueueItem.php", "Civi/Api4/QueueItem.php", "Civi/Api4/Action/Queue/Run.php"]
+    note: "bulk dedupe merge pairs are processed as queue tasks inside the application rather than a separate worker"
+entities:
+  Contact: [id, contact_type, contact_sub_type, display_name, first_name, last_name, legal_name, is_deleted, is_deceased, do_not_email, do_not_sms, do_not_phone, is_opt_out, source, created_date, created_id, modified_date]
+  Address: [id, contact_id, is_primary, street_address, supplemental_address_1, city, postal_code, country_id, state_province_id, county_id]
+  Email: [id, contact_id, email, is_primary, is_bulk_mail, on_hold, hold_date, reset_date, signature_text]
+  Phone: [id, contact_id, phone, phone_numeric, is_primary, location_type_id, do_not_call]
+states:
+  Contact: "active -> trashed | active"
+permissions:
+  admin: [configure, manage]
+  staff: [create, read, update, trash, restore, search]
+  anonymous: ["no_direct_write"]
+  system: [dedupe_check, cache_update]
+rules:
+  CON-R01: "Contacts are typed as Individual, Household or Organization; household members link to their household through relationships rather than a direct parent field."
+  CON-R02: "Each contact keeps at most one primary record per location type (email, phone, address, IM, OpenID); setting a new primary clears the previous one."
+  CON-R03: "Display name is derived per contact type (person name for individuals, organization name for organizations) and greetings such as email greeting default from addressee fields unless overridden."
+  CON-R04: "Deleting a contact is a soft delete that sets is_deleted=1 and trashes related records such as activities, contributions, memberships and relationships in the same operation."
+  CON-R05: "A trashed contact can be restored, which clears is_deleted and unties the cascade; restore requires the access deleted contacts permission."
+  CON-R06: "The deceased flag (is_deceased) marks deceased contacts and participates in dedupe and display rules."
+  CON-R07: "Communication suppression flags (do_not_email, do_not_sms, do_not_phone, is_opt_out, email on_hold) block outbound channels for the contact."
+  CON-R08: "Dedupe rule groups are scoped per contact type (Individual, Household, Organization); each matched field adds its configured rule weight and a candidate pair qualifies when the sum reaches the group threshold."
+  CON-R09: "Dedupe exceptions are persistent records that exclude a known pair of contacts from duplicate matching."
+  CON-R10: "Supervised (reserved) rule groups drive blocking duplicate checks while unsupervised groups feed review queues for imports and forms."
+  CON-R11: "Contact source records the originating channel (web form, import, API, event) at creation and is available for filtering and reporting."
+  CON-R12: "Organization and household billing fields are back-filled from the contact's primary address when not explicitly provided."
+use_cases:
+  CON-UC01:
+    priority: P1
+    story: Staff creates a contact with primary email, phone and address
+    rules: [CON-R01, CON-R02, CON-R03]
+    acceptance:
+      - "Given a new Individual contact with a primary email submitted, when the contact is saved, then the email row has is_primary=1"
+      - "Given a second primary email for the same contact type, when it is saved, then the previous email loses its primary flag"
+  CON-UC02:
+    priority: P1
+    story: Staff trashes and later restores a contact
+    rules: [CON-R04, CON-R05]
+    acceptance:
+      - "Given an active contact, when it is deleted, then the contact and its child records are marked deleted rather than removed"
+      - "Given a trashed contact and a user with access deleted contacts permission, when restore runs, then is_deleted is cleared"
+  CON-UC03:
+    priority: P1
+    story: Import detects a probable duplicate contact
+    rules: [CON-R08, CON-R09, CON-R10]
+    acceptance:
+      - "Given two contacts matching enough weighted dedupe fields to reach the rule group threshold, when duplicate detection runs, then the pair is reported as a duplicate candidate"
+      - "Given a dedupe exception for that pair, when detection runs, then the pair is excluded"
+  CON-UC04:
+    priority: P2
+    story: Staff marks a contact as deceased and suppresses communications
+    rules: [CON-R06, CON-R07]
+    acceptance:
+      - "Given a contact flagged is_deceased, when communication lists are built, then the contact is excluded from mailings"
+edge_cases:
+  - "Contact submitted with no name fields at all -> CON-R03"
+  - "Restore attempted by a user lacking the deleted-contacts permission -> CON-R05"
+  - "Duplicate pair already recorded in dedupe exceptions -> CON-R09"

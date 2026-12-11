@@ -1,0 +1,83 @@
+domain: recovery
+prefix: REC
+summary: Account recovery flows using links or one-time codes, including v2 state transitions and one-time-use enforcement.
+patterns: [strategy, state-machine]
+pattern_details:
+  strategy:
+    roles:
+      context: recovery.StrategyProvider
+      strategy: recovery.Strategy
+      impls: [code.Strategy, link.Strategy]
+    evidence: ["selfservice/flow/recovery/strategy.go", "selfservice/strategy/code/strategy_recovery.go", "selfservice/strategy/link/strategy_recovery.go"]
+    note: "v2 flag selects between legacy and new state machine per strategy submit branch"
+  state-machine:
+    roles:
+      states: [choose_method, sent_email, passed_challenge, recovery_awaiting_address, recovery_awaiting_address_choice, recovery_confirming_address, recovery_awaiting_code]
+      context: recovery.Flow
+    evidence: ["selfservice/flow/state.go", "selfservice/flow/state_recovery_v1.mermaid", "selfservice/flow/state_recovery_v2.mermaid"]
+entities:
+  RecoveryFlow: [id, type, expiresAt, issuedAt, requestUrl, activeMethod, ui, csrfToken, state, continueWith, recoveredIdentity, internalContext]
+  RecoveryAddress: [id, value, via, identityId, createdAt, updatedAt]
+  RecoveryToken: [id, token, identityId, flowId, used, usedAt, expiresAt]
+  RecoveryCode: [id, code, identityId, flowId, used, usedAt, expiresAt]
+states:
+  RecoveryFlow: "legacy: choose_method -> sent_email -> passed_challenge | v2: recovery_awaiting_address -> recovery_awaiting_address_choice -> recovery_confirming_address -> recovery_awaiting_code -> passed_challenge"
+permissions:
+  anonymous_user: [start, submit_recovery_address, submit_code, use_link]
+  admin_client: [create_recovery_link]
+  application_client: [start_browser_flow, start_api_flow]
+rules:
+  REC-R01: A new recovery flow expires after the configured recovery lifespan, which defaults to one hour, and an expired flow cannot be submitted.
+  REC-R02: When use_recovery_flow_v2 is false, the legacy recovery states are choose_method, sent_email and terminal passed_challenge.
+  REC-R03: When use_recovery_flow_v2 is true, the initial state is recovery_awaiting_address, which is a distinct state machine and cannot be switched back to choose_method.
+  REC-R04: In v2, submitting exactly one matching recovery address advances recovery_awaiting_address to recovery_confirming_address and stores the address in internal context.
+  REC-R05: In v2, a valid recovery code advances recovery_awaiting_code to passed_challenge, binds the recovered identity to the flow and marks the identity as recovered.
+  REC-R06: Recovery links and codes are one-time credentials; an invalid token or code, or a token or code already marked used, is rejected with a token-invalid-or-already-used error.
+  REC-R07: Using a code records usedAt at the current UTC time rounded to the second at the moment it is marked used.
+  REC-R08: In v2, resending a code does not produce a passed_challenge state and keeps the flow in recovery_awaiting_code.
+  REC-R09: When no matching identity exists for a recovery address in the legacy code strategy, the flow still reports a sent email to avoid revealing whether the address exists.
+  REC-R10: In v2, multiple matching addresses lead to recovery_awaiting_address_choice; for email addresses all candidates are offered, while phone addresses use only the verified single-address path or the address is rejected as unknown when multiple exist.
+  REC-R11: An admin-created recovery link defaults to the configured link lifespan; a positive parseable expires_in value replaces the default, while an invalid or non-positive duration is a bad-request error.
+  REC-R12: If a flow is created for an already valid recovery token, its expiration is shortened to the token expiration when the token expires earlier than the normal flow lifetime.
+  REC-R13: The dangerous skip-CSRF option is honored only when the flow was initialized by a different party.
+  REC-R14: Recovery code or link submission cannot proceed from an arbitrary state; only the states handled by the strategy's Submit branch are accepted.
+use_cases:
+  REC-UC01:
+    priority: P1
+    story: Anonymous user recovers an account with a v2 one-time code
+    rules: [REC-R03, REC-R04, REC-R05, REC-R06]
+    acceptance:
+      - "Given one matching verified recovery address, when it is submitted, then the flow reaches recovery_confirming_address and stores the address internally"
+      - "Given a valid unused code, when submitted in recovery_awaiting_code, then the flow reaches passed_challenge and identifies the recovered identity"
+  REC-UC02:
+    priority: P1
+    story: Attacker cannot replay a recovery credential
+    rules: [REC-R06, REC-R07]
+    acceptance:
+      - "Given a code marked used, when it is submitted again, then token-invalid-or-already-used is returned"
+      - "Given a valid first use, when it succeeds, then usedAt is recorded in UTC rounded to the second"
+  REC-UC03:
+    priority: P1
+    story: Recovery for a nonexistent address does not enumerate accounts in the legacy strategy
+    rules: [REC-R09]
+    acceptance:
+      - "Given no matching account, when the legacy recovery submission succeeds, then the flow still reports sent_email"
+      - "Given a valid code linked to the flow afterward, when submitted, then recovery can reach passed_challenge"
+  REC-UC04:
+    priority: P2
+    story: Admin client creates a custom recovery link
+    rules: [REC-R11]
+    acceptance:
+      - "Given expires_in as a positive duration, when the link is created, then the token expires that many seconds after creation"
+      - "Given a negative or unparsable expires_in, when creation is attempted, then a bad-request validation error is returned"
+  REC-UC05:
+    priority: P2
+    story: Duplicate email accounts require an address choice in v2
+    rules: [REC-R10]
+    acceptance:
+      - "Given two identities with the same email recovery address, when it is submitted, then the flow reaches recovery_awaiting_address_choice"
+edge_cases:
+  - "Token expires before the normal flow expiration -> REC-R12"
+  - "Feature flag changes while old flows are in flight -> REC-R03"
+  - "CSRF skip attempted for a self-created flow -> REC-R13"
+  - "Submission while flow is in passed_challenge -> REC-R14"

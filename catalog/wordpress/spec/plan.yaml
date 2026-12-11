@@ -1,0 +1,157 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "PHP (procedural core functions plus classes in wp-includes)"
+  runtime: "WordPress request lifecycle: wp-settings bootstrap, hooks, then template or REST dispatch"
+  storage: "MySQL/MariaDB through wpdb: posts table for content, plus options, postmeta, usermeta, termmeta tables"
+  extension_model: "in-process plugin/theme code via add_action/do_action and add_filter/apply_filters hooks"
+  api: "WP REST API route table served at /wp-json/ with per-route permission_callback"
+  scheduling: "WP-Cron events stored in the cron option and fired by wp-cron.php on incoming requests"
+decisions:
+  D01:
+    decision: "Monolithic PHP core with an in-process hook system instead of an external plugin API or event bus"
+    because: "EXT-R03/R04 and NF01 require every write to fire a fixed pre_*/post_* sequence synchronously in the same request; constraints.infra_forbidden bars a mandatory queue or service mesh"
+    rejected: "Decoupled plugin runtime, message bus or gRPC extension interface"
+    accepted_loss: "Plugins share the PHP process and can crash or slow the whole request"
+    revisit_when: "Plugin isolation (separate runtime, sandboxing) becomes a security requirement"
+  D02:
+    decision: "All persistent state in five core tables (posts, options, postmeta, usermeta, termmeta) with generic meta APIs"
+    because: "CNT-R11 revisions, USR-R04/R12 capabilities and TAX-R12 term meta all ride the same post_parent/user_id/term_id meta pattern on MySQL/MariaDB"
+    rejected: "Normalized per-feature tables or an external datastore"
+    accepted_loss: "Schema flexibility comes at the cost of query joins through meta key/value rows"
+    revisit_when: "Meta-table query volume outgrows indexing strategies on large sites"
+  D03:
+    decision: "Capability checks resolved per request through current_user_can with filterable meta capabilities"
+    because: "USR-R04..R07 and NF03 let plugins grant or revoke access dynamically; no session-level permission snapshot exists"
+    rejected: "Cached role snapshot at login or external authorization service"
+    accepted_loss: "Every request re-resolves capabilities, adding per-request query cost"
+    revisit_when: "High-traffic sites need persistent permission caching with invalidation guarantees"
+  D04:
+    decision: "Slug uniqueness and trash handled by suffixed post_name values instead of separate slug tables"
+    because: "CNT-R04 appends -N and __trashed suffixes inside the post_type+status scope, keeping lookups on the existing posts index"
+    rejected: "Dedicated slug registry table enforcing global uniqueness"
+    accepted_loss: "Slug rules are per post type and status scope, not globally unique"
+    revisit_when: "A post type requires globally unique slugs across statuses"
+data_model:
+  Post:
+    fields: [ID, post_type, post_status, post_title, post_name, post_author, post_parent, post_date, post_password, comment_status, ping_status]
+    relations:
+      - {to: Post, kind: many-to-one, via: post_parent}
+      - {to: User, kind: many-to-one, via: post_author}
+      - {to: Revision, kind: one-to-many, via: post_parent}
+      - {to: Comment, kind: one-to-many, via: comment_post_ID}
+      - {to: Attachment, kind: one-to-many, via: post_parent}
+      - {to: TermRelationship, kind: one-to-many, via: object_id}
+  Revision:
+    fields: [ID, post_parent, post_name]
+    relations:
+      - {to: Post, kind: many-to-one, via: post_parent}
+  Attachment:
+    fields: [ID, post_parent, post_mime_type, guid]
+    relations:
+      - {to: Post, kind: many-to-one, via: post_parent}
+  Comment:
+    fields: [comment_ID, comment_post_ID, comment_parent, comment_author, comment_author_email, comment_content, comment_approved, comment_type, comment_date_gmt, user_id]
+    relations:
+      - {to: Post, kind: many-to-one, via: comment_post_ID}
+      - {to: Comment, kind: many-to-one, via: comment_parent}
+      - {to: User, kind: many-to-one, via: user_id}
+  Taxonomy:
+    fields: [taxonomy, object_type, hierarchical, capabilities, rewrite_base]
+    relations:
+      - {to: Term, kind: one-to-many, via: taxonomy}
+  Term:
+    fields: [term_id, name, slug, description, parent, term_group, count]
+    relations:
+      - {to: Term, kind: many-to-one, via: parent}
+      - {to: TermRelationship, kind: one-to-many, via: term_taxonomy_id}
+  TermRelationship:
+    fields: [object_id, term_taxonomy_id]
+    relations:
+      - {to: Term, kind: many-to-one, via: term_taxonomy_id}
+      - {to: Post, kind: many-to-one, via: object_id}
+  User:
+    fields: [ID, user_login, user_pass, user_email, user_nicename, user_registered, roles]
+    relations:
+      - {to: Role, kind: many-to-many, via: roles}
+      - {to: UserMeta, kind: one-to-many, via: user_id}
+      - {to: Post, kind: one-to-many, via: post_author}
+      - {to: Comment, kind: one-to-many, via: user_id}
+  Role:
+    fields: [name, label, capabilities]
+    relations:
+      - {to: User, kind: many-to-many, via: roles}
+  UserMeta:
+    fields: [user_id, meta_key, meta_value]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Plugin:
+    fields: [plugin_basename, plugin_file, network_active]
+    relations: []
+  Theme:
+    fields: [stylesheet, template, status]
+    relations: []
+  Option:
+    fields: [option_name, option_value, autoload, expiration]
+    relations:
+      - {to: CronEvent, kind: one-to-many, via: cron}
+  CronEvent:
+    fields: [hook, timestamp, schedule]
+    relations:
+      - {to: Option, kind: many-to-one, via: cron}
+  RewriteRule:
+    fields: [match, query]
+    relations: []
+  RestRoute:
+    fields: [namespace, route, methods, args, permission_callback, callback]
+    relations:
+      - {to: RestResponse, kind: one-to-many, via: callback}
+  RestRequest:
+    fields: [method, params, headers]
+    relations: []
+  RestResponse:
+    fields: [data, status, headers]
+    relations:
+      - {to: RestRoute, kind: many-to-one, via: route}
+contracts:
+  rest_api:
+    kind: http
+    producer: rest_api_clients
+    consumers: rest
+    idempotency: "route matching picks the most specific pattern; unmatched requests return rest_no_route 404; handlers may declare no idempotency beyond method semantics (RST-R07)"
+    rules: [RST-R01, RST-R02, RST-R03, RST-R04, RST-R05, RST-R06, RST-R07, RST-R08]
+  hook_dispatch:
+    kind: event
+    producer: content
+    consumers: extensions
+    idempotency: "every write fires the fixed pre_*/post_* sequence in priority order; filters return values, actions return nothing (EXT-R03, EXT-R04, NF01)"
+    on_failure: "a fatal in plugin code aborts the request; there is no isolation or retry (accepted_loss of D01)"
+    rules: [CNT-R08, CNT-R11, EXT-R03, EXT-R04, EXT-R05]
+  cron_dispatch:
+    kind: job
+    producer: extensions
+    consumers: extensions
+    idempotency: "due cron events run once per wp-cron.php trigger; a missed event runs once on the next trigger (EXT-R08)"
+    on_failure: "DISABLE_WP_CRON moves scheduling to external triggers; failed events are retried on the next due check"
+    rules: [EXT-R07, EXT-R08]
+  comment_submit:
+    kind: http
+    producer: site_visitors
+    consumers: comments
+    idempotency: "exact duplicates and <15s flood repeats are rejected before insertion; comment_moderation forces pending (CMT-R02, CMT-R06, CMT-R07)"
+    rules: [CMT-R01, CMT-R02, CMT-R04, CMT-R05, CMT-R06, CMT-R07, CMT-R08, CMT-R12]
+  user_lifecycle:
+    kind: http
+    producer: site_visitors
+    consumers: users
+    idempotency: "user_login and user_email are unique; password reset keys expire after a filterable default of one day (USR-R01, USR-R02, USR-R11)"
+    rules: [USR-R01, USR-R02, USR-R03, USR-R04, USR-R09, USR-R10, USR-R11]
+external:
+  - rest_api_clients
+  - site_visitors
+  - plugin_code
+  - theme_code
+structure:
+  - "wp-includes/: core functions, classes, REST server, hooks, cron"
+  - "wp-admin/: admin screens (out of scope detail)"
+  - "wp-content/plugins/, wp-content/themes/: extension code loaded in-process"
+  - "wp-json/: REST route table root"

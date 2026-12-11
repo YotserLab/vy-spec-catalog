@@ -1,0 +1,616 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: Groovy/Grails (JVM)
+  framework: Grails web framework with GORM/Hibernate domain classes and Quartz scheduled jobs
+  backend: 'monolithic grails-app: controllers, services, domain, taglib'
+  database: PostgreSQL via Hibernate/GORM with Liquibase migrations under liquibase/
+  frontend: server-rendered GSP/asset-pipeline UI plus Angular-based mobile/warehouse screens
+  jobs: Quartz scheduler for background tasks (grails-app/jobs)
+  notifications: email via configured SMTP for requisition and shipment events
+decisions:
+  D01:
+    decision: Every stock change is written as debit/credit transaction entries and quantity on hand is derived
+      from the ledger
+    because: NF01 requires an auditable ledger; INV-R01 defines the derivation
+    rejected: mutating a quantity_on_hand column in place
+    accepted_loss: reads aggregate entries instead of reading one column
+    revisit_when: ledger aggregation becomes too slow for hot SKUs
+  D02:
+    decision: Available-to-promise equals on-hand minus outgoing committed quantities per location and product
+    because: NF02 prevents overselling the same stock twice across orders and shipments
+    rejected: trusting requested quantities alone
+    accepted_loss: every availability check joins inventory items and movements
+    revisit_when: high-concurrency reservations need a dedicated ATP cache
+  D03:
+    decision: Stock operations check both user role grants and the location's supported activities
+    because: ACC-R01/LOC-R02 require either check to deny; activity codes gate auxiliary features too
+    rejected: role-only authorization
+    accepted_loss: every operation resolves location type activity lists
+    revisit_when: activity resolution becomes a measurable hot path
+  D04:
+    decision: Single JVM Grails monolith with embedded Quartz and Liquibase migrations
+    because: constraints allow PostgreSQL plus a single JVM deployment with no mandatory broker; NF04 UUIDs and
+      audit fields fit GORM
+    rejected: splitting services or requiring a message broker for core flows
+    accepted_loss: horizontal scaling limited to app replicas sharing one DB
+    revisit_when: warehouse throughput exceeds single-DB write capacity
+data_model:
+  Product:
+    fields:
+    - id
+    - name
+    - product_code
+    - category
+    - product_type
+    - unit_of_measure
+    - active
+    - cold_chain
+    - controlled_substance
+    - requires_prescription
+    relations:
+    - to: Category
+      kind: many-to-one
+      via: category
+    - to: ProductType
+      kind: many-to-one
+      via: product_type
+    - to: UnitOfMeasure
+      kind: many-to-one
+      via: unit_of_measure
+    - to: ProductSupplier
+      kind: one-to-many
+      via: product
+    - to: ProductPrice
+      kind: one-to-many
+      via: product
+    - to: ProductAvailability
+      kind: one-to-many
+      via: product
+    - to: Inventory
+      kind: one-to-many
+      via: product
+    - to: InventoryLevel
+      kind: one-to-many
+      via: product
+    - to: OrderItem
+      kind: one-to-many
+      via: product
+    - to: RequisitionItem
+      kind: one-to-many
+      via: product
+    - to: ShipmentItem
+      kind: one-to-many
+      via: product
+  Category:
+    fields:
+    - id
+    - name
+    - parent_category
+    - categories
+    relations:
+    - to: Product
+      kind: one-to-many
+      via: category
+  ProductType:
+    fields:
+    - id
+    - name
+    - product_categories
+    relations:
+    - to: Product
+      kind: one-to-many
+      via: product_type
+  UnitOfMeasure:
+    fields:
+    - id
+    - code
+    - name
+    relations:
+    - to: Product
+      kind: one-to-many
+      via: unit_of_measure
+    - to: UnitOfMeasureConversion
+      kind: one-to-many
+      via: from_uom
+    - to: UnitOfMeasureConversion
+      kind: one-to-many
+      via: to_uom
+  UnitOfMeasureConversion:
+    fields:
+    - from_uom
+    - to_uom
+    - factor
+    relations:
+    - to: UnitOfMeasure
+      kind: many-to-one
+      via: from_uom
+    - to: UnitOfMeasure
+      kind: many-to-one
+      via: to_uom
+  ProductSupplier:
+    fields:
+    - product
+    - supplier
+    - supplier_product_code
+    - lead_time
+    relations:
+    - to: Product
+      kind: many-to-one
+      via: product
+  ProductPrice:
+    fields:
+    - product
+    - price
+    - currency
+    - effective_date
+    relations:
+    - to: Product
+      kind: many-to-one
+      via: product
+  ProductAvailability:
+    fields:
+    - product
+    - location
+    - active
+    relations:
+    - to: Product
+      kind: many-to-one
+      via: product
+    - to: Location
+      kind: many-to-one
+      via: location
+  Location:
+    fields:
+    - id
+    - name
+    - location_type
+    - parent_location
+    - organization
+    - active
+    - supported_activities
+    relations:
+    - to: LocationType
+      kind: many-to-one
+      via: location_type
+    - to: ProductAvailability
+      kind: one-to-many
+      via: location
+    - to: LocationRole
+      kind: one-to-many
+      via: location
+    - to: Inventory
+      kind: one-to-many
+      via: location
+    - to: Transaction
+      kind: one-to-many
+      via: location
+    - to: CycleCount
+      kind: one-to-many
+      via: location
+    - to: Order
+      kind: one-to-many
+      via: source_location
+    - to: Order
+      kind: one-to-many
+      via: destination_location
+    - to: Requisition
+      kind: one-to-many
+      via: origin_location
+    - to: Requisition
+      kind: one-to-many
+      via: destination_location
+    - to: Shipment
+      kind: one-to-many
+      via: origin_location
+    - to: Shipment
+      kind: one-to-many
+      via: destination_location
+    - to: StockMovement
+      kind: one-to-many
+      via: origin_location
+    - to: StockMovement
+      kind: one-to-many
+      via: destination_location
+  LocationType:
+    fields:
+    - id
+    - name
+    - location_type_code
+    - supported_activities
+    relations:
+    - to: Location
+      kind: one-to-many
+      via: location_type
+  LocationGroup:
+    fields:
+    - id
+    - name
+    - locations
+  LocationRole:
+    fields:
+    - id
+    - name
+    - location
+    relations:
+    - to: Location
+      kind: many-to-one
+      via: location
+  Inventory:
+    fields:
+    - id
+    - location
+    - product
+    relations:
+    - to: Location
+      kind: many-to-one
+      via: location
+    - to: Product
+      kind: many-to-one
+      via: product
+    - to: InventoryItem
+      kind: one-to-many
+      via: inventory
+    - to: InventoryLevel
+      kind: one-to-many
+      via: inventory
+  InventoryItem:
+    fields:
+    - id
+    - inventory
+    - lot_number
+    - expiration_date
+    - quantity_on_hand
+    relations:
+    - to: Inventory
+      kind: many-to-one
+      via: inventory
+    - to: TransactionEntry
+      kind: one-to-many
+      via: inventory_item
+    - to: CycleCountItem
+      kind: one-to-many
+      via: inventory_item
+  InventoryLevel:
+    fields:
+    - inventory
+    - product
+    - min_quantity
+    - reorder_quantity
+    - max_quantity
+    - preferred_bin_location
+    relations:
+    - to: Inventory
+      kind: many-to-one
+      via: inventory
+    - to: Product
+      kind: many-to-one
+      via: product
+  Transaction:
+    fields:
+    - id
+    - transaction_number
+    - transaction_date
+    - transaction_type
+    - location
+    relations:
+    - to: Location
+      kind: many-to-one
+      via: location
+    - to: TransactionEntry
+      kind: one-to-many
+      via: transaction
+  TransactionEntry:
+    fields:
+    - transaction
+    - inventory_item
+    - quantity
+    - transaction_code
+    relations:
+    - to: Transaction
+      kind: many-to-one
+      via: transaction
+    - to: InventoryItem
+      kind: many-to-one
+      via: inventory_item
+  CycleCount:
+    fields:
+    - id
+    - location
+    - status
+    - date_created
+    relations:
+    - to: Location
+      kind: many-to-one
+      via: location
+    - to: CycleCountItem
+      kind: one-to-many
+      via: cycle_count
+  CycleCountItem:
+    fields:
+    - cycle_count
+    - inventory_item
+    - counted_quantity
+    - status
+    relations:
+    - to: CycleCount
+      kind: many-to-one
+      via: cycle_count
+    - to: InventoryItem
+      kind: many-to-one
+      via: inventory_item
+  Order:
+    fields:
+    - id
+    - order_type
+    - status
+    - source_location
+    - destination_location
+    - supplier
+    - date_created
+    - date_approved
+    - date_shipped
+    relations:
+    - to: OrderType
+      kind: many-to-one
+      via: order_type
+    - to: Location
+      kind: many-to-one
+      via: source_location
+    - to: Location
+      kind: many-to-one
+      via: destination_location
+    - to: OrderItem
+      kind: one-to-many
+      via: order
+  OrderItem:
+    fields:
+    - id
+    - order
+    - product
+    - quantity_requested
+    - quantity_fulfilled
+    - quantity_outstanding
+    - partial_receipt_allowed
+    relations:
+    - to: Order
+      kind: many-to-one
+      via: order
+    - to: Product
+      kind: many-to-one
+      via: product
+    - to: OrderAdjustment
+      kind: one-to-many
+      via: order_item
+  OrderType:
+    fields:
+    - id
+    - name
+    - code
+    - order_type_code
+    relations:
+    - to: Order
+      kind: one-to-many
+      via: order_type
+  OrderAdjustment:
+    fields:
+    - id
+    - order_item
+    - quantity_adjusted
+    - reason
+    relations:
+    - to: OrderItem
+      kind: many-to-one
+      via: order_item
+  Requisition:
+    fields:
+    - id
+    - status
+    - origin_location
+    - destination_location
+    - approval_required
+    - date_created
+    - date_approved
+    - date_rejected
+    - approved_by
+    - rejected_by
+    relations:
+    - to: Location
+      kind: many-to-one
+      via: origin_location
+    - to: Location
+      kind: many-to-one
+      via: destination_location
+    - to: User
+      kind: many-to-one
+      via: approved_by
+    - to: User
+      kind: many-to-one
+      via: rejected_by
+    - to: RequisitionItem
+      kind: one-to-many
+      via: requisition
+  RequisitionItem:
+    fields:
+    - id
+    - requisition
+    - product
+    - quantity_requested
+    - quantity_issued
+    - quantity_received
+    - status_code
+    relations:
+    - to: Requisition
+      kind: many-to-one
+      via: requisition
+    - to: Product
+      kind: many-to-one
+      via: product
+  RequisitionTemplate:
+    fields:
+    - id
+    - name
+    - items
+  Shipment:
+    fields:
+    - id
+    - shipment_type
+    - shipment_method
+    - status
+    - origin_location
+    - destination_location
+    - carrier
+    - date_shipped
+    - date_delivered
+    relations:
+    - to: Location
+      kind: many-to-one
+      via: origin_location
+    - to: Location
+      kind: many-to-one
+      via: destination_location
+    - to: ShipmentItem
+      kind: one-to-many
+      via: shipment
+  ShipmentItem:
+    fields:
+    - id
+    - shipment
+    - product
+    - quantity_shipped
+    - quantity_received
+    relations:
+    - to: Shipment
+      kind: many-to-one
+      via: shipment
+    - to: Product
+      kind: many-to-one
+      via: product
+  ShipmentWorkflow:
+    fields:
+    - id
+    - name
+    - steps
+  StockMovement:
+    fields:
+    - id
+    - status_code
+    - direction
+    - origin_location
+    - destination_location
+    relations:
+    - to: Location
+      kind: many-to-one
+      via: origin_location
+    - to: Location
+      kind: many-to-one
+      via: destination_location
+  User:
+    fields:
+    - id
+    - username
+    - person
+    - active
+    - roles
+    - manager
+    relations:
+    - to: Person
+      kind: many-to-one
+      via: person
+    - to: Requisition
+      kind: one-to-many
+      via: approved_by
+    - to: Requisition
+      kind: one-to-many
+      via: rejected_by
+  Person:
+    fields:
+    - id
+    - first_name
+    - last_name
+    - email
+    relations:
+    - to: User
+      kind: one-to-many
+      via: person
+  Role:
+    fields:
+    - id
+    - name
+    - role_type
+    - locations
+contracts:
+  stock-ledger:
+    kind: event
+    producer: inventory
+    consumers:
+    - orders
+    - requisitions
+    - shipments
+    idempotency: transaction entries are append-only keyed by transaction_number; on-hand is derived, never mutated
+    on_failure: ledger writes are transactional; a failed stock change rolls back entirely
+    rules:
+    - INV-R01
+    - INV-R02
+    - INV-R03
+  order-fulfillment:
+    kind: job
+    producer: orders
+    consumers:
+    - shipments
+    - inventory
+    idempotency: order items track requested/fulfilled/outstanding so retries never double-count receipts
+    on_failure: fulfillment jobs retry; partial receipts stay visible per item
+    rules:
+    - ORD-R03
+    - ORD-R05
+    - SHP-R06
+  requisition-flow:
+    kind: event
+    producer: requisitions
+    consumers:
+    - inventory
+    idempotency: each status transition appends an event entry; issuing decrements stock once
+    on_failure: failed issue/receive retries the movement; canceled requests stop further transitions
+    rules:
+    - REQ-R02
+    - REQ-R06
+    - REQ-R07
+    - REQ-R11
+  shipment-dispatch:
+    kind: http
+    producer: shipments
+    consumers:
+    - inventory
+    - orders
+    idempotency: dispatch validates picked+checked quantities so replays cannot overship
+    on_failure: 'na: synchronous api'
+    rules:
+    - SHP-R04
+    - SHP-R05
+    - SHP-R07
+  access-enforcement:
+    kind: http
+    producer: access
+    consumers:
+    - catalog
+    - locations
+    - inventory
+    - orders
+    - requisitions
+    - shipments
+    idempotency: permission checks are read-only evaluations per request
+    on_failure: 'na: synchronous check'
+    rules:
+    - ACC-R01
+    - ACC-R03
+    - ACC-R04
+external:
+- Suppliers
+- Carriers
+- Email notifications
+- Barcode/RFID scanners
+structure:
+- grails-app/{controllers,services,domain,jobs,taglib}/
+- liquibase/ migrations
+- src/main/webapp/ static assets
+- docker/ deployment

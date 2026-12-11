@@ -1,0 +1,327 @@
+stack:
+  backend api: FastAPI (Python) REST services
+  frontend: React + TypeScript SPA
+  trace/span analytics store: ClickHouse columnar database
+  entity metadata store: relational database (SQLAlchemy)
+  async processing: Redis-backed queues and cache
+  llm integrations: provider SDK adapters for OpenAI/Anthropic-style APIs
+decisions:
+  D01:
+    decision: 'Split storage: ClickHouse for high-volume traces/spans, relational DB for projects/datasets/prompts metadata'
+    because: Trace volume is orders of magnitude higher than metadata; columnar scans beat row stores for observability queries
+      (constraints.infra_allowed names a columnar analytics database)
+    rejected: Single relational store for everything — cannot serve trace search latency at ingestion scale
+    accepted_loss: Two stores to operate and keep consistent at the project boundary
+    revisit_when: Trace volume drops or ClickHouse operational cost becomes prohibitive
+  D02:
+    decision: SDK-first ingestion over HTTP batch endpoints with server-side validation
+    because: Client SDKs (Python/TS) must log traces without a control plane dependency; constraints.infra_forbidden bans
+      a mandatory hosted control plane
+    rejected: gRPC-only or broker-mediated ingest — adds client complexity for no cataloged benefit
+    accepted_loss: HTTP batching limits per-request throughput vs streaming protocols
+    revisit_when: Ingest SLOs require lower latency or higher throughput
+  D03:
+    decision: Versioned prompts as immutable commits resolved by environment at runtime
+    because: Prompt rollback and A/B resolution need immutable history per PRM rules
+    rejected: Mutable prompt text with audit log — cannot reproduce past experiment inputs
+    accepted_loss: Storage grows with every prompt version
+    revisit_when: Prompt churn makes storage cost matter
+data_model:
+  Dataset:
+    fields:
+    - 'id: uuid'
+    - 'project_id: uuid'
+    - 'name: number'
+    - 'description: string'
+    - 'type: string'
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: DatasetItem
+      kind: one-to-many
+      via: dataset_id
+    - to: DatasetVersion
+      kind: one-to-many
+      via: dataset_id
+    - to: Experiment
+      kind: one-to-many
+      via: dataset_id
+  DatasetItem:
+    fields:
+    - 'id: uuid'
+    - 'dataset_id: uuid'
+    - 'data: json'
+    - 'source: string'
+    - 'metadata: json'
+    relations:
+    - to: Dataset
+      kind: many-to-one
+      via: dataset_id
+    - to: ExperimentItem
+      kind: one-to-many
+      via: dataset_item_id
+  DatasetVersion:
+    fields:
+    - 'id: uuid'
+    - 'dataset_id: uuid'
+    - 'version_hash: string'
+    - 'version_name: number'
+    - 'is_latest: bool'
+    - 'tags: json'
+    - 'items_total: number'
+    - 'items_added: number'
+    - 'items_modified: number'
+    - 'items_deleted: number'
+    relations:
+    - to: Dataset
+      kind: many-to-one
+      via: dataset_id
+    - to: Experiment
+      kind: one-to-many
+      via: dataset_version_id
+  Experiment:
+    fields:
+    - 'id: uuid'
+    - 'project_id: uuid'
+    - 'dataset_id: uuid'
+    - 'dataset_version_id: uuid'
+    - 'name: number'
+    - 'status: string'
+    - 'metadata: json'
+    - 'finished_at: timestamp'
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: Dataset
+      kind: many-to-one
+      via: dataset_id
+    - to: DatasetVersion
+      kind: many-to-one
+      via: dataset_version_id
+    - to: ExperimentItem
+      kind: one-to-many
+      via: experiment_id
+  ExperimentItem:
+    fields:
+    - 'id: uuid'
+    - 'experiment_id: uuid'
+    - 'dataset_item_id: uuid'
+    - 'inputs: json'
+    - 'outputs: json'
+    - 'feedback_scores: number'
+    relations:
+    - to: Experiment
+      kind: many-to-one
+      via: experiment_id
+    - to: DatasetItem
+      kind: many-to-one
+      via: dataset_item_id
+  Trace:
+    fields:
+    - 'id: uuid'
+    - 'project_id: uuid'
+    - 'workspace_id: uuid'
+    - 'name: number'
+    - 'start_time: timestamp'
+    - 'end_time: timestamp'
+    - 'metadata: json'
+    - 'feedback_scores: number'
+    - 'token_usage: number'
+    - 'cost: number'
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: Workspace
+      kind: many-to-one
+      via: workspace_id
+    - to: Span
+      kind: one-to-many
+      via: trace_id
+  Span:
+    fields:
+    - 'id: uuid'
+    - 'trace_id: uuid'
+    - 'parent_span_id: uuid'
+    - 'project_id: uuid'
+    - 'name: number'
+    - 'type: string'
+    - 'input: json'
+    - 'output: json'
+    - 'metadata: json'
+    relations:
+    - to: Trace
+      kind: many-to-one
+      via: trace_id
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  FeedbackScore:
+    fields:
+    - 'id: uuid'
+    - 'name: number'
+    - 'value: json'
+    - 'category: string'
+    - 'source: string'
+    - 'entity_type: string'
+    - 'entity_id: uuid'
+    relations: []
+  Project:
+    fields:
+    - 'id: uuid'
+    - 'workspace_id: uuid'
+    - 'name: number'
+    - 'description: string'
+    - 'created_at: timestamp'
+    - 'last_updated_at: timestamp'
+    relations:
+    - to: Dataset
+      kind: one-to-many
+      via: project_id
+    - to: Experiment
+      kind: one-to-many
+      via: project_id
+    - to: Trace
+      kind: one-to-many
+      via: project_id
+    - to: Span
+      kind: one-to-many
+      via: project_id
+    - to: Workspace
+      kind: many-to-one
+      via: workspace_id
+    - to: Prompt
+      kind: one-to-many
+      via: project_id
+  Prompt:
+    fields:
+    - 'id: uuid'
+    - 'project_id: uuid'
+    - 'name: number'
+    - 'type: string'
+    - 'description: string'
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: PromptVersion
+      kind: one-to-many
+      via: prompt_id
+  PromptVersion:
+    fields:
+    - 'id: uuid'
+    - 'prompt_id: uuid'
+    - 'version_number: number'
+    - 'commit: number'
+    - 'template: json'
+    - 'environments: number'
+    - 'change_description: string'
+    - 'tags: json'
+    relations:
+    - to: Prompt
+      kind: many-to-one
+      via: prompt_id
+  Workspace:
+    fields:
+    - 'id: uuid'
+    - 'name: number'
+    - 'configurations: string'
+    relations:
+    - to: Trace
+      kind: one-to-many
+      via: workspace_id
+    - to: Project
+      kind: one-to-many
+      via: workspace_id
+  WorkspaceUserPermission:
+    fields:
+    - 'permission_name: number'
+    - 'granted_actions: string'
+    relations: []
+  RetentionRule:
+    fields:
+    - 'id: uuid'
+    - 'scope: string'
+    - 'retention_period: number'
+    - 'active: bool'
+    - 'created_at: timestamp'
+    relations: []
+contracts:
+  sdk_trace_ingest:
+    kind: http
+    producer:
+    - opik-client-sdk
+    consumers:
+    - observability
+    idempotency: batch id dedup per OBS rules
+    rules:
+    - OBS-R01
+    - OBS-R02
+    - OBS-R03
+  sdk_dataset_write:
+    kind: http
+    producer:
+    - opik-client-sdk
+    consumers:
+    - datasets
+    idempotency: upsert by item id
+    rules:
+    - DAT-R01
+    - DAT-R02
+    - DAT-R03
+  experiment_run:
+    kind: job
+    producer:
+    - experiments
+    consumers:
+    - observability
+    - datasets
+    idempotency: experiment id + dataset version hash
+    on_failure: mark experiment failed, keep partial items, allow retry/abort per EXP rules
+    rules:
+    - EXP-R01
+    - EXP-R02
+    - EXP-R05
+  prompt_resolve:
+    kind: http
+    producer:
+    - prompts
+    consumers:
+    - application-runtime
+    idempotency: read-only resolve by name+environment
+    rules:
+    - PRM-R02
+    - PRM-R05
+    - PRM-R07
+  ui_api:
+    kind: http
+    producer:
+    - projects
+    - workspaces
+    - datasets
+    - experiments
+    - prompts
+    - observability
+    consumers:
+    - opik-ui
+    - api-clients
+    idempotency: 'na: read-mostly CRUD with version checks'
+    rules:
+    - PRJ-R03
+    - WSP-R05
+    - DAT-R06
+    - EXP-R08
+    - PRM-R08
+    - OBS-R11
+external:
+- opik-client-sdk
+- application-runtime
+- opik-ui
+- api-clients
+- llm-providers
+structure:
+- backend/ (FastAPI services)
+- frontend/ (React SPA)
+- sdk/ (client libraries)

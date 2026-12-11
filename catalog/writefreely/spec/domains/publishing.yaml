@@ -1,0 +1,135 @@
+domain: publishing
+prefix: PUB
+summary: Blogs (collections) and posts — alias and visibility rules, anonymous drafts with modify tokens, claiming, scheduling, pinning, protected blogs and deletion.
+patterns: [embedded-queue, cache]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: PostJob
+      worker: startPublishJobsQueue
+    evidence: ["jobs.go", "database.go"]
+    note: "scheduled email-publish jobs are stored in the posts_jobs table and drained by an in-process ticker every 62 seconds"
+  cache:
+    roles:
+      cache: userPostsCache
+      source: PublicPost listings
+      key: userID
+    evidence: ["cache.go", "account.go"]
+    note: "post listings are memoized per user for 4 seconds via postsCacheItem"
+entities:
+  Collection:
+  - id
+  - alias
+  - title
+  - description
+  - style_sheet
+  - script
+  - format
+  - privacy
+  - owner_id
+  - view_count
+  Post:
+  - id
+  - slug
+  - modify_token
+  - text_appearance
+  - language
+  - rtl
+  - privacy
+  - owner_id
+  - collection_id
+  - pinned_position
+  - created
+  - updated
+  - view_count
+  - title
+  - content
+  CollectionPassword:
+  - collection_id
+  - password_hash
+states:
+  Post: anonymous -> owned ; owned -> published | deleted ; published -> deleted
+  Collection: unlisted -> public | private | protected
+permissions:
+  user:
+  - create_blog
+  - update_blog
+  - delete_blog
+  - create_post
+  - update_post
+  - delete_post
+  - pin_post
+  - claim_post
+  visitor:
+  - read_public_content
+  - create_anonymous_post
+  - edit_anonymous_post_with_token
+  - unlock_protected_blog
+rules:
+  PUB-R01: A blog alias is unique across all collections and limited to 100 characters; creating a blog whose alias equals an existing post ID or an existing alias is rejected with conflict.
+  PUB-R02: Blog visibility is a bitmask where unlisted is 0, public is 1, private is 2 and protected is 4, defaulting to the configured default_visibility or unlisted when unset.
+  PUB-R03: A blog format must be blog, novel or notebook; an invalid format value submitted on update is silently ignored.
+  PUB-R04: Each user can own at most max_blogs blogs (default 1); a configured value of zero or less means unlimited blogs.
+  PUB-R05: A post receives a randomly generated friendly ID and a slug of at most 100 characters that must be unique within its collection, derived from explicit slug, then title, then content, falling back to a generated friendly ID.
+  PUB-R06: On a duplicate-slug insert the write is retried exactly once with a generated unique slug instead of failing.
+  PUB-R07: Creating a post requires a title or content; a request with neither is rejected as having no publishable content.
+  PUB-R08: The post text appearance must be one of the known fonts (norm, sans, serif, wrap, mono, code); any other value is stored as norm.
+  PUB-R09: An explicit created timestamp is parsed in UTC format 2006-01-02T15:04:05Z; an unparseable value is silently replaced with the current time, and a future date schedules the post so it stays out of listings and unfederated until it arrives.
+  PUB-R10: A post created without an owner receives a 32-character modify token that authorizes edits and deletion only while the post still has no owner.
+  PUB-R11: Anonymous posts are claimed into an account by submitting id and token pairs; once a post has an owner only that owner may update or delete it and token-based access is refused.
+  PUB-R12: Pinning assigns a numeric pinned_position to a post inside a collection; standard post listings exclude pinned rows, which are fetched and rendered separately.
+  PUB-R13: Posts in a private blog return not found to everyone but the owner; posts in a protected blog redirect non-owners to a password gate until their session is authorized.
+  PUB-R14: Deleting a post is a hard delete with no recovery row; deleting a blog removes all of its posts inside a single transaction before dispatching any federated deletion.
+  PUB-R15: A silenced user cannot create, update or claim posts, and their blog pages and posts are hidden or shown as silenced to everyone but the owner.
+use_cases:
+  PUB-UC01:
+    priority: P1
+    story: Author publishes a post to their blog
+    rules:
+    - PUB-R05
+    - PUB-R06
+    - PUB-R07
+    - PUB-R08
+    - PUB-R09
+    acceptance:
+    - Given a blog owner, when they publish a post with a title or content, then the post gets a friendly ID and a slug unique in that collection and appears in the blog listing
+    - Given neither title nor content, when a post is submitted, then it is rejected
+    - Given a slug already used in that collection, when the post is inserted, then it is retried once with a generated unique slug
+    - Given a created date in the future, when the post is published, then it stays out of listings and is not federated
+  PUB-UC02:
+    priority: P1
+    story: Visitor writes an anonymous post and keeps the modify token
+    rules:
+    - PUB-R10
+    acceptance:
+    - Given no account, when a visitor creates a post, then it is stored without an owner together with a modify token
+    - Given the modify token of a still-ownerless post, when the visitor edits or deletes it, then the action succeeds
+  PUB-UC03:
+    priority: P2
+    story: Registered user claims anonymous posts into an account
+    rules:
+    - PUB-R11
+    acceptance:
+    - Given id and token pairs, when a logged-in user claims them, then the posts gain that owner and can be moved into a blog
+    - Given a post that already has an owner, when its old token is used to delete it, then the request is refused
+  PUB-UC04:
+    priority: P2
+    story: Reader opens a protected blog post
+    rules:
+    - PUB-R13
+    acceptance:
+    - Given a protected blog, when a non-owner requests a post without prior authorization, then they are redirected to the blog password gate
+    - Given the correct blog password, when it is submitted, then the session records the blog alias and the post is shown on retry
+    - Given a private blog, when a non-owner requests a post, then the response is not found
+  PUB-UC05:
+    priority: P2
+    story: Owner deletes a blog
+    rules:
+    - PUB-R14
+    acceptance:
+    - Given a blog with posts, when the owner deletes it, then the blog and all of its posts are removed inside one transaction
+edge_cases:
+- Creating a blog with an alias equal to an existing post ID fails with conflict (PUB-R01)
+- An anonymous post later claimed by a user can no longer be edited or deleted with its old modify token (PUB-R10, PUB-R11)
+- A second post with the same slug in one collection is saved under a generated unique slug instead of failing (PUB-R06)
+- A post scheduled in the future stays invisible in listings and unfederated until its created date arrives (PUB-R09)

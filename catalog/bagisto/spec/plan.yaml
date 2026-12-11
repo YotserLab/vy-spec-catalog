@@ -1,0 +1,417 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP 8.4 Laravel monolith; Webkul packages under packages/ provide domain modules"
+  database: "MySQL via Eloquent; schema managed by Laravel migrations"
+  queue: "Laravel queues (sync default, redis/database drivers); scheduled jobs via console kernel"
+  cache: "Laravel cache with file/redis drivers"
+  search: "optional Elasticsearch driver; storefront search also via database"
+  frontend: "Blade templates + Vue components bundled with Vite (public themes)"
+  payments: "payment gateway packages (PayPal, Stripe, Razorpay, etc.) invoked at checkout"
+  shipping: "carrier packages computing rates per cart and address"
+decisions:
+  D01:
+    decision: "Laravel monolith with Webkul packages as in-process modules"
+    because: "upstream ships a single deployable per constraints.infra_allowed; transactions and EAV queries need one database"
+    rejected: "a microservices split per commerce domain"
+    accepted_loss: "module coupling inside one deployable and shared request lifecycle"
+    revisit_when: "storefront traffic forces service separation"
+  D02:
+    decision: "EAV attribute storage governed by attribute families for catalog data"
+    because: "one product model must serve simple, configurable, bundle, grouped, virtual and downloadable types (CAT-R01, CAT-R02)"
+    rejected: "fixed columns per product type"
+    accepted_loss: "attribute queries are indirect and index tables are mandatory (NF03)"
+    revisit_when: "attribute query latency outgrows the index tables"
+  D03:
+    decision: "Precomputed price and inventory indices per channel and customer group, refreshed by indexer jobs"
+    because: "NF03 requires sellability and prices without per-request computation across channels (NF04)"
+    rejected: "computing prices and stock on every storefront request"
+    accepted_loss: "index staleness between refreshes and extra write amplification"
+    revisit_when: "index refresh lag becomes visible to shoppers"
+  D04:
+    decision: "Order placement inside a retried database transaction with sequencer-generated numbers"
+    because: "NF02 requires atomic stock reservation and totals; ORD-R03 fixes numbering"
+    rejected: "multi-step saga across services"
+    accepted_loss: "long transactions under contention and coupon/inventory failures exempt from retry"
+    revisit_when: "checkout concurrency makes transaction retries insufficient"
+data_model:
+  Product:
+    fields: [id, sku, type, attribute_family_id, parent_id, status, manage_stock, tax_category_id]
+    relations:
+      - {to: AttributeFamily, kind: many-to-one, via: attribute_family_id}
+      - {to: Product, kind: many-to-one, via: parent_id}
+      - {to: BundleOption, kind: one-to-many, via: product_id}
+      - {to: GroupedProductLink, kind: one-to-many, via: product_id}
+      - {to: ProductInventory, kind: one-to-many, via: product_id}
+      - {to: ProductOrderedInventory, kind: one-to-many, via: product_id}
+      - {to: ProductInventoryIndex, kind: one-to-many, via: product_id}
+      - {to: ProductPriceIndex, kind: one-to-many, via: product_id}
+      - {to: ProductCustomerGroupPrice, kind: one-to-many, via: product_id}
+      - {to: ProductDownloadableLink, kind: one-to-many, via: product_id}
+      - {to: CartItem, kind: one-to-many, via: product_id}
+      - {to: OrderItem, kind: one-to-many, via: product_id}
+      - {to: WishlistItem, kind: one-to-many, via: product_id}
+      - {to: CompareItem, kind: one-to-many, via: product_id}
+      - {to: ProductReview, kind: one-to-many, via: product_id}
+      - {to: DownloadableLinkPurchased, kind: one-to-many, via: product_id}
+  Attribute:
+    fields: [id, code, type, value_per_channel, value_per_locale, is_required, is_configurable]
+  AttributeFamily:
+    fields: [id, code, name]
+    relations:
+      - {to: Product, kind: one-to-many, via: attribute_family_id}
+  BundleOption:
+    fields: [id, product_id, type, is_required]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: BundleOptionProduct, kind: one-to-many, via: bundle_option_id}
+  BundleOptionProduct:
+    fields: [id, bundle_option_id, product_id, qty, is_default]
+    relations:
+      - {to: BundleOption, kind: many-to-one, via: bundle_option_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+  GroupedProductLink:
+    fields: [id, product_id, associated_product_id, qty, sort_order]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: Product, kind: many-to-one, via: associated_product_id}
+  ProductInventory:
+    fields: [id, product_id, inventory_source_id, qty]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: InventorySource, kind: many-to-one, via: inventory_source_id}
+  ProductOrderedInventory:
+    fields: [id, product_id, channel_id, qty]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: Channel, kind: many-to-one, via: channel_id}
+  ProductInventoryIndex:
+    fields: [id, product_id, channel_id, qty]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: Channel, kind: many-to-one, via: channel_id}
+  ProductPriceIndex:
+    fields: [id, product_id, channel_id, customer_group_id, min_price, regular_min_price, max_price, regular_max_price]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: Channel, kind: many-to-one, via: channel_id}
+      - {to: CustomerGroup, kind: many-to-one, via: customer_group_id}
+  ProductCustomerGroupPrice:
+    fields: [id, product_id, customer_group_id, qty, value, value_type]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: CustomerGroup, kind: many-to-one, via: customer_group_id}
+  ProductDownloadableLink:
+    fields: [id, product_id, title, price, downloads]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+  Channel:
+    fields: [id, code, hostname, theme, default_locale_id, base_currency_id, root_category_id, is_maintenance_on, allowed_ips]
+    relations:
+      - {to: Locale, kind: many-to-one, via: default_locale_id}
+      - {to: Currency, kind: many-to-one, via: base_currency_id}
+      - {to: Cart, kind: one-to-many, via: channel_id}
+      - {to: Order, kind: one-to-many, via: channel_id}
+      - {to: Customer, kind: one-to-many, via: channel_id}
+      - {to: ProductOrderedInventory, kind: one-to-many, via: channel_id}
+      - {to: ProductInventoryIndex, kind: one-to-many, via: channel_id}
+      - {to: ProductPriceIndex, kind: one-to-many, via: channel_id}
+      - {to: CatalogRuleProduct, kind: one-to-many, via: channel_id}
+      - {to: CatalogRuleProductPrice, kind: one-to-many, via: channel_id}
+  Locale:
+    fields: [id, code, name, direction]
+  Currency:
+    fields: [id, code, name, symbol]
+    relations:
+      - {to: CurrencyExchangeRate, kind: one-to-many, via: target_currency}
+  CurrencyExchangeRate:
+    fields: [id, target_currency, rate]
+  InventorySource:
+    fields: [id, code, name, status, country, state, city, postcode]
+    relations:
+      - {to: ProductInventory, kind: one-to-many, via: inventory_source_id}
+      - {to: Shipment, kind: one-to-many, via: inventory_source_id}
+  Cart:
+    fields: [id, customer_id, channel_id, is_active, is_buy_now, coupon_code, applied_cart_rule_ids, cart_currency_code, sub_total, tax_total, discount_amount, grand_total, order_note]
+    relations:
+      - {to: Customer, kind: many-to-one, via: customer_id}
+      - {to: Channel, kind: many-to-one, via: channel_id}
+      - {to: CartItem, kind: one-to-many, via: cart_id}
+      - {to: CartAddress, kind: one-to-many, via: cart_id}
+      - {to: CartShippingRate, kind: one-to-many, via: cart_id}
+      - {to: CartPayment, kind: one-to-one, via: cart_id}
+      - {to: Order, kind: one-to-one, via: cart_id}
+  CartItem:
+    fields: [id, cart_id, parent_id, product_id, sku, type, quantity, price, base_price, tax_amount, discount_amount, additional]
+    relations:
+      - {to: Cart, kind: many-to-one, via: cart_id}
+      - {to: CartItem, kind: many-to-one, via: parent_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+  CartAddress:
+    fields: [id, cart_id, address_type, customer_id, country, state, postcode]
+    relations:
+      - {to: Cart, kind: many-to-one, via: cart_id}
+      - {to: CartShippingRate, kind: one-to-many, via: cart_address_id}
+  CartShippingRate:
+    fields: [id, cart_id, cart_address_id, carrier, carrier_title, method, price, base_price, tax_amount]
+    relations:
+      - {to: Cart, kind: many-to-one, via: cart_id}
+      - {to: CartAddress, kind: many-to-one, via: cart_address_id}
+  CartPayment:
+    fields: [id, cart_id, method, method_title]
+    relations:
+      - {to: Cart, kind: many-to-one, via: cart_id}
+  Customer:
+    fields: [id, first_name, last_name, email, password, status, is_verified, is_suspended, customer_group_id, channel_id, subscribed_to_news_letter, token]
+    relations:
+      - {to: CustomerGroup, kind: many-to-one, via: customer_group_id}
+      - {to: Channel, kind: many-to-one, via: channel_id}
+      - {to: Cart, kind: one-to-many, via: customer_id}
+      - {to: Order, kind: one-to-many, via: customer_id}
+      - {to: CustomerAddress, kind: one-to-many, via: customer_id}
+      - {to: CustomerNote, kind: one-to-many, via: customer_id}
+      - {to: WishlistItem, kind: one-to-many, via: customer_id}
+      - {to: CompareItem, kind: one-to-many, via: customer_id}
+      - {to: ProductReview, kind: one-to-many, via: customer_id}
+      - {to: Subscriber, kind: one-to-many, via: customer_id}
+      - {to: CartRuleCouponUsage, kind: one-to-many, via: customer_id}
+      - {to: CartRuleCustomer, kind: one-to-many, via: customer_id}
+  CustomerGroup:
+    fields: [id, code, name]
+    relations:
+      - {to: Customer, kind: one-to-many, via: customer_group_id}
+      - {to: ProductPriceIndex, kind: one-to-many, via: customer_group_id}
+      - {to: ProductCustomerGroupPrice, kind: one-to-many, via: customer_group_id}
+      - {to: CatalogRuleProduct, kind: one-to-many, via: customer_group_id}
+      - {to: CatalogRuleProductPrice, kind: one-to-many, via: customer_group_id}
+  CustomerAddress:
+    fields: [id, customer_id, first_name, last_name, address, country, state, postcode, default_address]
+    relations:
+      - {to: Customer, kind: many-to-one, via: customer_id}
+  CustomerNote:
+    fields: [id, customer_id, note, customer_notified]
+    relations:
+      - {to: Customer, kind: many-to-one, via: customer_id}
+  WishlistItem:
+    fields: [id, customer_id, channel_id, product_id, additional]
+    relations:
+      - {to: Customer, kind: many-to-one, via: customer_id}
+      - {to: Channel, kind: many-to-one, via: channel_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+  CompareItem:
+    fields: [id, customer_id, product_id]
+    relations:
+      - {to: Customer, kind: many-to-one, via: customer_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+  ProductReview:
+    fields: [id, product_id, customer_id, title, rating, comment, status]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: Customer, kind: many-to-one, via: customer_id}
+  Subscriber:
+    fields: [id, email, customer_id, channel_id, is_subscribed, token]
+    relations:
+      - {to: Customer, kind: many-to-one, via: customer_id}
+      - {to: Channel, kind: many-to-one, via: channel_id}
+  Order:
+    fields: [id, increment_id, status, channel_id, customer_id, is_guest, cart_id, coupon_code, applied_cart_rule_ids, grand_total, base_grand_total, order_currency_code, base_currency_code]
+    relations:
+      - {to: Channel, kind: many-to-one, via: channel_id}
+      - {to: Customer, kind: many-to-one, via: customer_id}
+      - {to: Cart, kind: many-to-one, via: cart_id}
+      - {to: OrderItem, kind: one-to-many, via: order_id}
+      - {to: OrderPayment, kind: one-to-many, via: order_id}
+      - {to: OrderAddress, kind: one-to-many, via: order_id}
+      - {to: Invoice, kind: one-to-many, via: order_id}
+      - {to: Shipment, kind: one-to-many, via: order_id}
+      - {to: Refund, kind: one-to-many, via: order_id}
+      - {to: OrderTransaction, kind: one-to-many, via: order_id}
+  OrderItem:
+    fields: [id, order_id, parent_id, product_id, type, qty_ordered, qty_invoiced, qty_shipped, qty_canceled, qty_refunded, price, base_price, tax_amount, discount_amount]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: OrderItem, kind: many-to-one, via: parent_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: InvoiceItem, kind: one-to-many, via: order_item_id}
+      - {to: ShipmentItem, kind: one-to-many, via: order_item_id}
+      - {to: RefundItem, kind: one-to-many, via: order_item_id}
+      - {to: DownloadableLinkPurchased, kind: one-to-one, via: order_item_id}
+  OrderPayment:
+    fields: [id, order_id, method]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  OrderAddress:
+    fields: [id, order_id, address_type]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  Invoice:
+    fields: [id, increment_id, order_id, state, total_qty, grand_total, reminders, next_reminder_at]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: InvoiceItem, kind: one-to-many, via: invoice_id}
+  InvoiceItem:
+    fields: [id, invoice_id, order_item_id, parent_id, qty, price, tax_amount, discount_amount]
+    relations:
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+      - {to: OrderItem, kind: many-to-one, via: order_item_id}
+      - {to: InvoiceItem, kind: many-to-one, via: parent_id}
+  Shipment:
+    fields: [id, order_id, total_qty, total_weight, carrier_title, track_number, inventory_source_id, inventory_source_name]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: InventorySource, kind: many-to-one, via: inventory_source_id}
+      - {to: ShipmentItem, kind: one-to-many, via: shipment_id}
+  ShipmentItem:
+    fields: [id, shipment_id, order_item_id, qty, weight]
+    relations:
+      - {to: Shipment, kind: many-to-one, via: shipment_id}
+      - {to: OrderItem, kind: many-to-one, via: order_item_id}
+  Refund:
+    fields: [id, order_id, state, total_qty, adjustment_refund, adjustment_fee, shipping_amount, grand_total]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: RefundItem, kind: one-to-many, via: refund_id}
+  RefundItem:
+    fields: [id, refund_id, order_item_id, parent_id, qty]
+    relations:
+      - {to: Refund, kind: many-to-one, via: refund_id}
+      - {to: OrderItem, kind: many-to-one, via: order_item_id}
+      - {to: RefundItem, kind: many-to-one, via: parent_id}
+  OrderTransaction:
+    fields: [id, order_id, payment_method, amount, status, type]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  DownloadableLinkPurchased:
+    fields: [id, order_item_id, product_id, status, downloads_bought, downloads_used]
+    relations:
+      - {to: OrderItem, kind: many-to-one, via: order_item_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+  CatalogRule:
+    fields: [id, name, status, starts_from, ends_till, sort_order, action_type, discount_amount, end_other_rules, conditions]
+    relations:
+      - {to: CatalogRuleProduct, kind: one-to-many, via: catalog_rule_id}
+      - {to: CatalogRuleProductPrice, kind: one-to-many, via: catalog_rule_id}
+  CatalogRuleProduct:
+    fields: [id, catalog_rule_id, product_id, channel_id, customer_group_id, action_type, discount_amount, end_other_rules]
+    relations:
+      - {to: CatalogRule, kind: many-to-one, via: catalog_rule_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: Channel, kind: many-to-one, via: channel_id}
+      - {to: CustomerGroup, kind: many-to-one, via: customer_group_id}
+  CatalogRuleProductPrice:
+    fields: [id, catalog_rule_id, product_id, channel_id, customer_group_id, rule_date, price, starts_from, ends_till]
+    relations:
+      - {to: CatalogRule, kind: many-to-one, via: catalog_rule_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: Channel, kind: many-to-one, via: channel_id}
+      - {to: CustomerGroup, kind: many-to-one, via: customer_group_id}
+  CartRule:
+    fields: [id, name, status, coupon_type, starts_from, ends_till, sort_order, action_type, discount_amount, discount_quantity, discount_step, free_shipping, apply_to_shipping, end_other_rules, usage_per_customer, times_used, conditions]
+    relations:
+      - {to: CartRuleCoupon, kind: one-to-many, via: cart_rule_id}
+      - {to: CartRuleCustomer, kind: one-to-many, via: cart_rule_id}
+      - {to: Cart, kind: many-to-many, via: applied_cart_rule_ids}
+  CartRuleCoupon:
+    fields: [id, cart_rule_id, code, usage_limit, usage_per_customer, times_used, is_primary]
+    relations:
+      - {to: CartRule, kind: many-to-one, via: cart_rule_id}
+      - {to: CartRuleCouponUsage, kind: one-to-many, via: cart_rule_coupon_id}
+  CartRuleCouponUsage:
+    fields: [id, cart_rule_coupon_id, customer_id, times_used]
+    relations:
+      - {to: CartRuleCoupon, kind: many-to-one, via: cart_rule_coupon_id}
+      - {to: Customer, kind: many-to-one, via: customer_id}
+  CartRuleCustomer:
+    fields: [id, cart_rule_id, customer_id, times_used]
+    relations:
+      - {to: CartRule, kind: many-to-one, via: cart_rule_id}
+      - {to: Customer, kind: many-to-one, via: customer_id}
+contracts:
+  storefront-api:
+    kind: http
+    producer: [catalog, channels, promotions, checkout, customers]
+    consumers: ["storefront clients"]
+    idempotency: "catalog reads are idempotent; cart mutations recompute totals every call (CHK-R03)"
+    rules: [CHN-R01, CHN-R04, CAT-R03, CAT-R04, CHK-R03]
+  cart-checkout:
+    kind: http
+    producer: checkout
+    consumers: ["storefront clients", orders]
+    idempotency: "repeated checkout attempts either create one order or fail validation; buy-now redirects after success (CHK-R12, CHK-R14)"
+    rules: [CHK-R07, CHK-R08, CHK-R09, CHK-R12, CHK-R14]
+  order-placement:
+    kind: http
+    producer: checkout
+    consumers: [orders]
+    idempotency: "order creation runs in a retried DB transaction; coupon-limit and insufficient-stock failures are never retried (NF02)"
+    rules: [CHK-R13, ORD-R03, ORD-R15, NF02]
+  order-lifecycle:
+    kind: event
+    producer: orders
+    consumers: [catalog, promotions]
+    idempotency: "invoice, shipment, cancellation and refund events update quantities idempotently per order item (ORD-R04, ORD-R05)"
+    on_failure: "failed lifecycle side effects are retried by queued listeners; order state remains the source of truth"
+    rules: [ORD-R04, ORD-R05, ORD-R09, ORD-R10, ORD-R11, PRM-R10]
+  scheduled-jobs:
+    kind: job
+    producer: orders
+    consumers: [customers, "SMTP servers"]
+    idempotency: "overdue invoice reminders run on next_reminder_at schedule; each run sends once (ORD-R13)"
+    on_failure: "a failed reminder run leaves next_reminder_at unchanged for the next scheduler tick"
+    rules: [ORD-R13, CHN-R10]
+  catalog-indexing:
+    kind: job
+    producer: [catalog, promotions]
+    consumers: [catalog]
+    idempotency: "index rows are recomputed per product/channel/group; reindexing converges to the same values (CAT-R13, PRM-R12)"
+    on_failure: "indexer failure leaves previous index rows; storefront falls back to stale-but-consistent prices (NF03)"
+    rules: [CAT-R12, CAT-R13, PRM-R12, PRM-R14, NF03]
+  payment-gateway:
+    kind: http
+    producer: orders
+    consumers: ["payment gateways"]
+    idempotency: "transactions recorded per order with status; gateway callbacks reconcile OrderTransaction rows"
+    on_failure: "failed payment leaves the order in pending_payment; customer can retry checkout"
+    rules: [CHK-R07, ORD-R03]
+  shipping-rates:
+    kind: http
+    producer: checkout
+    consumers: ["shipping carriers"]
+    idempotency: "rates recomputed whenever cart contents or address change (CHK-R02, CHK-R06)"
+    on_failure: "carrier failure yields no rate for that method; checkout proceeds with remaining methods"
+    rules: [CHK-R02, CHK-R06]
+  exchange-rate-sync:
+    kind: job
+    producer: channels
+    consumers: ["exchange rate APIs"]
+    idempotency: "scheduled refresh overwrites rates per target currency (CHN-R10)"
+    on_failure: "failed refresh keeps last stored rates; storefront conversion unchanged (CHN-R06)"
+    rules: [CHN-R06, CHN-R10]
+  newsletter-subscription:
+    kind: http
+    producer: customers
+    consumers: ["SMTP servers"]
+    idempotency: "subscription linked once per customer/channel with token (CUS-R09)"
+    on_failure: "delivery failure leaves the subscription record intact for retry"
+    rules: [CUS-R09]
+  admin-api:
+    kind: http
+    producer: [catalog, channels, promotions, checkout, orders, customers]
+    consumers: ["admin panel"]
+    idempotency: "admin CRUD is entity-scoped; rule and product writes invalidate affected index rows"
+    rules: [CAT-R15, PRM-R01, ORD-R03]
+external:
+  - storefront clients
+  - admin panel
+  - payment gateways
+  - shipping carriers
+  - exchange rate APIs
+  - SMTP servers
+  - Elasticsearch
+  - MySQL
+  - Redis
+structure:
+  - app/Http/Controllers storefront and admin endpoints
+  - packages/ Webkul domain modules (catalog, sales, promotions)
+  - app/Console scheduled jobs and indexers
+  - resources/themes Blade + Vue storefront
+  - database/migrations schema

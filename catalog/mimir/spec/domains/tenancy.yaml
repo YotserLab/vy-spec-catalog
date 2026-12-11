@@ -1,0 +1,80 @@
+domain: tenancy
+prefix: TEN
+summary: Tenant identity resolution, per-tenant limit overrides, tenant federation across multiple org IDs and administrative tenant deletion lifecycle.
+patterns: [state-machine]
+pattern_details:
+  state-machine:
+    roles:
+      context: Tenant
+      states: [active, marked_for_deletion, deleted]
+    evidence: ["pkg/compactor/tenant_deletion_api.go", "pkg/util/validation/limits.go"]
+    note: "tenant deletion is marked first, then cleaned up asynchronously across components"
+entities:
+  Tenant:
+  - id
+  - limits
+  - federation
+  - deletion_mark
+  TenantLimitOverrides:
+  - ingestion_rate
+  - max_global_series_per_user
+  - compactor_blocks_retention_period
+  - query_limits
+  TenantDeletionMark:
+  - tenant_id
+  - marked_at
+  - cleanup_completed
+states:
+  Tenant: active -> marked_for_deletion -> deleted
+  TenantLimitOverrides: default -> overridden | reset_to_default
+permissions:
+  operator:
+  - configure_overrides
+  - enable_federation
+  - delete_tenant
+  - view_tenant_usage
+rules:
+  TEN-R01: Every tenant-scoped operation resolves the tenant from the scope organization header, and a missing or empty tenant is rejected.
+  TEN-R02: When tenant federation is enabled, a request may carry several tenant IDs separated by a delimiter, and the number of IDs is capped by a configurable maximum.
+  TEN-R03: With federation disabled, a request carrying more than one tenant ID is rejected.
+  TEN-R04: Per-tenant limits override the compiled defaults through a runtime-overridable configuration, and each tenant falls back to defaults for unset fields.
+  TEN-R05: A tenant's active series, received series and discarded samples are tracked separately so usage and quota decisions use per-tenant counters.
+  TEN-R06: Cost attribution labels configured per tenant are extracted from incoming series and their cardinality is capped by a per-tenant maximum.
+  TEN-R07: Marking a tenant for deletion writes a deletion mark in blocks storage; the tenant's blocks are then removed according to retention and cleanup delays.
+  TEN-R08: After the last block of a deleted tenant is removed, a further cleanup delay elapses before marker and debug files are purged.
+  TEN-R09: A federated tenant request executes the operation once per tenant and merges the results, applying each tenant's own limits during evaluation.
+  TEN-R10: Tenant-specific compactor enablement lists can restrict which tenants a compactor instance is allowed to process.
+use_cases:
+  TEN-UC01:
+    priority: P1
+    story: Operator applies stricter ingestion limits to one tenant
+    rules:
+    - TEN-R04
+    - TEN-R05
+    acceptance:
+    - Given a runtime override lowering ingestion rate for tenant acme, when acme pushes beyond it, then only acme's requests are rejected
+    - Given the override is removed, when acme pushes, then the default limit applies again
+  TEN-UC02:
+    priority: P1
+    story: Federated query spans two tenants
+    rules:
+    - TEN-R02
+    - TEN-R09
+    acceptance:
+    - Given federation enabled with max tenants 2, when a query carries tenant-a|tenant-b, then results from both tenants are merged
+    - Given three tenant IDs, when the query arrives, then it is rejected for exceeding the maximum
+  TEN-UC03:
+    priority: P2
+    story: Operator deletes a tenant's data
+    rules:
+    - TEN-R07
+    - TEN-R08
+    acceptance:
+    - Given tenant evil marked for deletion, when the compactor runs, then its blocks are deleted per retention rules
+    - Given all blocks gone, when the tenant cleanup delay elapses, then marker files are removed
+edge_cases:
+- Empty tenant header -> TEN-R01
+- Federated request while federation disabled -> TEN-R03
+- Tenant ID list exceeding max tenants -> TEN-R02
+- Override file removed at runtime -> TEN-R04
+- Deletion requested twice -> TEN-R07

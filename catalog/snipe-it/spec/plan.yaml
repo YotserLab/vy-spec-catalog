@@ -1,0 +1,213 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Laravel (PHP 8.2+) monolith: controllers -> managers -> Eloquent models, JSON REST API alongside Blade web UI"
+  frontend: "AdminLTE/Bootstrap Blade views plus jQuery datatables/select2; assets via Laravel Mix"
+  storage: "MySQL/MariaDB relational database; settings and permissions stored as JSON columns"
+  background: "Laravel scheduler/queue for notifications, depreciation and audit reminders"
+decisions:
+  D01:
+    decision: "Single Laravel monolith serving both web UI and JSON REST API from shared models and policies"
+    because: "One codebase keeps checkout rules identical across UI and API (A03); no need for a separate service tier"
+    rejected: "Separate API service or SPA backend"
+    accepted_loss: "Blade/Livewire UI constraints and monolith scaling ceiling"
+    revisit_when: "Throughput or team size outgrows a single deployable"
+  D02:
+    decision: "Granular JSON permissions per user/group with superuser and admin shortcuts"
+    because: "PRM-R01..R03: per-area permission keys (assets.checkout, licenses.edit) resolved user-first then groups"
+    rejected: "Fixed role enum only"
+    accepted_loss: "Permission resolution cost and JSON blob opacity vs normalized ACL tables"
+    revisit_when: "Permission auditability or delegation needs normalized storage"
+  D03:
+    decision: "FMCS company scoping applied at query level with floater fallback for null-company rows"
+    because: "PRM-R04/R11: multi-company support is a setting-gated filter, not separate schemas"
+    rejected: "Database-per-tenant or schema-per-company isolation"
+    accepted_loss: "Every companyable query must remember the scope; floater semantics are subtle"
+    revisit_when: "Hard tenant isolation or compliance boundaries are required"
+  D04:
+    decision: "Checkout/checkin mutations re-verify availability under row locks inside a transaction"
+    because: "NF01/CHK-R03: prevents double-assignment of assets, seats and stock under concurrency"
+    rejected: "Check-then-act without locking"
+    accepted_loss: "Lock contention on hot items; longer transactions"
+    revisit_when: "Contention profiling shows lock waits dominate checkout latency"
+data_model:
+  User:
+    fields: [id, first_name, last_name, username, email, password, permissions, activated, company_id, department_id, location_id, manager_id, two_factor_secret, created_by, deleted_at]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+      - {to: CompanyMembership, kind: one-to-many, via: user_id}
+      - {to: Group, kind: many-to-many, via: permissions}
+  Group:
+    fields: [id, name, permissions]
+    relations:
+      - {to: User, kind: many-to-many, via: permissions}
+  Company:
+    fields: [id, name, parent_id, deleted_at]
+    relations:
+      - {to: Company, kind: many-to-one, via: parent_id}
+      - {to: CompanyMembership, kind: one-to-many, via: company_id}
+      - {to: User, kind: one-to-many, via: company_id}
+  CompanyMembership:
+    fields: [user_id, company_id]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Company, kind: many-to-one, via: company_id}
+  Asset:
+    fields: [id, asset_tag, serial, name, model_id, status_id, company_id, location_id, rtd_location_id, supplier_id, purchase_date, purchase_cost, order_number, warranty_months, requestable, byod, assigned_to, assigned_type, accepted, last_checkout, last_checkin, expected_checkin, checkout_counter, checkin_counter, last_audit_date, next_audit_date, asset_eol_date, eol_explicit, notes, deleted_at]
+    relations:
+      - {to: AssetModel, kind: many-to-one, via: model_id}
+      - {to: StatusLabel, kind: many-to-one, via: status_id}
+      - {to: Company, kind: many-to-one, via: company_id}
+      - {to: AssetAssignment, kind: one-to-many, via: asset_id}
+      - {to: AuditRecord, kind: one-to-many, via: asset_id}
+      - {to: ComponentAssignment, kind: one-to-many, via: asset_id}
+  AssetModel:
+    fields: [id, name, model_number, category_id, manufacturer_id, depreciation_id, fieldset_id, eol, requestable, deleted_at]
+    relations:
+      - {to: Category, kind: many-to-one, via: category_id}
+      - {to: Depreciation, kind: many-to-one, via: depreciation_id}
+      - {to: Asset, kind: one-to-many, via: model_id}
+  StatusLabel:
+    fields: [id, name, deployable, pending, archived, notes, deleted_at]
+    relations:
+      - {to: Asset, kind: one-to-many, via: status_id}
+  Category:
+    fields: [id, name, category_type, require_acceptance, use_default_eula, checkin_email, eula_text]
+    relations:
+      - {to: AssetModel, kind: one-to-many, via: category_id}
+      - {to: License, kind: one-to-many, via: category_id}
+      - {to: Accessory, kind: one-to-many, via: category_id}
+      - {to: Consumable, kind: one-to-many, via: category_id}
+      - {to: Component, kind: one-to-many, via: category_id}
+  AssetAssignment:
+    fields: [asset_id, assigned_to, assigned_type, accepted, expected_checkin, last_checkout, last_checkin]
+    relations:
+      - {to: Asset, kind: many-to-one, via: asset_id}
+  CheckoutAcceptance:
+    fields: [id, checkoutable_type, checkoutable_id, assigned_to_id, qty, accepted_at, declined_at, signature_filename, stored_eula, stored_eula_file, note, alert_on_response_id, deleted_at]
+    relations:
+      - {to: User, kind: many-to-one, via: assigned_to_id}
+  CheckoutRequest:
+    fields: [id, user_id, requestable_type, requestable_id, quantity, fulfilled_quantity, start_date, end_date, state, notes, canceled_at, fulfilled_at]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Actionlog:
+    fields: [id, action_type, item_type, item_id, target_type, target_id, user_id, action_date, remote_ip, user_agent, note]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  License:
+    fields: [id, name, serial, seats, company_id, category_id, manufacturer_id, supplier_id, purchase_date, purchase_cost, expiration_date, termination_date, maintained, reassignable, depreciation_id, min_amt, order_number, notes, deleted_at]
+    relations:
+      - {to: Category, kind: many-to-one, via: category_id}
+      - {to: Company, kind: many-to-one, via: company_id}
+      - {to: Depreciation, kind: many-to-one, via: depreciation_id}
+      - {to: LicenseSeat, kind: one-to-many, via: license_id}
+  LicenseSeat:
+    fields: [id, license_id, assigned_to, asset_id, unreassignable_seat, notes, created_by, deleted_at]
+    relations:
+      - {to: License, kind: many-to-one, via: license_id}
+      - {to: Asset, kind: many-to-one, via: asset_id}
+      - {to: User, kind: many-to-one, via: created_by}
+  AuditRecord:
+    fields: [asset_id, last_audit_date, next_audit_date, location_id, note]
+    relations:
+      - {to: Asset, kind: many-to-one, via: asset_id}
+  Maintenance:
+    fields: [id, item_type, item_id, maintenance_type_id, name, is_warranty, start_date, expected_completion_date, completed_at, completed_by, responsible_party_id, supplier_id, cost, url, notes, deleted_at]
+    relations:
+      - {to: MaintenanceType, kind: many-to-one, via: maintenance_type_id}
+  MaintenanceType:
+    fields: [id, name, deleted_at]
+    relations:
+      - {to: Maintenance, kind: one-to-many, via: maintenance_type_id}
+  Depreciation:
+    fields: [id, name, months, depreciation_min, depreciation_type]
+    relations:
+      - {to: AssetModel, kind: one-to-many, via: depreciation_id}
+      - {to: License, kind: one-to-many, via: depreciation_id}
+  Accessory:
+    fields: [id, name, category_id, company_id, qty, min_amt, requestable, archived, purchase_date, purchase_cost, location_id, deleted_at]
+    relations:
+      - {to: Category, kind: many-to-one, via: category_id}
+      - {to: Company, kind: many-to-one, via: company_id}
+      - {to: AccessoryCheckout, kind: one-to-many, via: accessory_id}
+  AccessoryCheckout:
+    fields: [id, accessory_id, assigned_to, assigned_type, note, created_by, created_at]
+    relations:
+      - {to: Accessory, kind: many-to-one, via: accessory_id}
+      - {to: User, kind: many-to-one, via: created_by}
+  Consumable:
+    fields: [id, name, category_id, company_id, qty, min_amt, requestable, archived, auto_consume_on_checkout, deleted_at]
+    relations:
+      - {to: Category, kind: many-to-one, via: category_id}
+      - {to: Company, kind: many-to-one, via: company_id}
+      - {to: ConsumableAssignment, kind: one-to-many, via: consumable_id}
+  ConsumableAssignment:
+    fields: [id, consumable_id, assigned_to, assigned_type, consumed_at, note, created_by]
+    relations:
+      - {to: Consumable, kind: many-to-one, via: consumable_id}
+      - {to: User, kind: many-to-one, via: created_by}
+  Component:
+    fields: [id, name, category_id, company_id, qty, min_amt, requestable, archived, deleted_at]
+    relations:
+      - {to: Category, kind: many-to-one, via: category_id}
+      - {to: Company, kind: many-to-one, via: company_id}
+      - {to: ComponentAssignment, kind: one-to-many, via: component_id}
+  ComponentAssignment:
+    fields: [id, component_id, asset_id, assigned_qty, note, created_by]
+    relations:
+      - {to: Component, kind: many-to-one, via: component_id}
+      - {to: Asset, kind: many-to-one, via: asset_id}
+      - {to: User, kind: many-to-one, via: created_by}
+contracts:
+  rest_api:
+    kind: http
+    producer: assets
+    consumers: [checkout, licenses, stock, lifecycle, access, "API client"]
+    idempotency: "JSON endpoints share model-level validation with the web UI; PATCH/PUT updates are upserts on unique natural keys (asset_tag, serial)"
+    rules: [AST-R01, AST-R02, PRM-R03]
+  checkout_flow:
+    kind: screen
+    producer: checkout
+    consumers: [assets, licenses, stock, "end user"]
+    idempotency: "Availability re-checked under row lock in transaction (CHK-R03); acceptance finalization is compare-and-set (CHK-R10)"
+    rules: [CHK-R01, CHK-R03, CHK-R05, CHK-R07, CHK-R10, CHK-R12]
+  checkout_request_hook:
+    kind: job
+    producer: checkout
+    consumers: [access]
+    idempotency: "Matching checkout fulfills pending request via checked-out event hook; terminal states are fulfilled/canceled (CHK-R12, CHK-R14)"
+    on_failure: "Fulfillment failure leaves request pending; archiving the item cancels open requests (CHK-R13)"
+    rules: [CHK-R12, CHK-R13, CHK-R14]
+  actionlog:
+    kind: job
+    producer: checkout
+    consumers: [lifecycle]
+    idempotency: "Every checkout/checkin/audit/delete appends one Actionlog row with actor, target, IP and user agent (NF03)"
+    on_failure: "Log write happens inside the same transaction as the mutation; failure rolls back the action"
+    rules: [CHK-R05, LIF-R01]
+  license_seat_assignment:
+    kind: http
+    producer: licenses
+    consumers: [assets, "API client"]
+    idempotency: "Seat attach/detach is per LicenseSeat row; reassignable flag and unreassignable seats guard reuse (LIC rules)"
+    rules: [LIC-R03, LIC-R04, LIC-R07]
+  fmcs_scoping:
+    kind: http
+    producer: access
+    consumers: [assets, checkout, licenses, stock, lifecycle]
+    idempotency: "Companyable queries filtered by company_user memberships; superuser bypasses scope (PRM-R04)"
+    rules: [PRM-R04, PRM-R05, PRM-R06, PRM-R07]
+  notifications:
+    kind: job
+    producer: lifecycle
+    consumers: ["Slack", "end user"]
+    idempotency: "Mail/Slack notifications fire on checkout, checkin and audit events via queued jobs"
+    on_failure: "Notification delivery failures are retried by the queue; they never roll back the inventory mutation"
+    rules: [CHK-R15, LIF-R10]
+external:
+  - "API client"
+  - "end user"
+  - "LDAP server"
+  - "SAML identity provider"
+  - "Slack"
+structure: "app/ Laravel backend (Http/Controllers, Managers, Models, Policies), resources/views Blade UI, routes/api.php JSON API"

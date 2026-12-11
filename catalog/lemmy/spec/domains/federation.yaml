@@ -1,0 +1,150 @@
+domain: federation
+prefix: FED
+summary: ActivityPub federation between instances — inbound verification and dedup, outbound queues and retries, allow/block lists.
+patterns: [outbox, embedded-queue]
+pattern_details:
+  outbox:
+    roles:
+      outbox: sent_activity table / SentActivity
+      producer: send_activity_in_community
+      dispatcher: federation workers
+    evidence: ["crates/db_schema/src/source/activity.rs", "crates/db_schema_file/src/schema.rs"]
+    note: "outbound activities are persisted with target inboxes before being sent"
+  embedded-queue:
+    roles:
+      queue: [SendManager, InstanceWorker, SendRetryTask]
+      state: federation_queue_state
+      transport: ActivityChannel
+    evidence: ["crates/apub/send/src/worker.rs", "crates/db_schema/src/source/federation_queue_state.rs", "crates/api/api_utils/src/send_activity.rs"]
+    note: "in-process workers drain persisted activities with retry backoff and saved queue state"
+
+entities:
+  Instance:
+  - id
+  - domain
+  - software
+  - version
+  - published_at
+  - updated_at
+  FederationAllowList:
+  - id
+  - instance_id
+  - published_at
+  - updated_at
+  FederationBlockList:
+  - id
+  - instance_id
+  - expires_at
+  - published_at
+  - updated_at
+  ReceivedActivity:
+  - ap_id
+  - published_at
+  SentActivity:
+  - id
+  - ap_id
+  - data
+  - sensitive
+  - actor_type
+  - actor_apub_id
+  - send_all_instances
+  - send_community_followers_of
+  - send_inboxes
+  - published_at
+  FederationQueueState:
+  - id
+  - instance_id
+  - last_successful_id
+  - last_successful_published_time_at
+  - fail_count
+  - last_retry_at
+states:
+  FederationQueueState: queued -> sending -> succeeded ; sending -> failed -> retrying -> succeeded | cancelled
+permissions:
+  admin:
+  - allow_instance
+  - block_instance
+  - disable_federation
+  - read_federated_instances
+  user:
+  - follow_remote
+  - block_instance_for_self
+  - resolve_remote_object
+  remote_user:
+  - send_activity
+  - fetch_objects
+  visitor:
+  - read_public_federated_content
+rules:
+  FED-R01: When the site disables federation, inbound object verification fails and no activities are sent or accepted.
+  FED-R02: The instance allowlist and blocklist are mutually exclusive; writing one while the other is non-empty is rejected.
+  FED-R03: With a non-empty allowlist only allowlisted domains may federate; with a non-empty blocklist blocked domains are rejected for inbound and outbound traffic.
+  FED-R04: Instance blocks may carry an expiry, and an hourly task deletes blocks whose expiry has passed.
+  FED-R05: Every inbound activity is deduplicated by its activity id; a repeated id cannot be inserted and is processed only once.
+  FED-R06: Inbound activity processing is bounded by a 9-second timeout so a slow fetch does not get the receiving instance marked as dead by the sender.
+  FED-R07: Outgoing activities are queued per target instance and retried with backoff of 1.25 to the power (fail count minus 1) seconds capped at one day, without a fixed retry limit.
+  FED-R08: When federation_signed_fetch is enabled, remote instances must sign object fetch requests with their actor key.
+  FED-R09: A local post or comment in a remote community is stored federation_pending until the remote instance accepts it, and the flag is only used when the community has local followers.
+  FED-R10: A local user following a remote community stays in pending follow state until the remote community sends an accept activity.
+  FED-R11: A user can block a remote instance for themselves, hiding either its communities or its persons from their own views.
+  FED-R12: Local actors hold a generated keypair whose private key signs outgoing HTTP requests and whose public key is published on the actor.
+  FED-R13: An instance that stops responding is marked dead and no send workers are started for dead or disallowed instances.
+  FED-R14: Fetching a single object may spawn at most 100 outgoing HTTP requests, so a community with posts, moderators and featured posts fits the limit.
+  FED-R15: Content in communities with local_only visibility is never federated in either direction.
+use_cases:
+  FED-UC01:
+    priority: P1
+    story: Admin blocks a hostile instance
+    rules:
+    - FED-R02
+    - FED-R03
+    - FED-R04
+    acceptance:
+    - Given no allowlist entries, when an admin blocks an instance, then inbound and outbound federation with that domain stops
+    - Given a non-empty allowlist, when an admin tries to block an instance, then it is rejected because the lists cannot combine
+    - Given a block with an expiry, when the expiry passes, then the hourly task deletes the block
+  FED-UC02:
+    priority: P1
+    story: Local user follows a remote community
+    rules:
+    - FED-R10
+    acceptance:
+    - Given a remote community, when a local user follows it, then a follow activity is sent and the local follow stays pending until the accept arrives
+  FED-UC03:
+    priority: P1
+    story: Remote activity is delivered exactly once
+    rules:
+    - FED-R05
+    - FED-R06
+    acceptance:
+    - Given an activity id never seen, when it arrives at the inbox, then it is recorded and processed
+    - Given a repeated activity id, when it arrives again, then the insert fails and processing is skipped
+  FED-UC04:
+    priority: P2
+    story: Outgoing activity survives a down peer
+    rules:
+    - FED-R07
+    - FED-R13
+    acceptance:
+    - Given a send failure, when the worker retries, then the delay grows as 1.25 to the power of the previous fail count capped at one day
+    - Given an instance marked dead, when the send manager starts, then no worker is created for it
+  FED-UC05:
+    priority: P2
+    story: Admin restricts federation to an allowlist
+    rules:
+    - FED-R02
+    - FED-R03
+    acceptance:
+    - Given no blocklist entries, when an admin allows one instance, then only allowlisted domains may send or receive activities
+  FED-UC06:
+    priority: P3
+    story: User blocks an instance for their own view
+    rules:
+    - FED-R11
+    acceptance:
+    - Given a local user, when they block an instance, then that instance's communities and persons disappear from their listings without affecting other users
+edge_cases:
+- Instance blocked and allowed at the same time is impossible by construction -> FED-R02
+- Incoming activity whose required object fetch exceeds the 9-second window is dropped so the sender does not mark this instance dead -> FED-R06
+- Post to a remote community with no local followers skips the pending flag because nothing would mark it published -> FED-R09
+- Remote mod added locally does not appear in the local mod list until the community's home instance announces it -> FED-R10

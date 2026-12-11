@@ -1,0 +1,285 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  runtime: "Meteor (Node.js) application; DDP over websocket plus HTTP endpoints"
+  database: "MongoDB 7 via Meteor collection API, or a FerretDB Mongo-compatible store"
+  client: "React frontend; direct collection writes guarded by allow/deny rules"
+  ordering: "fractional sort values on lists, cards, swimlanes and checklist items"
+  permissions: "per-board member flags (isAdmin, isWorker, isCommentOnly, isNoComments, isReadOnly, assigned-only) re-checked server-side"
+  deployment: "Docker image or meteor build; optional Sandstorm packaging"
+decisions:
+  D01:
+    decision: "Denormalize boardId (and cardId where applicable) onto every child document"
+    because: "NF01: board-scoped publications must serve children with a single reactive cursor without joining back to the board"
+    rejected: "Normalized per-collection queries resolved through the board on every read"
+    accepted_loss: "Denormalized fields must be maintained on every cross-board move (CHK-R08, COM-R02)"
+    revisit_when: "Cross-board moves make denormalized stamps drift"
+  D02:
+    decision: "Order siblings with fractional sort values instead of integer positions"
+    because: "NF02: a move writes the midpoint between neighbors instead of renumbering every sibling"
+    rejected: "Integer positions plus a reorder pass on each insert"
+    accepted_loss: "Sort values degrade in precision over many edits and may need periodic rebalance"
+    revisit_when: "Float precision issues appear in production boards"
+  D03:
+    decision: "Dual write path: client collection writes pass allow/deny rules while privileged operations go through Meteor methods that re-check membership"
+    because: "NF03: cheap client writes stay reactive while sensitive operations get authoritative server checks"
+    rejected: "Methods-only API with no direct collection writes"
+    accepted_loss: "Two enforcement layers must stay consistent"
+    revisit_when: "The allow/deny layer is removed upstream"
+  D04:
+    decision: "Board permission (private, instance, public) is evaluated on every read path including unauthenticated and link-preview responses"
+    because: "NF04: a board's visibility must hold even where no session exists"
+    rejected: "Checking permission only on writes and member reads"
+    accepted_loss: "Every publication and method must carry the permission check"
+    revisit_when: "A centralized authorization layer replaces per-path checks"
+data_model:
+  Board:
+    fields:
+      - "id: string"
+      - "title: string"
+      - "slug: string"
+      - "type: enum"
+      - "archived: boolean"
+      - "archivedAt: timestamp"
+      - "permission: enum"
+      - "members: list"
+      - "labels: list"
+      - "sort: float"
+      - "stars: integer"
+      - "orgs: list"
+      - "teams: list"
+      - "domains: list"
+      - "subtasksDefaultBoardId: string"
+      - "allowsInstanceEditing: boolean"
+      - "wipLimitGroups: list"
+      - "personWipLimit: integer"
+    relations:
+      - {to: List, kind: one-to-many, via: boardId}
+      - {to: Card, kind: one-to-many, via: boardId}
+      - {to: Swimlane, kind: one-to-many, via: boardId}
+      - {to: BoardMember, kind: one-to-many, via: members}
+      - {to: Label, kind: one-to-many, via: labels}
+  BoardMember:
+    fields:
+      - "userId: string"
+      - "isActive: boolean"
+      - "isAdmin: boolean"
+      - "isWorker: boolean"
+      - "isCommentOnly: boolean"
+      - "isNoComments: boolean"
+      - "isNormalAssignedOnly: boolean"
+      - "isCommentAssignedOnly: boolean"
+      - "isReadOnly: boolean"
+      - "isReadAssignedOnly: boolean"
+      - "role: string"
+      - "grantedBy: string"
+    relations:
+      - {to: Board, kind: many-to-one, via: members}
+  Label:
+    fields:
+      - "_id: string"
+      - "name: string"
+      - "color: string"
+      - "sharedLabelId: string"
+      - "dueAt: timestamp"
+    relations:
+      - {to: Board, kind: many-to-one, via: labels}
+  Card:
+    fields:
+      - "id: string"
+      - "boardId: string"
+      - "listId: string"
+      - "swimlaneId: string"
+      - "title: string"
+      - "description: string"
+      - "sort: float"
+      - "archived: boolean"
+      - "archivedAt: timestamp"
+      - "deletedAt: timestamp"
+      - "parentId: string"
+      - "parentIds: list"
+      - "assignees: list"
+      - "labelIds: list"
+      - "members: list"
+      - "dueAt: timestamp"
+      - "startAt: timestamp"
+      - "dueComplete: boolean"
+      - "spentTime: integer"
+      - "estimatedHours: float"
+      - "vote: Vote"
+      - "customFields: json"
+      - "type: string"
+      - "linkedId: string"
+      - "recurrenceInterval: string"
+    relations:
+      - {to: Board, kind: many-to-one, via: boardId}
+      - {to: List, kind: many-to-one, via: listId}
+      - {to: Swimlane, kind: many-to-one, via: swimlaneId}
+      - {to: Card, kind: many-to-one, via: parentId}
+      - {to: Vote, kind: one-to-one, via: vote}
+      - {to: Checklist, kind: one-to-many, via: cardId}
+      - {to: CardComment, kind: one-to-many, via: cardId}
+  Vote:
+    fields:
+      - "positive: list"
+      - "negative: list"
+      - "allowNonBoardMembers: boolean"
+      - "end: timestamp"
+    relations:
+      - {to: Card, kind: one-to-one, via: vote}
+  Checklist:
+    fields:
+      - "id: string"
+      - "cardId: string"
+      - "boardId: string"
+      - "title: string"
+      - "sort: float"
+      - "dueAt: timestamp"
+      - "resetInterval: enum"
+      - "lastResetAt: timestamp"
+      - "isFinished: boolean"
+    relations:
+      - {to: Card, kind: many-to-one, via: cardId}
+      - {to: ChecklistItem, kind: one-to-many, via: checklistId}
+  ChecklistItem:
+    fields:
+      - "id: string"
+      - "checklistId: string"
+      - "cardId: string"
+      - "boardId: string"
+      - "title: string"
+      - "isFinished: boolean"
+      - "dueAt: timestamp"
+      - "assigneeId: string"
+      - "linkedCardId: string"
+      - "sort: float"
+    relations:
+      - {to: Checklist, kind: many-to-one, via: checklistId}
+      - {to: Card, kind: many-to-one, via: cardId}
+  CardComment:
+    fields:
+      - "id: string"
+      - "boardId: string"
+      - "cardId: string"
+      - "userId: string"
+      - "text: string"
+      - "parentId: string"
+      - "createdAt: timestamp"
+      - "modifiedAt: timestamp"
+    relations:
+      - {to: Card, kind: many-to-one, via: cardId}
+      - {to: CardComment, kind: many-to-one, via: parentId}
+      - {to: CardCommentReaction, kind: one-to-many, via: cardCommentId}
+  CardCommentReaction:
+    fields:
+      - "cardCommentId: string"
+      - "cardId: string"
+      - "boardId: string"
+      - "reactions: json"
+    relations:
+      - {to: CardComment, kind: many-to-one, via: cardCommentId}
+  List:
+    fields:
+      - "id: string"
+      - "boardId: string"
+      - "title: string"
+      - "sort: float"
+      - "archived: boolean"
+      - "archivedAt: timestamp"
+      - "collapsed: boolean"
+      - "swimlaneId: string"
+      - "wipLimit: WipLimit"
+      - "entryRequirements: list"
+      - "cardsUseListColor: boolean"
+    relations:
+      - {to: Board, kind: many-to-one, via: boardId}
+      - {to: Swimlane, kind: many-to-one, via: swimlaneId}
+      - {to: WipLimit, kind: one-to-one, via: wipLimit}
+      - {to: Card, kind: one-to-many, via: listId}
+  WipLimit:
+    fields:
+      - "value: integer"
+      - "enabled: boolean"
+      - "soft: boolean"
+    relations: []
+  WipLimitGroup:
+    fields:
+      - "id: string"
+      - "name: string"
+      - "listIds: list"
+      - "limit: integer"
+      - "enabled: boolean"
+    relations:
+      - {to: List, kind: many-to-many, via: listIds}
+  Swimlane:
+    fields:
+      - "id: string"
+      - "boardId: string"
+      - "title: string"
+      - "sort: float"
+      - "color: string"
+      - "archived: boolean"
+      - "archivedAt: timestamp"
+      - "createdAt: timestamp"
+      - "modifiedAt: timestamp"
+    relations:
+      - {to: Board, kind: many-to-one, via: boardId}
+      - {to: List, kind: one-to-many, via: swimlaneId}
+      - {to: Card, kind: one-to-many, via: swimlaneId}
+contracts:
+  board-publication:
+    kind: event
+    producer: boards
+    consumers: [wekan-client]
+    idempotency: "Reactive publications re-serve current state on resubscribe; no event ordering guarantee (NF01)"
+    on_failure: "na: DDP publications have no failure channel; clients reconnect and re-subscribe"
+    rules: [BRD-R01, BRD-R11]
+  board-methods:
+    kind: http
+    producer: boards
+    consumers: [wekan-client]
+    idempotency: "Membership and permission methods re-check server-side; repeated calls converge to the same member state (BRD-R05)"
+    rules: [BRD-R02, BRD-R04, BRD-R05, BRD-R07, BRD-R08]
+  card-publication:
+    kind: event
+    producer: cards
+    consumers: [checklists, comments, wekan-client]
+    idempotency: "Card-scoped publications serve denormalized children with one cursor; resubscribe replays current state (NF01)"
+    on_failure: "na: DDP publications have no failure channel; clients reconnect and re-subscribe"
+    rules: [CRD-R01, CRD-R11, CHK-R10]
+  card-methods:
+    kind: http
+    producer: cards
+    consumers: [wekan-client]
+    idempotency: "Vote toggles are self-inverse; copy and move remap references deterministically (CRD-R04, CRD-R09)"
+    rules: [CRD-R02, CRD-R04, CRD-R05, CRD-R09, CRD-R13]
+  list-methods:
+    kind: http
+    producer: lists
+    consumers: [wekan-client]
+    idempotency: "WIP limit application is idempotent per card count; fractional sort writes converge (LST-R04, LST-R08)"
+    rules: [LST-R02, LST-R03, LST-R04, LST-R06, LST-R08, LST-R09]
+  checklist-reset-job:
+    kind: job
+    producer: checklists
+    consumers: [wekan-server]
+    idempotency: "Reset is keyed by lastResetAt; re-running before the next interval is a no-op (CHK-R05)"
+    on_failure: "A failed reset leaves lastResetAt unchanged and retries on the next scheduled run"
+    rules: [CHK-R05]
+  comments-publication:
+    kind: event
+    producer: comments
+    consumers: [wekan-client]
+    idempotency: "Comment and reaction lists are re-served whole on resubscribe; reactions toggle symmetrically (COM-R07)"
+    on_failure: "na: DDP publications have no failure channel; clients reconnect and re-subscribe"
+    rules: [COM-R01, COM-R06, COM-R07]
+  swimlane-methods:
+    kind: http
+    producer: swimlanes
+    consumers: [wekan-client]
+    idempotency: "Swimlane move and repair are admin-gated and converge list bindings to the repaired state (SWM-R02, SWM-R08)"
+    rules: [SWM-R02, SWM-R03, SWM-R07, SWM-R08]
+external:
+- wekan-client
+- wekan-server
+- MongoDB
+structure: "na: Meteor app layout (imports/, client/, models/, server/, packages/) is fixed by the framework, not chosen by this spec"

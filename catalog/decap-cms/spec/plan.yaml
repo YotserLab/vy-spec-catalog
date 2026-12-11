@@ -1,0 +1,151 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  frontend: "React SPA bundled to static assets served from any static host"
+  backend: "TypeScript core library with per-provider git backend implementations"
+  storage: "the user's git repository via provider APIs or the local git proxy; no database"
+  build: "Babel + webpack bundler; monorepo of core plus provider packages"
+decisions:
+  D01:
+    decision: "Abstract git operations behind a per-backend Implementation contract (GitHub, GitLab, Gitea, proxies)"
+    because: "Content must live in the user's own repository, which constraints.infra_forbidden rules out storing in a server-side database"
+    rejected: "A single-server CMS database with git as an export format"
+    accepted_loss: "Provider API quirks must be handled inside each backend implementation"
+    revisit_when: "a git provider drops the data API the backend contract relies on"
+  D02:
+    decision: "Editorial workflow implemented as cms-prefixed branches plus pull requests on the provider"
+    because: "Review and publish reuse the repository's own PR machinery; NF01 serializes mutations through a per-backend lock"
+    rejected: "An internal draft/publish state machine stored outside git"
+    accepted_loss: "Review UX depends on provider PR features (labels, merge API)"
+    revisit_when: "a supported provider cannot express branches, labels and merges"
+  D03:
+    decision: "Admin UI ships as a static SPA that can be dropped into any site or hosted alone"
+    because: "constraints.infra_allowed permits plain static hosting; a server-rendered admin would require a backend the project does not have"
+    rejected: "A server-side rendered admin requiring a dedicated application server"
+    accepted_loss: "Larger initial bundle and no server-side rendering"
+    revisit_when: "editor startup time becomes a measured problem"
+data_model:
+  Collection:
+    fields: [name, label, type, label_singular, folder, files, fields, path, slug, extension, format, filter, limit, i18n, sortable_fields, create, delete, publish]
+    relations:
+      - {to: Field, kind: one-to-many, via: fields}
+      - {to: CmsConfig, kind: many-to-one, via: collections}
+  Field:
+    fields: [name, label, widget, required, i18n, pattern, fields, field, types, hint, media_processing]
+  CmsConfig:
+    fields: [backend, publish_mode, media_folder, media_library, collections, slug, commit_messages]
+    relations:
+      - {to: Collection, kind: one-to-many, via: collections}
+  User:
+    fields: [login, name, email, token, avatar_url, use_open_authoring, permissions]
+    relations:
+      - {to: BackendPermissions, kind: one-to-one, via: login}
+      - {to: ForkState, kind: one-to-one, via: origin_repo}
+  BackendPermissions:
+    fields: [collections_access]
+  ForkState:
+    fields: [origin_repo, fork_repo, always_fork]
+  WorkflowEntry:
+    fields: [collection, slug, content_key, branch, pull_request, status]
+    relations:
+      - {to: Entry, kind: one-to-one, via: slug}
+      - {to: PullRequest, kind: many-to-one, via: pull_request}
+  PullRequest:
+    fields: [number, head, base, labels, state, head_sha]
+    relations:
+      - {to: EntryNote, kind: one-to-many, via: pull_request}
+  EntryNote:
+    fields: [id, author, author_id, body, resolved, timestamp]
+  Entry:
+    fields: [collection, slug, path, data, raw, author, updated_on, new_record, media_files]
+    relations:
+      - {to: Collection, kind: many-to-one, via: collection}
+      - {to: EntryDraft, kind: one-to-one, via: entry}
+      - {to: WorkflowEntry, kind: one-to-one, via: slug}
+      - {to: DataFile, kind: one-to-many, via: path}
+  EntryDraft:
+    fields: [entry, fields_errors, fields_metadata, has_changed, notes]
+    relations:
+      - {to: Entry, kind: many-to-one, via: entry}
+  DataFile:
+    fields: [path, slug, raw, new_path]
+  GitBlob:
+    fields: [sha, content_base64]
+    relations:
+      - {to: GitTree, kind: many-to-one, via: entries}
+      - {to: AssetProxy, kind: one-to-many, via: sha}
+  GitTree:
+    fields: [sha, entries]
+    relations:
+      - {to: GitBlob, kind: one-to-many, via: entries}
+      - {to: GitCommit, kind: many-to-one, via: tree}
+  GitCommit:
+    fields: [sha, message, tree, parents]
+    relations:
+      - {to: GitTree, kind: many-to-one, via: tree}
+      - {to: GitCommit, kind: many-to-one, via: parents}
+  GitRef:
+    fields: [name, sha, force]
+    relations:
+      - {to: GitCommit, kind: many-to-one, via: sha}
+  MediaFile:
+    fields: [path, id, name, size, display_url, file]
+    relations:
+      - {to: MediaFolderConfig, kind: many-to-one, via: path}
+  AssetProxy:
+    fields: [path, sha, raw, file_obj]
+    relations:
+      - {to: GitBlob, kind: many-to-one, via: sha}
+  MediaFolderConfig:
+    fields: [template, public_folder, media_library]
+    relations:
+      - {to: MediaFile, kind: one-to-many, via: path}
+contracts:
+  entry-commit:
+    kind: http
+    producer: entries
+    consumers: [git-operations]
+    idempotency: "mutations serialized per backend; re-save rebases the workflow branch (GIT-R07, EW-R02)"
+    rules: "Entry save serializes collection format into committed files -> ENT-R08, ENT-R11, GIT-R01, GIT-R02"
+  editorial-pr:
+    kind: http
+    producer: editorial-workflow
+    consumers: [git-operations]
+    idempotency: "branch force-update and branch deletion are idempotent (EW-R10, GIT-R05)"
+    rules: "Workflow mode creates cms-prefixed branches and pull requests -> EW-R01, EW-R04, EW-R08, EW-R09, GIT-R04"
+  media-commit:
+    kind: http
+    producer: media
+    consumers: [git-operations]
+    idempotency: "media files ride the same single-commit pipeline as entries (MED-R03, GIT-R01)"
+    rules: "Media uploads are committed through the git pipeline -> MED-R01, MED-R03, MED-R04, ENT-R11"
+  provider-api:
+    kind: http
+    producer: git-operations
+    consumers: ["GitHub", "GitLab", "Gitea", "Azure DevOps", "Bitbucket", "local git repository"]
+    idempotency: "single-commit persists and idempotent branch deletion absorb provider retries (GIT-R01, GIT-R05)"
+    rules: "Blob/tree/commit/ref operations against the provider -> GIT-R01, GIT-R03, GIT-R04, GIT-R09"
+  deploy-preview:
+    kind: http
+    producer: "GitHub"
+    consumers: [editorial-workflow]
+    idempotency: "preview links derive from commit statuses filtered by context, so repeats are harmless (EW-R13)"
+    rules: "Commit statuses surface deploy preview links on pull requests -> EW-R13"
+  auth-resolve:
+    kind: http
+    producer: access-control
+    consumers: [entries, editorial-workflow, media]
+    idempotency: "read-only resolution of user, repository access and per-collection permissions (ACC-R01, ACC-R04)"
+    rules: "OAuth token resolves user and write access -> ACC-R01, ACC-R02, ACC-R04, ACC-R05, ACC-R10"
+external:
+  - GitHub
+  - GitLab
+  - Gitea
+  - Azure DevOps
+  - Bitbucket
+  - local git repository
+  - Cloudinary
+  - S3
+  - Uploadcare
+structure:
+  - "src/ admin SPA and editor UI"
+  - "packages/ core library and per-provider git backends"

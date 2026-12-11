@@ -1,0 +1,165 @@
+domain: teams
+prefix: TEM
+summary: Team structure, the six membership roles, role-change authorization, invitations, guest memberships and site ownership transfers.
+patterns: [rbac-matrix]
+pattern_details:
+  rbac-matrix:
+    roles:
+      actors: [guest, viewer, editor, admin, owner, billing]
+      resolver: Plausible.Teams.Memberships.team_role
+      matrix: [TeamMembership.role]
+    evidence: ["lib/plausible/teams/membership.ex", "lib/plausible/teams/memberships.ex", "lib/plausible_web/plugs/authorize_public_api.ex", "lib/plausible_web/plugs/auth_plug.ex"]
+    note: "membership role enum gates site access; plugs resolve team_role per request and controllers enforce per-action roles"
+entities:
+  Team:
+  - id
+  - identifier
+  - name
+  - trial_expiry_date
+  - accept_traffic_until
+  - locked
+  - setup_complete
+  - hourly_api_request_limit
+  - policy
+  - grace_period
+  Membership:
+  - id
+  - team_id
+  - user_id
+  - role
+  - is_autocreated
+  TeamInvitation:
+  - id
+  - team_id
+  - email
+  - role
+  - inviter_id
+  - invitation_id
+  GuestMembership:
+  - id
+  - team_membership_id
+  - site_id
+  - role
+  GuestInvitation:
+  - id
+  - team_invitation_id
+  - site_id
+  - role
+  - invitation_id
+  SiteTransfer:
+  - id
+  - site_id
+  - email
+  - transfer_id
+  - transfer_guests
+  - initiator_id
+  - destination_team_id
+states:
+  TeamInvitation: pending -> accepted | revoked
+  SiteTransfer: pending -> accepted | revoked
+permissions:
+  owner:
+  - manage_team
+  - invite
+  - change_roles
+  - remove_members
+  - transfer_sites
+  admin:
+  - manage_team
+  - invite
+  - change_roles_below_owner
+  - remove_members_below_owner
+  - transfer_sites
+  editor:
+  - view_team
+  viewer:
+  - view_team
+  guest:
+  - view_assigned_sites
+rules:
+  TEM-R01: Membership roles are owner, admin, editor, viewer, billing and guest; a guest holds a team membership of role guest plus
+    per-site guest memberships carrying viewer or editor and gets no team-wide access.
+  TEM-R02: An owner may assign any role and modify any member; an admin may assign admin, editor, viewer or billing but never owner, and
+    may modify only members holding admin, editor or viewer.
+  TEM-R03: An admin may modify a pending invitation of role billing even though admins cannot modify an accepted billing member, because
+    only the member has real subscription access.
+  TEM-R04: The last remaining owner cannot leave, be removed or be demoted; the operation fails only_one_owner.
+  TEM-R05: A site transfer can be initiated only by an owner or admin of the site's team; re-initiating to the same email resends the
+    existing transfer and bumps its timestamp rather than duplicating it.
+  TEM-R06: Accepting a transfer with members keeps the site's guests and pending invitations and demotes the prior team's owners to guest
+    editors; accepting without members drops all guest memberships and invitations.
+  TEM-R07: A direct team change moves a site between teams the actor manages while keeping guests and demoting the prior team's owners to
+    guest editors.
+  TEM-R08: A team invitation is unique per team and email and re-inviting upserts role and timestamp; a pending guest invitation blocks a
+    team invitation as invited_as_guest and a pending member invitation blocks a guest invite as invited_as_member.
+  TEM-R09: Inviting fails when the invitee is already a member or a guest, or when a site transfer to the same email and site is pending as
+    already sent.
+  TEM-R10: Inviting any role except owner enforces the team's member limit, excluding the invitee email from usage; pending invitations
+    count toward member usage and the team owner is never counted.
+  TEM-R11: Accepting an invitation creates the membership idempotently, upgrading an existing membership only when its role is guest,
+    deletes the consumed invitation, prunes empty guest invitations and notifies the inviter; SSO users cannot accept team invitations.
+  TEM-R12: When an accepted role is not guest, all of that membership's guest memberships are deleted; a team invitation of role guest is
+    deleted once its last guest invitation is removed.
+  TEM-R13: Team name is required, at most 50 characters and 255 bytes, must not contain a URL scheme and cannot equal the reserved default
+    team name.
+use_cases:
+  TEM-UC01:
+    priority: P1
+    story: Owner invites a member with a role
+    rules:
+    - TEM-R01
+    - TEM-R08
+    - TEM-R09
+    - TEM-R10
+    - TEM-R11
+    acceptance:
+    - Given an email with no membership, when the owner invites it, then a pending invitation is stored and emailed
+    - Given the same email already invited as member, when a guest invite is created, then it fails invited_as_member
+    - Given the team at its member limit, when a non-owner invite is attempted, then it fails over_limit
+  TEM-UC02:
+    priority: P1
+    story: Invitee accepts an invitation
+    rules:
+    - TEM-R11
+    - TEM-R12
+    acceptance:
+    - Given a pending team invitation, when the invitee accepts, then a membership is created and the invitation is deleted
+    - Given a user who already holds a non-guest membership, when they accept a new invitation, then their existing role is kept
+    - Given an SSO user, when they try to accept a team invitation, then it is denied
+  TEM-UC03:
+    priority: P1
+    story: Admin changes a member's role within the permission matrix
+    rules:
+    - TEM-R02
+    - TEM-R03
+    - TEM-R04
+    acceptance:
+    - Given an admin, when they demote another admin to viewer, then the change succeeds
+    - Given an admin, when they try to change an owner's role, then it is denied
+    - Given the last owner, when a demotion is attempted, then it fails only_one_owner
+  TEM-UC04:
+    priority: P2
+    story: Owner transfers a site to another team
+    rules:
+    - TEM-R05
+    - TEM-R06
+    - TEM-R07
+    acceptance:
+    - Given a transfer accepted with members, when it completes, then guests keep access and prior owners become guest editors
+    - Given a transfer accepted without members, when it completes, then all guest memberships are dropped
+    - Given a pending guest invitation for the same site and email, when a transfer is initiated, then it is rejected
+  TEM-UC05:
+    priority: P2
+    story: Owner invites a guest to a single site
+    rules:
+    - TEM-R01
+    - TEM-R08
+    - TEM-R09
+    acceptance:
+    - Given an email, when a guest site invitation is accepted, then a guest team membership plus a guest membership for that site are
+      created
+    - Given the last guest invitation of a team invitation is removed, when pruning runs, then the empty guest team invitation is deleted
+edge_cases:
+- Re-inviting an email upserts the pending invitation instead of duplicating it -> TEM-R08
+- An admin edits a pending billing invitation but cannot touch the accepted billing member -> TEM-R03
+- A guest promoted to a real team role loses every per-site guest membership -> TEM-R12

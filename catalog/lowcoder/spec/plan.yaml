@@ -1,0 +1,173 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Java Spring Boot api-service split into Maven modules (domain, infra, plugins, sdk, server)"
+  database: "MongoDB document store for applications, datasources, folders, users and organizations"
+  query-runtime: "Node.js plugin/eval service executing datasource queries and JS objects"
+  frontend: "React client that edits and renders the application DSL"
+  auth: "session and OAuth connection model with per-resource VIEWER/EDITOR/OWNER roles"
+decisions:
+  D01:
+    decision: "Applications are stored as JSON DSL with separate editing and published versions"
+    because: "draft edits must never leak into live apps; versioned publish gives rollback and audit (APP-R05, APP-R09)"
+    rejected: "compiling each app into a deployable artifact"
+    accepted_loss: "the DSL is interpreted at runtime, adding evaluation cost"
+    revisit_when: "DSL evaluation latency becomes user-visible on complex apps"
+  D02:
+    decision: "Access control is per-resource with VIEWER, EDITOR and OWNER roles"
+    because: "sharing granularity is the product: apps, datasources, folders and bundles each carry their own grants (NF02, PER-R01)"
+    rejected: "organization-wide access control only"
+    accepted_loss: "every resource access pays a permission lookup"
+    revisit_when: "permission evaluation becomes the hot path"
+  D03:
+    decision: "Datasource credentials are encrypted at rest and masked in API responses"
+    because: "connection configs hold third-party secrets that must not leak through reads (NF03, DSC-R07)"
+    rejected: "storing or returning plaintext connection config"
+    accepted_loss: "credential rotation requires re-entering secrets"
+    revisit_when: "a centralized secrets manager is adopted"
+  D04:
+    decision: "CRUD lives in the Java api-service while query and JS-object execution lives in a Node eval service"
+    because: "datasource plugins and JS transforms are JavaScript-centric while resource management is not (DSC-R01, QRY-R05)"
+    rejected: "rewriting the whole backend in a single language"
+    accepted_loss: "two runtimes must be deployed and versioned together"
+    revisit_when: "plugin sandboxing requirements outgrow the Node service"
+data_model:
+  Application:
+    fields: [id, gid, slug, name, organizationId, applicationType, applicationStatus, editingApplicationDSL, publicToAll, publicToMarketplace, agencyProfile, editingUserId, lastEditedAt]
+    relations:
+    - {to: Organization, kind: many-to-one, via: organizationId}
+    - {to: User, kind: many-to-one, via: editingUserId}
+    - {to: ApplicationVersion, kind: one-to-many, via: applicationId}
+    - {to: ResourcePermission, kind: one-to-many, via: resourceId}
+  ApplicationVersion:
+    fields: [id, applicationId, tag, commitMessage, applicationDSL, createTime]
+    relations:
+    - {to: Application, kind: many-to-one, via: applicationId}
+  Folder:
+    fields: [id, gid, organizationId, parentFolderId, name, title, description, category, type, image]
+    relations:
+    - {to: Organization, kind: many-to-one, via: organizationId}
+    - {to: Folder, kind: many-to-one, via: parentFolderId}
+    - {to: ResourcePermission, kind: one-to-many, via: resourceId}
+  Datasource:
+    fields: [id, gid, name, type, organizationId, datasourceStatus, detailConfig, creationSource]
+    relations:
+    - {to: Organization, kind: many-to-one, via: organizationId}
+    - {to: DatasourceConnectionConfig, kind: one-to-one, via: id}
+    - {to: ApplicationQuery, kind: one-to-many, via: datasourceId}
+    - {to: LibraryQuery, kind: one-to-many, via: datasourceId}
+    - {to: ResourcePermission, kind: one-to-many, via: resourceId}
+  DatasourceConnectionConfig:
+    fields: [type-specific connection fields, credentials]
+    relations:
+    - {to: Datasource, kind: one-to-one, via: id}
+  ApplicationQuery:
+    fields: [id, gid, name, datasourceId, compType, queryConfig, triggerType, timeout]
+    relations:
+    - {to: Datasource, kind: many-to-one, via: datasourceId}
+  LibraryQuery:
+    fields: [id, name, queryConfig, datasourceId]
+    relations:
+    - {to: Datasource, kind: many-to-one, via: datasourceId}
+    - {to: LibraryQueryRecord, kind: one-to-many, via: id}
+  LibraryQueryRecord:
+    fields: [id, libraryQueryId, name, environment]
+    relations:
+    - {to: LibraryQuery, kind: many-to-one, via: libraryQueryId}
+  Bundle:
+    fields: [id, name, organizationId, bundleStatus, elements]
+    relations:
+    - {to: Organization, kind: many-to-one, via: organizationId}
+    - {to: BundleElement, kind: one-to-many, via: id}
+    - {to: ResourcePermission, kind: one-to-many, via: resourceId}
+  BundleElement:
+    fields: [id, type, applicationId or component ref]
+    relations:
+    - {to: Bundle, kind: many-to-one, via: id}
+    - {to: Application, kind: many-to-one, via: applicationId}
+  Organization:
+    fields: [id, gid, slug, name, state, organizationDomain, commonSettings, isAutoGeneratedOrganization, contactEmail]
+    relations:
+    - {to: OrgMember, kind: one-to-many, via: orgId}
+    - {to: OrganizationDomain, kind: one-to-many, via: id}
+    - {to: Application, kind: one-to-many, via: organizationId}
+    - {to: Datasource, kind: one-to-many, via: organizationId}
+    - {to: Folder, kind: one-to-many, via: organizationId}
+    - {to: Bundle, kind: one-to-many, via: organizationId}
+  OrganizationDomain:
+    fields: [domain, configs]
+    relations:
+    - {to: Organization, kind: many-to-one, via: id}
+  OrgMember:
+    fields: [orgId, userId, role, state, joinTime]
+    relations:
+    - {to: Organization, kind: many-to-one, via: orgId}
+    - {to: User, kind: many-to-one, via: userId}
+  User:
+    fields: [id, name, email, state, isEnabled, connections, apiKeys, superAdmin, password, passwordResetToken]
+    relations:
+    - {to: OrgMember, kind: one-to-many, via: userId}
+    - {to: Invitation, kind: one-to-many, via: createUserId}
+    - {to: Connection, kind: one-to-many, via: authId}
+    - {to: Application, kind: one-to-many, via: editingUserId}
+  Invitation:
+    fields: [id, createUserId, invitedOrganizationId, invitedUserIds]
+    relations:
+    - {to: User, kind: many-to-one, via: createUserId}
+    - {to: Organization, kind: many-to-one, via: invitedOrganizationId}
+    - {to: User, kind: many-to-many, via: invitedUserIds}
+  Connection:
+    fields: [source, authId, credentials]
+    relations:
+    - {to: User, kind: many-to-one, via: authId}
+  ResourcePermission:
+    fields: [id, resourceId, resourceType, userId, groupId, role]
+    relations:
+    - {to: User, kind: many-to-one, via: userId}
+    - {to: ResourceRole, kind: many-to-one, via: role}
+  ResourceRole:
+    fields: [VIEWER, EDITOR, OWNER]
+    relations:
+    - {to: ResourcePermission, kind: one-to-many, via: role}
+  ResourceAction:
+    fields: [MANAGE, READ, PUBLISH, EXPORT, EDIT, USE, SET_PUBLIC]
+    relations: []
+contracts:
+  app_dsl_rendering:
+    kind: screen
+    producer: application
+    consumers: [app_viewer]
+    idempotency: "published versions are immutable snapshots; rendering the same version yields the same app (APP-R05, APP-R10)"
+    rules: [APP-R04, APP-R05, APP-R09, APP-R10, APP-R13]
+  query_execution:
+    kind: http
+    producer: query
+    consumers: [datasource, plugin_runtime]
+    idempotency: "query configs carry timeouts and deterministic parameters; retries return cached or recomputed results (QRY-R01, QRY-R09)"
+    rules: [QRY-R01, QRY-R05, QRY-R09, QRY-R10, DSC-R09]
+  js_object_evaluation:
+    kind: job
+    producer: query
+    consumers: [plugin_runtime]
+    idempotency: "JS objects evaluate against declared inputs only; the same inputs produce the same outputs (QRY-R07, QRY-R12)"
+    on_failure: "evaluation errors surface as component error states without corrupting the published version (QRY-R08, QRY-R11)"
+    rules: [QRY-R06, QRY-R07, QRY-R08, QRY-R11, QRY-R12]
+  resource_sharing:
+    kind: http
+    producer: permission
+    consumers: [application, datasource, folder, bundle]
+    idempotency: "permission checks are read-only and deterministic per resource role (PER-R02, PER-R05, NF02)"
+    rules: [PER-R01, PER-R02, PER-R03, PER-R05, PER-R08, PER-R11]
+  org_lifecycle:
+    kind: http
+    producer: organization
+    consumers: [user, permission]
+    idempotency: "membership and invitation transitions are state-guarded so repeated calls are no-ops (ORG-R03, ORG-R07, USR-R05)"
+    rules: [ORG-R01, ORG-R03, ORG-R05, ORG-R07, USR-R05, USR-R08]
+  public_app_access:
+    kind: screen
+    producer: application
+    consumers: [anonymous_visitor]
+    idempotency: "public flags expose only the published DSL; anonymous access never reaches editing state (APP-R11, APP-R14, PER-R07)"
+    rules: [APP-R11, APP-R14, PER-R07]
+external: [plugin_runtime, app_viewer, anonymous_visitor]
+structure: "server/api-service (Maven: lowcoder-domain/infra/plugins/sdk/server), server/node-service, client/ React app, deploy/ compose files"

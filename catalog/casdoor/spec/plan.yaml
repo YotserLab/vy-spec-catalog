@@ -1,0 +1,100 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go 1.26 monolith (casdoor/casdoor) with controller/manager/service layering"
+  orm: "xorm ORM with casdoor/xorm-adapter Casbin adapter over the same database"
+  datastore: "MySQL or PostgreSQL compatible SQL database; SQLite for local development"
+  authorization: "Casbin v2 policy engine (gpermission adapter)"
+  api: "REST /api/* endpoints plus OAuth2/OIDC authorization, token and userinfo endpoints"
+  frontend: "React single-page web UI served by the same binary"
+decisions:
+  D01:
+    decision: "Ship backend API and React web UI from a single Go binary"
+    because: "Upstream docker-compose runs one casdoor service plus a database sidecar; there is no separate frontend deployable"
+    rejected: "Separate frontend and backend services with independent releases"
+    accepted_loss: "UI and API changes ship in lockstep releases"
+    revisit_when: "Upstream splits the web UI into a standalone deployable"
+  D02:
+    decision: "Use Casbin v2 with the xorm-backed adapter as the authorization engine"
+    because: "Upstream stores Casbin ptype/subject/domain/resource/action/effect rows in the application database via casdoor/xorm-adapter"
+    rejected: "Hand-rolled RBAC tables and in-code permission checks"
+    accepted_loss: "Authorization expressiveness is bounded by the Casbin model"
+    revisit_when: "Upstream replaces the Casbin adapter or model"
+  D03:
+    decision: "Key tenant-scoped entities by the composite owner/name pair"
+    because: "NF01: owner is the owning organization or admin and most identity references use the owner/name string form"
+    rejected: "Globally unique surrogate ids for organizations, applications and providers"
+    accepted_loss: "Joins and renames propagate through composite string references in transactions (NF03)"
+    revisit_when: "Upstream migrates entity keys to surrogate or uuid identifiers"
+  D04:
+    decision: "Use xorm instead of GORM for database access"
+    because: "Upstream go.mod pins xorm-io/core and casdoor/xorm-adapter, and the Casbin adapter requires xorm sessions"
+    rejected: "GORM or sqlx with a separate Casbin storage adapter"
+    accepted_loss: "ORM choice is coupled to the Casbin adapter requirements"
+    revisit_when: "Upstream adopts a different ORM or Casbin storage backend"
+data_model:
+  Application:
+    fields: [owner, name, organization, clientId, clientSecret, redirectUris, tokenFormat, tokenFields, expireInHours, refreshExpireInHours, grantTypes, signinMethods, providers, enablePassword, isShared, enableCustomScript, customScopes]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: Provider, kind: many-to-many, via: providers}
+  SigninMethod:
+    fields: [name, displayName, rule, skipMfa]
+  ProviderItem:
+    fields: [name, canSignUp, canSignIn, canUnlink, prompted, rule]
+  Organization:
+    fields: [owner, name, displayName, passwordType, passwordOptions, passwordExpireDays, passwordHistoryCount, tokenRetentionDays, defaultApplication, masterPassword, defaultPassword, mfaItems, mfaRememberInHours, accountItems, ipWhitelist, enableSoftDeletion, disableSignin, enableExclusiveSignin, maxSessions]
+    relations:
+      - {to: Application, kind: many-to-one, via: defaultApplication}
+      - {to: MfaItem, kind: one-to-many, via: mfaItems}
+      - {to: AccountItem, kind: one-to-many, via: accountItems}
+  AccountItem:
+    fields: [name, visible, viewRule, modifyRule, regex]
+  MfaItem:
+    fields: [name, rule]
+  Permission:
+    fields: [owner, name, users, groups, roles, domains, model, adapter, resourceType, resources, actions, effect, isEnabled, expireTime, state, submitter, approver]
+    relations:
+      - {to: Role, kind: many-to-many, via: roles}
+      - {to: Organization, kind: many-to-one, via: owner}
+  Role:
+    fields: [owner, name, roles, isEnabled]
+    relations:
+      - {to: Role, kind: many-to-many, via: roles}
+      - {to: Organization, kind: many-to-one, via: owner}
+  CasbinPolicy:
+    fields: [ptype, subject, domain, resource, action, effect, permissionId]
+    relations:
+      - {to: Permission, kind: many-to-one, via: permissionId}
+  Provider:
+    fields: [owner, name, category, type, subType, method, clientId, clientSecret, clientId2, clientSecret2, cert, host, port, sslMode, content, metadata, emailRegex, pathPrefix, providerUrl, enablePkce, enableVault]
+    relations:
+      - {to: Organization, kind: many-to-one, via: owner}
+contracts:
+  oidc-authorize-token:
+    kind: http
+    producer: applications
+    consumers: ["OIDC relying parties", "OAuth clients"]
+    idempotency: "Authorization codes and access tokens are single-use; refresh rotates the refresh token"
+    rules: [APP-R01, APP-R02, APP-R03, APP-R04]
+  provider-signin-callback:
+    kind: http
+    producer: "upstream identity providers"
+    consumers: [providers]
+    idempotency: "Each provider callback links or creates the end user once per provider subject"
+    rules: [PRV-R01, PRV-R02, PRV-R03, PRV-R04]
+  permission-enforcement:
+    kind: http
+    producer: permissions
+    consumers: [applications, organizations]
+    idempotency: "Enforcement evaluates stored policies read-only; identical requests give identical effects"
+    rules: [PER-R01, PER-R02, PER-R03, PER-R10]
+external:
+  - "OIDC relying parties"
+  - "OAuth clients"
+  - "upstream identity providers"
+  - "SMTP and SMS gateways"
+structure:
+  - "controllers/ REST handlers per domain"
+  - "object/ ORM entities keyed by owner/name"
+  - "authz/ Casbin model and adapter wiring"
+  - "idp/ provider implementations per category"

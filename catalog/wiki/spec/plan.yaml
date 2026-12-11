@@ -1,0 +1,433 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  runtime: "Node.js + TypeScript backend on Fastify; separate frontend build"
+  api: "REST endpoints under /_api with per-route scope config plus an MCP server at /_mcp for OAuth-granted clients"
+  database: "PostgreSQL via drizzle-orm and the pg driver"
+  realtime: "Yjs/lib0 documents over @fastify/websocket for live notes and presence"
+  auth: "pluggable strategy modules (local, ldapts, openid-client, node-saml) with @fastify/session sessions"
+  storage: "pluggable targets: db, disk, AWS S3, GCS, Azure Blob, git via simple-git, SFTP via ssh2-sftp-client"
+  jobs: "in-process scheduled workers for render queue drain, storage outbox sync, notifications and purges"
+  search: "PostgreSQL tsvector built with the page locale's dictionary; no external search engine"
+decisions:
+  D01:
+    decision: "Every page change writes a full-version pageHistory row and rendered HTML is excluded from history"
+    because: "NF02: full snapshots make diff, restore and recycle-bin recovery independent of incremental state"
+    rejected: "Diff-only or patch-based history"
+    accepted_loss: "Storage grows with every save on every page"
+    revisit_when: "History size becomes a capacity problem"
+  D02:
+    decision: "Page liveness is decided by one SQL condition shared by every read path"
+    because: "NF03: listings, search and views cannot disagree about whether a page is live"
+    rejected: "Per-endpoint status filtering logic"
+    accepted_loss: "The single predicate carries all publish/schedule semantics and must stay correct"
+    revisit_when: "Query performance requires splitting the condition"
+  D03:
+    decision: "Storage targets receive changes through an ordered outbox table replayed as remote commits"
+    because: "NF06 and STO-R04: the database queue is the shared truth across HA instances and pods without shared filesystems"
+    rejected: "Direct writes to remote storage on each save"
+    accepted_loss: "Remote storage lags the database until the sync task drains the outbox"
+    revisit_when: "Sync lag becomes user-visible on asset delivery"
+  D04:
+    decision: "Group permission rules are pooled in memory per request and reloaded cluster-wide via pub/sub on write"
+    because: "NF04 and PRM-R12: rule evaluation must be fast on every read while staying convergent across instances"
+    rejected: "Evaluating group rules from the database on every request"
+    accepted_loss: "A brief stale window exists until the pub/sub reload lands"
+    revisit_when: "Permission changes must be effective instantly cluster-wide"
+  D05:
+    decision: "Stored render is sanitized against the saving author's embed permissions, and again for previews"
+    because: "NF05: scripts and styles require write:scripts/write:styles so stored HTML never exceeds author privilege"
+    rejected: "Sanitizing once at render time only"
+    accepted_loss: "Authors without embed permissions lose scripts/styles on save"
+    revisit_when: "A privileged re-sanitization pipeline replaces per-author filtering"
+data_model:
+  Page:
+    fields:
+      - "id: uuid"
+      - "siteId: integer"
+      - "locale: string"
+      - "path: string"
+      - "hash: string"
+      - "alias: string"
+      - "title: string"
+      - "description: string"
+      - "icon: string"
+      - "editor: string"
+      - "contentType: string"
+      - "content: text"
+      - "render: text"
+      - "publishState: enum"
+      - "publishStartDate: timestamp"
+      - "publishEndDate: timestamp"
+      - "isBrowsable: boolean"
+      - "isSearchable: boolean"
+      - "isEditLocked: boolean"
+      - "isTemplate: boolean"
+      - "password: string"
+      - "tags: list"
+      - "relations: json"
+      - "localeGroupId: uuid"
+      - "toc: json"
+      - "scripts: text"
+      - "config: json"
+      - "ratings: json"
+      - "authorId: integer"
+      - "creatorId: integer"
+      - "createdAt: timestamp"
+      - "updatedAt: timestamp"
+      - "contentUpdatedAt: timestamp"
+      - "lastReviewedAt: timestamp"
+      - "lifecycleBanner: string"
+    relations:
+      - {to: Site, kind: many-to-one, via: siteId}
+      - {to: User, kind: many-to-one, via: authorId}
+      - {to: PageHistory, kind: one-to-many, via: pageId}
+      - {to: PageRenderQueue, kind: one-to-many, via: pageId}
+      - {to: Comment, kind: one-to-many, via: pageId}
+      - {to: LiveNote, kind: one-to-many, via: pageId}
+      - {to: PageRating, kind: one-to-many, via: pageId}
+      - {to: PageWatch, kind: one-to-many, via: pageId}
+      - {to: TreeEntry, kind: one-to-one, via: hash}
+  PageHistory:
+    fields:
+      - "id: integer"
+      - "pageId: integer"
+      - "action: enum"
+      - "authorId: integer"
+      - "meta: json"
+      - "changedFields: list"
+      - "createdAt: timestamp"
+    relations:
+      - {to: Page, kind: many-to-one, via: pageId}
+      - {to: User, kind: many-to-one, via: authorId}
+  PageAlias:
+    fields:
+      - "alias: string"
+    relations: []
+  PageTag:
+    fields:
+      - "name: string"
+    relations: []
+  Comment:
+    fields:
+      - "id: integer"
+      - "pageId: integer"
+      - "parentId: integer"
+      - "content: text"
+      - "authorId: integer"
+      - "authorName: string"
+      - "authorEmail: string"
+      - "authorIP: string"
+      - "meta: json"
+      - "deletedAt: timestamp"
+      - "createdAt: timestamp"
+      - "updatedAt: timestamp"
+    relations:
+      - {to: Page, kind: many-to-one, via: pageId}
+      - {to: Comment, kind: many-to-one, via: parentId}
+      - {to: User, kind: many-to-one, via: authorId}
+      - {to: CommentAnnotation, kind: one-to-many, via: commentId}
+  CommentAnnotation:
+    fields:
+      - "id: integer"
+      - "commentId: integer"
+      - "position: json"
+      - "note: text"
+      - "anchor: json"
+      - "resolvedBy: integer"
+      - "resolvedAt: timestamp"
+    relations:
+      - {to: Comment, kind: many-to-one, via: commentId}
+  LiveNote:
+    fields:
+      - "id: integer"
+      - "pageId: integer"
+      - "content: json"
+      - "revisions: list"
+    relations:
+      - {to: Page, kind: many-to-one, via: pageId}
+  PageRating:
+    fields:
+      - "pageId: integer"
+      - "userId: integer"
+      - "kind: enum"
+      - "value: integer"
+    relations:
+      - {to: Page, kind: many-to-one, via: pageId}
+      - {to: User, kind: many-to-one, via: userId}
+  PageWatch:
+    fields:
+      - "pageId: integer"
+      - "userId: integer"
+    relations:
+      - {to: Page, kind: many-to-one, via: pageId}
+      - {to: User, kind: many-to-one, via: userId}
+  Notification:
+    fields:
+      - "id: integer"
+      - "userId: integer"
+      - "category: string"
+      - "variant: string"
+      - "data: json"
+      - "readAt: timestamp"
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  User:
+    fields:
+      - "id: integer"
+      - "email: string"
+      - "name: string"
+      - "handle: string"
+      - "auth: json"
+      - "meta: json"
+      - "passkeys: json"
+      - "prefs: json"
+      - "isActive: boolean"
+      - "isVerified: boolean"
+      - "isSystem: boolean"
+      - "lastLoginAt: timestamp"
+      - "externalId: string"
+      - "isProvisioned: boolean"
+    relations:
+      - {to: AuthStrategy, kind: many-to-one, via: auth}
+      - {to: UserKey, kind: one-to-many, via: userId}
+      - {to: PersonalToken, kind: one-to-many, via: userId}
+      - {to: UserGroup, kind: many-to-many, via: userId}
+  AuthStrategy:
+    fields:
+      - "id: integer"
+      - "module: string"
+      - "isEnabled: boolean"
+      - "config: json"
+      - "enforceTfa: boolean"
+    relations: []
+  UserKey:
+    fields:
+      - "userId: integer"
+      - "token: string"
+      - "kind: enum"
+      - "meta: json"
+      - "expiresAt: timestamp"
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  ApiKey:
+    fields:
+      - "id: integer"
+      - "keyShort: string"
+      - "permissions: json"
+      - "expiresAt: timestamp"
+    relations: []
+  PersonalToken:
+    fields:
+      - "id: integer"
+      - "userId: integer"
+      - "name: string"
+      - "keyShort: string"
+      - "scopes: list"
+      - "expiration: timestamp"
+      - "lastUsedAt: timestamp"
+      - "clientId: integer"
+      - "refreshHash: string"
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: OAuthClient, kind: many-to-one, via: clientId}
+  OAuthClient:
+    fields:
+      - "id: integer"
+      - "clientId: string"
+      - "grants: list"
+    relations:
+      - {to: PersonalToken, kind: one-to-many, via: clientId}
+  TreeEntry:
+    fields:
+      - "id: integer"
+      - "siteId: integer"
+      - "locale: string"
+      - "folderPath: ltree"
+      - "fileName: string"
+      - "hash: string"
+      - "type: enum"
+      - "title: string"
+      - "navigationMode: enum"
+      - "navigationId: integer"
+      - "tags: list"
+      - "meta: json"
+    relations:
+      - {to: Site, kind: many-to-one, via: siteId}
+      - {to: Page, kind: one-to-one, via: hash}
+      - {to: NavigationMenu, kind: many-to-one, via: navigationId}
+  NavigationMenu:
+    fields:
+      - "id: integer"
+      - "siteId: integer"
+      - "locale: string"
+      - "items: json"
+    relations:
+      - {to: Site, kind: many-to-one, via: siteId}
+  Group:
+    fields:
+      - "id: integer"
+      - "name: string"
+      - "permissions: json"
+      - "rules: list"
+      - "tfaRequired: boolean"
+      - "isSystem: boolean"
+      - "externalId: string"
+      - "isProvisioned: boolean"
+    relations:
+      - {to: GroupRule, kind: one-to-many, via: rules}
+      - {to: UserGroup, kind: many-to-many, via: groupId}
+  GroupRule:
+    fields:
+      - "roles: list"
+      - "match: enum"
+      - "mode: enum"
+      - "path: string"
+      - "tags: list"
+      - "sites: list"
+      - "locales: list"
+    relations:
+      - {to: Group, kind: many-to-one, via: rules}
+  UserGroup:
+    fields:
+      - "userId: integer"
+      - "groupId: integer"
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: Group, kind: many-to-one, via: groupId}
+  PageRenderQueue:
+    fields:
+      - "id: integer"
+      - "pageId: integer"
+      - "contentHash: string"
+      - "status: enum"
+      - "attempts: integer"
+    relations:
+      - {to: Page, kind: many-to-one, via: pageId}
+  RenderedPage:
+    fields:
+      - "render: text"
+      - "toc: json"
+      - "searchContent: text"
+      - "links: list"
+    relations: []
+  Site:
+    fields:
+      - "id: integer"
+      - "hostname: string"
+      - "isEnabled: boolean"
+      - "config: json"
+      - "createdAt: timestamp"
+    relations:
+      - {to: SiteAsset, kind: one-to-many, via: siteId}
+      - {to: StorageTarget, kind: one-to-many, via: siteId}
+      - {to: Page, kind: one-to-many, via: siteId}
+      - {to: TreeEntry, kind: one-to-many, via: siteId}
+      - {to: NavigationMenu, kind: one-to-many, via: siteId}
+  SiteAsset:
+    fields:
+      - "siteId: integer"
+      - "kind: string"
+      - "data: bytea"
+    relations:
+      - {to: Site, kind: many-to-one, via: siteId}
+  StorageTarget:
+    fields:
+      - "id: integer"
+      - "siteId: integer"
+      - "module: string"
+      - "isEnabled: boolean"
+      - "contentTypes: list"
+      - "assetDelivery: enum"
+      - "config: json"
+      - "state: json"
+    relations:
+      - {to: Site, kind: many-to-one, via: siteId}
+      - {to: StorageOutbox, kind: one-to-many, via: targetId}
+      - {to: StorageSyncState, kind: one-to-one, via: targetId}
+  StorageOutbox:
+    fields:
+      - "id: integer"
+      - "targetId: integer"
+      - "kind: enum"
+      - "op: enum"
+      - "path: string"
+      - "previousPath: string"
+      - "label: string"
+      - "message: string"
+      - "data: json"
+      - "actorId: integer"
+      - "batchId: string"
+      - "createdAt: timestamp"
+    relations:
+      - {to: StorageTarget, kind: many-to-one, via: targetId}
+      - {to: User, kind: many-to-one, via: actorId}
+  StorageSyncState:
+    fields:
+      - "targetId: integer"
+      - "remote: string"
+      - "branch: string"
+      - "commit: string"
+      - "updatedAt: timestamp"
+    relations:
+      - {to: StorageTarget, kind: one-to-one, via: targetId}
+contracts:
+  pages-rest-api:
+    kind: http
+    producer: pages
+    consumers: [wiki-frontend, api-client]
+    idempotency: "Reads are idempotent; page writes are guarded by the shared liveness condition and unique (siteId, locale, path) index (PAG-R01, PAG-R04)"
+    rules: [PAG-R01, PAG-R04, PAG-R05, PAG-R08]
+  render-queue:
+    kind: job
+    producer: rendering
+    consumers: [pages]
+    idempotency: "Queue entries are keyed by content hash; identical saves dedupe and rerenders compare the stored hash (REN-R07, REN-R08)"
+    on_failure: "Failed renders retry on the next scheduled drain; leftovers are re-queued in slices"
+    rules: [REN-R01, REN-R02, REN-R07, REN-R08]
+  storage-outbox-sync:
+    kind: job
+    producer: storage
+    consumers: [remote-storage]
+    idempotency: "Outbox entries replay oldest-first as commits; batchId groups one job's changes into a single commit (STO-R04, STO-R05)"
+    on_failure: "Failed commits stay queued; storageSyncState records the last agreed remote commit and restarts on retarget (STO-R06)"
+    rules: [STO-R02, STO-R03, STO-R04, STO-R05, STO-R06]
+  page-change-events:
+    kind: event
+    producer: pages
+    consumers: [storage, navigation, collaboration]
+    idempotency: "History write and row mutation are transactional; consumers observe committed state only (PAG-R13, NF02)"
+    on_failure: "In-process consumers run in the request transaction; a consumer failure rolls back the page change"
+    rules: [PAG-R13, STO-R02, NAV-R06, COL-R07]
+  identity-api:
+    kind: http
+    producer: identity
+    consumers: [wiki-frontend, api-client]
+    idempotency: "Login and token issuance are non-idempotent; sessions and tokens are revoked on logout and purge tasks (IDS-R05, IDS-R07)"
+    rules: [IDS-R01, IDS-R05, IDS-R06, IDS-R07]
+  mcp-api:
+    kind: http
+    producer: identity
+    consumers: [mcp-client]
+    idempotency: "OAuth access tokens are short-lived and accepted only on /_mcp; refresh tokens rotate as SHA-256 hashes (IDS-R08)"
+    rules: [IDS-R08]
+  collaboration-api:
+    kind: http
+    producer: collaboration
+    consumers: [wiki-frontend, api-client]
+    idempotency: "Comment and annotation writes are transactional; ratings replace the per-user row (COL-R02, COL-R06)"
+    rules: [COL-R01, COL-R02, COL-R06, COL-R12]
+  notification-dispatch:
+    kind: job
+    producer: collaboration
+    consumers: [smtp-server]
+    idempotency: "Notification fan-out dedupes per user preference row; re-rating replaces rather than duplicates (COL-R09)"
+    on_failure: "Scheduled workers retry dispatch and drain mail; purge tasks clean old notifications (COL-R10)"
+    rules: [COL-R07, COL-R08, COL-R10]
+  permission-evaluation: "in-process group-rule pooling evaluated on every page, site and navigation read; writes reload locally and publish a cluster refresh -> PRM-R01, PRM-R04, PRM-R05, PRM-R07, PRM-R12"
+external:
+- wiki-frontend
+- api-client
+- mcp-client
+- remote-storage
+- smtp-server
+structure: "na: upstream app layout (backend/, frontend/, blocks/) is fixed by the framework, not chosen by this spec"

@@ -1,0 +1,96 @@
+domain: budgets
+prefix: BUD
+summary: Budget validity, manual period limits, spending aggregation and automatic reset, rollover or adjusted limit generation.
+patterns: [soft-delete, embedded-queue, observer, repository]
+pattern_details:
+  soft-delete:
+    roles:
+      entity: Budget
+      flag: deleted_at
+    evidence: ["app/Models/Budget.php"]
+    note: "budgets use Eloquent SoftDeletes"
+  embedded-queue:
+    roles:
+      worker: laravel_queue
+      jobs: [CreateAutoBudgetLimits]
+    evidence: ["app/Jobs/CreateAutoBudgetLimits.php", "app/Support/Cronjobs/AutoBudgetCronjob.php"]
+    note: "automatic budget limit generation runs as a queued job triggered by cron"
+  observer:
+    roles:
+      subject: [CreatedBudget, UpdatedBudget, DestroyedBudget, CreatedBudgetLimit]
+      listeners: [ProcessesBudgets]
+    evidence: ["app/Events/Model/Budget/", "app/Events/Model/BudgetLimit/", "app/Listeners/Model/Budget/ProcessesBudgets.php"]
+    note: "budget and budget-limit events are consumed by listeners"
+  repository:
+    roles:
+      repository: [BudgetRepository, AvailableBudgetRepository, BudgetLimitRepository]
+      contract: [BudgetRepositoryInterface, AvailableBudgetRepositoryInterface, BudgetLimitRepositoryInterface]
+    evidence: ["app/Repositories/Budget/"]
+    note: "budget aggregates are accessed through repository interfaces"
+entities:
+  Budget: [id, user_id, user_group_id, name, active, order, auto_budget_type, auto_budget_amount, auto_budget_period, auto_budget_currency_id]
+  BudgetLimit: [id, budget_id, transaction_currency_id, start_date, end_date, amount, generated, notes]
+states:
+  Budget: "active -> inactive | deleted; inactive budgets do not generate automatic limits"
+permissions:
+  owner: [create, update, activate, deactivate, delete, set_limits]
+  member: [create, update, set_limits]
+  scheduler: [generate_limits]
+  api_client: [create, update, set_limits]
+rules:
+  BUD-R01: "Budget name is required, one to 255 characters and unique for the owning user."
+  BUD-R02: "Auto-budget type is one of reset, rollover, adjusted or none."
+  BUD-R03: "Reset, rollover and adjusted auto-budgets require positive amount and period; valid periods are daily, weekly, monthly, quarterly, half_year and yearly."
+  BUD-R04: "Manual budget limits require start before end, positive amount and dates after 1970-01-02 and before 2038-01-17."
+  BUD-R05: "A budget cannot have two limits with the same currency and exact start and end dates."
+  BUD-R06: "If a manual limit omits currency, the user's primary currency is selected and enabled before duplicate detection."
+  BUD-R07: "Automatic generation runs only on magic days - every day for daily, Monday for weekly, the first day for monthly, quarter starts, half-year starts or January first."
+  BUD-R08: "Automatic generation skips inactive budgets and deletes auto-budget configuration whose budget no longer exists."
+  BUD-R09: "Automatic generation does nothing for a period when a limit with the same exact start, end and budget already exists."
+  BUD-R10: "Reset auto-budgets create the configured amount for the new period when no exact period limit exists."
+  BUD-R11: "R rollover auto-budgets add positive leftover from the previous period to the configured amount, but reset to the configured amount when the previous period was overspent."
+  BUD-R12: "Adjusted auto-budgets add both the previous limit and current configured amount to previous spending when nonnegative, and collapse the new limit to one when overspending is too large to recover."
+  BUD-R13: "Automatically created budget limits are marked generated true and use the configured auto-budget currency and period boundaries."
+  BUD-R14: "Budget expenses are withdrawal journals in the period; amounts may be converted to the primary currency when user conversion preference is enabled."
+  BUD-R15: "Average budgeted amount per day is calculated per limit as amount divided by inclusive period length and then averaged across limits, treating a zero-day difference as one day."
+use_cases:
+  BUD-UC01:
+    priority: P1
+    story: Owner creates a budget with monthly reset
+    rules: [BUD-R01, BUD-R02, BUD-R03]
+    acceptance:
+      - "Given type reset without amount, when validation runs, then creation is rejected"
+      - "Given type reset, amount 500 and monthly period, when validation succeeds, then auto-budget configuration is saved"
+  BUD-UC02:
+    priority: P1
+    story: Scheduler creates the next monthly limit
+    rules: [BUD-R07, BUD-R08, BUD-R09, BUD-R10, BUD-R13]
+    acceptance:
+      - "Given an active monthly reset budget and no current-period limit, when the job runs on day one, then a generated limit is created"
+      - "Given the exact current-period limit already exists, when the job runs again, then no duplicate limit is created"
+  BUD-UC03:
+    priority: P1
+    story: Rollover carries unspent budget forward
+    rules: [BUD-R11, BUD-R14]
+    acceptance:
+      - "Given previous limit 500 and spending minus 300, when rollover runs, then the next limit is 700"
+      - "Given previous limit 500 and spending minus 600, when rollover runs, then the next limit is the configured amount rather than a negative carryover"
+  BUD-UC04:
+    priority: P2
+    story: Adjusted budget responds to overspending
+    rules: [BUD-R12]
+    acceptance:
+      - "Given unrecoverable overspending, when adjusted generation runs, then the new period limit is one monetary unit"
+  BUD-UC05:
+    priority: P2
+    story: Owner manually creates a currency-specific budget limit
+    rules: [BUD-R04, BUD-R05, BUD-R06]
+    acceptance:
+      - "Given end before start, when validation runs, then creation is rejected"
+      - "Given same currency and exact date range as an existing limit, when validation runs, then creation is rejected"
+edge_cases:
+  - "Weekly auto-budget job on Tuesday -> BUD-R07"
+  - "Deleted budget still has auto-budget row -> BUD-R08"
+  - "No previous period limit for rollover -> BUD-R11"
+  - "Multi-currency expenses with conversion enabled -> BUD-R14"
+  - "Start and end same day in average calculation -> BUD-R15"

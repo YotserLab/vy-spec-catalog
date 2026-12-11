@@ -1,0 +1,94 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: organizations
+prefix: ORG
+summary: Organizations, organization-user lifecycle and roles, groups, collections assignment and feature flags.
+patterns: [state-machine, factory, rbac-matrix, ports-and-adapters]
+pattern_details:
+  state-machine:
+    roles:
+      context: OrganizationUser
+      states: OrganizationUserStatusType
+      backup: StatusNew
+      transitions: [RevokeOrganizationUserCommand, RestoreOrganizationUserCommand, GetPriorActiveOrganizationUserStatusType]
+    evidence: ["src/Core/AdminConsole/Entities/OrganizationUser.cs", "src/Core/AdminConsole/OrganizationFeatures/OrganizationUsers/RevokeUser/", "src/Core/AdminConsole/OrganizationFeatures/OrganizationUsers/RestoreUser/"]
+    note: "revoke stores prior status in StatusNew so restore returns exactly to it"
+  factory:
+    roles:
+      factories: [OrganizationUser.CreateInvited, OrganizationUser.CreateAccepted]
+      product: OrganizationUser
+    evidence: ["src/Core/AdminConsole/Entities/OrganizationUser.cs"]
+    note: "static constructors build status-consistent members (Invited keeps UserId null, Accepted keeps Email null)"
+  rbac-matrix:
+    roles:
+      actors: [OrganizationUserType]
+      resolver: ICurrentContext
+      matrix: [Permissions, Claims.CustomPermissions]
+      checks: [OrganizationAdmin, OrganizationOwner, OrganizationCustom, ManagePolicies, ManageUsers, EditAnyCollection]
+    evidence: ["src/Core/Context/ICurrentContext.cs", "src/Core/AdminConsole/Models/Data/Permissions.cs"]
+    note: "role x custom-permission flags resolved per organization through ICurrentContext"
+  ports-and-adapters:
+    roles:
+      ports: [IOrganizationUserRepository, IOrganizationRepository, IGroupRepository]
+      adapters: [Infrastructure.Dapper, Infrastructure.EntityFramework]
+    evidence: ["src/Core/AdminConsole/Repositories/IOrganizationUserRepository.cs", "src/Infrastructure.Dapper/", "src/Infrastructure.EntityFramework/"]
+entities:
+  Organization: [id, name, plan_type, seats, enabled, status, use_policies, use_sso, use_groups, use_reset_password, public_key, private_key]
+  OrganizationUser: [id, organization_id, user_id, email, status, type, key, reset_password_key, permissions, access_secrets_manager]
+  Group: [id, organization_id, name, external_id]
+  GroupUser: [group_id, organization_user_id]
+states:
+  Organization: "pending -> created -> managed | disabled"
+  OrganizationUser: "staged -> invited -> accepted -> confirmed | revoked -> restored"
+permissions:
+  organization_owner: [manage_everything, delete_organization, transfer_ownership, manage_billing]
+  organization_admin: [invite_members, confirm_members, revoke_members, manage_groups, manage_collections, manage_policies, manage_domains]
+  organization_member: [use_vault, accept_invite]
+  organization_custom: [permissions_defined_by_custom_role]
+  api_client: [read_organization_vault]
+rules:
+  ORG-R01: "Organization-user status transitions are guarded: staged can only be invited, invited only accepted, accepted only confirmed, and any non-revoked state can be revoked."
+  ORG-R02: Revoking an organization user records its prior status in a side field so restore returns it to exactly that status.
+  ORG-R03: Accepting an invitation links the user account to the organization-user record and clears the invite email; confirming requires the member to be accepted and sets the encrypted organization key.
+  ORG-R04: Organization user types are owner, admin, user and custom; the legacy manager type is permanently removed.
+  ORG-R05: Custom-type members carry an explicit permissions blob evaluated instead of the fixed role matrix.
+  ORG-R06: The last confirmed owner of an organization cannot be removed or demoted, protecting administrative continuity.
+  ORG-R07: Organization capability flags such as UsePolicies, UseSso, UseGroups and UseResetPassword gate whether the corresponding feature is available.
+  ORG-R08: Staged members are tracked for provisioning but do not consume a seat, are not subject to policies and are not invited.
+  ORG-R09: Groups are named per organization and membership is a join table linking groups to organization users; groups can be granted collection access.
+  ORG-R10: Free-plan organizations limit how many members may hold admin or owner roles.
+  ORG-R11: Organization deletion is asynchronous through a delete-task mechanism rather than inline.
+  ORG-R12: Organization domains let an org claim email domains so matching signups are associated or restricted.
+use_cases:
+  ORG-UC01:
+    priority: P1
+    story: Admin invites a member who accepts and gets confirmed
+    rules: [ORG-R01, ORG-R03, ORG-R04]
+    acceptance:
+      - "Given an invited member, when they accept, then status becomes accepted and user_id is linked"
+      - "Given an accepted member and a valid confirmation key, when an admin confirms, then status becomes confirmed and the org key is stored"
+      - "Given a staged member, when invite is attempted out of order, then the transition is rejected"
+  ORG-UC02:
+    priority: P1
+    story: Admin revokes and later restores a member
+    rules: [ORG-R01, ORG-R02]
+    acceptance:
+      - "Given a confirmed member, when revoked, then the prior status is remembered"
+      - "Given a revoked member, when restored, then they return to confirmed rather than restarting the invite flow"
+  ORG-UC03:
+    priority: P1
+    story: Group membership grants collection access
+    rules: [ORG-R09]
+    acceptance:
+      - "Given a group with collection access, when a member joins the group, then the member inherits the group's collection permissions"
+  ORG-UC04:
+    priority: P2
+    story: Owner protection prevents orphaning the organization
+    rules: [ORG-R06]
+    acceptance:
+      - "Given only one confirmed owner remains, when removal is attempted, then it is rejected"
+edge_cases:
+  - "Confirm attempted on invited (not accepted) member -> ORG-R01"
+  - "Restore of a member revoked from invited state -> ORG-R02"
+  - "Staged member counted against seats -> ORG-R08"
+  - "Free org exceeding admin limit during confirm -> ORG-R10"

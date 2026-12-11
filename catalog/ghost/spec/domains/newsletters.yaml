@@ -1,0 +1,95 @@
+domain: newsletters
+prefix: NWS
+summary: Newsletter configuration, member subscription assignment, sender verification and newsletter email sending lifecycle.
+patterns: [state-machine, outbox]
+pattern_details:
+  state-machine:
+    roles:
+      context: Email
+      states: [pending, submitting, submitted, failed]
+      batches: EmailBatch
+    evidence: ["ghost/core/server/models/email.js", "ghost/core/server/models/email-batch.js"]
+    note: "emails move pending -> submitting -> submitted/failed; failed emails can be retried back to pending"
+  outbox:
+    roles:
+      table: jobs_outbox
+      relay: OutboxRelay
+      backend: JobsBackendBase
+    evidence: ["ghost/core/server/services/jobs-service/jobs-outbox.ts", "ghost/core/server/services/jobs-service/outbox-relay.ts", "ghost/core/server/services/jobs-service/register-job-handlers.ts"]
+    note: "newsletter email jobs are written to jobs_outbox in the same transaction and relayed to the queue backend for delivery"
+entities:
+  Newsletter: [id, uuid, name, description, slug, sender_name, sender_email, sender_reply_to, status, visibility, subscribe_on_signup, sort_order, feedback_enabled, created_at, updated_at]
+  MemberNewsletter: [id, member_id, newsletter_id]
+  Email: [id, uuid, post_id, newsletter_id, status, recipient_filter, track_opens, track_clicks, delivered_count, opened_count, failed_count, preflight_email_count, created_at, updated_at]
+  EmailBatch: [id, email_id, member_segment, status, recipient_count, fallback_sending_domain, created_at, updated_at]
+states:
+  Newsletter: "active -> archived -> active"
+  Email: "pending -> submitting -> submitted | failed; failed -> pending -> submitting"
+permissions:
+  staff_admin: [create, edit, archive, reactivate, verify_sender, retry_email]
+  member: [subscribe, unsubscribe]
+  visitor: [view_public_active_newsletters]
+rules:
+  NWS-R01: Newsletter name and slug are required, unique and at most 191 characters; status is limited to active or archived.
+  NWS-R02: A new newsletter defaults to active, sender_reply_to newsletter, visibility members, subscribe_on_signup true, sort_order 0 and feedback_enabled false.
+  NWS-R03: A newly created newsletter receives the next available active-newsletter sort_order, which is the current maximum plus 1 or 0 when none exists.
+  NWS-R04: Creating a newsletter with opt_in_existing subscribes every member already subscribed to an active newsletter in the same transaction and reports the opted-in member count in response metadata.
+  NWS-R05: A database uniqueness failure while creating or editing a newsletter is converted into a validation error on the name property.
+  NWS-R06: Creating an active newsletter or reactivating an archived one first checks the configured newsletters limit and rejects the operation when it would exceed the limit.
+  NWS-R07: Custom sender_email and custom sender_reply_to values are validated against the sending-domain policy; disallowed addresses are validation errors.
+  NWS-R08: A sender address requiring verification is not saved immediately; a verification email is sent and the token may update only sender_email or sender_reply_to.
+  NWS-R09: Newsletter verification tokens are valid for 24 hours from creation and for 10 minutes after first use.
+  NWS-R10: A new email defaults to status pending, recipient_filter status:-free, open and click tracking disabled, and delivered/opened/failed counts of 0.
+  NWS-R11: Legacy email recipient_filter values free and paid are normalized to status:free and status:-free on both read and write.
+  NWS-R12: A newsletter email can only start, resume or retry while its post status is published or sent; a pending email whose post is no longer sendable is marked failed.
+  NWS-R13: The sending job claims only a pending email inside a row lock; emails already submitting, submitted or failed are skipped as duplicate work.
+  NWS-R14: A send requested more than 86400000 milliseconds before a job starts is marked failed rather than started, while a send already under way is allowed to finish.
+  NWS-R15: Bulk email preparation uses a default maximum batch size of 1000 recipients and a default batch-creation concurrency of 2.
+use_cases:
+  NWS-UC01:
+    priority: P1
+    story: Staff admin creates a newsletter and opts in existing subscribers
+    rules: [NWS-R01, NWS-R02, NWS-R03, NWS-R04]
+    acceptance:
+      - "Given members subscribed to an active newsletter, when the admin creates a newsletter with opt_in_existing, then those members are linked to the new newsletter in the same transaction"
+      - "Given no active newsletters, when one is created, then its sort_order is 0"
+  NWS-UC02:
+    priority: P1
+    story: Staff admin configures a custom sender address
+    rules: [NWS-R07, NWS-R08, NWS-R09]
+    acceptance:
+      - "Given a custom sender requiring verification, when the admin saves the newsletter, then the address is withheld and a verification email is sent"
+      - "Given a verification token for another property, when it is redeemed, then the update is rejected"
+  NWS-UC03:
+    priority: P1
+    story: Staff admin reactivates an archived newsletter within plan limits
+    rules: [NWS-R01, NWS-R06]
+    acceptance:
+      - "Given an archived newsletter and available newsletter capacity, when the admin activates it, then status becomes active"
+      - "Given the newsletter limit is reached, when the admin activates another newsletter, then the operation is rejected"
+  NWS-UC04:
+    priority: P1
+    story: Published post email is prepared and submitted in batches
+    rules: [NWS-R10, NWS-R12, NWS-R13, NWS-R15]
+    acceptance:
+      - "Given a pending email for a published post, when the job runs, then the email becomes submitting under the row lock and batches are prepared"
+      - "Given a second job for the same email after the claim, when it runs, then it skips because status is no longer pending"
+  NWS-UC05:
+    priority: P2
+    story: Staff admin retries a failed newsletter email
+    rules: [NWS-R12, NWS-R13]
+    acceptance:
+      - "Given a failed email whose post is still published, when retry starts, then status returns to pending before a new send job is scheduled"
+      - "Given a failed email whose post is draft, when retry starts, then the retry is rejected"
+  NWS-UC06:
+    priority: P2
+    story: Legacy paid recipient filters remain compatible
+    rules: [NWS-R11]
+    acceptance:
+      - "Given a stored recipient_filter of paid, when the email is read or written, then it is represented as status:-free"
+edge_cases:
+  - "Verification token is first used after 24 hours -> NWS-R09"
+  - "Crash or duplicate worker finds email already submitting -> NWS-R13"
+  - "Publisher unschedules a post after queueing its email -> NWS-R12"
+  - "Send job starts more than 24 hours after the original request -> NWS-R14"
+  - "Editing newsletter name to one that already exists -> NWS-R05"

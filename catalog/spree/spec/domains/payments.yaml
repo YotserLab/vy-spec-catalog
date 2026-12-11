@@ -1,0 +1,141 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: payments
+prefix: PAY
+summary: Payment sessions, gateway processing, capture/void lifecycle, refunds, gift cards and store credits.
+entities:                   # Entity: [fields]
+  Payment:
+    - id
+    - number
+    - amount
+    - currency
+    - status
+    - payment_method_id
+    - source_id
+    - payment_session_id
+    - response_code
+    - order_id
+    - cart_id
+  PaymentSession:
+    - id
+    - external_id
+    - status
+    - payment_method_id
+    - amount
+    - currency
+    - expires_at
+  Refund:
+    - id
+    - payment_id
+    - order_id
+    - amount
+    - currency
+    - transaction_id
+    - status
+    - refund_reason_id
+    - originator_type
+    - originator_id
+  GiftCard:
+    - id
+    - code
+    - amount
+    - amount_used
+    - amount_authorized
+    - currency
+    - status
+    - customer_id
+  StoreCredit:
+    - id
+    - user_id
+    - amount
+    - amount_used
+    - currency
+    - category
+    - originator_type
+    - originator_id
+  PaymentCaptureEvent:
+    - id
+    - payment_id
+    - amount
+    - status
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Payment: "checkout -> processing -> pending -> requested -> completed | failed | void | invalid"
+  Refund: "requested -> completed | failed"
+  PaymentCaptureEvent: "requested -> completed | failed"
+  GiftCard: "active -> partially_redeemed -> redeemed | canceled"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  shopper:
+    - pay_own_cart
+    - view_own_payments
+    - apply_gift_card
+    - apply_store_credit
+  merchant_staff:
+    - capture_payment
+    - void_payment
+    - refund_payment
+    - authorize_payment
+  seller:
+    - view_own_order_payments
+rules:
+  PAY-R01: A payment's status is checkout, processing, pending, requested, completed, failed, void or invalid, defaulting to checkout.
+  PAY-R02: Capture events and refunds carry their own settlement status of requested, completed or failed; a missing status reads as completed for pre-backfill rows.
+  PAY-R03: Only payments in checkout, pending, processing or failed can be atomically claimed for gateway processing; claiming a void or invalid payment raises a gateway error.
+  PAY-R04: Completion is allowed only from processing, pending or checkout; voiding from pending, processing, completed or checkout; capturing from checkout or pending.
+  PAY-R05: Status requested means the provider accepted a capture or void and awaits its webhook; nothing may start on the payment until the provider answers.
+  PAY-R06: void! is a compare-and-swap that publishes payment.voided exactly once, so a second racing void is an idempotent no-op.
+  PAY-R07: The capture workflow refuses payments that cannot be captured, amounts above the payment amount or above the amount still owed, then authorizes first when needed and records a capture event.
+  PAY-R08: A refund requires a positive amount not exceeding the refundable balance of its payment, a reason, and an order covered by that payment; the transaction id is set only after the gateway credit.
+  PAY-R09: A refund may be paid as store credit instead of a gateway credit, in which case it writes a store-credit ledger entry rather than a gateway transaction.
+  PAY-R10: Refunds are editable only while their order is not canceled, and money-moving calls run as explicit workflow steps, never from model callbacks.
+  PAY-R11: Payment methods offered at checkout are filtered by their eligibility rules for the cart; store credit is never offered as a checkout payment method.
+  PAY-R12: Payment sessions in pending or processing are active; sessions left unused by a placed order are canceled asynchronously by a job.
+  PAY-R13: Payment processing stops once settled payments cover the order total, never charges beyond amount_left_to_pay, and treats completed-but-unapplied payments as returning money.
+  PAY-R14: A failed payment stays claimable so the same row is retried - response_code is unique per order, so a session payment's intent can live on only one payment row.
+  PAY-R15: Gift cards require a store-unique code, a positive amount and immutable amount/currency once used; their status moves active to partially_redeemed to redeemed or canceled.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  PAY-UC01:
+    priority: P1
+    story: Shopper pays a cart through a gateway payment method
+    rules: [PAY-R01, PAY-R03, PAY-R11, PAY-R13]
+    acceptance:
+      - "Given a cart with positive total and an eligible payment method, when payment is processed, then a payment in checkout is claimed to processing and completed on success"
+      - "Given settled payments already covering the total, when process_payments runs, then no further gateway call is made"
+      - "Given a store-credit balance, when checkout payment methods are listed, then store credit is not among them"
+  PAY-UC02:
+    priority: P1
+    story: Staff captures, voids or refunds a payment from the back office
+    rules: [PAY-R04, PAY-R05, PAY-R06, PAY-R07, PAY-R08, PAY-R10]
+    acceptance:
+      - "Given a pending payment, when staff captures it, then a capture event is recorded and the payment completes"
+      - "Given a completed payment, when staff voids it, then status becomes void and payment.voided is published once"
+      - "Given a payment awaiting a provider webhook in requested, when staff tries to capture, then the action is refused"
+      - "Given a completed payment, when staff refunds part of it, then a refund row is created with amount within the refundable balance"
+  PAY-UC03:
+    priority: P1
+    story: Customer returns goods and the refund settles against the original payment
+    rules: [PAY-R08, PAY-R09, PAY-R10]
+    acceptance:
+      - "Given an approved return, when its refund workflow runs, then a refund is created against the order's payment with the return as originator"
+      - "Given a refund issued as store credit, when it completes, then a store-credit entry is written and no gateway credit happens"
+      - "Given a refund larger than the remaining refundable amount, when created, then it is rejected"
+  PAY-UC04:
+    priority: P2
+    story: Shopper pays part of an order with a gift card or store credit
+    rules: [PAY-R09, PAY-R15]
+    acceptance:
+      - "Given a cart with a gift card covering part of the total, when checkout completes, then the gift card is redeemed and the remainder is charged"
+      - "Given a gift card already fully redeemed, when applied to a new cart, then it cannot cover the balance"
+      - "Given an order canceled with refund_payments, when issued gift cards are untouched by the buyer, then they are canceled with the order"
+  PAY-UC05:
+    priority: P2
+    story: Payment provider answers asynchronously via webhook
+    rules: [PAY-R02, PAY-R05, PAY-R12]
+    acceptance:
+      - "Given a payment in requested awaiting a capture answer, when the webhook arrives, then the capture event and payment settle to completed"
+      - "Given a payment session abandoned at checkout, when the order is placed through another method, then the unused session is canceled by a job"
+edge_cases:                 # "situation -> PAY-R01" (each one points to a rule)
+  - "double-click on Pay -> PAY-R03"
+  - "gateway timeout then retry -> PAY-R14"
+  - "provider webhook arrives twice -> PAY-R06"
+  - "refund requested on a canceled order -> PAY-R10"
+  - "order split across sellers shares one payment -> PAY-R08"

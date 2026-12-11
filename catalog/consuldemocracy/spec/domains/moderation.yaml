@@ -1,0 +1,98 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: moderation
+prefix: MOD
+summary: Content moderation - polymorphic flags with counters, hide/restore via paranoid deleted_at, flag review states, author blocking and audit activity log.
+patterns: [polymorphic-relation, soft-delete, observer, state]
+pattern_details:
+  polymorphic-relation:
+    roles:
+      source: Flag
+      targets: [Comment, Proposal, Debate, "Budget::Investment"]
+      field: "flaggable_type + flaggable_id"
+    evidence: ["app/models/flag.rb", "app/models/concerns/flaggable.rb"]
+    note: "Flaggable mixin exposes has_many :flags as flaggable with counter_cache on flags_count"
+  soft-delete:
+    roles:
+      flag: "hidden_at via acts_as_paranoid"
+    evidence: ["app/models/concerns/flaggable.rb", "app/models/proposal.rb", "app/models/comment.rb", "app/models/poll.rb"]
+    note: "hidden resources stay in the table scoped out by the paranoid default scope"
+  observer:
+    roles:
+      subject: [Flag, FlaggableResource]
+      listeners: [Activity]
+    evidence: ["app/models/activity.rb", "app/controllers/concerns/moderate_actions.rb"]
+    note: "moderation actions are recorded through Activity.log"
+  state:
+    roles:
+      context: FlaggableResource
+      states: [flagged, pending_flag_review, hidden, ignored_flag, confirmed_hide]
+    evidence: ["app/models/concerns/flaggable.rb"]
+    note: "flag review is driven by ignored_flag_at / hidden_at / confirmed_hide_at timestamps"
+entities:
+  Flag:
+  - id
+  - user_id
+  - flaggable_type
+  - flaggable_id
+  FlaggableResource:
+  - flags_count
+  - hidden_at
+  - ignored_flag_at
+  - confirmed_hide_at
+  Activity:
+  - user_id
+  - action
+  - subject_type
+  - subject_id
+states:
+  FlaggableResource: visible -> flagged -> hidden -> restored
+  FlaggableResource: flagged -> flag_ignored
+permissions:
+  visitor: [read_unhidden_content]
+  participant: [flag_content]
+  moderator: [moderate_content, hide_content, ignore_flags, block_users]
+  administrator: [manage_all_moderation]
+rules:
+  MOD-R01: Any Flaggable resource can be flagged by a user; Flag.flag creates a record only if the same user has not already flagged that resource.
+  MOD-R02: Flags are polymorphic (flaggable_type/flaggable_id) with a counter_cache on flags_count and touch on the resource.
+  MOD-R03: Flagged resources enter pending_flag_review while flags_count > 0 and neither ignored_flag_at nor hidden_at is set.
+  MOD-R04: Moderators can hide a resource which sets hidden_at (paranoid soft delete) and triggers after_hide hooks such as tag counter decrements.
+  MOD-R05: Hidden resources can be restored which clears hidden_at and triggers after_restore hooks; confirmed_hide_at tracks an additional confirmation step reset on restore.
+  MOD-R06: Moderators can ignore flags by setting ignored_flag_at, moving the resource to with_ignored_flag scope without hiding it.
+  MOD-R07: Moderation actions are authorized per resource via accessible_by(current_ability, :hide/:ignore_flag/:moderate/:block) so only permitted resources are processed in bulk.
+  MOD-R08: Bulk moderation accepts hide_resources, ignore_flags or block_authors actions applied to a selected id set.
+  MOD-R09: Blocking a user goes through user.block and is logged; blocked users are restricted by ability rules.
+  MOD-R10: Every moderation action writes an Activity log entry (hide, block, etc.) with the acting user and resource.
+  MOD-R11: Conflictive resources are detected when flags_count > 0 and cached_votes_up / flags_count < 5, surfacing contested content.
+use_cases:
+  MOD-UC01:
+    priority: P1
+    story: Citizen flags abusive proposal
+    rules: [MOD-R01, MOD-R02, MOD-R03]
+    acceptance:
+      - "Given a published proposal, when a user flags it, then a Flag is created, flags_count increments and the proposal appears in pending_flag_review"
+      - "Given the same user already flagged it, when they flag again, then flag() returns false"
+  MOD-UC02:
+    priority: P1
+    story: Moderator hides flagged content
+    rules: [MOD-R04, MOD-R05, MOD-R10]
+    acceptance:
+      - "Given resources pending review, when a moderator selects hide, then each accessible resource gets hidden_at set, after_hide hooks run and an Activity entry is logged"
+      - "Given a hidden resource, when restored, then it reappears publicly and tag counters are restored"
+  MOD-UC03:
+    priority: P2
+    story: Moderator ignores false-positive flags
+    rules: [MOD-R06]
+    acceptance:
+      - "Given a flagged resource, when the moderator ignores the flag, then ignored_flag_at is set and the resource leaves pending_flag_review while staying visible"
+  MOD-UC04:
+    priority: P3
+    story: Detect conflictive content
+    rules: [MOD-R11]
+    acceptance:
+      - "Given a proposal with many flags and few upvotes, when conflictive? is evaluated, then it returns true for review prioritization"
+edge_cases:
+  - "Double flag by same user -> MOD-R01"
+  - "Hide already hidden resource -> MOD-R04"
+  - "Bulk action on unauthorized resources -> MOD-R07"

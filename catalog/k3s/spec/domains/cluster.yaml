@@ -1,0 +1,93 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: cluster
+prefix: CLS
+summary: Server bootstrap and datastore lifecycle - how a k3s server node selects, initializes or joins the cluster datastore and how cluster TLS material is provisioned.
+patterns: [strategy, observer]
+pattern_details:
+  strategy:
+    roles:
+      context: cluster.Cluster
+      strategy: managed.Driver
+      impls: [etcd.ETCD]
+    evidence: ["pkg/cluster/managed/drivers.go", "pkg/cluster/managed.go", "pkg/cluster/etcd.go"]
+    note: "assignManagedDriver iterates impls from the RegisterDriver/Registered registry, reuses an initialized one or falls back to Default"
+  observer:
+    roles:
+      subject: [controllersv1.NodeController, etcd.controllers]
+      listeners: [member_controller.sync, snapshot_controller, metadata_controller]
+    evidence: ["pkg/etcd/member_controller.go", "pkg/etcd/snapshot_controller.go", "pkg/etcd/metadata_controller.go"]
+    note: "etcd membership, snapshots and metadata reconcile via wrangler OnChange handlers on watched resources"
+entities:
+  ServerNode:
+  - role
+  - datastore_endpoint
+  - cluster_url
+  - token
+  - tls_sans
+  - server_args
+  - node_name
+  Datastore:
+  - backend
+  - endpoint
+  - credentials
+  - snapshot_path
+  - retain_count
+  ClusterJoin:
+  - cluster_url
+  - token
+  - server
+  - label
+states:
+  ServerNode: uninitialized -> initializing -> serving | joining
+  Datastore: uninitialized -> ready | restoring
+permissions:
+  cluster_operator: [bootstrap_first_server, join_existing_server, configure_datastore, request_cert_rotation]
+  node_operator: [join_server_with_token]
+rules:
+  CLS-R01: The first server node bootstraps standalone or with --cluster-init; subsequent servers join the same datastore via --server pointing at an existing server.
+  CLS-R02: The datastore backend is chosen by --datastore-endpoint (etcd, mysql, postgres, mariadb); when unset, embedded etcd is used for servers and sqlite (kine) for single-node installs.
+  CLS-R03: Cluster membership requires a shared token supplied via --token or K3S_TOKEN; the token also derives the node password used for agent registration.
+  CLS-R04: Server TLS certificates are generated locally with SANs covering node IPs, hostnames and configured DNS names; --tls-san appends extra SAN entries.
+  CLS-R05: Embedded etcd runs only on server nodes and is the managed datastore; external SQL databases are reachable only through the configured endpoint credentials.
+  CLS-R06: Datastore snapshots are produced by k3s etcd-snapshot on a configurable cron schedule, written to a configurable directory with a configurable retention count and optional compression.
+  CLS-R07: A failed datastore connection at startup is fatal; the server does not fall back to a different datastore or insecure defaults.
+  CLS-R08: Upstream component arguments pass through --kube-apiserver-arg, --kube-controller-manager-arg, --kube-scheduler-arg, --kubelet-arg and --etcd-arg as key=value pairs; malformed pairs abort startup.
+  CLS-R09: Embedded etcd membership changes are managed only by servers running a local apiserver; nodes without a local apiserver do not alter etcd membership.
+  CLS-R10: Cluster reset is an explicit operator action via --cluster-reset that deletes managed datastore membership and requires removing the reset flag file before a subsequent reset.
+  CLS-R11: On successful join, the server obtains client certificates and kubeconfig through the cluster bootstrap flow before serving the API.
+  CLS-R12: Server startup generates a temporary CA and client certificates used for internal component comms; these are stored under the k3s data directory and not committed to the repo.
+  CLS-R13: The server exposes health, readiness and Prometheus metrics HTTP endpoints so operators and orchestrators can probe liveness and scrape cluster metrics.
+use_cases:
+  CLS-UC01:
+    priority: P1
+    story: Operator bootstraps the first server node of a cluster
+    rules: [CLS-R01, CLS-R02, CLS-R04, CLS-R12]
+    acceptance:
+    - "Given a host with no k3s data, when k3s server --cluster-init starts, then it initializes embedded etcd, generates TLS material and serves the Kubernetes API"
+    - "Given --tls-san extra.example.com, when certificates are issued, then the SAN list contains the configured DNS name"
+  CLS-UC02:
+    priority: P1
+    story: Operator joins additional server nodes to an existing cluster
+    rules: [CLS-R01, CLS-R03, CLS-R11]
+    acceptance:
+    - "Given a running server at https://server1:6443 and a token, when k3s server --server https://server1:6443 starts on a second host, then it joins the shared datastore and becomes a control-plane member"
+    - "Given a missing or wrong token, when the second server starts, then bootstrap fails and it does not serve the API"
+  CLS-UC03:
+    priority: P2
+    story: Operator configures an external datastore and snapshotting
+    rules: [CLS-R02, CLS-R05, CLS-R06]
+    acceptance:
+    - "Given --datastore-endpoint postgres://user:pass@db:5432/k3s, when the server starts, then cluster state is stored in the external database instead of embedded etcd"
+    - "Given a snapshot schedule and retain count, when k3s etcd-snapshot runs, then compressed snapshots are written to the configured directory and older ones are pruned"
+  CLS-UC04:
+    priority: P2
+    story: Operator resets a corrupted embedded etcd cluster
+    rules: [CLS-R09, CLS-R10]
+    acceptance:
+    - "Given --cluster-reset and a reset flag already present, when the server restarts, then it refuses to reset again until the flag file is removed"
+edge_cases:
+- Datastore endpoint unreachable during server start -> CLS-R07
+- Snapshot restore requested while cluster-reset flag set -> CLS-R10
+- Malformed --kube-apiserver-arg without '=' -> CLS-R08
+- Server started without token on a joined cluster -> CLS-R03

@@ -1,0 +1,138 @@
+stack:
+  cli: "Go CLI built on cobra"
+  engine: "libpod run in-process, daemonless (NF01)"
+  runtime: "OCI runtime (runc/crun) supervised by conmon (NF05)"
+  api: "versioned REST over unix socket, TCP or SSH stdio (NF04)"
+  storage: "containers-storage with boltdb/graph drivers (NF03)"
+  network: "netavark/CNI plugins plus aardvark-dns"
+  build: "image builds delegated to buildah"
+  init: "systemd units via Quadlet; podman machine VMs via QEMU/Hypervisor.framework/WSL2/Hyper-V"
+decisions:
+  D01:
+    decision: "Run the engine daemonless inside each CLI or API-serving process"
+    because: "a single failing command cannot corrupt shared daemon state (NF01)"
+    rejected: "a persistent privileged daemon like the Docker engine model"
+    accepted_loss: "no shared in-memory cache; every invocation re-reads containers-storage"
+    revisit_when: "remote API latency or multi-client contention demands a daemon"
+  D02:
+    decision: "Persist all engine state in containers-storage on the host filesystem"
+    because: "state survives restarts and works rootless without external services (NF02, NF03)"
+    rejected: "an external database for container/image/volume metadata"
+    accepted_loss: "storage-driver quirks and manual storage maintenance"
+    revisit_when: "storage backend diversity outgrows overlay and driver support"
+  D03:
+    decision: "Supervise long-running containers with conmon instead of the client process"
+    because: "the monitor reaps the container process and forwards signals even when the CLI exits (NF05)"
+    rejected: "client-held stdio and lifecycle without a monitor process"
+    accepted_loss: "one extra process per running container"
+    revisit_when: "the OCI runtime interface changes the supervision model"
+  D04:
+    decision: "Expose a Docker-compatible REST API surface alongside libpod-specific endpoints"
+    because: "existing Docker tooling and CI keep working while pod-specific features stay reachable (NF04)"
+    rejected: "a podman-only API breaking Docker clients"
+    accepted_loss: "the compat layer must track Docker API changes"
+    revisit_when: "Docker API drift makes compatibility unsustainable"
+data_model:
+  Container:
+    fields: [id, name, image, state, created, started, finished, exit_code, health, restart_policy, labels, env, mounts, networks, ports, pid, conmon_pid]
+    relations:
+      - {to: Image, kind: many-to-one, via: image}
+      - {to: Network, kind: many-to-many, via: networks}
+      - {to: Volume, kind: many-to-many, via: mounts}
+  Image:
+    fields: [id, names, digest, size, created, layers, architecture, os, labels, history]
+    relations:
+      - {to: Container, kind: one-to-many, via: image}
+  Pod:
+    fields: [id, name, state, labels, containers, volumes, infra_container, created]
+    relations:
+      - {to: Container, kind: one-to-many, via: containers}
+      - {to: Volume, kind: one-to-many, via: volumes}
+  Network:
+    fields: [name, driver, subnets, gateway, dns_enabled, labels, options, created]
+    relations:
+      - {to: Container, kind: many-to-many, via: networks}
+  Volume:
+    fields: [name, driver, mountpoint, options, labels, scope, created, in_use]
+    relations:
+      - {to: Container, kind: many-to-many, via: mounts}
+  KubeManifest:
+    fields: [source, kinds, namespaces]
+    relations:
+      - {to: GeneratedResource, kind: one-to-many, via: kinds}
+  GeneratedResource:
+    fields: [kind, name, labels, podman_object]
+    relations: []
+  QuadletFile:
+    fields: [path, extension, section_keys, install_section]
+    relations:
+      - {to: GeneratedUnit, kind: one-to-many, via: install_section}
+  GeneratedUnit:
+    fields: [name, type, dependencies, wanted_by]
+    relations:
+      - {to: QuadletFile, kind: many-to-one, via: name}
+  ServiceEndpoint:
+    fields: [protocol, address, tls, timeout, api_version]
+    relations:
+      - {to: Connection, kind: one-to-many, via: uri}
+  Connection:
+    fields: [name, uri, identity, default]
+    relations:
+      - {to: ServiceEndpoint, kind: many-to-one, via: uri}
+  Machine:
+    fields: [name, provider, state, cpus, memory, disk]
+    relations:
+      - {to: ServiceEndpoint, kind: one-to-one, via: name}
+contracts:
+  engine_rest_api:
+    kind: http
+    producer: remote-api
+    consumers: [podman-remote and Go bindings]
+    idempotency: "REST calls map 1:1 to libpod operations; mutating calls are not retried automatically"
+    rules: [API-R01, API-R03, API-R07, API-R11]
+  image_registry:
+    kind: http
+    producer: OCI image registries
+    consumers: [images]
+    idempotency: "pull/tag/push are keyed by image name and digest; repeated pulls reuse local layers"
+    rules: [IMG-R02, IMG-R04, IMG-R12]
+  image_build:
+    kind: job
+    producer: images
+    consumers: [buildah]
+    idempotency: "layer cache makes rebuilds incremental; a repeated build reproduces the same image ID"
+    on_failure: "build errors abort the build and return diagnostics; cached layers remain for retry"
+    rules: [IMG-R06, QUA-R06]
+  kube_apply:
+    kind: job
+    producer: kube-play
+    consumers: [pods, containers, volumes]
+    idempotency: "re-applying the same manifest converges to the same objects; kube down removes what play kube created (KUB-R05)"
+    on_failure: "partial failures are reported per generated resource; podman kube down reverses created objects"
+    rules: [KUB-R01, KUB-R03, KUB-R05, KUB-R09]
+  quadlet_generate:
+    kind: job
+    producer: quadlets
+    consumers: [systemd]
+    idempotency: "generation is deterministic from .container/.pod/.volume/.network/.kube files; rerunning overwrites generated units"
+    on_failure: "an invalid file fails generation with diagnostics; existing units stay untouched until daemon-reload"
+    rules: [QUA-R02, QUA-R04, QUA-R06, QUA-R10]
+  machine_lifecycle:
+    kind: job
+    producer: remote-api
+    consumers: [QEMU and other hypervisors]
+    idempotency: "machine create/init are keyed by machine name; repeated start on a running machine is a no-op"
+    on_failure: "a failed machine operation leaves the prior machine state; the machine can be inspected, stopped or deleted"
+    rules: [API-R05, API-R09]
+external:
+  - podman-remote and Go bindings
+  - OCI image registries
+  - buildah
+  - systemd
+  - QEMU and other hypervisors
+  - kube manifest files
+structure:
+  cmd: cmd/podman (cobra CLI), cmd/quadlet
+  engine: libpod/ (in-process engine), pkg/domain (abi local vs tunnel remote)
+  api: pkg/api (REST server), pkg/bindings (client)
+  storage_network: vendor containers/storage, containers/image, netavark, aardvark-dns

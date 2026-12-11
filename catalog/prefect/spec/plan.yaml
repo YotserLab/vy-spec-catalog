@@ -1,0 +1,162 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  sdk: "Python prefect SDK with @flow/@task decorators, parameters, retries, caching and subflows"
+  server: "FastAPI server (uvicorn) backed by SQLite or PostgreSQL"
+  orchestration: "server-side orchestration rules producing authoritative flow run states"
+  scheduling: "scheduler service creating scheduled runs in bounded batches"
+  execution: "worker agents polling work pools; process or Docker work pools"
+  storage: "database for runs and states plus optional artifact and variable storage backends"
+decisions:
+  D01:
+    decision: "Make flow run state transitions authoritative on the server via orchestration rules while task run states are managed client-side and reported as events"
+    because: "A03: the server can enforce pause, resume, retry and crash policies it alone observes"
+    rejected: "letting workers decide and persist final flow run states directly"
+    accepted_loss: "every state change costs a server round-trip and orchestration-rule evaluation"
+    revisit_when: "orchestration latency becomes the bottleneck for high-frequency task graphs"
+  D02:
+    decision: "Decouple scheduling from execution through work pools and work queues polled by worker agents"
+    because: "constraints.infra_allowed sanctions workers polling pools over HTTP, so the server never pushes into user infrastructure"
+    rejected: "the server executing flow code in-process or requiring a broker between scheduler and workers"
+    accepted_loss: "workers must poll, adding pickup latency to scheduled runs"
+    revisit_when: "sub-second pickup latency becomes a requirement"
+  D03:
+    decision: "Cap flow run parameters at 512 KB serialized and reject larger payloads with a 422 error"
+    because: "NF01 keeps run payloads small enough for database storage and API transport"
+    rejected: "unbounded parameter payloads stored inline"
+    accepted_loss: "large inputs must move to variables, blocks or external storage"
+    revisit_when: "a supported storage backend can hold large parameters transparently"
+  D04:
+    decision: "Support both SQLite and PostgreSQL for every migration and query, using immediate locking for SQLite read-then-write transactions"
+    because: "NF04 lets the OSS server run from a single process for development while scaling to PostgreSQL in production"
+    rejected: "PostgreSQL-only persistence"
+    accepted_loss: "every query must stay portable across both dialects"
+    revisit_when: "SQLite support is dropped upstream"
+  D05:
+    decision: "Persist task run events and logs through buffered consumers that flush periodically"
+    because: "NF03 keeps a database outage from crashing workers; recording pauses and resumes"
+    rejected: "synchronous per-event database writes on the hot path"
+    accepted_loss: "recent events can be lost if the process dies before a flush"
+    revisit_when: "audit-grade event durability becomes a requirement"
+data_model:
+  Flow:
+    fields: [name, entrypoint, parameters_schema, retries, retry_delay_seconds]
+    relations:
+      - {to: Deployment, kind: one-to-many, via: flow_id}
+      - {to: FlowRun, kind: one-to-many, via: flow_id}
+  Task:
+    fields: [name, cache_key_fn, cache_expiration, retries]
+    relations:
+      - {to: TaskRun, kind: one-to-many, via: task_key}
+  FlowRun:
+    fields: [flow_id, deployment_id, state, parameters, run_count]
+    relations:
+      - {to: Flow, kind: many-to-one, via: flow_id}
+      - {to: Deployment, kind: many-to-one, via: deployment_id}
+      - {to: TaskRun, kind: one-to-many, via: flow_run_id}
+      - {to: FlowRunState, kind: one-to-many, via: flow_run_id}
+  TaskRun:
+    fields: [flow_run_id, task_key, dynamic_key, state, run_count]
+    relations:
+      - {to: FlowRun, kind: many-to-one, via: flow_run_id}
+      - {to: Task, kind: many-to-one, via: task_key}
+      - {to: TaskRunState, kind: one-to-many, via: task_run_id}
+      - {to: TaskRunRecorder, kind: one-to-one, via: dynamic_key}
+  Deployment:
+    fields: [name, flow_id, version, work_pool_name, work_queue_name, paused, concurrency_limit, enforce_parameter_schema, parameters, job_variables, pull_steps, tags]
+    relations:
+      - {to: Flow, kind: many-to-one, via: flow_id}
+      - {to: WorkPool, kind: many-to-one, via: work_pool_name}
+      - {to: WorkQueue, kind: many-to-one, via: work_queue_name}
+      - {to: DeploymentSchedule, kind: one-to-many, via: deployment_id}
+      - {to: FlowRun, kind: one-to-many, via: deployment_id}
+  DeploymentSchedule:
+    fields: [deployment_id, schedule, active, max_scheduled_runs, parameters]
+    relations:
+      - {to: Deployment, kind: many-to-one, via: deployment_id}
+  WorkPool:
+    fields: [name, type, status, default_queue_id, concurrency_limit]
+    relations:
+      - {to: WorkQueue, kind: many-to-one, via: default_queue_id}
+      - {to: WorkQueue, kind: one-to-many, via: name}
+      - {to: Worker, kind: one-to-many, via: work_pool_id}
+      - {to: Deployment, kind: one-to-many, via: work_pool_name}
+  WorkQueue:
+    fields: [name, work_pool_id, priority, is_paused, concurrency_limit, last_polled, status]
+    relations:
+      - {to: WorkPool, kind: many-to-one, via: work_pool_id}
+      - {to: Worker, kind: one-to-many, via: work_pool_id}
+      - {to: Deployment, kind: one-to-many, via: work_queue_name}
+  Worker:
+    fields: [name, work_pool_id, last_heartbeat_time, status]
+    relations:
+      - {to: WorkPool, kind: many-to-one, via: work_pool_id}
+      - {to: WorkQueue, kind: many-to-one, via: work_pool_id}
+  State:
+    fields: [type, name, timestamp, message, data, state_details]
+  FlowRunState:
+    fields: [flow_run_id, state]
+    relations:
+      - {to: FlowRun, kind: many-to-one, via: flow_run_id}
+      - {to: State, kind: many-to-one, via: state}
+  TaskRunState:
+    fields: [task_run_id, state]
+    relations:
+      - {to: TaskRun, kind: many-to-one, via: task_run_id}
+      - {to: State, kind: many-to-one, via: state}
+  TaskRunRecorder:
+    fields: [flow_run_id, task_key, dynamic_key]
+    relations:
+      - {to: FlowRun, kind: many-to-one, via: flow_run_id}
+      - {to: Task, kind: many-to-one, via: task_key}
+contracts:
+  flow_definition_api:
+    kind: http
+    producer: flows
+    consumers: [deployments, flows]
+    idempotency: "flow registration is keyed by entrypoint and version"
+    rules: [FLW-R01, FLW-R04, FLW-R08, FLW-R12]
+  deployment_management:
+    kind: http
+    producer: deployments
+    consumers: [deployments, flows, work-pools]
+    idempotency: "deployment updates are versioned; pausing and concurrency limits apply to new runs only"
+    rules: [DEP-R01, DEP-R04, DEP-R08, DEP-R11, WPL-R05]
+  scheduled_run_creation:
+    kind: job
+    producer: deployments
+    consumers: [runs]
+    idempotency: "the scheduler creates runs in bounded batches; max_scheduled_runs caps catch-up"
+    on_failure: "a failed scheduler loop retries on the next interval; already-created runs are untouched"
+    rules: [DEP-R02, DEP-R06, DEP-R10, RUN-R02]
+  work_submission:
+    kind: queue
+    producer: runs
+    consumers: [work-pools]
+    idempotency: "each flow run is submitted once per run_count attempt to its deployment's pool and queue"
+    on_failure: "unsubmitted runs stay scheduled and are retried by the scheduler; pool pause defers pickup"
+    rules: [RUN-R04, RUN-R07, WPL-R03, WPL-R08]
+  worker_polling:
+    kind: http
+    producer: work-pools
+    consumers: [flows]
+    idempotency: "workers poll for work; a crashed worker's lease expires and the run is rescheduled"
+    rules: [WPL-R01, WPL-R06, WPL-R10, RUN-R09]
+  state_reporting:
+    kind: event
+    producer: flows
+    consumers: [runs, states]
+    idempotency: "state events carry run identity; duplicate or stale events are ignored by orchestration rules"
+    on_failure: "buffered consumers flush periodically per NF03; a database outage pauses recording without crashing workers"
+    rules: [STA-R01, STA-R05, STA-R09, RUN-R05, RUN-R10]
+external:
+  - "flow_author writing Python flows with the prefect SDK"
+  - "operator driving deployments via CLI, UI or API"
+  - "worker agents executing user flow code in process or Docker work pools"
+  - "Prefect Cloud as an optional managed SaaS"
+  - "artifact and variable storage backends (local filesystem, S3, GCS, Azure)"
+structure:
+  - "src/prefect: SDK flows, tasks, deployments and client"
+  - "src/prefect/server: FastAPI server, ORM models and API routes"
+  - "src/prefect/server/orchestration: core policy rules for run states"
+  - "src/prefect/server/services: scheduler, event workers and telemetry"
+  - "src/prefect/workers: worker runtime, work pools and pool-specific implementations"

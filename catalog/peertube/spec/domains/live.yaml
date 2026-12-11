@@ -1,0 +1,83 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: live
+prefix: LIV
+summary: Livestream sessions - creation, latency modes, per-user concurrent/daily quotas, ending, replay recording and permanent lives.
+patterns: [state-machine, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      context: VideoModel
+      states: [VideoState.WAITING_FOR_LIVE, VideoState.LIVE_ENDED, VideoState.PUBLISHED]
+      session: VideoLiveSessionModel
+    evidence: ["server/core/initializers/constants.ts", "server/core/models/video/video-live-session.ts", "server/core/lib/live/live-manager.ts"]
+    note: "video state moves WAITING_FOR_LIVE -> LIVE_ENDED; RTMP sessions tracked via live-manager with start/stop lifecycle"
+  embedded-queue:
+    roles:
+      queue: JobQueue
+      handlers: [video-live-ending, video-transcoding, notify]
+      coordination: LiveManager
+    evidence: ["server/core/lib/live/live-manager.ts", "server/core/lib/job-queue/handlers/video-live-ending.ts"]
+    note: "live sessions are managed in-process and cross-process stop requests go through Redis pub/sub plus job handlers"
+entities:
+  LiveVideo:
+  - videoId
+  - saveReplay
+  - permanentLive
+  - latencyMode
+  - maxDuration
+  LiveVideoSession:
+  - sessionId
+  - status
+  - startedAt
+  - endedAt
+  - replayVideoId
+  LiveVideoReplaySetting:
+  - keepReplaysInSync
+  - replayFilenamePrefix
+  LiveVideoSchedule:
+  - startAt
+  - endAt
+states:
+  LiveVideoSession: waiting -> live -> ended -> replay-recorded
+  LiveVideo: scheduled -> active -> ended
+permissions:
+  member: [create_live_in_own_channel, start_and_stop_own_live, configure_own_live_replay]
+  moderator: [see_any_live, stop_any_live, see_live_stats]
+  administrator: [manage_live_configuration, see_all_lives]
+rules:
+  LIV-R01: A live is a video flagged isLive bound to a channel; only channel managers can create, update or delete it.
+  LIV-R02: Starting a live requires the video to exist in waiting-for-live state and moves it to live while segments are muxed and published as HLS.
+  LIV-R03: Latency modes are default, high-latency and small-latency; the mode is fixed at session creation and determines segment duration and playlist refresh.
+  LIV-R04: Each user may run a limited number of concurrent lives and a limited daily live duration; exceeding the quota stops the offending session with a quota-exceeded error.
+  LIV-R05: A live session emits socket-health and ffmpeg-error events; repeated bad socket health or an ffmpeg error ends the session with the corresponding error code.
+  LIV-R06: When a live ends, its video state moves to live-ended and, if saveReplay is enabled, a replay video is created from the recorded segments.
+  LIV-R07: "Permanent lives never end by themselves: after the configured max duration or inactivity they can be restarted automatically without recreating the video."
+  LIV-R08: Replays can be kept in sync with live settings; changing the replay filename prefix applies only to future sessions.
+  LIV-R09: Lives can be scheduled with a start and end time; outside the window the video is not joinable.
+  LIV-R10: A blacklisted or muted-owner live cannot be watched by users who cannot see the underlying video.
+  LIV-R11: Live sessions are tracked per user in memory; a session removed on end frees its quota slot for new lives.
+  LIV-R12: Live videos support the same privacy levels as VODs, but only federation-visible privacies (public, unlisted when enabled) are announced to followers.
+use_cases:
+  LIV-UC01:
+    priority: P1
+    story: As a channel owner I go live so viewers can watch the HLS stream in real time.
+    rules: [LIV-R01, LIV-R02, LIV-R03]
+    acceptance:
+    - "Given I own a channel, when I create a live video and start streaming, then the video state becomes live and an HLS playlist is served."
+  LIV-UC02:
+    priority: P1
+    story: As a viewer I watch a live with replay enabled and get the recording afterwards.
+    rules: [LIV-R06, LIV-R07]
+    acceptance:
+    - "Given a live with saveReplay enabled ends, when the replay job finishes, then a replay video exists and the session links to it."
+  LIV-UC03:
+    priority: P2
+    story: As an instance admin I enforce per-user live quotas.
+    rules: [LIV-R04, LIV-R11]
+    acceptance:
+    - "Given a user already running their maximum concurrent lives, when a new stream connects, then the session is refused or stopped with quota exceeded."
+edge_cases:
+- "A live that exceeds its max duration ends automatically and may produce a partial replay (LIV-R05, LIV-R06)."
+- "Late quota callbacks for an already-ended session are ignored because the session slot was removed (LIV-R11)."
+- "A scheduled live outside its window rejects viewers until the start time (LIV-R09)."

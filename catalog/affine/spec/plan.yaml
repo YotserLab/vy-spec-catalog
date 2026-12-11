@@ -1,0 +1,88 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  server: "NestJS 11 + GraphQL (Apollo) + Prisma API server (packages/backend/server) with Socket.IO realtime"
+  runtime: "Rust backend-runtime exposed to TypeScript as an N-API native module owning domain commands and permission decisions"
+  database: "PostgreSQL via Prisma for workspaces, docs metadata, permissions and comments"
+  realtime: "Socket.IO with Redis adapter for collaborative doc updates"
+  storage: "S3-compatible blob storage for doc snapshots, updates and history blobs"
+  frontend: "React web/desktop apps with the BlockSuite editor (packages/frontend)"
+decisions:
+  D01:
+    decision: "Store doc content as timestamped snapshots plus ordered update blobs that readers merge on top of the latest snapshot"
+    because: "NF01 makes reads cheap while preserving full update history for sync and undo"
+    rejected: "single mutable document row rewritten on every keystroke"
+    accepted_loss: "read path must merge updates and compact snapshots periodically"
+    revisit_when: "update chains grow long enough to hurt read latency"
+  D02:
+    decision: "Run every domain command inside a Postgres transaction that locks workspace storage, doc update rows and permission facts before authorizing"
+    because: "NF02 serializes concurrent commands so permission checks and writes cannot interleave"
+    rejected: "optimistic locking or check-then-act outside a transaction"
+    accepted_loss: "lock contention on hot docs; requires careful transaction scoping"
+    revisit_when: "hot-workspace contention shows up in production metrics"
+  D03:
+    decision: "Delegate doc and permission domain logic to a Rust backend-runtime behind an N-API boundary"
+    because: "upstream keeps the command/permission engine in Rust for correctness and shares it across server and tooling"
+    rejected: "reimplementing domain commands in TypeScript inside the NestJS layer"
+    accepted_loss: "two languages in the backend and an FFI boundary to maintain"
+    revisit_when: "the FFI boundary becomes a development bottleneck"
+  D04:
+    decision: "Validate doc updates for size and format before appending them to the update log"
+    because: "NF03 rejects malformed payloads before they touch stored state"
+    rejected: "append-first validation during compaction"
+    accepted_loss: "validation rules must stay in sync between server and runtime"
+    revisit_when: "new doc block types need richer validation"
+data_model:
+  Workspace: {fields: [id, sid, name, avatar_key, enable_ai, created_at]}
+  WorkspaceMember: {fields: [id, workspace_id, user_id, role, state, source, created_at], relations: [{to: Workspace, kind: many-to-one, via: workspace_id}]}
+  WorkspaceInvitation: {fields: [id, workspace_id, invitee_email, requested_role, status, source], relations: [{to: Workspace, kind: many-to-one, via: workspace_id}]}
+  MemberState: {fields: [pending, under_review, allocating_seat, need_more_seat, accepted]}
+  WorkspaceDoc: {fields: [workspace_id, doc_id, mode, blocked, title, summary, published_at, lifecycle_state, lifecycle_changed_at], relations: [{to: Workspace, kind: many-to-one, via: workspace_id}]}
+  DocSnapshot: {fields: [workspace_id, guid, blob, timestamp], relations: [{to: WorkspaceDoc, kind: many-to-one, via: guid}]}
+  DocUpdate: {fields: [workspace_id, guid, blob, created_at], relations: [{to: WorkspaceDoc, kind: many-to-one, via: guid}]}
+  DocHistory: {fields: [workspace_id, guid, timestamp, blob, state, expired_at], relations: [{to: WorkspaceDoc, kind: many-to-one, via: guid}]}
+  DocMode: {fields: [page, edgeless]}
+  DocAccessPolicy: {fields: [workspace_id, doc_id, visibility, public_role, member_default_role, url_preview_enabled, published_at], relations: [{to: Workspace, kind: many-to-one, via: workspace_id}, {to: WorkspaceDoc, kind: many-to-one, via: doc_id}]}
+  DocGrant: {fields: [workspace_id, doc_id, principal_type, principal_id, role, granted_by], relations: [{to: Workspace, kind: many-to-one, via: workspace_id}, {to: WorkspaceDoc, kind: many-to-one, via: doc_id}]}
+  Visibility: {fields: [private, public]}
+  Comment: {fields: [id, workspace_id, doc_id, user_id, content, resolved, created_at, updated_at, deleted_at], relations: [{to: Workspace, kind: many-to-one, via: workspace_id}, {to: WorkspaceDoc, kind: many-to-one, via: doc_id}]}
+  Reply: {fields: [id, comment_id, workspace_id, doc_id, user_id, content, created_at, updated_at, deleted_at], relations: [{to: Comment, kind: many-to-one, via: comment_id}, {to: WorkspaceDoc, kind: many-to-one, via: doc_id}]}
+  CommentNotification: {fields: [id, user_id, level, type, body]}
+contracts:
+  doc_commands:
+    kind: http
+    producer: docs
+    consumers: [permissions, workspaces]
+    rules: [DOC-R01, DOC-R02, DOC-R03, DOC-R04, DOC-R05, DOC-R06, DOC-R07, DOC-R08, DOC-R09, DOC-R10, DOC-R11, DOC-R12, PER-R01, PER-R02]
+  realtime_doc_sync:
+    kind: event
+    producer: docs
+    consumers: [permissions, comments]
+    idempotency: "updates carry timestamps; clients dedupe by update id and resync from snapshot on gap"
+    on_failure: "invalid updates are rejected before append per NF03; clients fall back to snapshot plus replay"
+    rules: [DOC-R03, DOC-R04, DOC-R05, DOC-R09, DOC-R10, DOC-R11]
+  workspace_membership:
+    kind: http
+    producer: workspaces
+    consumers: [permissions, docs]
+    rules: [WS-R01, WS-R02, WS-R03, WS-R04, WS-R05, WS-R06, WS-R07, WS-R08, WS-R09, WS-R10, WS-R11, WS-R12, PER-R03, PER-R04]
+  comment_threads:
+    kind: http
+    producer: comments
+    consumers: [docs, permissions]
+    rules: [CMT-R01, CMT-R02, CMT-R03, CMT-R04, CMT-R05, CMT-R06, CMT-R07, CMT-R08, CMT-R09, CMT-R10, CMT-R11, PER-R05, PER-R06]
+  permission_evaluation:
+    kind: http
+    producer: permissions
+    consumers: [docs, workspaces, comments]
+    rules: [PER-R01, PER-R02, PER-R03, PER-R04, PER-R05, PER-R06, PER-R07, PER-R08, PER-R09, PER-R10, PER-R11, DOC-R12]
+external:
+  - "PostgreSQL database"
+  - "Redis (Socket.IO adapter, caching)"
+  - "S3-compatible blob storage"
+  - "OIDC/OAuth identity providers for sign-in"
+  - "BlockSuite collaborative editor frontend"
+structure:
+  - "packages/backend/server: NestJS GraphQL API and Prisma schema"
+  - "packages/backend/native: Rust backend-runtime (N-API)"
+  - "packages/common/*: shared auth, realtime, graphql and infra packages"
+  - "packages/frontend/*: React apps and BlockSuite integration"

@@ -1,0 +1,161 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go server under server/ (main.go, hub.go, datamodel.go, handlers per transport)"
+  transports: "websocket (hdl_websock.go), HTTP long polling (hdl_longpoll.go) and gRPC streaming (hdl_grpc.go) converging on one packet handler (SES-R04)"
+  persistence: "pluggable DB adapters under server/db for mysql, postgres, mongodb and rethinkdb selected by config (SES-R06, SYS-R08)"
+  media: "pluggable media handlers storing uploads on filesystem or S3-compatible backends (FIL-R01)"
+  push: "push delivery service with provider credentials for FCM/APNs/tnpg, best-effort like plugins (SYS-R04)"
+  routing: "hub routes client packets to the owning topic goroutine by topic name; multiplexed grp sessions share one connection (SES-R02, SES-R03, SES-R08)"
+  extensibility: "RPC plugin hooks on message/topic/subscription lifecycle events, non-blocking (SYS-R03, SYS-R04)"
+decisions:
+  D01:
+    decision: "Each topic runs as its own goroutine with per-topic sequential SeqId, and all transports converge on the same packet handler"
+    because: "per-topic serialization gives free ordering of messages and markers without a distributed lock (MSG-R02, NF03, SES-R04, SES-R08)"
+    rejected: "a single global queue or per-message database transactions"
+    accepted_loss: "a hot topic serializes all its traffic through one goroutine"
+    revisit_when: "single-topic throughput becomes a bottleneck"
+  D02:
+    decision: "Access is negotiated as bitmask want/given modes whose effective permission is the intersection"
+    because: "p2p, group and channel topics need per-user permission negotiation without a role system (ACS-R01, ACS-R04, NF02)"
+    rejected: "fixed role lists per topic type"
+    accepted_loss: "every permission check must compute the intersection"
+    revisit_when: "permission matrices become too complex to reason about"
+  D03:
+    decision: "Persistence is behind a pluggable adapter supporting mysql, postgres, mongodb and rethinkdb"
+    because: "self-hosted deployments differ in datastore and the constraints allow all four (constraints.infra_allowed, SES-R06)"
+    rejected: "committing to a single database"
+    accepted_loss: "every query pattern must be implemented per adapter"
+    revisit_when: "an adapter falls behind on required features"
+  D04:
+    decision: "Presence rides the me topic and fnd topic as ordinary messages filtered per contact, with an incognito mode that strips the Presence bit"
+    because: "reusing the messaging path keeps presence consistent with subscriptions and needs no separate channel (PRS-R01, PRS-R04, TOP-R01)"
+    rejected: "a dedicated presence protocol or websocket channel"
+    accepted_loss: "presence fan-out cost grows with contact count"
+    revisit_when: "presence traffic dominates bandwidth"
+data_model:
+  User:
+    fields: [uid, state, access_default, public, trusted, tags, devices, last_seen]
+    relations:
+    - {to: AuthRecord, kind: one-to-many, via: uid}
+    - {to: DeviceDef, kind: one-to-many, via: devices}
+    - {to: Topic, kind: one-to-many, via: uid}
+    - {to: Session, kind: one-to-many, via: uid}
+    - {to: PresenceState, kind: one-to-one, via: uid}
+  AuthRecord:
+    fields: [uid, auth_level, method, login, secret_hash, expires_at]
+    relations:
+    - {to: User, kind: many-to-one, via: uid}
+  DeviceDef:
+    fields: [device_id, platform, last_seen]
+    relations:
+    - {to: User, kind: many-to-one, via: device_id}
+  Topic:
+    fields: [name, category, state, owner, seq_id, del_id, sub_count, access_auth, access_anon, public, trusted, aux]
+    relations:
+    - {to: User, kind: many-to-one, via: owner}
+    - {to: Subscription, kind: one-to-many, via: name}
+    - {to: Message, kind: one-to-many, via: seq_id}
+    - {to: AccessMode, kind: many-to-many, via: access_auth}
+  Subscription:
+    fields: [user, topic, mode_want, mode_given, del_id, read_seq_id]
+    relations:
+    - {to: User, kind: many-to-one, via: user}
+    - {to: Topic, kind: many-to-one, via: topic}
+    - {to: AccessMode, kind: many-to-one, via: mode_given}
+    - {to: PerUserMarkers, kind: one-to-one, via: user}
+  SubscriptionGrant:
+    fields: [user, mode_want, mode_given]
+    relations:
+    - {to: User, kind: many-to-one, via: user}
+    - {to: AccessMode, kind: many-to-one, via: mode_given}
+    - {to: Subscription, kind: one-to-one, via: user}
+  AccessMode:
+    fields: [join, read, write, presence, approve, share, delete, owner]
+    relations:
+    - {to: Subscription, kind: one-to-many, via: mode_given}
+    - {to: SubscriptionGrant, kind: one-to-many, via: mode_given}
+  Message:
+    fields: [seq_id, topic, from, head, content, created_at, attachments]
+    relations:
+    - {to: Topic, kind: many-to-one, via: topic}
+    - {to: User, kind: many-to-one, via: from}
+    - {to: FileUpload, kind: many-to-many, via: attachments}
+    - {to: PerUserMarkers, kind: one-to-many, via: seq_id}
+  PerUserMarkers:
+    fields: [del_id, read_seq_id, recv_seq_id]
+    relations:
+    - {to: Subscription, kind: many-to-one, via: user}
+    - {to: Message, kind: many-to-one, via: seq_id}
+  FileUpload:
+    fields: [file_id, user, mime_type, size, location, etag, status]
+    relations:
+    - {to: User, kind: many-to-one, via: user}
+    - {to: Message, kind: many-to-many, via: attachments}
+  PresenceState:
+    fields: [online, offline, away, ua_update]
+    relations:
+    - {to: User, kind: many-to-one, via: uid}
+    - {to: ContactSubscription, kind: one-to-many, via: user}
+  ContactSubscription:
+    fields: [user, topic, online, enabled]
+    relations:
+    - {to: User, kind: many-to-one, via: user}
+    - {to: Topic, kind: many-to-one, via: topic}
+  Session:
+    fields: [sid, uid, auth_level, transport, user_agent, topics]
+    relations:
+    - {to: User, kind: many-to-one, via: uid}
+    - {to: Topic, kind: many-to-many, via: topics}
+  SysTopic:
+    fields: [name, subscribers, messages]
+    relations:
+    - {to: PluginHook, kind: one-to-many, via: name}
+    - {to: Session, kind: one-to-many, via: subscribers}
+  PluginHook:
+    fields: [event, topic, payload]
+    relations:
+    - {to: SysTopic, kind: many-to-one, via: topic}
+    - {to: Topic, kind: many-to-one, via: topic}
+    - {to: Message, kind: many-to-one, via: payload}
+contracts:
+  realtime_protocol:
+    kind: http
+    producer: sessions
+    consumers: [tinode_clients]
+    idempotency: "packets are request/response correlated by request id; repeated subscribes re-apply the same want/given modes (SES-R09, ACS-R09)"
+    rules: [SES-R01, SES-R02, SES-R03, SES-R04, SES-R05, SES-R07, SES-R09]
+  message_pipeline:
+    kind: event
+    producer: messaging
+    consumers: [topics, access, system]
+    idempotency: "each message gets a server-assigned SeqId so replays and reconnects are idempotent per topic (MSG-R02, MSG-R08)"
+    on_failure: "delivery is best-effort within a connected session set; offline users read missed messages from markers on reconnect (MSG-R08, PRS-R08)"
+    rules: [MSG-R01, MSG-R02, MSG-R03, MSG-R04, MSG-R05, MSG-R06, MSG-R07, MSG-R08, MSG-R09, MSG-R10, MSG-R11]
+  presence_fanout:
+    kind: event
+    producer: presence
+    consumers: [tinode_clients]
+    idempotency: "presence is state, not a log; latest state wins and incognito strips the Presence bit (PRS-R04, PRS-R05)"
+    on_failure: "missed presence events are healed by last-seen timestamps and delayed replies on next activity (PRS-R06, PRS-R07)"
+    rules: [PRS-R01, PRS-R02, PRS-R03, PRS-R04, PRS-R05, PRS-R06, PRS-R07, PRS-R08, PRS-R09, PRS-R10]
+  file_uploads:
+    kind: http
+    producer: files
+    consumers: [media_backends]
+    idempotency: "uploads are tracked by file_id with etag; messages reference uploaded ids and failed uploads are cleaned up (FIL-R01, FIL-R02, MSG-R06)"
+    rules: [FIL-R01, FIL-R02, FIL-R03, FIL-R04, FIL-R05, FIL-R06, FIL-R07]
+  plugin_hooks:
+    kind: event
+    producer: system
+    consumers: [plugin_services]
+    idempotency: "hooks are best-effort and idempotent per lifecycle event; failures are logged and never block the message path (SYS-R03, SYS-R04)"
+    on_failure: "plugin call failures are logged and dropped; the messaging path continues unaffected (SYS-R04)"
+    rules: [SYS-R03, SYS-R04, SYS-R05, SYS-R06, SYS-R07, SYS-R08]
+  access_negotiation:
+    kind: http
+    producer: access
+    consumers: [topics]
+    idempotency: "want/given modes are idempotent bitmasks; re-subscribing restores the previously granted mode (ACS-R01, ACS-R08, ACS-R09)"
+    rules: [ACS-R01, ACS-R02, ACS-R03, ACS-R04, ACS-R05, ACS-R06, ACS-R07, ACS-R08, ACS-R09, ACS-R10, ACS-R11, ACS-R12]
+external: [tinode_clients, media_backends, plugin_services, push_providers]
+structure: "Go server: server/{main.go,hub.go,datamodel.go,hdl_*.go,pres.go,push/,media/,db/{adapter,mysql,postgres,mongodb,rethinkdb}}, docker/ for deployment"

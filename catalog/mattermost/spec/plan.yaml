@@ -1,0 +1,158 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go server (mattermost/server channels and platform) exposing the REST API v4"
+  database: "PostgreSQL as system of record for all entities"
+  cache: "Redis for cache, sessions and pub/sub fan-out"
+  search: "Elasticsearch/OpenSearch optional for message search"
+  files: "local filesystem, S3-compatible object storage or MinIO for uploads"
+  realtime: "websocket hub inside the server pushing post and channel events to clients"
+  auth: "email/password plus LDAP, SAML and OAuth remote auth providers"
+  frontend: "React/TypeScript webapp served by the server (out of spec scope)"
+decisions:
+  D01:
+    decision: "A single Go server binary handles API, websockets, auth and background jobs over PostgreSQL and Redis."
+    because: "One binary keeps self-hosting simple and keeps post, channel and permission state transactional."
+    rejected: "Splitting chat, auth and file handling into separately deployed services."
+    accepted_loss: "Very large installs must scale the monolith horizontally rather than per component."
+    revisit_when: "Deployment scale demands independent scaling of subsystems."
+  D02:
+    decision: "Permissions are scoped ABAC: role ids map to permission ids across system, team, channel and group scopes."
+    because: "PRM-R01 and PRM-R05 resolve checks per request against roles in every applicable scope."
+    rejected: "A single global role per user with no scoped grants."
+    accepted_loss: "Permission resolution runs on every protected request."
+    revisit_when: "Permission-check latency becomes a measurable bottleneck."
+  D03:
+    decision: "Deletion is soft everywhere via delete_at timestamps on posts, channels, teams and users."
+    because: "NF02 keeps entities recoverable and compliance exports complete (CMP-R08)."
+    rejected: "Hard delete with a separate archive pipeline."
+    accepted_loss: "Storage grows until retention jobs purge old rows."
+    revisit_when: "Compliance retention policies require physical purge guarantees."
+  D04:
+    decision: "Compliance export runs as a message_export job iterating posts ordered by update timestamp through a cursor."
+    because: "CMP-R05 bounds memory by paging on last-update plus post id up to an until-update cutoff."
+    rejected: "Synchronous full-history export inside a single request."
+    accepted_loss: "Exports lag real time and require storage for the produced archive."
+    revisit_when: "Export latency or storage constraints tighten."
+data_model:
+  User:
+    fields: [id, username, email, nickname, first_name, last_name, position, roles, auth_service, auth_data, is_bot, delete_at, props]
+    relations:
+      - {to: Session, kind: one-to-many, via: user_id}
+  Session:
+    fields: [user_id, token, device_id, expires_at, type]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Team:
+    fields: [id, name, display_name, description, type, email, company_name, allowed_domains, invite_id, delete_at]
+    relations:
+      - {to: TeamMember, kind: one-to-many, via: team_id}
+  TeamMember:
+    fields: [team_id, user_id, roles, delete_at]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  Channel:
+    fields: [id, team_id, type, name, display_name, header, purpose, creator_id, scheme_id, delete_at, total_msg_count, last_post_at, discoverable]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+      - {to: User, kind: many-to-one, via: creator_id}
+      - {to: Scheme, kind: many-to-one, via: scheme_id}
+      - {to: ChannelMember, kind: one-to-many, via: channel_id}
+  ChannelMember:
+    fields: [channel_id, user_id, roles, delete_at]
+    relations:
+      - {to: Channel, kind: many-to-one, via: channel_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  Post:
+    fields: [id, create_at, update_at, edit_at, delete_at, is_pinned, user_id, channel_id, root_id, message, message_source, type, props, file_ids, reply_count, last_reply_at]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Channel, kind: many-to-one, via: channel_id}
+      - {to: Post, kind: many-to-one, via: root_id}
+      - {to: Reaction, kind: one-to-many, via: post_id}
+  Reaction:
+    fields: [user_id, post_id, emoji_name]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Post, kind: many-to-one, via: post_id}
+  Role:
+    fields: [id, name, display_name, description, scope, type, permissions, scheme_managed, built_in]
+    relations: []
+  Scheme:
+    fields: [id, name, scope, roles, delete_at]
+    relations:
+      - {to: Role, kind: many-to-many, via: roles}
+  UploadSession:
+    fields: [id, type, user_id, channel_id, filename, file_size, file_offset, path]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Channel, kind: many-to-one, via: channel_id}
+  FileInfo:
+    fields: [id, creator_id, post_id, channel_id, name, extension, size, mime_type, width, height, has_preview_image, delete_at]
+    relations:
+      - {to: User, kind: many-to-one, via: creator_id}
+      - {to: Post, kind: many-to-one, via: post_id}
+      - {to: Channel, kind: many-to-one, via: channel_id}
+  Compliance:
+    fields: [id, type, status, batch_size, upload_buffer, download_url]
+    relations: []
+  MessageExport:
+    fields: [team_id, channel_id, user_id, post_id, post_create_at, post_update_at, post_delete_at, post_edit_at, post_message, post_type, post_root_id, post_props, post_file_ids]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+      - {to: Channel, kind: many-to-one, via: channel_id}
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Post, kind: many-to-one, via: post_id}
+  AuditRecord:
+    fields: [event_name, status, actor, event_data, meta, error]
+    relations: []
+contracts:
+  rest_api_v4:
+    kind: http
+    producer: "API client"
+    consumers: [posts, channels, users, teams]
+    idempotency: "post creation accepts a client pending_post_id so retried submissions return the existing post"
+    rules: [USR-R06, PRM-R05, PST-R03, PST-R15]
+  websocket_events:
+    kind: event
+    producer: posts
+    consumers: ["Web client"]
+    idempotency: "events carry post and channel ids so clients can deduplicate redeliveries"
+    on_failure: "clients recover missed events by reloading channel state; the server does not replay a durable event log"
+    rules: [PST-R03, CHN-R11]
+  file_upload_session:
+    kind: http
+    producer: "Web client"
+    consumers: [files]
+    idempotency: "upload sessions resume by byte offset until file_offset equals file_size"
+    rules: [FIL-R01, FIL-R02, FIL-R03]
+  compliance_export:
+    kind: job
+    producer: compliance
+    consumers: ["Compliance storage"]
+    idempotency: "each export record iterates posts once by update-timestamp cursor bounded by an until-update cutoff"
+    on_failure: "failed exports move to failed status and can be retried or run ad-hoc again"
+    rules: [CMP-R01, CMP-R02, CMP-R05, CMP-R06]
+  remote_auth:
+    kind: http
+    producer: "LDAP/AD directory"
+    consumers: [users]
+    idempotency: "remote auth resolves users by external id without creating duplicates"
+    rules: [USR-R05]
+  audit_recording:
+    kind: event
+    producer: posts
+    consumers: [audit]
+    idempotency: "each mutating request produces one audit record with attempt, success or fail status"
+    on_failure: "audit write failures are logged with fail status and do not roll back the originating request"
+    rules: [AUD-R01, AUD-R05, AUD-R03]
+external:
+  - "API client"
+  - "Web client"
+  - "LDAP/AD directory"
+  - "SAML identity provider"
+  - "SMTP relay"
+  - "Elasticsearch/OpenSearch"
+  - "S3-compatible object storage"
+  - "Compliance storage"
+structure: "na: spec describes the upstream mattermost codebase layout, not a new greenfield structure"

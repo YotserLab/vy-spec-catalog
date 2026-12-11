@@ -1,0 +1,121 @@
+domain: identities
+prefix: IDN
+summary: Machine identities with auth methods (universal auth, token auth, OIDC, cloud
+  IAM), client secrets, lockout, trusted IPs and short-lived access tokens.
+patterns: [strategy, embedded-queue]
+pattern_details:
+  strategy:
+    roles:
+      context: identityService
+      impls: [identityUaServiceFactory, identityAwsAuthServiceFactory, identityAzureAuthServiceFactory, identityGcpAuthServiceFactory, identityJwtAuthServiceFactory, identityKubernetesAuthServiceFactory, identityLdapAuthServiceFactory, identityOciAuthServiceFactory, identityOidcAuthServiceFactory, identityAlicloudAuthServiceFactory, identitySpiffeAuthServiceFactory, identityTlsCertAuthServiceFactory, identityTokenAuthServiceFactory]
+    evidence: ["backend/src/services/identity-ua/identity-ua-service.ts", "backend/src/services/identity-aws-auth/", "backend/src/services/identity-oidc-auth/", "backend/src/services/identity-kubernetes-auth/", "backend/src/services/identity-token-auth/"]
+    note: "one auth-method service per IdentityAuthMethod enum value; login dispatches by method"
+  embedded-queue:
+    roles:
+      queue: TQueueServiceFactory
+      jobs: [QueueJobs.IdentityAccessTokenStatusUpdate, QueueJobs.ServiceTokenStatusUpdate]
+    evidence: ["backend/src/queue/queue-service.ts", "backend/src/services/access-token-queue/access-token-queue.ts"]
+    note: "BullMQ jobs update token/client-secret usage counts and lockout status"
+entities:
+  Identity:
+  - id
+  - orgId
+  - name
+  - hasDeleteProtection
+  - projectId
+  IdentityAuthMethod:
+  - id
+  - identityId
+  - authMethod
+  - clientId
+  - accessTokenTTL
+  - accessTokenMaxTTL
+  - lockoutEnabled
+  - lockoutThreshold
+  - lockoutDurationSeconds
+  - clientSecretTrustedIps
+  ClientSecret:
+  - id
+  - identityAuthMethodId
+  - clientSecretHash
+  - clientSecretPrefix
+  - isClientSecretRevoked
+  - clientSecretTTL
+  - clientSecretNumUses
+  - clientSecretNumUsesLimit
+  IdentityAccessToken:
+  - id
+  - identityId
+  - accessToken
+  - accessTokenMaxTTL
+  - accessTokenNumUses
+  - accessTokenNumUsesLimit
+states:
+  Identity: active -> deleted
+  ClientSecret: active -> revoked | expired
+  IdentityAccessToken: active -> expired | revoked
+permissions:
+  org_admin: [create, read, update, delete, manage_auth, manage_tokens]
+  org_member: [read]
+  project_admin: [read]
+  project_member: [read]
+  machine_identity: [authenticate]
+  system: [maintain]
+rules:
+  IDN-R01: An identity belongs to an organization through an org membership with a role;
+    identities managed by a project cannot be edited through org-level endpoints.
+  IDN-R02: Delete protection on an identity blocks its deletion until the flag is removed.
+  IDN-R03: Identity names containing log-unsafe characters are rejected on update.
+  IDN-R04: Universal auth login requires a valid clientId and clientSecret; failures return
+    unauthorized with a machine-readable reason code.
+  IDN-R05: Login is refused from IPs outside the auth method's trusted IP list when one is
+    configured.
+  IDN-R06: Failed universal auth logins increment a lockout counter; reaching the threshold
+    locks the auth method for the configured duration and a successful login clears it.
+  IDN-R07: A client secret with a TTL is auto-revoked when it expires, and one reaching its
+    usage limit is revoked on the next login attempt.
+  IDN-R08: accessTokenTTL cannot exceed accessTokenMaxTTL on create or update of an auth
+    method or token.
+  IDN-R09: Login may name an organization slug to scope into a sub-organization; the identity
+    must hold an effective membership there or the login is refused.
+  IDN-R10: An identity belonging to a sub-organization is always scoped to that org; the
+    requested slug cannot move it elsewhere.
+  IDN-R11: Assigning a custom org role to an identity requires the plan's RBAC feature.
+  IDN-R12: Client secrets are stored hashed and matched by prefix plus hash comparison;
+    plaintext secrets are never persisted.
+  IDN-R13: Issued identity access tokens carry their own TTL and optional usage limit and
+    are revoked independently of the auth method.
+use_cases:
+  IDN-UC01:
+    priority: P1
+    story: Admin provisions a machine identity and lets it authenticate
+    rules: [IDN-R01, IDN-R08, IDN-R11, IDN-R12]
+    acceptance:
+    - Given an org admin, when an identity with universal auth is created, then it holds an
+      org membership and a clientId/clientSecret pair
+    - Given accessTokenTTL above maxTTL, when the auth method is saved, then it fails
+    - Given a plan without RBAC, when a custom role is assigned, then it fails
+  IDN-UC02:
+    priority: P1
+    story: Machine logs in and is throttled after failures
+    rules: [IDN-R04, IDN-R05, IDN-R06, IDN-R07]
+    acceptance:
+    - Given wrong credentials, when login is attempted, then unauthorized with a reason code
+      and the failure counter increments
+    - Given the counter reaches the threshold, when login is retried during the lockout
+      window, then it is refused as temporarily locked
+    - Given an expired or usage-exhausted client secret, when login is attempted, then it is
+      revoked and refused
+  IDN-UC03:
+    priority: P2
+    story: Identity authenticates into a sub-organization
+    rules: [IDN-R09, IDN-R10]
+    acceptance:
+    - Given an identity with membership in sub-org B, when login names org B's slug, then the
+      token is scoped to B
+    - Given no membership in B, when login names B's slug, then it is refused
+edge_cases:
+- Lockout counter race across replicas -> IDN-R06
+- Expired client secret still presented -> IDN-R07
+- Sub-org identity requesting different slug -> IDN-R10
+- Deleting project-managed identity via org API -> IDN-R01

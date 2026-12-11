@@ -1,0 +1,84 @@
+domain: authorization
+prefix: AUT
+summary: Authorization layers - email allowlists, provider group checks, trusted-IP bypass, skip-auth/API routes, per-request constraints and machine credentials (basic auth, bearer JWT).
+patterns: [chain-of-responsibility]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      handler: [NewStoredSessionLoader, NewBasicAuthSessionLoader, NewJwtSessionLoader]
+      chain: [alice.Constructor middleware chain]
+    evidence: ["pkg/middleware/stored_session.go", "pkg/middleware/basic_session.go", "pkg/middleware/jwt_session.go", "oauthproxy.go"]
+    note: "session loaders and validators compose as alice middleware constructors wrapping the proxy handler"
+entities:
+  EmailAllowlist:
+  - allowed_domains
+  - allowed_emails_file
+  - allow_all
+  TrustedProxySet:
+  - networks
+  - real_ip_parser
+  AllowedRoute:
+  - method
+  - path_regex
+  - negate
+states: "na: static configuration or provider contract with no per-request lifecycle"
+permissions:
+  end_user:
+  - access_allowed_routes
+  - satisfy_email_policy
+  - satisfy_group_policy
+  api_client:
+  - authenticate_basic
+  - authenticate_bearer_jwt
+  operator:
+  - configure_allowlists
+  - configure_trusted_proxies
+  - configure_skip_auth_routes
+rules:
+  AUT-R01: Requests matching a configured skip-auth route (method plus path regex, optionally negated) bypass authentication entirely.
+  AUT-R02: OPTIONS preflight requests bypass authentication when skip-auth-preflight is enabled.
+  AUT-R03: Requests from trusted IPs bypass authentication; forwarded headers are only honored when the immediate peer is a trusted proxy.
+  AUT-R04: Email validation accepts addresses ending in an allowed domain suffix, addresses listed in the authenticated-emails CSV file (lowercased, watched for updates), or any non-empty email when "*" is configured; empty emails always fail.
+  AUT-R05: Provider authorization requires the session to hold at least one configured allowed group when the list is non-empty.
+  AUT-R06: Every authenticated request re-checks the email validator and provider authorization; failure clears the session and returns 403.
+  AUT-R07: The auth-only endpoint enforces per-request allowed_emails, allowed_email_domains and allowed_groups query parameters; an absent or empty list allows everyone.
+  AUT-R08: Paths configured as API routes and AJAX requests (Accept application/json) or forced JSON errors receive a 401 JSON body instead of a login redirect.
+  AUT-R09: Basic credentials in the Authorization header are validated against the htpasswd file (bcrypt or SHA1 entries) and yield an in-memory session without cookies.
+  AUT-R10: Bearer JWTs are verified by configured token-to-session loaders; invalid JWTs get 403 unless bearer-token-login-fallback is enabled, in which case the request proceeds unauthenticated.
+  AUT-R11: Health, readiness and metrics endpoints are served outside the authentication chain.
+use_cases:
+  AUT-UC01:
+    priority: P1
+    story: Authenticated user is re-authorized on each request
+    rules: [AUT-R04, AUT-R05, AUT-R06]
+    acceptance:
+    - Given a session whose email no longer matches the allowlist, when a request arrives, then the session is cleared and 403 returned
+    - Given allowed-groups configured and a session without them, when a request arrives, then access is denied and the session cleared
+  AUT-UC02:
+    priority: P1
+    story: Public paths and trusted clients skip authentication
+    rules: [AUT-R01, AUT-R02, AUT-R03]
+    acceptance:
+    - Given a skip-auth route for GET /health, when that path is requested, then it proxies without a session
+    - Given a request from a trusted IP, when it arrives, then authentication is bypassed regardless of path
+    - Given a spoofed X-Forwarded-For from an untrusted peer, when evaluated, then the real peer IP is used
+  AUT-UC03:
+    priority: P2
+    story: Nginx subrequest auth check via auth-only endpoint
+    rules: [AUT-R07, AUT-R08]
+    acceptance:
+    - Given allowed_groups=g1,g2 on the auth-only path, when the session lacks both, then 403 is returned
+    - Given allowed_email_domains=example.com, when the session email is at another domain, then 403 is returned
+  AUT-UC04:
+    priority: P2
+    story: Machine client authenticates with basic or bearer credentials
+    rules: [AUT-R09, AUT-R10]
+    acceptance:
+    - Given valid htpasswd basic credentials, when a request arrives, then a session is built in memory and the request authorized
+    - Given a valid bearer JWT from a trusted issuer, when verified, then a session is built from token claims
+    - Given an invalid JWT with fallback enabled, when presented, then the request continues without a session
+edge_cases:
+- Email file edited at runtime -> watcher reloads the CSV and swaps the map atomically -> AUT-R04
+- allowed_emails query with comma-separated values -> split into a set before membership check -> AUT-R07
+- Empty session email -> always fails validation even with allow-all -> AUT-R04
+- Malformed Authorization header -> no session loaded, request treated as anonymous -> AUT-R09, AUT-R10

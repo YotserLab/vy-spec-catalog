@@ -1,0 +1,101 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: badges
+prefix: BAD
+summary: Badge types and groupings, grant triggers, automatic grants via queries and events, manual mass grants, revocation and system-badge protection.
+patterns: [observer, embedded-queue]
+pattern_details:
+  observer:
+    roles:
+      subject: [User, UserStat, UserProfile, PostAction, PostRevision, Promotion]
+      listeners: [BadgeGranter.queue_badge_grant]
+    evidence: ["app/models/badge.rb", "app/services/badge_granter.rb", "lib/post_action_creator.rb", "lib/promotion.rb"]
+    note: "domain events enqueue badge grants filtered by the badge's trigger bitmask (PostAction, PostRevision, TrustLevelChange, UserChange)"
+  embedded-queue:
+    roles:
+      queue: "Discourse.redis list (queue_key)"
+      producer: BadgeGranter.queue_badge_grant
+      consumer: BadgeGranter.process_queue!
+      jobs: [mass_award_badge, backfill_badge]
+    evidence: ["app/services/badge_granter.rb", "app/jobs/regular/mass_award_badge.rb", "app/jobs/regular/backfill_badge.rb"]
+    note: "grant requests batch onto a Redis list drained by process_queue!; mass grants run as Sidekiq jobs"
+entities:
+  Badge:
+  - id
+  - name
+  - badge_type_id
+  - badge_grouping_id
+  - enabled
+  - trigger
+  - query
+  - multiple_grant
+  - auto_revoke
+  - allow_title
+  - listable
+  - show_posts
+  BadgeType:
+  - id
+  - name
+  BadgeGrouping:
+  - id
+  - name
+  - position
+  UserBadge:
+  - id
+  - user_id
+  - badge_id
+  - granted_by_id
+  - granted_at
+  - reason
+states:
+  UserBadge: granted -> revoked
+  Badge: enabled -> disabled
+permissions:
+  member: [earn_automatic_badges]
+  moderator: [grant_badges_to_users]
+  administrator: [grant_revoke_any_badge, manage_badge_definitions]
+rules:
+  BAD-R01: Badge types are gold (1), silver (2) and bronze (3); every badge references a badge_type and a badge_grouping for display.
+  BAD-R02: Each badge declares a trigger - none, post_action, post_revision, trust_level_change or user_change - and badges with a SQL query are granted by a scheduled grant job that scans qualifying users.
+  BAD-R03: System badges cannot be deleted and their protected fields (name, type, trigger, query, multiple_grant, target_posts, show_posts, auto_revoke, listable) cannot be edited through normal updates.
+  BAD-R04: Granting a badge creates a UserBadge row with granted_at, granted_by and optional reason; badges with multiple_grant=false can be held only once per user.
+  BAD-R05: Like-based badges require fixed like counts - NicePost/GoodPost/GreatPost and NiceTopic/GoodTopic/GreatTopic need 10, 25 and 50 likes respectively.
+  BAD-R06: Trust-level badges exist for levels 1 through 4 and are queued automatically whenever a user's trust level changes.
+  BAD-R07: Badges flagged auto_revoke are revoked when the qualifying condition stops holding, such as when the qualifying post is deleted.
+  BAD-R08: Administrators can manually grant and revoke badges; mass grants accept usernames or emails and enqueue per-user award jobs that skip disabled badges and already-holders when requested.
+  BAD-R09: A manual grant reason must resolve to a post, topic or nested-topic URL that the granter is allowed to see, otherwise the grant is rejected.
+  BAD-R10: Disabling a badge triggers a consistency pass so existing UserBadge rows for the disabled badge are cleaned up.
+  BAD-R11: The member badge is granted when a user reaches TL1 and triggers the member welcome message; trust-level badge ids 1-4 map to TL1-TL4.
+  BAD-R12: Badges with allow_title let holders display the badge name as a user title when permitted by trust level rules.
+use_cases:
+  BAD-UC01:
+    priority: P1
+    story: Member earns a like badge automatically
+    rules: [BAD-R02, BAD-R05]
+    acceptance:
+    - "Given a member's post reaches 10 likes, when the badge grant job runs, then the NicePost badge is granted once"
+    - "Given the post later loses likes below the threshold and the badge auto-revokes, when re-evaluated, then the badge is removed"
+  BAD-UC02:
+    priority: P1
+    story: User is promoted and receives the trust-level badge
+    rules: [BAD-R06, BAD-R11]
+    acceptance:
+    - "Given a user is promoted from TL0 to TL1, when the trust_level_change trigger fires, then the member badge is granted and the welcome message enqueued"
+  BAD-UC03:
+    priority: P2
+    story: Admin grants a badge to many users
+    rules: [BAD-R08, BAD-R09]
+    acceptance:
+    - "Given an admin mass-grants a badge by username list with ensure-once, when the jobs run, then each matched user gets one UserBadge and unmatched entries are reported"
+    - "Given a grant reason links to a post the granter cannot see, when submitted, then the grant is rejected"
+  BAD-UC04:
+    priority: P3
+    story: Admin edits a custom badge
+    rules: [BAD-R03, BAD-R12]
+    acceptance:
+    - "Given a custom badge exists, when an admin edits its name or query, then the change is allowed while system badge protected fields remain immutable"
+edge_cases:
+  - "Duplicate grant attempt on single-grant badge -> BAD-R04"
+  - "Mass grant with unknown usernames -> BAD-R08"
+  - "Disabled badge cleanup -> BAD-R10"
+  - "Auto-revoke on deleted qualifying post -> BAD-R07"

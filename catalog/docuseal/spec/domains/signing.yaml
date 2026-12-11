@@ -1,0 +1,68 @@
+domain: signing
+prefix: SGN
+summary: The signing form collects field values per submitter, enforces required/read-only rules, runs formulas and drives completion side effects.
+entities:
+  SubmitterValues: [field_uuid -> value map stored on Submitter.values]
+  CompletionContext: [submitter_id, is_last, ip, user_agent, timezone]
+  VerificationSession: [method, 2fa_email/2fa_sms, phone_verified, email_verified]
+  FormulaField: [field_uuid, formula expression evaluated against sibling values]
+states:
+  SubmitterValues: "empty -> partial -> complete"
+  VerificationSession: "unverified -> verified | failed"
+permissions:
+  signer: [fill_own_fields, submit, decline, delegate]
+  sender: [prefill_defaults, force_complete_via_api]
+  api_client: [submit_values_on_behalf]
+rules:
+  SGN-R01: Field values are stored keyed by field uuid on the submitter's values map; submitting a value for a field assigned to another role is rejected.
+  SGN-R02: Submitting values records a start_form event once per submitter and enqueues the form.started webhook; later submissions reuse the existing event.
+  SGN-R03: Read-only fields cannot be overwritten by the signer; their default_value is applied at completion.
+  SGN-R04: On completion the submitter's completed_at is stamped with the request ip, user_agent and timezone, and a CompletedSubmitter record captures is_first, sms_count and verification_method.
+  SGN-R05: Checkbox values must be boolean; radio/select values must match declared options; required non-empty fields must be present at completion or the submission is refused.
+  SGN-R06: Conditional fields whose conditions evaluate false have their values stripped before completion and their areas removed from generated documents.
+  SGN-R07: Formula fields are evaluated at completion against the merged values of all submitters; results are stored on the completing submitter.
+  SGN-R08: A pending invite created via invite_via_field_uuid (email or phone field) auto-adds a new submitter on completion, assigns the referenced role and flips submitters_order to preserved so the invitee signs next.
+  SGN-R09: Declining stores declined_at with a required reason, blocks further value submission and is reported via the decline_form event and form.declined webhook.
+  SGN-R10: A submitter with an outstanding required invite (invite_by_uuid not yet fulfilled) cannot complete until the invitee exists.
+  SGN-R11: Delegation (delegate_form) rewrites the submitter's email/phone and metadata to the delegate, preserving field progress already made.
+  SGN-R12: "Completion side effects run in a background job: result PDF per submitter, combined document and audit trail when the account enables them, then completed emails/BCCs and next-party invitations in preserved order."
+  SGN-R13: In preserved order the next group of submitters (by order value, or the next non-viewer party) is invited only after the current group fully completed; viewers adjacent to the next group are notified too.
+  SGN-R14: The completion email with signed documents goes to the submission owner and configured BCC recipients (cap of 14 in multitenant) unless per-template or submission preferences disable it.
+  SGN-R15: Documents copy email sends the signed files to all submitters who did not opt out (send_email false), either as one message or as BCC per recipient depending on account config.
+use_cases:
+  SGN-UC01:
+    priority: P1
+    story: Signer fills required fields and completes the form.
+    rules: [SGN-R01, SGN-R02, SGN-R04, SGN-R05]
+    acceptance:
+      - "Given a pending submitter with a required signature field, when they submit all required values, then completed_at is stamped with ip/ua/timezone and the result PDF job is queued"
+  SGN-UC02:
+    priority: P1
+    story: Signer declines with a reason.
+    rules: [SGN-R09]
+    acceptance:
+      - "Given a pending submitter, when they decline with reason 'wrong amount', then declined_at is set, a decline_form event stores the reason and form.declined webhook fires"
+  SGN-UC03:
+    priority: P1
+    story: Sequential signing notifies the next party only after the current group completes.
+    rules: [SGN-R13]
+    acceptance:
+      - "Given order groups [1] then [2], when the order-1 submitter completes, then order-2 submitters receive invites and order-1 keeps its completed state"
+  SGN-UC04:
+    priority: P2
+    story: A field value contains the invitee email for a later party.
+    rules: [SGN-R08]
+    acceptance:
+      - "Given role 'Manager' invited via field uuid, when the first signer completes with manager@x.com in that field, then a new submitter is created for that email and the order becomes preserved"
+  SGN-UC05:
+    priority: P2
+    story: Conditional section hidden because a checkbox is off.
+    rules: [SGN-R06]
+    acceptance:
+      - "Given a field shown only when checkbox A is true, when A is false at completion, then that field's value is stripped and it does not appear on the generated PDF"
+edge_cases:
+- "Submitting a field owned by another role -> SGN-R01 (rejected)"
+- "Required field missing at completion -> SGN-R05 (refused, submitter stays open)"
+- "Completing twice (double submit) -> SGN-R02 (single start_form; completion job idempotent via CompletedSubmitter uniqueness)"
+- "Viewer fills nothing -> SGN-R08 of SUB domain (viewers excluded from completion check)"
+- "BCC list larger than 14 in multitenant -> SGN-R14 (TooManyBcc error raised)"

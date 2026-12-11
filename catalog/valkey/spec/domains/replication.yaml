@@ -1,0 +1,74 @@
+domain: replication
+prefix: REPL
+summary: Primary/replica replication with full and partial resync, replication backlog, offsets, WAIT, replica-serve-stale-data and optional dual-channel diskless sync.
+entities:
+  ReplicationLink:
+  - primary
+  - replica
+  - state
+  - offset
+  ReplicationBacklog:
+  - replid
+  - offset
+  - history
+  Replica:
+  - id
+  - offset
+  - lag
+  - state
+states:
+  ReplicationLink: handshake -> sync -> online | broken
+  Replica: connecting -> syncing -> online | down
+permissions:
+  replica:
+  - receive_replication_stream
+  operator:
+  - configure_replication
+rules:
+  REPL-R01: REPLICAOF host port turns the instance into a replica of the given primary; REPLICAOF NO ONE promotes it to primary.
+  REPL-R02: A replica starts with a SYNC/PSYNC handshake; without prior replication ID it performs a full resynchronization.
+  REPL-R03: Full resync makes the primary produce an RDB snapshot (forked or diskless) then stream accumulated writes to the replica.
+  REPL-R04: The primary keeps a circular replication backlog of recent writes; PSYNC with a matching replication ID and in-range offset gets a partial resync.
+  REPL-R05: Partial resync fails and falls back to full when the replica offset predates the backlog or the replication ID changed.
+  REPL-R06: Every propagated write advances the replication offset; WAIT numreplicas timeout blocks until that many replicas acknowledge the offset.
+  REPL-R07: Replicas default to read-only and reject write commands with READONLY; replica-read-only no restores writability.
+  REPL-R08: A replica can itself accept replicas, forming chains; writes still flow only from the ultimate primary.
+  REPL-R09: Diskless replication streams the RDB over the replication socket when repl-diskless-sync is enabled, avoiding a temp file.
+  REPL-R10: Dual-channel replication is an opt-in mode (dual-channel-replication-enabled) that carries the RDB snapshot on a dedicated channel separate from the command stream.
+  REPL-R11: replica-serve-stale-data controls whether a disconnected replica keeps serving its last known data or rejects reads while the link is down.
+  REPL-R12: On promotion the replica frees its replication backlog and generates a new replication ID while keeping the old one for partial resync of lagging replicas.
+  REPL-R13: min-replicas-to-write and min-replicas-max-lag make the primary refuse writes when too few replicas are reachable within the lag.
+  REPL-R14: INFO replication reports role, master link state, offset and per-replica lag for observability.
+use_cases:
+  REPL-UC01:
+    priority: P1
+    story: Operator scales reads with replicas
+    rules: [REPL-R01, REPL-R03, REPL-R07]
+    acceptance:
+    - Given REPLICAOF primary 6379, when sync completes, then the replica holds the primary's data and rejects writes with READONLY
+    - Given replica lagging, when PSYNC offset is within backlog, then only the missing writes stream without a new RDB
+  REPL-UC02:
+    priority: P1
+    story: Primary ensures writes are durable on replicas
+    rules: [REPL-R06]
+    acceptance:
+    - Given WAIT 1 5000 after a write, when one replica acked the offset, then WAIT returns 1
+    - Given no replica acks within timeout, when WAIT runs, then it returns the count achieved (0)
+  REPL-UC03:
+    priority: P2
+    story: Replica restarts and resyncs cheaply
+    rules: [REPL-R04, REPL-R05]
+    acceptance:
+    - Given replica restart with persisted replid/offset, when it PSYNCs, then the primary sends only backlog writes if offset is in range
+    - Given offset older than backlog, when it PSYNCs, then the primary falls back to full resync
+  REPL-UC04:
+    priority: P2
+    story: Operator uses dual-channel sync for large datasets
+    rules: [REPL-R09, REPL-R10]
+    acceptance:
+    - Given dual-channel-replication-enabled, when full resync runs, then the RDB arrives on a separate channel while commands stream independently
+edge_cases:
+- WAIT counts replicas that acknowledged the given offset, not necessarily the latest -> REPL-R06
+- A replica promoted while its primary still runs creates two primaries accepting writes until clients are repointed -> REPL-R01, REPL-R12
+- Chain replication multiplies lag; each hop adds its own offset tracking -> REPL-R08
+- With replica-serve-stale-data disabled a disconnected replica rejects reads instead of serving stale data -> REPL-R11

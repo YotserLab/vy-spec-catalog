@@ -1,0 +1,162 @@
+domain: moderation
+prefix: MOD
+summary: Reports, removals and restores, community and site bans, mod hierarchy checks, purges and the public modlog.
+patterns: [repository, observer]
+pattern_details:
+  repository:
+    roles:
+      repository: lemmy_diesel_utils.traits.Crud
+      consumers: [modlog, ban, report handlers]
+    evidence: ["crates/diesel_utils/src/traits.rs", "crates/api/api_crud/src/post/remove.rs", "crates/db_schema/src/source/modlog.rs"]
+  observer:
+    roles:
+      subject: moderation actions (remove/ban/report)
+      listeners: [ModlogInsertForm writers, federation activity senders]
+    evidence: ["crates/api/api_crud/src/post/remove.rs", "crates/api/api_crud/src/comment/remove.rs", "crates/db_schema/src/source/modlog.rs"]
+    note: "each moderation action appends a modlog entry and federates an activity"
+
+entities:
+  Report:
+  - id
+  - creator_id
+  - target_id
+  - target_kind
+  - original_content
+  - reason
+  - resolved
+  - resolver_id
+  - violates_instance_rules
+  - conclusion
+  - published_at
+  Modlog:
+  - id
+  - kind
+  - is_revert
+  - mod_id
+  - reason
+  - target_person_id
+  - target_community_id
+  - target_post_id
+  - target_comment_id
+  - target_instance_id
+  - expires_at
+  - bulk_action_parent_id
+  - child_count
+  - published_at
+  InstanceActions:
+  - person_id
+  - instance_id
+  - received_ban_at
+  - ban_expires_at
+  - blocked_communities_at
+  - blocked_persons_at
+  CommunityBan:
+  - person_id
+  - community_id
+  - received_ban_at
+  - ban_expires_at
+states:
+  Report: unresolved -> resolved -> unresolved
+  CommunityBan: none -> banned -> unbanned ; banned -> expired -> unbanned
+permissions:
+  admin:
+  - ban_site
+  - remove_community
+  - purge
+  - add_admin
+  - resolve_any_report
+  - block_instance
+  moderator:
+  - remove_content
+  - ban_community_member
+  - resolve_community_report
+  - distinguish
+  - warn
+  user:
+  - report
+  visitor:
+  - read_modlog
+  remote_user:
+  - report
+rules:
+  MOD-R01: A report reason is required, at most 1000 characters and checked against the slur filter.
+  MOD-R02: A report stores a snapshot of the reported content's original title, url, body or text at report time.
+  MOD-R03: A report flagged violates_instance_rules is kept for local admins only and is not federated to the community's instance.
+  MOD-R04: A report can be resolved and unresolved by a moderator of the community or an admin, recording resolver and optional conclusion.
+  MOD-R05: Removing a post or comment resolves all its open reports.
+  MOD-R06: Only a community moderator or admin can remove or restore content, and the acting mod must outrank the content creator in the mod hierarchy.
+  MOD-R07: Removing a post can cascade to remove all its comments, each recorded as its own modlog entry under one bulk parent.
+  MOD-R08: A comment the creator deleted themselves cannot be removed or restored by mods, to avoid revealing its text in the modlog.
+  MOD-R09: Community bans are issued by mods or admins who must outrank the target; site bans are admin-only and require outranking the target among admins.
+  MOD-R10: A ban expiration in the past is rejected, while one more than 10 years in the future is converted to a permanent ban.
+  MOD-R11: An hourly task clears bans and instance blocks whose ban_expires_at has passed.
+  MOD-R12: Banning with remove_or_restore_data flags all the user's posts, comments and private messages removed, deletes their votes and images, clears profile fields and removes communities where they were top mod.
+  MOD-R13: Unbanning with remove_or_restore_data restores the content flagged by the earlier removal.
+  MOD-R14: Every moderation action is written to the public modlog with kind, actor, targets, reason, expiry and revert flag; mod names are hidden from non-mods unless a community filter is given.
+  MOD-R15: Purging a person permadeletes their posts and comments, removes them from all mod teams, deletes oauth links and login tokens, and deletes the account; purging is admin-only.
+use_cases:
+  MOD-UC01:
+    priority: P1
+    story: User reports a post
+    rules:
+    - MOD-R01
+    - MOD-R02
+    - MOD-R03
+    acceptance:
+    - Given a live post, when a user files a report with a reason, then a report is stored with a snapshot of the original post fields
+    - Given an empty reason, when a user files a report, then it is rejected as report reason required
+    - Given violates_instance_rules true, when the report is created, then it is not federated to the community's instance
+  MOD-UC02:
+    priority: P1
+    story: Moderator removes a post
+    rules:
+    - MOD-R05
+    - MOD-R06
+    - MOD-R07
+    - MOD-R14
+    acceptance:
+    - Given a moderator outranking the creator, when they remove a post, then it is marked removed, its open reports resolve and a modlog entry is written
+    - Given a mod ranked below the creator, when they try to remove the post, then it is rejected as not higher mod
+    - Given remove_children true, when a post is removed, then all its comments are also removed with individual modlog entries
+  MOD-UC03:
+    priority: P1
+    story: Moderator bans a member from the community
+    rules:
+    - MOD-R09
+    - MOD-R10
+    - MOD-R12
+    - MOD-R14
+    acceptance:
+    - Given a mod outranking the target, when they ban with an expiry, then the member cannot act in that community until the ban is lifted or expires
+    - Given an expiry in the past, when the ban is submitted, then it is rejected
+    - Given an expiry 20 years ahead, when the ban is submitted, then it is stored as permanent
+    - Given remove_or_restore_data true, when the ban lands, then all the member's content in that community is marked removed
+  MOD-UC04:
+    priority: P1
+    story: Admin bans a user from the site
+    rules:
+    - MOD-R09
+    - MOD-R12
+    - MOD-R13
+    acceptance:
+    - Given an admin outranking the target among admins, when they site-ban with data removal, then the user's content and votes are removed and their top-mod communities are removed
+    - Given a later unban with restore, when processed, then the flagged content is restored
+  MOD-UC05:
+    priority: P2
+    story: Moderator resolves a report
+    rules:
+    - MOD-R04
+    acceptance:
+    - Given an open report in their community, when a mod resolves it with a conclusion, then it records the resolver and conclusion
+  MOD-UC06:
+    priority: P2
+    story: Admin purges an account
+    rules:
+    - MOD-R15
+    acceptance:
+    - Given an admin, when they purge a person, then that person's content is permadeleted, mod memberships end and sessions are invalidated
+edge_cases:
+- Restoring content after an unban reuses the remove flag inverted so only previously flagged rows come back -> MOD-R13
+- Removing a deleted comment is blocked because the modlog would expose the deleted text -> MOD-R08
+- An admin performing a site ban must outrank the target among admins ordered by account creation, not just be an admin -> MOD-R09
+- Bulk removal writes one parent modlog entry and per-item children so a whole cascade can be reverted -> MOD-R07

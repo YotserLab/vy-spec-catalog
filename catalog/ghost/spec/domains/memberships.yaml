@@ -1,0 +1,99 @@
+domain: memberships
+prefix: MBR
+summary: Member subscription state, paid access, complimentary tiers, MRR calculation and cancellation synchronization.
+patterns: [state-machine, command, observer]
+pattern_details:
+  state-machine:
+    roles:
+      context: Member
+      states: [free, paid, comped, gift]
+      related: [StripeCustomerSubscription]
+    evidence: ["ghost/core/server/models/member.js", "ghost/core/server/models/stripe-customer-subscription.js", "ghost/core/server/services/members/members-api/services/member-bread-service.js"]
+    note: "member status and stripe subscription status each persist their own lifecycle; webhooks move them forward"
+  command:
+    roles:
+      invoker: WebhookController
+      command: webhookCommands
+      receiver: [completeSubscriptionCheckout, saveSubscriptionChange, recordInvoicePayment, recordRefund, updateCard, completeGiftPurchase, recordDonation]
+    evidence: ["ghost/core/server/services/stripe/webhook/commands.ts", "ghost/core/server/services/stripe/webhook-controller.ts", "ghost/core/server/services/stripe/services/webhook/"]
+    note: "each stripe webhook event kind maps to a dedicated command function that applies the change"
+  observer:
+    roles:
+      subject: DomainEvents
+      listeners: [MembersEventsServiceWrapper, LastSeenAtUpdater]
+    evidence: ["ghost/core/server/services/members-events/index.js", "ghost/core/server/services/members-events/last-seen-at-updater.js", "ghost/core/server/models/base/listeners.js"]
+    note: "members events service subscribes domain events to maintain the last-seen cache; model listeners react to entity changes"
+entities:
+  Member: [id, uuid, transient_id, email, status, email_disabled, email_count, email_opened_count, enable_comment_notifications, created_at, updated_at]
+  MemberProduct: [id, member_id, product_id, expiry_at, sort_order]
+  StripeCustomerSubscription: [id, customer_id, subscription_id, status, cancel_at_period_end, current_period_end, start_date, stripe_price_id, plan_interval, plan_amount, plan_currency, mrr, offer_id]
+  MemberPaidSubscriptionEvent: [id, member_id, source, type, subscription_id, from_plan, to_plan, mrr_delta, created_at]
+states:
+  Member: "free -> paid | comped | gift; paid -> free; comped -> free; gift -> free"
+  StripeCustomerSubscription: "incomplete -> active | trialing | incomplete_expired; active -> past_due | unpaid | canceled; trialing -> active | canceled"
+permissions:
+  member: [signup, checkout, manage_subscription, cancel_subscription]
+  staff_admin: [create_member, edit_member, comp_tier, import_members]
+  stripe_webhook: [link_subscription, update_subscription]
+rules:
+  MBR-R01: A new member defaults to status free, email_count 0, email_opened_count 0 and enable_comment_notifications true.
+  MBR-R02: Stripe subscription statuses active, trialing, unpaid and past_due grant the member access to the subscription's tier.
+  MBR-R03: A price whose nickname is Complimentary in any letter case gives the member comped status; any other active paid subscription gives paid status.
+  MBR-R04: When no active subscription or linked product remains, member status becomes free; linked products without an active paid subscription produce comped status.
+  MBR-R05: For paid-subscription event classification, Stripe status canceled maps to expired, cancel_at_period_end true maps to canceled, an access-granting status maps to active, and everything else maps to inactive.
+  MBR-R06: Subscription MRR is 0 while status is trialing, incomplete, incomplete_expired or canceled, and also whenever cancel_at_period_end is true.
+  MBR-R07: "MRR uses the smallest currency unit: month prices count once, year prices use floor division by 12, week prices multiply by 4 and day prices multiply by 30."
+  MBR-R08: A discount that lasts forever reduces MRR by its amount or percentage, never below 0; temporary discounts do not reduce MRR.
+  MBR-R09: An incomplete checkout is not recorded as a paid conversion; when it first leaves incomplete, the created event is recorded only if no created event already exists for that subscription.
+  MBR-R10: A subscription changing from canceled to active records event type reactivated; other event types use the updated lifecycle classification.
+  MBR-R11: When a subscription moves from an access-granting classification to canceled or expired, a subscription-cancelled domain event is dispatched, with cancelNow true only for expired.
+  MBR-R12: An existing paid member cannot create another checkout for a subscription; the checkout is rejected with CANNOT_CHECKOUT_WITH_EXISTING_SUBSCRIPTION and an unauthenticated requester is sent a sign-in link.
+  MBR-R13: Expired complimentary member-product rows are deleted in one transaction; members still comped become free with a comped-to-free status event, while gift-member rows are left for gift cleanup.
+  MBR-R14: Member status, product links, subscription rows and paid-subscription events are written transactionally so retries do not persist half-applied subscription changes.
+use_cases:
+  MBR-UC01:
+    priority: P1
+    story: Member completes checkout and gains paid access
+    rules: [MBR-R02, MBR-R03, MBR-R09, MBR-R14]
+    acceptance:
+      - "Given an incomplete Stripe subscription, when checkout completes and it becomes active, then the member gains paid status and one created event exists"
+      - "Given an active subscription, when gated content checks access, then the subscription grants its tier"
+  MBR-UC02:
+    priority: P1
+    story: Existing paid member attempts to buy another subscription
+    rules: [MBR-R12]
+    acceptance:
+      - "Given a signed-in paid member, when they open checkout for another subscription, then checkout is rejected with CANNOT_CHECKOUT_WITH_EXISTING_SUBSCRIPTION"
+  MBR-UC03:
+    priority: P1
+    story: Stripe webhook synchronizes a cancellation at period end
+    rules: [MBR-R05, MBR-R06, MBR-R11]
+    acceptance:
+      - "Given an active subscription, when cancel_at_period_end becomes true, then event classification is canceled and MRR becomes 0"
+      - "Given the subscription later becomes canceled, when the webhook is processed, then cancellation is treated as expired access"
+  MBR-UC04:
+    priority: P2
+    story: Staff admin grants a complimentary tier that later expires
+    rules: [MBR-R03, MBR-R04, MBR-R13]
+    acceptance:
+      - "Given a complimentary price, when it is linked, then the member status is comped"
+      - "Given an expired comped product row, when cleanup runs, then the row is deleted and a still-comped member becomes free"
+  MBR-UC05:
+    priority: P2
+    story: Finance reporting derives recurring revenue from subscription cadence
+    rules: [MBR-R06, MBR-R07, MBR-R08]
+    acceptance:
+      - "Given a yearly price of 12000, when MRR is calculated, then it is 1000 minor units"
+      - "Given a trialing subscription, when MRR is calculated, then it is 0"
+  MBR-UC06:
+    priority: P3
+    story: Member reactivates a canceled subscription
+    rules: [MBR-R10]
+    acceptance:
+      - "Given a subscription whose stored status is canceled, when Stripe updates it to active, then a reactivated paid-subscription event is recorded"
+edge_cases:
+  - "Past-due or unpaid subscription still opens tier content -> MBR-R02"
+  - "Complimentary nickname uses different capitalization -> MBR-R03"
+  - "Checkout webhook is retried after the conversion was already recorded -> MBR-R09"
+  - "Expired comped row belongs to a gift member -> MBR-R13"
+  - "Temporary discount ends but MRR must remain undiscounted -> MBR-R08"

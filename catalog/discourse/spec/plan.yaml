@@ -1,0 +1,210 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Ruby on Rails monolith (app/, lib/); Guardian for authorization; MessageBus for realtime"
+  database: "PostgreSQL as primary store; Redis for cache, Sidekiq queues and MessageBus fan-out"
+  jobs: "Sidekiq workers for post cooking, badges, notifications, reviewables and scheduled jobs"
+  realtime: "MessageBus channels scoped per topic with audience restrictions (NF03)"
+  frontend: "Ember.js SPA (out of spec scope)"
+decisions:
+  D01:
+    decision: "Single Rails monolith with PostgreSQL and Redis rather than a service split"
+    because: "Discourse ships as one deployable app; domain logic shares models and Guardian checks (NF01 memoizes them per request)"
+    rejected: "Microservices decomposition per domain"
+    accepted_loss: "Horizontal scaling relies on Rails processes plus Sidekiq/MessageBus, not independent services"
+    revisit_when: "A single domain needs isolated scaling or a separate release cadence"
+  D02:
+    decision: "Topic/post counters maintained by model callbacks and background jobs, never computed per request"
+    because: "Counters like posts_count and reply_count are read on every topic list; recomputing them would be O(posts) per request (NF02)"
+    rejected: "Counter caches recomputed on read or materialized views refreshed per request"
+    accepted_loss: "Counters can drift if a job is lost; repairs run via scheduled reconciliation"
+    revisit_when: "Counter drift becomes observable to users at scale"
+  D03:
+    decision: "Raw post markdown cooked to HTML asynchronously; cooked content cached on the post row"
+    because: "Cooking is CPU-bound and plugin-extensible; doing it in a Sidekiq job keeps request latency flat (PST rules)"
+    rejected: "Synchronous cooking inside the post-create request"
+    accepted_loss: "New posts may briefly show uncooked content until the job runs"
+    revisit_when: "Job latency exceeds acceptable freshness for cooked content"
+  D04:
+    decision: "Guardian memoizes ability checks per request instead of re-querying groups and flags"
+    because: "Permission checks run dozens of times per request across topics, posts and categories (NF01)"
+    rejected: "Fresh permission queries on every ability check"
+    accepted_loss: "Permission changes mid-request are not visible until the next request"
+    revisit_when: "Long-lived requests (e.g. streaming) need fresher permission state"
+data_model:
+  Topic:
+    fields: [id, title, archetype, category_id, user_id, closed, archived, visible, pinned_at, pinned_globally, pinned_until, deleted_at, deleted_by_id, posts_count, reply_count, views, bumped_at, slow_mode_seconds, visibility_reason_id]
+    relations:
+      - {to: Category, kind: many-to-one, via: category_id}
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Post, kind: one-to-many, via: topic_id}
+      - {to: TopicUser, kind: one-to-many, via: topic_id}
+      - {to: Notification, kind: one-to-many, via: topic_id}
+      - {to: Reviewable, kind: one-to-many, via: topic_id}
+  Category:
+    fields: [id, read_restricted, topic_create_allowed_groups]
+    relations:
+      - {to: Topic, kind: one-to-many, via: category_id}
+      - {to: CategoryUser, kind: one-to-many, via: category_id}
+      - {to: CategoryGroup, kind: one-to-many, via: category_id}
+      - {to: CategoryGroupModerationGroup, kind: one-to-many, via: category_id}
+  TopicTimer:
+    fields: [execute_at, status, enabled]
+    relations: []
+  Post:
+    fields: [id, topic_id, post_number, user_id, post_type, raw, cooked, hidden, hidden_reason, hidden_at, deleted_at, deleted_by_id, user_deleted, locked, wiki, last_editor_id, version, last_version_at]
+    relations:
+      - {to: Topic, kind: many-to-one, via: topic_id}
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: PostRevision, kind: one-to-many, via: post_id}
+      - {to: PostAction, kind: one-to-many, via: post_id}
+  PostRevision:
+    fields: [id, post_id, version, user_id, modifications]
+    relations:
+      - {to: Post, kind: many-to-one, via: post_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  PostAction:
+    fields: [id, post_id, user_id, post_action_type_id, deleted_at, staff_only]
+    relations:
+      - {to: Post, kind: many-to-one, via: post_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  Flag:
+    fields: [id, name, name_key, applies_to, enabled, auto_action_type, notify_type, require_message, position, score_type]
+    relations: []
+  Reviewable:
+    fields: [id, type, status, target_type, target_id, created_by_id, topic_id, category_id, reject_reason]
+    relations:
+      - {to: ReviewableScore, kind: one-to-many, via: reviewable_id}
+      - {to: ReviewableHistory, kind: one-to-many, via: reviewable_id}
+      - {to: Topic, kind: many-to-one, via: topic_id}
+      - {to: Category, kind: many-to-one, via: category_id}
+  ReviewableScore:
+    fields: [id, reviewable_id, reviewable_score_type, score]
+    relations:
+      - {to: Reviewable, kind: many-to-one, via: reviewable_id}
+  ReviewableHistory:
+    fields: [id, reviewable_id, action, user_id]
+    relations:
+      - {to: Reviewable, kind: many-to-one, via: reviewable_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  TrustLevel:
+    fields: [level, name]
+    relations: []
+  User:
+    fields: [id, trust_level, manual_locked_trust_level, silenced_till, suspended_till, approved, staged, admin, moderator]
+    relations:
+      - {to: UserBadge, kind: one-to-many, via: user_id}
+      - {to: UserStat, kind: one-to-one, via: user_id}
+      - {to: GroupUser, kind: one-to-many, via: user_id}
+      - {to: TopicUser, kind: one-to-many, via: user_id}
+      - {to: CategoryUser, kind: one-to-many, via: user_id}
+      - {to: Notification, kind: one-to-many, via: user_id}
+  UserStat:
+    fields: [user_id, topics_entered, posts_read_count, time_read, days_visited, likes_given, likes_received, topic_reply_count]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Group:
+    fields: [id, grant_trust_level, automatic]
+    relations:
+      - {to: GroupUser, kind: one-to-many, via: group_id}
+      - {to: CategoryGroup, kind: one-to-many, via: group_id}
+      - {to: CategoryGroupModerationGroup, kind: one-to-many, via: group_id}
+  GroupUser:
+    fields: [user_id, group_id]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Group, kind: many-to-one, via: group_id}
+  CategoryGroup:
+    fields: [category_id, group_id]
+    relations:
+      - {to: Category, kind: many-to-one, via: category_id}
+      - {to: Group, kind: many-to-one, via: group_id}
+  CategoryGroupModerationGroup:
+    fields: [category_id, group_id]
+    relations:
+      - {to: Category, kind: many-to-one, via: category_id}
+      - {to: Group, kind: many-to-one, via: group_id}
+  Badge:
+    fields: [id, name, badge_type_id, badge_grouping_id, enabled, trigger, query, multiple_grant, auto_revoke, allow_title, listable, show_posts]
+    relations:
+      - {to: BadgeType, kind: many-to-one, via: badge_type_id}
+      - {to: BadgeGrouping, kind: many-to-one, via: badge_grouping_id}
+      - {to: UserBadge, kind: one-to-many, via: badge_id}
+  BadgeType:
+    fields: [id, name]
+    relations: []
+  BadgeGrouping:
+    fields: [id, name, position]
+    relations: []
+  UserBadge:
+    fields: [id, user_id, badge_id, granted_by_id, granted_at, reason]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Badge, kind: many-to-one, via: badge_id}
+  Notification:
+    fields: [id, user_id, notification_type, topic_id, post_number, data, read, created_at]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Topic, kind: many-to-one, via: topic_id}
+  TopicUser:
+    fields: [user_id, topic_id, notification_level, notifications_reason_id, last_read_post_number, bookmarked]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Topic, kind: many-to-one, via: topic_id}
+  CategoryUser:
+    fields: [user_id, category_id, notification_level, email_avoided_categories]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Category, kind: many-to-one, via: category_id}
+  Guardian:
+    fields: [user, anonymous, staff, admin, moderator]
+    relations: []
+contracts:
+  forum_http_api:
+    kind: http
+    producer: topics
+    consumers: [permissions]
+    idempotency: "GET reads are side-effect free; POST creates topics/posts; PUT/PATCH update own content within edit windows"
+    on_failure: "na: synchronous request/response"
+    rules: [TOP-R01, TOP-R05, PER-R01, PER-R04]
+  post_cooking_and_counters:
+    kind: job
+    producer: posts
+    consumers: [topics, notifications]
+    idempotency: "cooking is deterministic on raw + version; counters apply increment deltas"
+    on_failure: "failed cook retries via Sidekiq; post stays hidden until cooked content exists"
+    rules: [PST-R01, PST-R04, NTF-R01, TOP-R02]
+  review_queue_processing:
+    kind: job
+    producer: moderation
+    consumers: [staff review UI]
+    idempotency: "each flag creates one reviewable; scores aggregate until threshold triggers auto-hide"
+    on_failure: "failed reviewable creation is retried; flag remains pending in queue"
+    rules: [MOD-R01, MOD-R05, MOD-R08]
+  notification_delivery:
+    kind: job
+    producer: notifications
+    consumers: [email delivery]
+    idempotency: "one notification row per user per event; email level decides digest vs immediate"
+    on_failure: "failed email retries via Sidekiq; in-app notification row is already persisted"
+    rules: [NTF-R02, NTF-R05, NTF-R07]
+  badge_grant_pipeline:
+    kind: job
+    producer: badges
+    consumers: [notifications]
+    idempotency: "badge grant checks multiple_grant before insert; auto_revoke removes on trigger loss"
+    on_failure: "grant job retries; user badge row is the idempotent record"
+    rules: [BAD-R01, BAD-R04, BAD-R07]
+  trust_level_evaluation:
+    kind: job
+    producer: trust
+    consumers: [notifications]
+    idempotency: "promotion/demotion evaluated from UserStat aggregates; manual_locked_trust_level wins"
+    on_failure: "evaluation reruns on next stat update; level stays at last computed value"
+    rules: [TRU-R01, TRU-R05, TRU-R09]
+external:
+  - staff review UI
+  - email delivery
+  - messagebus clients
+  - onebox providers
+  - search engine
+structure: "app/ Rails monolith, lib/ guardian+jobs, plugins/ extensions"

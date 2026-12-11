@@ -1,0 +1,90 @@
+domain: mailboxes
+prefix: MBX
+summary: Mailbox hierarchy per user — folder paths and validation, default folders, ACL rights, quotas and rename/delete semantics.
+patterns: [observer, rbac-matrix, category-tree, event-sourcing]
+pattern_details:
+  observer:
+    roles:
+      subject: EventBus
+      listeners: [MailboxSubscriptionListener, MailboxAnnotationListener, SpamEventListener, QuotaThresholdCrossingListener, OpenSearchListeningMessageSearchIndex]
+    evidence: ["event-bus/api/src/main/java/org/apache/james/events/EventBus.java", "event-bus/api/src/main/java/org/apache/james/events/EventListener.java", "mailbox/store/src/main/java/org/apache/james/mailbox/store/event/"]
+    note: "mailbox operations emit events on the EventBus; listeners maintain subscriptions, annotations, search index and quota mailing"
+  rbac-matrix:
+    roles:
+      actors: [user, group, anyone, authenticated, owner]
+      matrix: [MailboxACL, MailboxACL.Entry, MailboxACL.Rfc4314Rights]
+      resolver: MailboxACLResolver
+    evidence: ["mailbox/api/src/main/java/org/apache/james/mailbox/model/MailboxACL.java", "mailbox/api/src/main/java/org/apache/james/mailbox/acl/MailboxACLResolver.java"]
+    note: "rights granted per entry key (user/group/negative/special name) resolved to effective Rfc4314Rights"
+  category-tree:
+    roles:
+      tree: MailboxPath
+      manager: StoreMailboxManager
+    evidence: ["mailbox/api/src/main/java/org/apache/james/mailbox/model/MailboxPath.java", "mailbox/store/src/main/java/org/apache/james/mailbox/store/StoreMailboxManager.java"]
+    note: "folders form a per-user hierarchy via delimiter-separated MailboxPath names; rename cascades to children"
+  event-sourcing:
+    roles:
+      aggregates: [MailboxACLAggregate]
+      commands: [SetACLCommand, UpdateACLCommand, DeleteMailboxCommand]
+      subscribers: [UserRightsDAOSubscriber, AclV2DAOSubscriber]
+    evidence: ["mailbox/cassandra/src/main/java/org/apache/james/mailbox/cassandra/mail/eventsourcing/acl/MailboxACLAggregate.java", "mailbox/postgres/src/main/java/org/apache/james/mailbox/postgres/mail/eventsourcing/acl/ACLModule.java"]
+    note: "Cassandra and Postgres backends persist mailbox ACL changes as an append-only event log replayed into the aggregate"
+entities:
+  Mailbox: [mailboxId, path, name, uidValidity, uidNext, highestModSeq]
+  MailboxPath: [namespace, user, name]
+  MailboxACL: [path, entries]
+  CurrentQuotas: [count, size]
+states: "na: mailboxes exist or are deleted; creation options only control subscription side effects"
+permissions:
+  user: [create_mailbox, delete_mailbox, rename_mailbox, read_messages, set_acl, subscribe]
+  administrator: [manage_any_mailbox, set_quota]
+  remote_mta: [deliver_to_inbox]
+rules:
+  MBX-R01: Every user mailbox lives in the '#private' namespace under the user's username; the folder name cannot contain control characters, '%', '*', CR, LF or NUL, cannot start with '#', and is at most 200 characters.
+  MBX-R02: The folder delimiter defaults to '.' (configurable); a hierarchy path cannot contain an empty part when split by the delimiter.
+  MBX-R03: Each user is provisioned with default mailboxes INBOX, Outbox, Sent, Trash, Drafts, Archive and Spam.
+  MBX-R04: Creating a mailbox may optionally create a subscription for it; deleting a mailbox removes it permanently along with its messages.
+  MBX-R05: Renaming a mailbox moves it (and its children when the backend supports it) and can optionally rename associated subscriptions; the result lists every mailbox that was renamed.
+  MBX-R06: Mailbox ACLs grant rights per user, group ('$' prefix), negative entry ('-' prefix) or special names 'anyone', 'authenticated' and 'owner', with rights drawn from administer, expunge, insert, createMailbox, lookup, post, read, writeSeenFlag, deleteMessages, write and deleteMailbox.
+  MBX-R07: Quotas are tracked as a message count and a total size per mailbox; exceeding a quota rejects new deliveries with OverQuotaException.
+  MBX-R08: INBOX is a reserved mailbox name per user — the inbox path is always MailboxPath.inbox(user) and cannot collide with other folders.
+  MBX-R09: Subaddressing lets a sender target a folder via 'user+folder@domain' — when allowed, the message is filed into that folder instead of INBOX; disallowed targets, empty directives and the Templates folder fall back to INBOX.
+  MBX-R10: Mailbox names are validated when the path is asserted acceptable; relaxed validation mode exists only as a test escape hatch and is not a production behavior.
+use_cases:
+  MBX-UC01:
+    priority: P1
+    story: User creates a custom folder and moves mail into it
+    rules: [MBX-R01, MBX-R02, MBX-R04]
+    acceptance:
+      - "Given user 'alice@example.com', when she creates mailbox 'Receipts' under '#private', then the folder appears in her mailbox list"
+      - "Given folder name 'Bad%Name', when created, then it is rejected for forbidden characters"
+  MBX-UC02:
+    priority: P1
+    story: Remote MTA delivers inbound mail to the recipient's INBOX
+    rules: [MBX-R03, MBX-R08]
+    acceptance:
+      - "Given user 'bob@example.com' with default mailboxes, when mail arrives for him, then it is appended to his INBOX"
+  MBX-UC03:
+    priority: P2
+    story: User shares a folder read-only with a colleague via ACL
+    rules: [MBX-R06]
+    acceptance:
+      - "Given mailbox 'Shared', when ACL entry for 'carol@example.com' grants read+lookup, then carol can list and read but not insert or delete"
+  MBX-UC04:
+    priority: P2
+    story: User renames a folder hierarchy
+    rules: [MBX-R05]
+    acceptance:
+      - "Given folder 'Old.Name' with children, when renamed to 'New', then every affected mailbox path is reported in the result"
+  MBX-UC05:
+    priority: P3
+    story: Sender files mail directly into a folder via subaddress
+    rules: [MBX-R09]
+    acceptance:
+      - "Given 'alice+Receipts@example.com' is allowed, when mail arrives, then it is stored in 'Receipts' instead of INBOX"
+      - "Given the target folder is 'Templates', when mail arrives, then it falls back to INBOX"
+edge_cases:
+  - "Mailbox name starting with '#' -> MBX-R01 (reserved for namespaces)"
+  - "Hierarchy path 'a..b' with empty part -> MBX-R02"
+  - "Mailbox name over 200 characters -> MBX-R01"
+  - "Delivery to a mailbox over quota -> MBX-R07 (OverQuotaException)"

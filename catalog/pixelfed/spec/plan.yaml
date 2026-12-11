@@ -1,0 +1,217 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "Laravel PHP monolith with Eloquent models and API resources"
+  db: "MySQL/MariaDB with Redis cache and database or Redis queue drivers via Horizon"
+  federation: "ActivityPub over signed HTTPS inbox/outbox with per-host delivery health tracking"
+  media: "local filesystem or S3-compatible storage with server-side image filters"
+  ids: "Snowflake-style identifiers so id ordering doubles as chronological ordering (NF01)"
+decisions:
+  D01:
+    decision: "Single Laravel monolith covering API, federation and moderation"
+    because: "convention-over-config keeps a small team productive across many social features"
+    rejected: "microservices split per social domain"
+    accepted_loss: "all domains share one deployable unit and database"
+    revisit_when: "federation or media throughput requires dedicated workers"
+  D02:
+    decision: "Snowflake-style entity ids for chronological ordering"
+    because: "id ordering doubles as chronological ordering without a separate sort key (NF01)"
+    rejected: "auto-increment ids plus explicit created_at ordering"
+    accepted_loss: "ids are not gapless and embed timestamp bits"
+    revisit_when: "regulatory or UX needs require sequential public ids"
+  D03:
+    decision: "Federation fan-out with per-host delivery health and exponential backoff"
+    because: "remote instances are unreliable; consecutive failures back off and hosts down over 7 days are marked failed (FED-R06, FED-R07)"
+    rejected: "fire-and-forget delivery without health tracking"
+    accepted_loss: "failed hosts delay content propagation until recovery probes"
+    revisit_when: "federation scale demands a shared delivery network"
+  D04:
+    decision: "Laravel queues (database or Redis driver) for federation, media and notifications"
+    because: "fan-out and processing must not block web requests; Horizon supervises the workers"
+    rejected: "synchronous federation delivery inside the request cycle"
+    accepted_loss: "adds a queue worker process to every deployment"
+    revisit_when: "queue depth monitoring shows worker starvation"
+data_model:
+  User:
+    fields: [id, profile_id, username, name, email, email_verified_at, status, is_admin, has_roles, delete_after, deleted_at]
+    relations:
+    - {to: Profile, kind: one-to-one, via: profile_id}
+    - {to: ModLog, kind: one-to-many, via: user_id}
+    - {to: AccountInterstitial, kind: one-to-many, via: user_id}
+    - {to: UserFilter, kind: one-to-many, via: user_id}
+  Profile:
+    fields: [id, user_id, username, name, bio, domain, remote_url, inbox_url, sharedInbox, is_private, public_key, private_key, status, delete_after, moved_to_profile_id, followers_count, following_count, statuses_count]
+    relations:
+    - {to: User, kind: many-to-one, via: user_id}
+    - {to: Profile, kind: many-to-one, via: moved_to_profile_id}
+    - {to: Status, kind: one-to-many, via: profile_id}
+    - {to: Media, kind: one-to-many, via: profile_id}
+    - {to: Story, kind: one-to-many, via: profile_id}
+    - {to: Like, kind: one-to-many, via: profile_id}
+    - {to: PollVote, kind: one-to-many, via: profile_id}
+    - {to: StoryView, kind: one-to-many, via: profile_id}
+    - {to: Follower, kind: one-to-many, via: profile_id}
+    - {to: FollowRequest, kind: one-to-many, via: follower_id}
+    - {to: FollowRequest, kind: one-to-many, via: following_id}
+    - {to: ActorKey, kind: one-to-many, via: profile_id}
+    - {to: Relationship, kind: one-to-many, via: profile_id}
+    - {to: Relationship, kind: one-to-many, via: target_profile_id}
+    - {to: Report, kind: one-to-many, via: profile_id}
+    - {to: Report, kind: one-to-many, via: reported_profile_id}
+  AdminInvite:
+    fields: [id, code, max_uses, uses, expires_at]
+    relations: []
+  Instance:
+    fields: [id, domain, unlisted, banned, auto_nsfw, delivery_failures, delivery_timeout, delivery_next_after, delivery_down_since, delivery_failed_at]
+    relations: []
+  ActorKey:
+    fields: [id, profile_id, key_id, public_key]
+    relations:
+    - {to: Profile, kind: many-to-one, via: profile_id}
+  InstanceActor:
+    fields: [id, inbox_url, public_key]
+    relations: []
+  Report:
+    fields: [id, profile_id, user_id, object_id, object_type, reported_profile_id, type, message, admin_seen, not_interested, spam, nsfw, abusive, meta]
+    relations:
+    - {to: Profile, kind: many-to-one, via: profile_id}
+    - {to: Profile, kind: many-to-one, via: reported_profile_id}
+  ModLog:
+    fields: [id, user_id, object_id, object_uid, object_type, action, message, access_level, created_at]
+    relations:
+    - {to: User, kind: many-to-one, via: user_id}
+  AdminShadowFilter:
+    fields: [id, item_type, item_id, created_by]
+    relations:
+    - {to: User, kind: many-to-one, via: created_by}
+  MediaBlocklist:
+    fields: [id, sha256, type, active]
+    relations: []
+  AccountInterstitial:
+    fields: [id, user_id, type, item_type, item_id, read_at]
+    relations:
+    - {to: User, kind: many-to-one, via: user_id}
+  Status:
+    fields: [id, profile_id, caption, rendered, type, scope, visibility, in_reply_to_id, in_reply_to_profile_id, reblog_of_id, reply, is_nsfw, cw_summary, comments_disabled, likes_count, reblogs_count, reply_count, local, uri, object_url, edited_at, deleted_at]
+    relations:
+    - {to: Profile, kind: many-to-one, via: profile_id}
+    - {to: Status, kind: many-to-one, via: in_reply_to_id}
+    - {to: Status, kind: many-to-one, via: reblog_of_id}
+    - {to: Media, kind: one-to-many, via: status_id}
+    - {to: StatusEdit, kind: one-to-many, via: status_id}
+    - {to: Poll, kind: one-to-one, via: status_id}
+    - {to: Like, kind: one-to-many, via: status_id}
+  Media:
+    fields: [id, profile_id, status_id, mime, media_path, cdn_url, filter_class, caption, license, order, is_nsfw, processed_at]
+    relations:
+    - {to: Profile, kind: many-to-one, via: profile_id}
+    - {to: Status, kind: many-to-one, via: status_id}
+  StatusEdit:
+    fields: [id, status_id, caption, created_at]
+    relations:
+    - {to: Status, kind: many-to-one, via: status_id}
+  Poll:
+    fields: [id, status_id, profile_id, poll_options, cached_tallies, multiple, hide_totals, expires_at, votes_count]
+    relations:
+    - {to: Status, kind: many-to-one, via: status_id}
+    - {to: Profile, kind: many-to-one, via: profile_id}
+    - {to: PollVote, kind: one-to-many, via: poll_id}
+  PollVote:
+    fields: [id, poll_id, profile_id, choice]
+    relations:
+    - {to: Poll, kind: many-to-one, via: poll_id}
+    - {to: Profile, kind: many-to-one, via: profile_id}
+  Like:
+    fields: [id, profile_id, status_id]
+    relations:
+    - {to: Profile, kind: many-to-one, via: profile_id}
+    - {to: Status, kind: many-to-one, via: status_id}
+  Hashtag:
+    fields: [id, name, slug, is_banned, is_nsfw, can_trend]
+    relations: []
+  Follower:
+    fields: [id, profile_id, following_id, local_profile]
+    relations:
+    - {to: Profile, kind: many-to-one, via: profile_id}
+    - {to: Profile, kind: many-to-one, via: following_id}
+  FollowRequest:
+    fields: [id, follower_id, following_id, activity]
+    relations:
+    - {to: Profile, kind: many-to-one, via: follower_id}
+    - {to: Profile, kind: many-to-one, via: following_id}
+  UserFilter:
+    fields: [id, user_id, filterable_id, filterable_type, filter_type]
+    relations:
+    - {to: User, kind: many-to-one, via: user_id}
+  Relationship:
+    fields: [profile_id, target_profile_id, following, followed_by, blocking, muting]
+    relations:
+    - {to: Profile, kind: many-to-one, via: profile_id}
+    - {to: Profile, kind: many-to-one, via: target_profile_id}
+  Story:
+    fields: [id, profile_id, type, mime, path, duration, size, local, remote_url, active, can_reply, can_react, bearcap_token, expires_at]
+    relations:
+    - {to: Profile, kind: many-to-one, via: profile_id}
+    - {to: StoryView, kind: one-to-many, via: story_id}
+  StoryView:
+    fields: [id, story_id, profile_id, created_at]
+    relations:
+    - {to: Story, kind: many-to-one, via: story_id}
+    - {to: Profile, kind: many-to-one, via: profile_id}
+contracts:
+  api:
+    kind: http
+    producer: posts
+    consumers: [pixelfed web client, pixelfed mobile apps]
+    idempotency: "creates validate unique constraints; share posts are idempotent per profile and target (PST-R10)"
+    rules: [PST-R01, PST-R03, PST-R04, ACC-R05]
+  activitypub-inbox:
+    kind: http
+    producer: remote ActivityPub instances
+    consumers: [federation]
+    idempotency: "unsigned or unparsable requests are rejected; inbound work is deduplicated and dispatched onto typed queues (FED-R01, FED-R02, FED-R03)"
+    rules: [FED-R01, FED-R02, FED-R03, FED-R04]
+  activitypub-outbox:
+    kind: http
+    producer: federation
+    consumers: [remote ActivityPub instances]
+    idempotency: "signed POSTs target shared inbox with fallback; per-host delivery health gates retries (FED-R05)"
+    rules: [FED-R05, FED-R06, FED-R07, FED-R08]
+  federation-delivery-queue:
+    kind: queue
+    producer: federation
+    consumers: [federation]
+    idempotency: "activities are dispatched once per recipient host; failed hosts enter exponential backoff"
+    on_failure: "5 consecutive failures mark the host for backoff; hosts down over 7 days are permanently failed (FED-R06, FED-R07)"
+    rules: [FED-R03, FED-R06, FED-R07, FED-R09]
+  story-fanout:
+    kind: queue
+    producer: stories
+    consumers: [federation]
+    idempotency: "a published local story fans out once as a Story activity; remote stories deduplicate by object id"
+    on_failure: "failed deliveries follow the federation backoff rules; expired stories return 404 (STR-R06, STR-R09)"
+    rules: [STR-R06, STR-R09, STR-R10]
+  media-processing:
+    kind: job
+    producer: posts
+    consumers: [posts]
+    idempotency: "processed_at marks completed media; reprocessing only happens for unprocessed attachments"
+    on_failure: "media failing validation is rejected before storage; processing errors leave processed_at unset for retry"
+    rules: [PST-R04, PST-R07, PST-R12]
+  admin-report-email:
+    kind: job
+    producer: moderation
+    consumers: [SMTP server]
+    idempotency: "one notification per report when admin email alerts are enabled (MOD-R04)"
+    on_failure: "mail failures are queued and retried; reports remain visible in the admin queue regardless"
+    rules: [MOD-R04, MOD-R05]
+external:
+- pixelfed web client
+- pixelfed mobile apps
+- remote ActivityPub instances
+- SMTP server
+- S3-compatible storage
+structure:
+- app: Laravel application code (Http controllers, Jobs, Federation activities)
+- routes: api.php and web.php endpoint definitions
+- config: queue, federation and media configuration
+- database/migrations: schema migrations for social and federation tables

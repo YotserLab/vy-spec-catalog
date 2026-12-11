@@ -1,0 +1,115 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go 1.27"
+  consensus: "Raft via go.etcd.io/raft/v3; every replica applies committed entries through a deterministic FSM (NF04)"
+  storage: "Pebble embedded KV store; audit chain is the only source of truth, all other datasets are verified projections"
+  api: "chi HTTP router plus gRPC with grpc-gateway; JWT bearer auth with granular scopes"
+  scripting: "Numscript compiler+VM from github.com/formancehq/numscript for posting generation"
+  observability: "OpenTelemetry traces/metrics/logs over OTLP"
+  deploy: "Single-node binary for local/dev; Kubernetes operator (StatefulSet) for clustered production"
+decisions:
+  D01:
+    decision: "Raft-replicated deterministic finite-state machine with Pebble storage"
+    because: "Ledger correctness requires every replica to reconstruct identical state from committed entries (see NF02, NF04)"
+    rejected: "External SQL database with application-level replication - loses deterministic replay and adds a second consistency domain"
+    accepted_loss: "Operational complexity of running a Raft cluster; membership and snapshots are out of spec scope"
+    revisit_when: "Cluster sizes or throughput exceed what the embedded Raft group sustains"
+  D02:
+    decision: "Ledger name namespaces all state; the ledger is the tenant boundary"
+    because: "Multi-tenant isolation must be enforced inside one cluster without per-tenant infrastructure (see NF03)"
+    rejected: "One cluster per tenant - operational cost grows linearly with customers"
+    accepted_loss: "Noisy-neighbor risk inside a shared cluster; per-ledger limits live in replicated cluster policy"
+    revisit_when: "A single tenant's volume threatens cluster-wide latency"
+  D03:
+    decision: "Numscript lives in an external pinned module (formancehq/numscript) rather than in core"
+    because: "The script compiler/VM evolves independently (semver releases) while the ledger core stays stable"
+    rejected: "Inlining the scripting engine - couples release cadence and bloats the core binary"
+    accepted_loss: "Version skew between ledger and numscript module must be managed explicitly"
+    revisit_when: "Numscript language changes require coordinated breaking releases"
+  D04:
+    decision: "All monetary values are arbitrary-precision integers transported as decimal strings over HTTP"
+    because: "Financial correctness forbids binary floats and silent rounding (see NF01, NF05)"
+    rejected: "float64 or int64 amounts - overflow and precision loss on large or fractional assets"
+    accepted_loss: "API consumers must handle big-integer/decimal-string encodings"
+    revisit_when: "A client ecosystem standardizes on a different exact-decimal encoding"
+  D05:
+    decision: "Clustered deployments run under a Kubernetes operator with StatefulSets"
+    because: "Raft clusters need stable identities and persistent volumes; the operator is listed in constraints.infra_allowed and matches the upstream deployment docs"
+    rejected: "Imperative VM provisioning - cannot guarantee the ordered, persistent membership Raft requires"
+    accepted_loss: "Kubernetes is mandatory for multi-node production; single-node binary remains for dev"
+    revisit_when: "A non-Kubernetes orchestrator gains first-class operator support"
+data_model:
+  Ledger:
+    fields: ["name: string", "mode: enum(MIRROR|NORMAL)", "created_at: timestamp", "deleted_at: timestamp", "mirror_source: string", "default_enforcement_mode: enum(STRICT|AUDIT)", "metadata_schema: json", "metadata: json"]
+    relations: [{to: Transaction, kind: one-to-many, via: ledger}, {to: Numscript, kind: one-to-many, via: ledger}, {to: Volume, kind: one-to-many, via: ledger}, {to: AccountType, kind: one-to-many, via: ledger}, {to: TransactionReference, kind: one-to-many, via: ledger}, {to: MetadataValue, kind: one-to-many, via: ledger}, {to: AccountAddress, kind: one-to-many, via: ledger}, {to: LedgerStats, kind: one-to-one, via: ledger}]
+  MetadataValue:
+    fields: ["type: enum(string|int|uint|datetime|bool|null)", "value: variant"]
+    relations: [{to: Ledger, kind: many-to-one, via: ledger}]
+  AccountType:
+    fields: ["name: string", "pattern: regex", "segment_types: list", "persistence: enum"]
+    relations: [{to: Ledger, kind: many-to-one, via: ledger}]
+  AccountAddress:
+    fields: ["ledger: string", "address: string"]
+    relations: [{to: Ledger, kind: many-to-one, via: ledger}]
+  Transaction:
+    fields: ["id: uint256", "ledger: string", "postings: list", "metadata: json", "timestamp: timestamp", "reference: string", "reverted: bool", "reverted_by_transaction: uint256", "reverts_transaction: uint256", "post_commit_volumes: map"]
+    relations: [{to: Ledger, kind: many-to-one, via: ledger}, {to: Posting, kind: one-to-many, via: transaction_id}, {to: TransactionReference, kind: one-to-many, via: transaction_id}]
+  Posting:
+    fields: ["source: account", "destination: account", "asset: string", "amount: uint256", "color: string"]
+    relations: [{to: Transaction, kind: many-to-one, via: transaction_id}]
+  TransactionReference:
+    fields: ["ledger: string", "reference: string", "transaction_id: uint256"]
+    relations: [{to: Ledger, kind: many-to-one, via: ledger}, {to: Transaction, kind: many-to-one, via: transaction_id}]
+  Numscript:
+    fields: ["ledger: string", "name: string", "versions: list", "latest_version: semver", "source: string"]
+    relations: [{to: Ledger, kind: many-to-one, via: ledger}, {to: NumscriptVersion, kind: one-to-many, via: name}]
+  NumscriptVersion:
+    fields: ["name: string", "semver: string", "source: string", "content_hash: string"]
+    relations: [{to: Numscript, kind: many-to-one, via: name}]
+  Volume:
+    fields: ["ledger: string", "account: string", "asset: string", "color: string", "input: uint256", "output: uint256"]
+    relations: [{to: Ledger, kind: many-to-one, via: ledger}]
+  AggregatedVolume:
+    fields: ["asset: string", "color: string", "input: uint256", "output: uint256", "balance: int256"]
+    relations: []
+  LedgerStats:
+    fields: ["transaction_count: int", "log_count: int", "posting_count: int", "revert_count: int", "numscript_execution_count: int", "reference_count: int", "volume_count: int"]
+    relations: [{to: Ledger, kind: many-to-one, via: ledger}]
+contracts:
+  ledger_http_grpc_api:
+    kind: http
+    producer: transactions
+    consumers: [Ledger API clients]
+    idempotency: "Transaction references dedupe replays per ledger; skipResponse=true returns only the committed sequence"
+    on_failure: "Business errors map to machine-readable errorCodes with HTTP status; conflicts return 409"
+    rules: [TXN-R08, TXN-R14, LED-R10]
+  numscript_execution:
+    kind: http
+    producer: scripts
+    consumers: [transactions]
+    idempotency: "Saved script versions are immutable; a metadata-only execution returns 204 without a transaction"
+    on_failure: "Compile or runtime errors reject the order with no partial effect (see NF02)"
+    rules: [SCR-R01, SCR-R05, TXN-R01]
+  committed_entry_replication:
+    kind: event
+    producer: transactions
+    consumers: [balances]
+    idempotency: "Each committed entry applies exactly once per replica via the Raft log index"
+    on_failure: "A failed apply leaves the entry unapplied; replicas converge on replay of the same log"
+    rules: [TXN-R02, BAL-R01, BAL-R04]
+  mirror_ledger_ingestion:
+    kind: queue
+    producer: ledgers
+    consumers: [transactions]
+    idempotency: "Mirror source head is tracked so replayed source events apply once"
+    on_failure: "Mirror status records sync position; promote converts MIRROR to NORMAL only after sync"
+    rules: [LED-R05, LED-R06, LED-R07]
+external:
+  - Ledger API clients
+  - Numscript VM (formancehq/numscript)
+  - Optional event sinks (Kafka, NATS JetStream, ClickHouse, Databricks)
+structure:
+  - cmd/server, cmd/ledgerctl, cmd/ledger-pebble
+  - internal/application (admission, ctrl, events, check, mirror)
+  - internal/domain, internal/infra (raft, pebble, transport)
+  - docs/technical/adr, docs/ops

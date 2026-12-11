@@ -1,0 +1,131 @@
+domain: subscriptions
+prefix: SUB
+summary: Subscription bundles, base subscriptions and add-ons with transitions, billing policies, bill cycle day and quantity management.
+patterns: [observer, state-machine]
+pattern_details:
+  observer:
+    roles:
+      subject: "subscription events bus (SubscriptionBaseEvent: phase, quantity, expired, bcd, user)"
+      listeners: ["invoice InvoiceListener", "entitlement DefaultEventsStream", "overdue OverdueListener"]
+    evidence: ["subscription/src/main/java/org/killbill/billing/subscription/events/", "invoice/src/main/java/org/killbill/billing/invoice/InvoiceListener.java", "entitlement/src/main/java/org/killbill/billing/entitlement/engine/core/DefaultEventsStream.java"]
+    note: "billing events emitted on transitions drive invoicing, entitlement and overdue reactions"
+  state-machine:
+    roles:
+      context: "DefaultSubscriptionBase / subscription timeline"
+      states: ["created", "active", "changed", "cancelled", "expired"]
+    evidence: ["subscription/src/main/java/org/killbill/billing/subscription/api/user/DefaultSubscriptionBase.java", "subscription/src/main/java/org/killbill/billing/subscription/api/timeline/"]
+    note: "transitions carry effective dates clamped to plan phase starts"
+entities:
+  Bundle:
+  - id
+  - account_id
+  - external_key
+  - start_date
+  - migrated
+  SubscriptionBase:
+  - id
+  - bundle_id
+  - plan_name
+  - product_category
+  - start_date
+  - end_date
+  - bill_cycle_day_local
+  - quantity
+  - charged_through_date
+  SubscriptionTransition:
+  - type
+  - effective_date
+  - plan_name
+  - requested_date
+  AddOn:
+  - subscription_id
+  - base_subscription_id
+  - plan_name
+states:
+  SubscriptionBase: created -> active -> changed -> cancelled -> expired
+  SubscriptionTransition: requested -> effective -> superseded | undone
+  Bundle: active -> all_subscriptions_ended
+permissions:
+  api_integrator:
+  - create_bundle
+  - create_subscription
+  - change_plan
+  - cancel_subscription
+  - uncancel_subscription
+  - change_bcd
+  - change_quantity
+  - dry_run_change
+rules:
+  SUB-R01: A bundle may contain at most one base subscription; creating a second base subscription in the same bundle is rejected.
+  SUB-R02: An add-on cannot be created in a bundle that has no base subscription yet.
+  SUB-R03: A single create request cannot mix base/add-on specifiers with standalone specifiers; it must use one style.
+  SUB-R04: A bundle external key must be unique among active bundles of the account.
+  SUB-R05: All effective dates for subscription operations are truncated to milliseconds before being stored or compared.
+  SUB-R06: BillingActionPolicy IMMEDIATE applies at now, END_OF_TERM applies at the charged-through date when it is in the future, and START_OF_TERM aligns to the bill cycle day at or before now.
+  SUB-R07: The effective date of a change, cancel or uncancel never precedes the start of the current plan phase.
+  SUB-R08: The catalog version used for a subscription operation is resolved by the operation effective date, not by upload order.
+  SUB-R09: Subscription transition types are CREATE, TRANSFER, CHANGE, CANCEL, UNCANCEL, UNDO_CHANGE, PHASE, BCD_CHANGE, QUANTITY_CHANGE and blocking-driven billing transitions.
+  SUB-R10: BCD_CHANGE and QUANTITY_CHANGE events take effect at their effective date and feed the next billing cycle day and quantity lookups.
+  SUB-R11: Creating or changing to a plan that would exceed the bundle's allowed add-on count is rejected.
+  SUB-R12: Change plan, cancel and uncancel support dry-run validation that reports the result without persisting transitions.
+  SUB-R13: Subscription and bundle external keys are rejected when they exceed the configured maximum length.
+  SUB-R14: Junction billing events are derived from subscription transitions intersected with entitlement blocking states.
+  SUB-R15: The bill cycle day can be inherited from account or bundle alignment and overridden per subscription through BCD_CHANGE events.
+use_cases:
+  SUB-UC01:
+    priority: P1
+    story: Integrator creates a bundle with a base subscription and an add-on
+    rules:
+    - SUB-R01
+    - SUB-R02
+    - SUB-R03
+    - SUB-R04
+    acceptance:
+    - Given an account without bundles, when the integrator creates a bundle with a base plan and an add-on, then both subscriptions become active
+    - Given a bundle that already has a base subscription, when the integrator adds another base subscription, then creation is rejected
+    - Given a bundle with no base subscription, when the integrator tries to add an add-on, then creation is rejected
+  SUB-UC02:
+    priority: P1
+    story: Integrator changes a subscription plan with a billing policy
+    rules:
+    - SUB-R06
+    - SUB-R07
+    - SUB-R08
+    - SUB-R11
+    - SUB-R12
+    acceptance:
+    - Given an active subscription, when the integrator changes plan with END_OF_TERM policy and charged-through date is in the future, then the change takes effect at that date
+    - Given a change whose effective date precedes the current phase start, when it is requested, then the effective date is clamped to the phase start
+    - Given a dry-run change request, when it is evaluated, then the resulting events are returned without persisting them
+  SUB-UC03:
+    priority: P2
+    story: Integrator cancels and later uncancels a subscription before the cancellation date
+    rules:
+    - SUB-R06
+    - SUB-R09
+    acceptance:
+    - Given an active subscription, when the integrator cancels with IMMEDIATE policy, then a CANCEL transition is recorded at now
+    - Given a future cancellation, when the integrator uncancels before that date, then the cancellation transition is superseded
+  SUB-UC04:
+    priority: P2
+    story: Integrator adjusts bill cycle day and quantity mid-subscription
+    rules:
+    - SUB-R05
+    - SUB-R10
+    - SUB-R15
+    acceptance:
+    - Given an active subscription, when the integrator sets a new BCD, then a BCD_CHANGE event takes effect at the aligned date
+    - Given a quantity-based plan, when the integrator updates the quantity, then QUANTITY_CHANGE events apply from the effective date onward
+  SUB-UC05:
+    priority: P3
+    story: Billing admin migrates existing subscriptions into Kill Bill
+    rules:
+    - SUB-R08
+    - SUB-R09
+    acceptance:
+    - Given migrated subscriptions, when billing events are computed, then TRANSFER transitions mark the start of billing for each migrated subscription
+edge_cases:
+- Change requested before current phase start -> SUB-R07
+- Effective date with sub-millisecond precision -> SUB-R05
+- Catalog price changed between request and effective date -> SUB-R08
+- Pending change plan exists and a second change is requested -> SUB-R09

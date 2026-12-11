@@ -1,0 +1,145 @@
+domain: federation
+prefix: FED
+summary: ActivityPub federation - signature-gated inboxes, typed processing queues, outbound delivery circuit breaker and remote follow handshake.
+patterns: [strategy, embedded-queue]
+pattern_details:
+  strategy:
+    roles:
+      context: App\Util\ActivityPub\Inbox
+      strategy: per-verb handler traits (HandlesCreates, HandlesFollows, HandlesLikes, HandlesDeletes, HandlesUpdates, ...)
+      impls: [HandlesAnnouncements, HandlesBlocks, HandlesCreates, HandlesDeletes, HandlesFeatureRequests, HandlesFlags, HandlesFollows, HandlesLikes, HandlesMoves, HandlesQuoteRequests, HandlesStories, HandlesUndos, HandlesUpdates]
+    evidence: ["app/Util/ActivityPub/Inbox.php", "app/Util/ActivityPub/Inbox/"]
+    note: "handleVerb() switches on activity type and delegates to a Handles* trait after a per-type Validator check"
+  embedded-queue:
+    roles:
+      queue: Laravel queue (ShouldQueue jobs)
+      jobs: [InboxPipeline\InboxWorker, InboxPipeline\InboxValidator, InboxPipeline\ActivityHandler, InboxPipeline\DeleteWorker, Federation\DeliverActivityChunk, Federation\DeliverStatusDeleteActivity, Federation\FanoutAccountDeleteActivity]
+    evidence: ["app/Jobs/InboxPipeline/", "app/Jobs/Federation/"]
+    note: "inbound inbox processing and outbound delivery run as queued jobs with per-host backoff"
+entities:
+  Instance:
+  - id
+  - domain
+  - unlisted
+  - banned
+  - auto_nsfw
+  - delivery_failures
+  - delivery_timeout
+  - delivery_next_after
+  - delivery_down_since
+  - delivery_failed_at
+  ActorKey:
+  - id
+  - profile_id
+  - key_id
+  - public_key
+  InstanceActor:
+  - id
+  - inbox_url
+  - public_key
+states:
+  Instance: closed -> failing -> open -> half_open -> closed ; failing -> failed -> half_open
+permissions:
+  remote_actor:
+  - deliver_activity
+  - fetch_objects
+  - sign_requests
+  user:
+  - interact_federated
+  admin:
+  - manage_federation_flags
+rules:
+  FED-R01: Inbox endpoints require federation enabled and a parsable HTTP signature; unsigned or unparsable requests
+    answer 401 before any payload is read.
+  FED-R02: An inbound payload without an activity id is ignored, and activities whose id domain is instance-banned are
+    dropped silently before dispatch.
+  FED-R03: "Inbound work is dispatched onto typed queues by kind: Follow and Accept to the follow queue, Delete routed
+    to inbox, delete or story queues by object type, and everything else to the high or shared queues."
+  FED-R04: A Delete activity fast-paths only when the target Person remote_url or Tombstone object id is already known
+    locally; otherwise it is acknowledged without dispatch.
+  FED-R05: Outbound activities are delivered as signed POSTs to each recipient's shared inbox falling back to its
+    inbox_url, signed by the local actor's private key.
+  FED-R06: Per-host delivery health counts consecutive failures; reaching 5 marks the host for exponential backoff
+    doubling from 1 hour up to a 24 hour ceiling.
+  FED-R07: A host continuously down for over 7 days is marked permanently failed, and any response below HTTP 500,
+    including 4xx, clears its failure state.
+  FED-R08: An inbound activity from a failed host revives it for a new probe at most once per 24 hours.
+  FED-R09: A host in backoff admits a single probe delivery so recovery can be detected before normal fan-out resumes.
+  FED-R10: Signed object fetches on protected endpoints are verified against the signing actor's stored or refetched
+    public key.
+  FED-R11: A remote follow sends a signed Follow activity when remote follows are enabled, and a remote Accept converts
+    the pending follow request into a follower row while an Undo removes it.
+  FED-R12: Webfinger and nodeinfo endpoints are toggleable and answer 404 when disabled.
+  FED-R13: Local actors keep a private key for signing outbound requests while remote profiles store the actor's public
+    key for verification.
+  FED-R14: Local stories federate as Story activities, and remote story objects, views, replies and deletes travel on
+    dedicated story pipelines.
+  FED-R15: A reply to a remote status references the parent's object id, never its permalink, so threading survives
+    implementations that cannot resolve permalink URLs.
+use_cases:
+  FED-UC01:
+    priority: P1
+    story: Remote instance delivers a signed activity
+    rules:
+    - FED-R01
+    - FED-R02
+    - FED-R03
+    acceptance:
+    - Given a correctly signed Create activity, when it arrives at the inbox, then it is dispatched to the high queue
+    - Given an unsigned request, when it arrives, then the inbox answers 401
+    - Given a payload without an id, when it arrives, then it is ignored without dispatch
+    - Given an activity from a banned domain, when it arrives, then it is dropped silently
+  FED-UC02:
+    priority: P1
+    story: Local post fans out to remote followers
+    rules:
+    - FED-R05
+    - FED-R06
+    acceptance:
+    - Given followers on remote inboxes, when a post publishes, then one signed delivery is queued per inbox URL
+    - Given a follower on a failing host, when the post publishes, then the delivery is skipped per the circuit breaker
+  FED-UC03:
+    priority: P1
+    story: Delivery survives a flaky remote host
+    rules:
+    - FED-R06
+    - FED-R07
+    - FED-R09
+    acceptance:
+    - Given 5 consecutive failures, when the next fan-out runs, then the host is skipped until its backoff expires
+    - Given 7 days of continuous failure, when the tracker runs, then the host is marked permanently failed
+    - Given a 4xx response, when delivery completes, then the failure state is cleared as a reachable answer
+    - Given a host in backoff, when a probe slot opens, then one delivery may test the host
+  FED-UC04:
+    priority: P1
+    story: Remote follow handshake completes
+    rules:
+    - FED-R11
+    - FED-R13
+    acceptance:
+    - Given remote follows enabled, when a local user follows a remote account, then a signed Follow goes to the
+      target's shared inbox
+    - Given a pending remote request, when the Accept arrives, then it becomes a follower row
+    - Given the user unfollows, when the action runs, then an Undo is delivered
+  FED-UC05:
+    priority: P2
+    story: Failed host revives on inbound traffic
+    rules:
+    - FED-R08
+    acceptance:
+    - Given a permanently failed host, when a valid inbound activity arrives from it, then it is revived for a probe
+      within its daily cooldown
+  FED-UC06:
+    priority: P2
+    story: Remote story is delivered to followers
+    rules:
+    - FED-R14
+    acceptance:
+    - Given a new local story, when fan-out runs, then a Story activity reaches follower inboxes
+    - Given a remote story view or reply, when it arrives, then it is processed on the story pipeline
+edge_cases:
+- A Delete for a never-seen Person is acknowledged without dispatch to avoid useless work -> FED-R04
+- A 4xx response counts as reachable proof of life and resets the circuit breaker -> FED-R07
+- A failed domain self-heals only through inbound traffic, at most once per day -> FED-R08
+- Disabled webfinger or nodeinfo returns 404 so the instance can run unfederated -> FED-R12
+- Threading a reply uses the remote parent's object id because permalinks do not resolve as ids -> FED-R15

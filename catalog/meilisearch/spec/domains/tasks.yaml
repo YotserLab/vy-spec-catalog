@@ -1,0 +1,88 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: tasks
+prefix: TSK
+summary: "Asynchronous task queue: every mutating operation registers a task that moves through enqueued, processing and a terminal status, with autobatching, filtering, cancellation and deletion."
+patterns: [state-machine, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      context: Task
+      states: [enqueued, processing, succeeded, failed, canceled]
+    evidence: ["crates/meilisearch-types/src/tasks/mod.rs", "crates/index-scheduler/src/queue/tasks.rs"]
+    note: "Kind enum defines task kinds; status column drives enqueued -> processing -> terminal transitions"
+  embedded-queue:
+    roles:
+      queue: IndexScheduler
+      batcher: Autobatcher
+      processor: process_batch
+    evidence: ["crates/index-scheduler/src/scheduler/autobatcher.rs", "crates/index-scheduler/src/scheduler/process_batch.rs", "crates/index-scheduler/src/queue/batches.rs"]
+    note: "in-process scheduler batches consecutive same-index tasks and commits or aborts them"
+entities:
+  Task:
+    - uid
+    - index_uid
+    - kind
+    - status
+    - enqueued_at
+    - started_at
+    - finished_at
+    - error
+  TaskDetails:
+    - received_documents
+    - indexed_documents
+    - primary_key
+    - updated_at
+    - canceled_by
+  Batch:
+    - task_ids
+    - kind
+    - index_uid
+states:
+  Task: enqueued -> processing -> succeeded | failed | canceled
+  Batch: formed -> processed -> committed | aborted
+permissions:
+  operator:
+    - list_tasks
+    - get_task
+    - cancel_tasks
+    - delete_tasks
+rules:
+  TSK-R01: Every API operation that changes state or runs asynchronously registers a task; the response returns a task uid that clients poll via GET /tasks or GET /indexes/{uid}/tasks.
+  TSK-R02: Task status transitions are enqueued, processing, then exactly one terminal state of succeeded, failed or canceled.
+  TSK-R03: Consecutive enqueued tasks affecting the same index are autobatched into a single batch when their kinds are compatible, such as document additions or settings updates.
+  TSK-R04: A batch stops accumulating when a task cannot be batched with the current kind, when index creation mismatches, or when a document import carries a different primary key than the batch.
+  TSK-R05: When a batch fails or hits a stop reason, the tasks it contains fail together and the error is recorded per task.
+  TSK-R06: Only enqueued tasks can be canceled; tasks already processing cannot be canceled through the task cancelation API.
+  TSK-R07: Canceling upgrade-database tasks also cancels failed or enqueued upgrade tasks so a failed upgrade can be rolled back.
+  TSK-R08: Only tasks in a terminal state (succeeded, failed or canceled) can be deleted from the task store.
+  TSK-R09: Task listing supports filters on index uids, statuses, kinds, task uids, canceled-by uid and enqueue time, with limit/offset pagination and sortable fields.
+  TSK-R10: Task details expose per-kind progress such as received_documents, indexed_documents, primary_key and error information for debugging.
+  TSK-R11: Index-scoped operations that create an index implicitly (first document addition or settings update) register the same task kinds as explicit index creation.
+  TSK-R12: Task cancelation and task deletion are themselves registered as tasks, keeping the queue history auditable.
+  TSK-R13: Webhooks register URLs with optional headers that are called with the task result when a task finishes; URLs and header names/values are validated at registration.
+use_cases:
+  TSK-UC01:
+    priority: P1
+    story: Client submits a document addition and polls until it is indexed
+    rules: [TSK-R01, TSK-R02, TSK-R10]
+    acceptance:
+      - "Given a document addition request, when it returns, then the response carries a task uid in enqueued status"
+      - "Given the scheduler processes the task, when polling GET /tasks/{uid}, then status moves to succeeded with indexed_documents counted"
+  TSK-UC02:
+    priority: P1
+    story: Operator cancels a backlog of enqueued document imports
+    rules: [TSK-R06, TSK-R09, TSK-R12]
+    acceptance:
+      - "Given enqueued documentAdditionOrUpdate tasks, when a taskCancelation with a matching filter is registered, then matched enqueued tasks transition to canceled"
+      - "Given a task already processing, when cancelation targets it, then it is not canceled"
+  TSK-UC03:
+    priority: P2
+    story: Operator inspects why a batch failed
+    rules: [TSK-R04, TSK-R05, TSK-R10]
+    acceptance:
+      - "Given two consecutive document imports with different primary keys, when autobatching runs, then the second task fails the batch with a primary key mismatch error"
+      - "Given a failed task, when GET /tasks/{uid} is called, then details show the error and partial progress"
+edge_cases:
+  - "A processing task cannot be canceled mid-flight; only enqueued tasks are cancelable -> TSK-R06"
+  - "Deleting a task that is still enqueued or processing is rejected; only terminal tasks are deletable -> TSK-R08"

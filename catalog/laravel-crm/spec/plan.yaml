@@ -1,0 +1,183 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP 8.3 + Laravel 12, modular monolith under packages/Webkul/{Lead,Contact,Activity,Quote,User,Automation,...}"
+  data_access: "Eloquent models behind repositories bound via contracts in each module's service provider"
+  database: "MySQL (DB_CONNECTION=mysql) with JSON columns for attributes, emails and conditions"
+  queue: "Laravel queue (QUEUE_CONNECTION=sync by default, Redis/database drivers supported) for mail and notifications"
+  frontend: "server-rendered Blade admin views with JS assets bundled by Vite"
+  money: "decimal(12,4) columns for all money fields (NF01)"
+decisions:
+  D01:
+    decision: "The CRM is a modular monolith: each domain lives in packages/Webkul/<Module> with its own providers, repositories, routes and migrations"
+    because: "modules must be installable and upgradable independently while sharing the Laravel container (upstream convention)"
+    rejected: "a single flat app/ tree or separate services per domain"
+    accepted_loss: "cross-module calls still share one process and database"
+    revisit_when: "a module needs independent deployment"
+  D02:
+    decision: "Record visibility is resolved through the owner's view_permission data scope (global, group, individual) inside queries"
+    because: "out-of-scope records must be invisible in listings and denied on write, not just hidden in the UI (NF02, LEAD-R11, USR-R04, USR-R05)"
+    rejected: "UI-level filtering or post-query checks only"
+    accepted_loss: "every query must compute authorized owner ids"
+    revisit_when: "row-level security moves enforcement into the database"
+  D03:
+    decision: "Entity lifecycle side effects are captured as 'system' activities via a model trait on create/update/delete"
+    because: "audit history must be automatic and attached to the entity without per-controller code (NF05, ACT-R05, ACT-R06, CON-R10)"
+    rejected: "explicit logging calls in each controller"
+    accepted_loss: "activity rows are written synchronously inside the request"
+    revisit_when: "audit volume requires asynchronous or append-only storage"
+  D04:
+    decision: "Automation workflows are evaluated synchronously inside entity event dispatch, in repository order, with per-workflow exception isolation"
+    because: "workflow effects (tags, notes, emails, webhooks) must observe the committed entity state deterministically (WFL-R08, WFL-R09)"
+    rejected: "a queue-based workflow engine with eventual execution"
+    accepted_loss: "slow email/webhook actions lengthen the triggering request"
+    revisit_when: "workflow latency or volume demands queued execution"
+  D05:
+    decision: "Client-submitted item money fields are validated as non-negative numerics and persisted without server-side recomputation"
+    because: "quote and lead totals are stored client-computed values; the server trusts validated input for compatibility (NF01, QUO-R04, QUO-R05)"
+    rejected: "recomputing all totals server-side on every write"
+    accepted_loss: "malformed or stale client totals can be persisted"
+    revisit_when: "upstream moves to server-authoritative totals"
+data_model:
+  Activity:
+    fields: [id, title, type, location, comment, additional, scheduleFrom, scheduleTo, isDone, userId]
+    relations:
+    - {to: Participant, kind: one-to-many, via: activityId}
+    - {to: ActivityFile, kind: one-to-many, via: activityId}
+    - {to: User, kind: many-to-one, via: userId}
+  Participant:
+    fields: [id, activityId, userId, personId]
+    relations:
+    - {to: Activity, kind: many-to-one, via: activityId}
+    - {to: User, kind: many-to-one, via: userId}
+    - {to: Person, kind: many-to-one, via: personId}
+  ActivityFile:
+    fields: [id, activityId]
+    relations:
+    - {to: Activity, kind: many-to-one, via: activityId}
+  Person:
+    fields: [id, name, emails, contactNumbers, jobTitle, userId, organizationId, uniqueId]
+    relations:
+    - {to: Organization, kind: many-to-one, via: organizationId}
+    - {to: User, kind: many-to-one, via: userId}
+    - {to: Tag, kind: many-to-many, via: person_tag}
+    - {to: Lead, kind: one-to-many, via: personId}
+    - {to: Quote, kind: one-to-many, via: personId}
+  Organization:
+    fields: [id, name, address, userId]
+    relations:
+    - {to: Person, kind: one-to-many, via: organizationId}
+    - {to: User, kind: many-to-one, via: userId}
+  Tag:
+    fields: [id, name, color, userId]
+    relations:
+    - {to: Person, kind: many-to-many, via: person_tag}
+    - {to: Lead, kind: many-to-many, via: lead_tag}
+    - {to: User, kind: many-to-one, via: userId}
+  Lead:
+    fields: [id, title, description, leadValue, status, lostReason, expectedCloseDate, closedAt, userId, personId, leadSourceId, leadTypeId, leadPipelineId, leadPipelineStageId, createdAt]
+    relations:
+    - {to: Person, kind: many-to-one, via: personId}
+    - {to: User, kind: many-to-one, via: userId}
+    - {to: Pipeline, kind: many-to-one, via: leadPipelineId}
+    - {to: Stage, kind: many-to-one, via: leadPipelineStageId}
+    - {to: LeadProduct, kind: one-to-many, via: leadId}
+    - {to: Tag, kind: many-to-many, via: lead_tag}
+    - {to: Quote, kind: many-to-many, via: quote_lead}
+  Pipeline:
+    fields: [id, name, rottenDays, isDefault]
+    relations:
+    - {to: Stage, kind: one-to-many, via: leadPipelineId}
+    - {to: Lead, kind: one-to-many, via: leadPipelineId}
+  Stage:
+    fields: [id, code, name, probability, sortOrder, leadPipelineId]
+    relations:
+    - {to: Pipeline, kind: many-to-one, via: leadPipelineId}
+    - {to: Lead, kind: one-to-many, via: leadPipelineStageId}
+  LeadProduct:
+    fields: [id, leadId, productId, amount, quantity, price]
+    relations:
+    - {to: Lead, kind: many-to-one, via: leadId}
+  Quote:
+    fields: [id, subject, description, billingAddress, shippingAddress, discountPercent, discountAmount, taxAmount, adjustmentAmount, subTotal, grandTotal, expiredAt, userId, personId, createdAt]
+    relations:
+    - {to: Person, kind: many-to-one, via: personId}
+    - {to: User, kind: many-to-one, via: userId}
+    - {to: QuoteItem, kind: one-to-many, via: quoteId}
+    - {to: Lead, kind: many-to-many, via: quote_lead}
+  QuoteItem:
+    fields: [id, quoteId, productId, name, quantity, price, total, discountAmount, taxAmount, finalTotal]
+    relations:
+    - {to: Quote, kind: many-to-one, via: quoteId}
+  User:
+    fields: [id, name, email, image, password, apiToken, roleId, status, viewPermission, createdBy]
+    relations:
+    - {to: Role, kind: many-to-one, via: roleId}
+    - {to: Group, kind: many-to-many, via: user_group}
+    - {to: Activity, kind: one-to-many, via: userId}
+    - {to: Lead, kind: one-to-many, via: userId}
+    - {to: Quote, kind: one-to-many, via: userId}
+    - {to: Person, kind: one-to-many, via: userId}
+  Role:
+    fields: [id, name, description, permissionType, permissions, createdBy]
+    relations:
+    - {to: User, kind: one-to-many, via: roleId}
+  Group:
+    fields: [id, name, description]
+    relations:
+    - {to: User, kind: many-to-many, via: user_group}
+  UserGroup:
+    fields: [userId, groupId]
+    relations:
+    - {to: User, kind: many-to-one, via: userId}
+    - {to: Group, kind: many-to-one, via: groupId}
+  Workflow:
+    fields: [id, name, description, entityType, event, conditionType, conditions, actions]
+    relations:
+    - {to: Webhook, kind: one-to-many, via: trigger_webhook}
+  Webhook:
+    fields: [id, name, url, payload]
+    relations: []
+contracts:
+  crm_api:
+    kind: http
+    producer: browser_clients
+    consumers: [leads, quotes, contacts, activities, workflows, users]
+    idempotency: "entity updates are applied per record id; quick-add flows create-or-reuse inline persons deterministically (LEAD-R08, QUO-R02)"
+    rules: [LEAD-R04, QUO-R01, CON-R01, ACT-R02, USR-R03, USR-R06]
+  workflow_dispatch:
+    kind: event
+    producer: [leads, quotes, contacts, activities]
+    consumers: [workflows]
+    idempotency: "workflows match on entity_type plus event name and run in repository order on every dispatch (WFL-R01, WFL-R09)"
+    on_failure: "an exception inside one workflow's actions is caught and logged so remaining workflows and the request continue (WFL-R08)"
+    rules: [WFL-R01, WFL-R02, WFL-R08, WFL-R09]
+  webhook_delivery:
+    kind: event
+    producer: workflows
+    consumers: [webhook_endpoints]
+    idempotency: "each trigger_webhook action dispatches the entity payload once per matching workflow evaluation (WFL-R07)"
+    on_failure: "delivery failures are reported and do not fail the triggering request (WFL-R07)"
+    rules: [WFL-R07]
+  email_actions:
+    kind: job
+    producer: [workflows, users]
+    consumers: [mail_transport]
+    idempotency: "email actions resolve a template, replace placeholders and queue one message per action evaluation (WFL-R06)"
+    on_failure: "a missing template skips the send and delivery failures are reported without failing the request (WFL-R06, USR-R11)"
+    rules: [WFL-R03, WFL-R06, USR-R11]
+  quote_pdf:
+    kind: job
+    producer: quotes
+    consumers: [pdf_renderer]
+    idempotency: "the PDF is named Quote_<subject>_<creation date> and regenerated per render request (QUO-R09)"
+    on_failure: "na: rendering errors surface to the requester; no persisted artifact to reconcile"
+    rules: [QUO-R09]
+  activity_audit_trail:
+    kind: event
+    producer: [leads, quotes, contacts]
+    consumers: [activities]
+    idempotency: "one system activity per changed attribute set per update, capturing old and new values (ACT-R05, CON-R10)"
+    on_failure: "na: activity logging runs inside the same request; a failure aborts with the record change"
+    rules: [ACT-R05, ACT-R06, CON-R10]
+external: [browser_clients, webhook_endpoints, mail_transport, pdf_renderer]
+structure: "Laravel app: packages/Webkul/<Module>/src (Admin, Lead, Contact, Activity, Quote, User, Automation, Attribute, Core), routes/, resources/views, database/migrations"

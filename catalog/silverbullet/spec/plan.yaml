@@ -1,0 +1,135 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Rust server (server/) exposing HTTP file API, WebSocket sync, auth and SSR; serves the prebuilt client bundle"
+  frontend: "TypeScript client on CodeMirror 6 + Preact, bundled with esbuild"
+  scripting: "Space Lua plugs executed in a headless-Chrome/Deno runtime"
+  storage: "plain filesystem folders holding Markdown files plus a git-backed revision store"
+  sharing: "pluggable ShareProvider implementations over HTTPS, GitHub API and git remotes"
+decisions:
+  D01:
+    decision: "Keep space content as plain Markdown files in a folder as the canonical store"
+    because: "Offline-first requirement (NF01, SY-R01): files are the source of truth, the object index is derived state rebuildable via reindex (NF04)"
+    rejected: "Embedded database as canonical store"
+    accepted_loss: "No ad-hoc queries without the derived index; concurrent same-word edits need conflict UI (SY-R05)"
+    revisit_when: "Multi-writer collaboration needs finer-grained merge than file-level sync"
+  D02:
+    decision: "Sync via hashed file comparison over WebSocket/HTTP with ~2s save throttle"
+    because: "NF01 throttling and SY-R02/SY-R09 define the wire behavior; cheap to reconcile offline edits"
+    rejected: "Full operational-transform or CRDT sync protocol"
+    accepted_loss: "Same-word concurrent edits surface as in-editor conflicts instead of auto-merge (SY-R05)"
+    revisit_when: "Real-time multi-cursor editing becomes a requirement"
+  D03:
+    decision: "Extend the wiki with Space Lua plugs (commands, widgets, syscalls) instead of native plugins"
+    because: "Users script queries, templates and commands without recompiling; plugs are versioned space content (LX rules)"
+    rejected: "Closed set of built-in features only"
+    accepted_loss: "Lua dialect quirks and runtime sandbox limits (headless-Chrome runtime)"
+    revisit_when: "Plug sandbox escapes or performance ceilings block core features"
+  D04:
+    decision: "Share pages through pluggable providers (HTTPS pull, GitHub push/pull, other SilverBullet spaces) with content transforms"
+    because: "SH-R01/SH-R09: one share.uri/share.mode contract covers push, pull and sync destinations"
+    rejected: "Single hard-coded export format"
+    accepted_loss: "Transforms must strip wiki-only syntax per destination (SH-R03, SH-R05)"
+    revisit_when: "A provider needs bidirectional semantics beyond push/pull/sync"
+data_model:
+  Page:
+    fields: [name, frontmatter, tags, content]
+    relations:
+      - {to: Folder, kind: many-to-one, via: name}
+      - {to: PageTemplate, kind: one-to-many, via: page_name}
+  Document:
+    fields: [name, mime_type, size]
+    relations:
+      - {to: Folder, kind: many-to-one, via: name}
+  Folder:
+    fields: [path]
+    relations: []
+  IndexedObject:
+    fields: [ref, tag, tags, itags, inComment, attributes]
+    relations:
+      - {to: Page, kind: many-to-one, via: ref}
+  Relation:
+    fields: [from, to, type]
+    relations:
+      - {to: IndexedObject, kind: many-to-one, via: from}
+  Query:
+    fields: [from, where, group_by, having, order_by, limit, offset, select]
+    relations: []
+  QueryResult:
+    fields: [rows, rendered]
+    relations:
+      - {to: Query, kind: many-to-one, via: query}
+  PageTemplate:
+    fields: [page_name, suggestedName, confirmName, openIfExists, command, key, frontmatter, priority]
+    relations:
+      - {to: Page, kind: many-to-one, via: page_name}
+  SlashTemplate:
+    fields: [page_name, description, priority, contexts]
+    relations: []
+  SpaceLuaScript:
+    fields: [page, code_block, registrations]
+    relations:
+      - {to: Page, kind: many-to-one, via: page}
+  Command:
+    fields: [name, key, mac, source]
+    relations: []
+  Library:
+    fields: [name, contents]
+    relations: []
+  Plug:
+    fields: [bundle, capabilities]
+    relations: []
+  Share:
+    fields: [uri, mode, hash, transform]
+    relations:
+      - {to: ShareProvider, kind: many-to-one, via: uri}
+  ShareProvider:
+    fields: [name, supported_modes]
+    relations:
+      - {to: Share, kind: one-to-many, via: uri}
+  SyncedFile:
+    fields: [path, local_hash, remote_hash, dirty]
+    relations: []
+  SyncConflict:
+    fields: [path, local_version, remote_version]
+    relations:
+      - {to: SyncedFile, kind: many-to-one, via: path}
+contracts:
+  file_api:
+    kind: http
+    producer: sync
+    consumers: [wiki, index, extensions]
+    idempotency: "File reads GET/HEAD and writes PUT/PATCH/DELETE on /.fs/; path rules and dot-path denial per SY-R09/SY-R10"
+    rules: [SY-R09, SY-R10, PG-R01]
+  realtime_sync:
+    kind: event
+    producer: sync
+    consumers: [sync, wiki]
+    idempotency: "Throttled ~2s saves; merge is hash/word based and conflicts are written as resolvable in-editor conflicts (SY-R05)"
+    on_failure: "Offline edits stay in IndexedDB and reconcile on reconnect; unresolved same-word conflicts surface to the user (SY-R01, SY-R05)"
+    rules: [SY-R01, SY-R02, SY-R05, SY-R06]
+  share_push_pull:
+    kind: http
+    producer: sharing
+    consumers: [wiki, "GitHub", "remote SilverBullet space", "HTTPS endpoint"]
+    idempotency: "share.hash records agreed content for pull/sync; push compares against remote directly and strips share.* keys (SH-R02, SH-R03)"
+    on_failure: "Failed push leaves local page unchanged; share.* frontmatter can be removed via Unshare (SH-R08)"
+    rules: [SH-R01, SH-R02, SH-R03, SH-R09, SH-R10]
+  github_auth:
+    kind: http
+    producer: sharing
+    consumers: ["GitHub"]
+    idempotency: "Device-code or personal-access-token sign-in; token reuse per SH-R10"
+    rules: [SH-R10]
+  lua_runtime:
+    kind: job
+    producer: extensions
+    consumers: [query, index, templates]
+    idempotency: "Space Lua queries/templates are evaluated on demand against the derived index; reindex rebuilds state (NF04)"
+    on_failure: "A failing plug command/script logs an error and does not corrupt space files"
+    rules: [QY-R01, IX-R04, LX-R01]
+external:
+  - "GitHub"
+  - "remote SilverBullet space"
+  - "HTTPS endpoint"
+  - "git remote"
+structure: "client/ TypeScript frontend, server/ Rust backend, plugs/ Space Lua plugs, libraries/ bundled Lua libraries"

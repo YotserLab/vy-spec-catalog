@@ -1,0 +1,370 @@
+stack:
+  ingest: distributor -> ingester ring via memberlist gossip with HA replica dedup
+  storage: TSDB blocks in object storage with compaction ladder (2h, 12h, 24h) and store-gateway + bucket index
+  query: query-frontend splits and caches queries; queriers read ingesters and blocks
+  rules: ruler evaluates recording and alerting rules per tenant
+  tenancy: tenant ID resolved at the distributor; per-tenant limits on ingestion, series and queries
+  cache: memcached for query results, chunk references and metadata
+decisions:
+  D01:
+    decision: Ring-based replication with HA pairs and deduplication
+    because: NF01 per-tenant rate limits plus constraints.infra_forbidden (no per-tenant dedicated databases) force shared
+      ingester storage
+    rejected: per-tenant sharded stores
+    accepted_loss: duplicate samples across HA replicas need dedup logic
+    revisit_when: exactly-once ingest becomes a hard requirement
+  D02:
+    decision: Immutable TSDB blocks in object storage with a compaction ladder
+    because: NF02 range ladder defaults 2h/12h/24h and each range must divide the previous; constraints.infra_allowed lists
+      object storage
+    rejected: local-disk-only TSDB
+    accepted_loss: query fan-out to store-gateways adds latency
+    revisit_when: latency SLAs drop below the smallest block range
+  D03:
+    decision: Tenant ID resolved once at the distributor and enforced everywhere
+    because: NF04 every metric, log line and error attributable to tenant ID for quota accounting
+    rejected: trusted tenant header passed through to storage
+    accepted_loss: auth layer must resolve and validate tenant per request
+    revisit_when: multi-tenant federation changes the trust model
+  D04:
+    decision: Ruler evaluates rules per tenant and forwards alerts to Alertmanager
+    because: rules are tenant-scoped like all other resources
+    rejected: client-side or per-querier rule evaluation
+    accepted_loss: ruler needs HA to avoid double-firing
+    revisit_when: tenant-managed rule volume grows
+data_model:
+  WriteRequest:
+    fields:
+    - protocol
+    - tenant_id
+    - timeseries
+    - metadata
+    - exemplars
+    relations:
+    - to: Series
+      kind: one-to-many
+      via: timeseries
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+  Series:
+    fields:
+    - labels
+    - samples
+    - native_histograms
+    - exemplars
+    relations: []
+  ValidationResult:
+    fields:
+    - rejected_samples
+    - first_error
+    - discarded_reasons
+    relations: []
+  TenantLimit:
+    fields:
+    - ingestion_rate
+    - ingestion_burst_size
+    - max_global_series_per_user
+    - out_of_order_window
+    - creation_grace_period
+    relations: []
+  HAReplica:
+    fields:
+    - cluster
+    - replica
+    - accepted
+    - last_seen
+    relations: []
+  QueryRequest:
+    fields:
+    - tenant_id
+    - query
+    - time_range
+    - step
+    - shard_count
+    relations:
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+    - to: QuerySplit
+      kind: one-to-many
+      via: shard_count
+  QuerySplit:
+    fields:
+    - interval
+    - shard
+    - cache_key
+    relations: []
+  QueryResult:
+    fields:
+    - series
+    - stats
+    relations: []
+  QueryLimit:
+    fields:
+    - max_chunks_per_query
+    - max_fetched_series_per_query
+    - max_blocks_per_store_request
+    - max_query_lookback
+    - max_query_parallelism
+    relations: []
+  BlockIndex:
+    fields:
+    - tenant_id
+    - block_id
+    - loaded
+    relations:
+    - to: Block
+      kind: many-to-one
+      via: block_id
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+  RuleGroup:
+    fields:
+    - tenant_id
+    - name
+    - interval
+    - rules
+    - last_evaluation
+    relations:
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+    - to: AlertingRule
+      kind: one-to-many
+      via: rules
+    - to: RecordingRule
+      kind: one-to-many
+      via: rules
+  AlertingRule:
+    fields:
+    - expr
+    - for_duration
+    - labels
+    - annotations
+    relations:
+    - to: RuleGroup
+      kind: many-to-one
+      via: rules
+  RecordingRule:
+    fields:
+    - record
+    - expr
+    - labels
+    relations:
+    - to: RuleGroup
+      kind: many-to-one
+      via: rules
+  RuleNamespace:
+    fields:
+    - tenant_id
+    - groups
+    relations:
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+    - to: RuleGroup
+      kind: one-to-many
+      via: groups
+  Block:
+    fields:
+    - id
+    - tenant_id
+    - time_range
+    - source
+    - deletion_mark
+    relations:
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+    - to: CompactionJob
+      kind: one-to-many
+      via: id
+  CompactionJob:
+    fields:
+    - tenant_id
+    - level
+    - source_blocks
+    - status
+    relations:
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+    - to: Block
+      kind: many-to-many
+      via: source_blocks
+  BucketIndex:
+    fields:
+    - tenant_id
+    - blocks
+    - deletion_marks
+    relations:
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+  RetentionPolicy:
+    fields:
+    - tenant_id
+    - retention_period
+    relations:
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+  Tenant:
+    fields:
+    - id
+    - limits
+    - federation
+    - deletion_mark
+    relations:
+    - to: TenantLimit
+      kind: one-to-one
+      via: limits
+    - to: TenantDeletionMark
+      kind: one-to-many
+      via: id
+    - to: RetentionPolicy
+      kind: one-to-many
+      via: tenant_id
+    - to: Block
+      kind: one-to-many
+      via: tenant_id
+    - to: RuleNamespace
+      kind: one-to-many
+      via: tenant_id
+  TenantLimitOverrides:
+    fields:
+    - ingestion_rate
+    - max_global_series_per_user
+    - compactor_blocks_retention_period
+    - query_limits
+    relations: []
+  TenantDeletionMark:
+    fields:
+    - tenant_id
+    - marked_at
+    - cleanup_completed
+    relations:
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+contracts:
+  remote-write:
+    kind: queue
+    producer:
+    - prometheus
+    - otel-collectors
+    consumers:
+    - ingestion
+    idempotency: HA replica pairs dedup identical samples; out-of-order window bounds reordering
+    on_failure: rejected samples reported per-series; client retries within rate limits
+    rules:
+    - ING-R01
+    - ING-R02
+    - ING-R03
+    - ING-R04
+    - ING-R05
+    - ING-R06
+    - ING-R07
+    - ING-R08
+    - ING-R09
+    - ING-R10
+    - ING-R11
+    - ING-R12
+    - ING-R13
+    - ING-R14
+    - ING-R15
+  query-promql:
+    kind: http
+    producer: grafana
+    consumers:
+    - query
+    idempotency: queries bounded by per-tenant chunk/series/bytes/parallelism limits (NF03)
+    on_failure: limit breach returns partial stats or error; splits retried independently
+    rules:
+    - QRY-R01
+    - QRY-R02
+    - QRY-R03
+    - QRY-R04
+    - QRY-R05
+    - QRY-R06
+    - QRY-R07
+    - QRY-R08
+    - QRY-R09
+    - QRY-R10
+    - QRY-R11
+    - QRY-R12
+  store-blocks:
+    kind: queue
+    producer: storage
+    consumers:
+    - object-storage
+    idempotency: block upload idempotent by block ID; deletion marks respected
+    on_failure: compaction job retries; failed uploads retried by store-gateway
+    rules:
+    - STO-R01
+    - STO-R02
+    - STO-R03
+    - STO-R04
+    - STO-R05
+    - STO-R06
+    - STO-R07
+    - STO-R08
+    - STO-R09
+    - STO-R10
+    - STO-R11
+    - STO-R12
+    - STO-R13
+    - STO-R14
+  evaluate-rules:
+    kind: job
+    producer: rules
+    consumers:
+    - alertmanager
+    idempotency: rule groups evaluated on interval; alerts carry group labels
+    on_failure: failed evaluation retried next interval; ruler failover via replication
+    rules:
+    - RUL-R01
+    - RUL-R02
+    - RUL-R03
+    - RUL-R04
+    - RUL-R05
+    - RUL-R06
+    - RUL-R07
+    - RUL-R08
+    - RUL-R09
+    - RUL-R10
+    - RUL-R11
+    - RUL-R12
+    - RUL-R13
+  resolve-tenant:
+    kind: http
+    producer: tenancy
+    consumers:
+    - ingestion
+    - query
+    - storage
+    idempotency: tenant limits cached per tenant; overrides versioned
+    on_failure: unknown tenant rejected; deletion-marked tenant drains then purges
+    rules:
+    - TEN-R01
+    - TEN-R02
+    - TEN-R03
+    - TEN-R04
+    - TEN-R05
+    - TEN-R06
+    - TEN-R07
+    - TEN-R08
+    - TEN-R09
+    - TEN-R10
+external:
+- prometheus
+- grafana
+- otel-collectors
+- alertmanager
+- object-storage
+- memcached
+structure:
+- spec/
+- dist/ artifacts generated by catalog tooling

@@ -1,0 +1,97 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "Django + Django REST Framework monolith behind a proxy app"
+  db: "PostgreSQL with advisory locks and partial unique indexes on non-deleted rows"
+  jobs: "Celery workers on a Redis broker with django-celery-beat scheduling and django-celery-results state"
+  realtime: "Django Channels over Redis for live updates (out of extracted scope)"
+  client: "React web app plus a separate space/docs app in the pnpm monorepo"
+decisions:
+  D01:
+    decision: "Single Django monolith exposing a REST API for all work objects"
+    because: "issues, cycles and modules share project scoping and benefit from one ORM and admin surface"
+    rejected: "microservices split per work-object domain"
+    accepted_loss: "all domains share one deployable unit and database"
+    revisit_when: "workspace scale demands dedicated services per domain"
+  D02:
+    decision: "Per-project issue sequence assigned inside a transaction holding a PostgreSQL advisory lock"
+    because: "concurrent issue creation must never collide or skip numbers (NF01)"
+    rejected: "sequence columns or application-level counters without locking"
+    accepted_loss: "issue creation serializes briefly per project"
+    revisit_when: "advisory-lock contention shows up under heavy import workloads"
+  D03:
+    decision: "Soft deletion via deleted_at with uniqueness enforced only on non-deleted rows"
+    because: "deleted names can be reused while history is preserved (NF03)"
+    rejected: "hard deletes with audit tables"
+    accepted_loss: "every unique constraint needs a partial index predicate"
+    revisit_when: "storage growth from soft-deleted rows becomes a problem"
+  D04:
+    decision: "UTC storage with project-timezone interpretation for cycle windows"
+    because: "cycle status and display depend on the project timezone, not the server (NF02)"
+    rejected: "storing cycle datetimes already converted to local time"
+    accepted_loss: "every read path must convert through the project timezone"
+    revisit_when: "projects span multiple timezones as first-class entities"
+data_model:
+  Issue:
+    fields: [id, project_id, parent_id, state_id, name, description_html, description_stripped, priority, point, estimate_point_id, start_date, target_date, sequence_id, sort_order, completed_at, archived_at, is_draft, type_id, external_source, external_id, created_at, updated_at, deleted_at]
+    relations:
+    - {to: State, kind: many-to-one, via: state_id}
+    - {to: Issue, kind: many-to-one, via: parent_id}
+    - {to: IssueRelation, kind: one-to-many, via: issue}
+    - {to: CycleIssue, kind: one-to-many, via: issue_id}
+    - {to: ModuleIssue, kind: one-to-many, via: issue_id}
+  State:
+    fields: [id, project_id, name, color, slug, sequence, group, is_triage, default]
+    relations:
+    - {to: Issue, kind: one-to-many, via: state_id}
+  IssueRelation:
+    fields: [id, issue, related_issue, relation_type]
+    relations:
+    - {to: Issue, kind: many-to-one, via: issue}
+    - {to: Issue, kind: many-to-one, via: related_issue}
+  Cycle:
+    fields: [id, project_id, name, description, start_date, end_date, owned_by_id, sort_order, progress_snapshot, archived_at, timezone, version, created_at, deleted_at]
+    relations:
+    - {to: CycleIssue, kind: one-to-many, via: cycle_id}
+  CycleIssue:
+    fields: [id, issue_id, cycle_id]
+    relations:
+    - {to: Issue, kind: many-to-one, via: issue_id}
+    - {to: Cycle, kind: many-to-one, via: cycle_id}
+  Module:
+    fields: [id, project_id, name, description, status, lead_id, start_date, target_date, sort_order, archived_at, created_at, deleted_at]
+    relations:
+    - {to: ModuleIssue, kind: one-to-many, via: module_id}
+    - {to: ModuleMember, kind: one-to-many, via: module_id}
+  ModuleIssue:
+    fields: [id, module_id, issue_id]
+    relations:
+    - {to: Module, kind: many-to-one, via: module_id}
+    - {to: Issue, kind: many-to-one, via: issue_id}
+  ModuleMember:
+    fields: [id, module_id, member_id]
+    relations:
+    - {to: Module, kind: many-to-one, via: module_id}
+contracts:
+  rest-api:
+    kind: http
+    producer: issues
+    consumers: [plane web client, third-party API clients]
+    idempotency: "sequence ids are unique per project under an advisory lock; updates use optimistic version fields where present"
+    rules: [ISS-R03, ISS-R08, ISS-R10, CYC-R02, MOD-R02]
+  celery-tasks:
+    kind: job
+    producer: issues
+    consumers: [issues]
+    idempotency: "tasks are keyed by entity id; django-celery-results records execution state for dedup"
+    on_failure: "failed tasks retry with Celery backoff and remain inspectable in django-celery-results"
+    rules: [ISS-R05, CYC-R09]
+external:
+- plane web client
+- third-party API clients
+- SMTP server
+structure:
+- apps/api: Django project with plane app modules for issues, cycles and modules
+- apps/web: React frontend for boards, cycles and modules
+- apps/space: collaborative docs app (out of extracted scope)
+- apps/live: Django Channels realtime service (out of extracted scope)
+- deployments: docker-compose and helm-style deployment manifests

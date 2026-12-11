@@ -1,0 +1,74 @@
+domain: webhooks
+prefix: WBH
+summary: Webhook configuration, delivery policy, retry rules, error classification and delivery logging.
+patterns: [embedded-queue, observer]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: modules\jobs jobsQueue (JobTypes.RetryWebhook, ExecuteAction)
+      processor: modules\jobs\jobs.processor
+    evidence: ["src/modules/jobs/jobs.processor.ts", "src/utils/webhook-invoker.ts", "src/services/noco-jobs.service.ts"]
+    note: "webhook retries and action jobs enqueued and processed by in-app job workers"
+  observer:
+    roles:
+      subject: modules\event-emitter HANDLE_WEBHOOK
+      listeners: [services\hook-handler.service]
+    evidence: ["src/services/hook-handler.service.ts", "src/modules/event-emitter/event-emitter.interface.ts"]
+    note: "model events trigger matching webhook hooks via the event emitter"
+entities:
+  Hook: [id, fk_model_id, title, event, operation, url, headers, notification, timeout, retries, retry_interval, active, condition_filters]
+  HookLog: [id, hook_id, request_payload, response_payload, error, execution_time, created_at, retry_of]
+states:
+  Hook: "active -> paused | deleted"
+  HookLog: "delivering -> succeeded | failed | retrying | dropped"
+permissions:
+  creator: [create_hook, update_hook, delete_hook, test_hook]
+  api_client: [receive_deliveries]
+rules:
+  WBH-R01: Delivery timeout is clamped between 1 and 30 seconds, defaulting to 30 seconds when unset or invalid.
+  WBH-R02: Retries are capped at 10; zero or negative retry settings mean no retries.
+  WBH-R03: Retry interval is clamped between 1 second and 1 hour, defaulting to 60 seconds.
+  WBH-R04: Only network failures, timeouts, HTTP 408, 429 and 5xx responses are retryable; other 4xx responses are never retried.
+  WBH-R05: SSRF-blocked private address errors are never retried.
+  WBH-R06: A Retry-After response header can only lengthen the next retry delay, never shorten the configured interval, and is capped at 1 hour.
+  WBH-R07: Delivery payloads exceeding the configured maximum body size are refused before the HTTP request is made.
+  WBH-R08: Hook logs cap stored request and response bodies at the lesser of the configured maximum body size and 1 megabyte, truncating with a size marker.
+  WBH-R09: Serialized error logs exclude the axios config, request and response objects so full bodies are not duplicated.
+  WBH-R10: A queued retry is dropped when the delivery configuration hash of url, headers or notification changed since the retry was scheduled.
+  WBH-R11: The delivery configuration hash is a sha256 of the stable-sorted serialization of notification, url and headers.
+  WBH-R12: Webhook delivery is executed asynchronously through the jobs system with retry state carried in the job payload.
+use_cases:
+  WBH-UC01:
+    priority: P1
+    story: Creator configures delivery timing within safe bounds
+    rules: [WBH-R01, WBH-R02, WBH-R03]
+    acceptance:
+      - "Given a saved timeout of 90 seconds, when delivery runs, then it executes with a 30 second timeout"
+      - "Given retries set to 50, when delivery runs, then at most 10 retries are attempted"
+      - "Given a retry interval of zero, when delivery runs, then the 60 second default applies"
+  WBH-UC02:
+    priority: P1
+    story: Platform retries transient failures and gives up on client errors
+    rules: [WBH-R04, WBH-R05, WBH-R06]
+    acceptance:
+      - "Given a 500 response, when delivery fails, then a retry is scheduled"
+      - "Given a 404 response, when delivery fails, then no retry is scheduled"
+      - "Given a connection reset, when delivery fails, then it is retried"
+      - "Given a Retry-After of 5 minutes, when rescheduled, then the delay is 5 minutes despite a 60 second configured interval"
+  WBH-UC03:
+    priority: P1
+    story: Operator inspects delivery logs without exhausting memory
+    rules: [WBH-R08, WBH-R09]
+    acceptance:
+      - "Given a 3 megabyte response body, when the log is written, then the stored body is truncated with a size marker"
+      - "Given a delivery error, when serialized, then the log contains no nested request payload copies"
+  WBH-UC04:
+    priority: P2
+    story: Creator edits a hook while a retry is queued
+    rules: [WBH-R10, WBH-R11]
+    acceptance:
+      - "Given the url changed after the retry was queued, when the retry fires, then it is dropped instead of delivering stale configuration"
+edge_cases:
+  - "Payload exceeding maxBodyLength is refused before any socket is opened -> WBH-R07"
+  - "SSRF-blocked private IP failure looks like a network error but must not retry -> WBH-R05"
+  - "Retry-After given as an HTTP date is converted to a delay -> WBH-R06"

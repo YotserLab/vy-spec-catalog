@@ -1,0 +1,122 @@
+domain: alerts
+prefix: ALT
+summary: 'Alert ingestion through the LAPI with allowlist skipping, profile evaluation that derives decisions, plugin fan-out and batched persistence.'
+patterns: [chain-of-responsibility, plugin-architecture]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      chain: controllers.v1.alerts
+      handler: csprofiles.Runtime.EvaluateProfile
+    evidence: ["pkg/csprofiles/csprofiles.go", "pkg/apiserver/controllers/v1/alerts.go"]
+    note: "each alert runs through profiles in order; filter expressions generate decisions and on_success/on_failure/on_error decide break|continue|apply|ignore"
+  plugin-architecture:
+    roles:
+      broker: csplugin.PluginBroker
+      plugins: [notification-slack, notification-http, notification-email, notification-file, notification-sentinel, notification-splunk]
+      notifier: csplugin.notifier
+    evidence: ["pkg/csplugin/broker.go", "pkg/csplugin/watcher.go", "cmd/notification-slack/main.go"]
+    note: "hashicorp/go-plugin processes register in pluginMap; the watcher batches alerts per plugin by time/count thresholds"
+entities:
+  Alert:
+  - id
+  - uuid
+  - machine_id
+  - scenario
+  - scenario_version
+  - scenario_hash
+  - message
+  - source_scope
+  - source_value
+  - events_count
+  - capacity
+  - leakspeed
+  - simulated
+  - kind
+  - started_at
+  - stopped_at
+  - created_at
+  - remediation
+  Profile:
+  - name
+  - filters
+  - decisions
+  - duration_expr
+  - on_success
+  - on_failure
+states:
+  Alert: received -> stored -> flushed | deleted
+permissions:
+  watcher:
+  - post_alerts
+  - read_own_alerts
+  - delete_own_alerts
+  operator:
+  - post_alerts
+  - read_alerts
+  - delete_alerts
+rules:
+  ALT-R01: Alerts are posted by watchers authenticated with JWT; each alert is stamped with the caller's machine ID and a generated UUID.
+  ALT-R02: An alert whose source is allowlisted is skipped entirely before any profile evaluation or storage.
+  ALT-R03: Allowlist checks apply only to IP and range scopes; other scopes are never allowlist-filtered.
+  ALT-R04: Alerts arriving without decisions are evaluated against every profile; each matching profile contributes its decisions.
+  ALT-R05: Alerts that already carry decisions, such as cscli imports, bypass profile evaluation and are stored as remediation alerts.
+  ALT-R06: Profile filters are boolean expressions over the alert; a matching filter triggers the profile's decision templates.
+  ALT-R07: A profile decision inherits the alert's source value and scenario, takes its scope from the profile or falls back to the alert source scope, and its origin is crowdsec plus an optional profile suffix.
+  ALT-R08: Profile on_success break stops evaluating further profiles for the alert; on_failure controls whether errors skip, apply or break.
+  ALT-R09: Alerts matching a profile are forwarded to notification plugins through a channel before storage.
+  ALT-R10: Decisions generated from profiles inherit the simulated flag when the profile decision or the alert is simulated.
+  ALT-R11: Stored alerts are flushed in batches by a scheduled job that removes old alerts without active decisions.
+  ALT-R12: Re-posting an alert with an existing UUID does not duplicate it; only missing associated decisions are added.
+use_cases:
+  ALT-UC01:
+    priority: P1
+    story: Watcher posts a security alert and profiles turn it into decisions
+    rules:
+    - ALT-R01
+    - ALT-R04
+    - ALT-R06
+    - ALT-R07
+    acceptance:
+    - Given a watcher JWT, when it posts an alert without decisions, then profiles evaluate it and matching profiles append decisions before storage
+    - Given an alert matching no profile, when it is stored, then it persists with no decisions
+  ALT-UC02:
+    priority: P1
+    story: Operator imports manual decisions through cscli without profile evaluation
+    rules:
+    - ALT-R05
+    - ALT-R12
+    acceptance:
+    - Given a cscli decision add request, when the alert arrives with its own decision, then profiles are skipped and the alert is stored as remediation
+    - Given a re-posted alert UUID, when it already exists with all decisions, then nothing is duplicated
+  ALT-UC03:
+    priority: P2
+    story: Allowlisted sources never generate alerts
+    rules:
+    - ALT-R02
+    - ALT-R03
+    acceptance:
+    - Given an alert whose IP source is allowlisted, when it is posted, then it is skipped and never stored
+    - Given an alert with a non-IP scope, when checked against allowlists, then the allowlist does not apply
+  ALT-UC04:
+    priority: P2
+    story: Notification plugins receive matched alerts
+    rules:
+    - ALT-R08
+    - ALT-R09
+    acceptance:
+    - Given a profile that matches with on_success break, when the alert is evaluated, then the plugin channel receives it once and later profiles are skipped
+    - Given a profile filter that errors with on_failure continue, when evaluated, then the next profile still runs
+  ALT-UC05:
+    priority: P3
+    story: Operator lists and filters stored alerts
+    rules:
+    - ALT-R01
+    - ALT-R11
+    acceptance:
+    - Given stored alerts, when the operator queries with scenario, ip, range, since or simulated filters, then matching alerts are returned
+    - Given old alerts whose decisions all expired, when the flush job runs, then they are removed
+edge_cases:
+- cscli imports carry CscliImportOrigin decisions which pause the flush job during bulk import -> ALT-R05
+- An alert reposted after a partial failure gets only its missing decisions filled in by UUID -> ALT-R12
+- Allowlist lookup errors are logged and the alert is processed normally rather than dropped -> ALT-R02
+- Profile evaluation errors follow the profile's on_failure policy instead of failing the whole request -> ALT-R08

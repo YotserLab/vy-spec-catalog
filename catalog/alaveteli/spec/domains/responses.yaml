@@ -1,0 +1,98 @@
+domain: responses
+prefix: RSP
+summary: Inbound email handling - routing replies to requests, response gatekeepers,
+  spam checks, rejection actions and the holding pen.
+patterns: [chain-of-responsibility, strategy]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      handlers: ["spam check (SpamAddress.spam?)", "exact match (InfoRequest.matching_incoming_email)", "guess match (Guess.guessed_info_requests)", "holding pen fallback (send_to_holding_pen)"]
+      mailbox: RequestMailbox
+    evidence: ["app/mailboxes/request_mailbox.rb", "app/models/info_request/guessable.rb", "app/models/info_request/holding_pen.rb"]
+    note: "inbound mail cascades exact idhash match -> guessed request -> holding pen"
+  strategy:
+    roles:
+      gatekeepers: ["ResponseGatekeeper::AuthorityOnly", "ResponseGatekeeper::Nobody", "ResponseGatekeeper::SpamChecker"]
+      rejections: ["ResponseRejection::Bounce", "ResponseRejection::HoldingPen"]
+      selector: "allow_new_responses_from / handle_rejected_responses"
+    evidence: ["app/models/info_request/response_gatekeeper/", "app/models/info_request/response_rejection/"]
+    note: "per-request policy selects the gatekeeper and rejection strategy for inbound replies"
+entities:
+  IncomingMessage:
+  - id
+  - info_request_id
+  - subject
+  - from_email
+  - body
+  - created_at
+  RawEmail:
+  - id
+  - body
+  - headers
+  InfoRequest:
+  - allow_new_responses_from
+  - handle_rejected_responses
+  - rejected_incoming_count
+states: "na: incoming messages have no lifecycle states; rejection is an action, not a state"
+permissions:
+  admin:
+  - route_holding_pen
+  - set_response_policies
+  requester:
+  - receive_replies
+rules:
+  RSP-R01: Inbound email is routed to a request by matching the recipient address
+    (request id plus idhash) and by subject heuristics; unmatched mail goes to the
+    holding pen request.
+  RSP-R02: A dedicated holding pen request stores unroutable incoming mail for
+    administrator triage.
+  RSP-R03: Each request has an allow_new_responses_from policy of anybody,
+    authority_only or nobody controlling which senders may post responses.
+  RSP-R04: Under authority_only, a response is accepted only when the sender domain
+    matches the authority email domain or a domain that already replied to the request.
+  RSP-R05: Replies are rejected when the request policy is nobody, regardless of sender.
+  RSP-R06: When a spam-scanning header score exceeds the configured threshold, the
+    message is rejected; the action only applies when spam check is configured.
+  RSP-R07: Each request stores a handle_rejected_responses action - bounce, holding_pen,
+    blackhole or discard - defaulting to bounce.
+  RSP-R08: A bounce is never sent when the sender is missing, equals the request reply
+    address, or the request is external, preventing mail loops and spoofing.
+  RSP-R09: An accepted response creates an IncomingMessage linked to the request, appends
+    a response event and may set awaiting_description so the requester classifies it.
+  RSP-R10: Rejected responses that are routed to the holding pen are re-delivered there
+    with a recorded rejection reason.
+  RSP-R11: Attachments in incoming email are extracted and stored as request attachments;
+    sensitive content can be masked before public display.
+  RSP-R12: Response bodies are parsed for quoted text and refusal advice detection to aid
+    classification.
+use_cases:
+  RSP-UC01:
+    priority: P1
+    story: Authority replies by email and reply appears on the request
+    rules: [RSP-R01, RSP-R09]
+    acceptance:
+    - "Given a request with a known reply address, when the authority emails a response,
+      then an IncomingMessage is created and a response event is appended"
+    - "Given an email to an unknown request address, when it arrives, then it is stored
+      in the holding pen for admin review"
+  RSP-UC02:
+    priority: P1
+    story: Request restricts who can post responses
+    rules: [RSP-R03, RSP-R04, RSP-R05]
+    acceptance:
+    - "Given a request set to authority_only, when a third-party domain replies, then the
+      response is rejected per the configured rejection action"
+    - "Given a request set to nobody, when anyone replies, then the response is always
+      rejected"
+  RSP-UC03:
+    priority: P2
+    story: Spam response is filtered
+    rules: [RSP-R06, RSP-R07]
+    acceptance:
+    - "Given a spam score above threshold, when a response arrives, then it is rejected
+      and handled according to the request rejection action"
+edge_cases:
+- "Reply address spoofed to the request address -> RSP-R08"
+- "Sender has no From address under authority_only -> RSP-R04"
+- "Spam check not configured -> RSP-R06"
+- "Holding pen receives its own rejected mail -> RSP-R10"

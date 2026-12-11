@@ -1,0 +1,186 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Laravel 12 monolith on PHP 8.4"
+  ui: "Livewire 3 components with Blade views"
+  database: "PostgreSQL (pgsql driver)"
+  queue_cache: "Redis-backed Laravel queues, cache and Horizon"
+  deploy_plane: "Docker over SSH with docker-compose for services"
+  edge_proxy: "Traefik, Nginx, Caddy or NONE per server"
+  api: "REST API authenticated by Sanctum personal access tokens"
+decisions:
+  D01:
+    decision: "Team-scoped multi-tenancy with UUID public identifiers"
+    because: "NF01 and NF04 resolve every resource through the actor team and expose UUIDs; rejected per-user tenancy; accepted_loss: cross-team queries are impossible by design; revisit_when: federation between instances is requested"
+    rejected: "per-user or per-resource tenancy without teams"
+    accepted_loss: "resources cannot span teams"
+    revisit_when: "cross-instance federation is required"
+  D02:
+    decision: "SSH plus Docker as the only deployment plane"
+    because: "NF03 makes remote container state the source of truth and constraints.infra_allowed lists docker and ssh; rejected agent-based push deployment; accepted_loss: SSH reachability is a hard dependency; revisit_when: daemonless deploy mechanisms emerge"
+    rejected: "agent-based push deployment to targets"
+    accepted_loss: "deploys require SSH reachability to the server"
+    revisit_when: "a daemonless or agent-pull model is adopted"
+  D03:
+    decision: "Encrypted-at-rest variables gated by read:sensitive"
+    because: "NF02 and VAR-R01 encrypt values and redact them from logs and API responses; rejected plaintext environment storage; accepted_loss: secret-manager values resolve only at deploy time; revisit_when: external secret managers proliferate"
+    rejected: "plaintext or UI-visible secret storage"
+    accepted_loss: "secrets resolve late, at deploy time"
+    revisit_when: "secret-manager integrations multiply"
+  D04:
+    decision: "Queued deployments with deduplication and per-server concurrency caps"
+    because: "DPL-R02, DPL-R03 and DPL-R06 admit deployments in one transaction under server limits; rejected synchronous deploy execution; accepted_loss: queue latency before builds start; revisit_when: deploy volume saturates workers"
+    rejected: "synchronous in-request deployments"
+    accepted_loss: "deployments wait in queue behind concurrency limits"
+    revisit_when: "queue depth routinely saturates build capacity"
+data_model:
+  Project:
+    fields: ["uuid: uuid", "name: string", "team_id: int"]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+      - {to: Environment, kind: one-to-many, via: project_id}
+  Environment:
+    fields: ["id: int", "project_id: int", "name: string", "description: string"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: Application, kind: one-to-many, via: environment_id}
+      - {to: Service, kind: one-to-many, via: environment_id}
+  Application:
+    fields: ["uuid: uuid", "name: string", "fqdn: string", "git_repository: string", "git_branch: string", "git_commit_sha: string", "docker_registry_image_name: string", "docker_registry_image_tag: string", "build_pack: enum", "static_image: string", "ports_exposes: int[]", "ports_mappings: string", "base_directory: string", "health_check_path: string", "health_check_return_code: int", "health_check_interval: int", "health_check_timeout: int", "health_check_retries: int", "limits_memory: string", "limits_cpus: string", "limits_cpu_shares: int", "status: string", "preview_url_template: string", "destination: uuid", "environment_id: int", "private_key_id: int", "source: enum"]
+    relations:
+      - {to: Environment, kind: many-to-one, via: environment_id}
+      - {to: Destination, kind: many-to-one, via: destination}
+      - {to: PrivateKey, kind: many-to-one, via: private_key_id}
+      - {to: ApplicationPreview, kind: one-to-many, via: application_id}
+      - {to: ApplicationSetting, kind: one-to-one, via: application_id}
+      - {to: Deployment, kind: one-to-many, via: application_id}
+      - {to: EnvironmentVariable, kind: one-to-many, via: resourceable_id}
+  ApplicationPreview:
+    fields: ["uuid: uuid", "application_id: int", "pull_request_id: int", "docker_registry_image_tag: string", "fqdn: string", "status: string"]
+    relations:
+      - {to: Application, kind: many-to-one, via: application_id}
+  ApplicationSetting:
+    fields: ["application_id: int", "is_preview_deployments_enabled: bool", "is_auto_cancel_queued_deployments_enabled: bool", "is_auto_cancel_building_deployments_enabled: bool"]
+    relations:
+      - {to: Application, kind: one-to-one, via: application_id}
+  Service:
+    fields: ["uuid: uuid", "name: string", "destination: uuid", "environment_id: int"]
+    relations:
+      - {to: Environment, kind: many-to-one, via: environment_id}
+      - {to: Destination, kind: many-to-one, via: destination}
+      - {to: Deployment, kind: one-to-many, via: application_id}
+  Deployment:
+    fields: ["id: int", "application_id: int", "application_name: string", "server_id: int", "server_name: string", "destination_id: uuid", "deployment_uuid: uuid", "deployment_url: string", "pull_request_id: int", "docker_registry_image_tag: string", "commit: string", "force_rebuild: bool", "status: enum", "is_webhook: bool", "is_api: bool", "is_mcp: bool", "restart_only: bool", "rollback: bool", "git_type: string", "build_server_id: int", "deploy_started_at: timestamp", "finished_at: timestamp", "logs: text"]
+    relations:
+      - {to: Application, kind: many-to-one, via: application_id}
+      - {to: Server, kind: many-to-one, via: server_id}
+      - {to: Destination, kind: many-to-one, via: destination_id}
+  Server:
+    fields: ["uuid: uuid", "name: string", "description: string", "ip: string", "port: int", "user: string", "team_id: int", "private_key_id: int", "proxy: enum", "unreachable_count: int", "unreachable_notification_sent: bool", "is_validating: bool"]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+      - {to: PrivateKey, kind: many-to-one, via: private_key_id}
+      - {to: ServerSetting, kind: one-to-one, via: uuid}
+      - {to: Destination, kind: one-to-many, via: server_id}
+      - {to: Deployment, kind: one-to-many, via: server_id}
+  ServerSetting:
+    fields: ["server_id: int", "is_reachable: bool", "is_usable: bool", "is_build_server: bool", "server_role: enum", "concurrent_builds: int", "deployment_queue_limit: int", "wildcard_domain: string", "force_docker_cleanup: bool", "docker_cleanup_frequency: string", "docker_cleanup_threshold: int", "delete_unused_networks: bool", "delete_unused_volumes: bool"]
+    relations:
+      - {to: Server, kind: one-to-one, via: server_id}
+  PrivateKey:
+    fields: ["id: int", "team_id: int", "name: string", "private_key: text", "fingerprint: string"]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+      - {to: Server, kind: one-to-many, via: private_key_id}
+      - {to: Application, kind: one-to-many, via: private_key_id}
+  Destination:
+    fields: ["uuid: uuid", "name: string", "network: string", "server_id: int"]
+    relations:
+      - {to: Server, kind: many-to-one, via: server_id}
+      - {to: Application, kind: one-to-many, via: destination}
+      - {to: Service, kind: one-to-many, via: destination}
+      - {to: Deployment, kind: one-to-many, via: destination_id}
+  Team:
+    fields: ["id: int", "name: string", "personal_team: bool", "show_boarding: bool"]
+    relations:
+      - {to: Member, kind: one-to-many, via: team_id}
+      - {to: TeamInvitation, kind: one-to-many, via: team_id}
+      - {to: ApiToken, kind: one-to-many, via: team_id}
+      - {to: Project, kind: one-to-many, via: team_id}
+      - {to: Server, kind: one-to-many, via: team_id}
+      - {to: PrivateKey, kind: one-to-many, via: team_id}
+      - {to: SharedEnvironmentVariable, kind: one-to-many, via: team_id}
+  Member:
+    fields: ["team_id: int", "user_id: int", "role: enum", "access: map"]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+  TeamInvitation:
+    fields: ["uuid: uuid", "team_id: int", "email: string", "role: enum", "via: string"]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+  ApiToken:
+    fields: ["id: int", "team_id: int", "name: string", "abilities: string[]", "scopes: string[]", "expires_at: timestamp", "paused_at: timestamp"]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+  EnvironmentVariable:
+    fields: ["id: int", "uuid: uuid", "key: string", "value: text", "comment: string", "resourceable_type: string", "resourceable_id: int", "is_preview: bool", "is_runtime: bool", "is_buildtime: bool", "is_literal: bool", "is_multiline: bool", "is_shared: bool", "is_shown_once: bool", "version: int"]
+    relations:
+      - {to: Application, kind: many-to-one, via: resourceable_id}
+      - {to: Service, kind: many-to-one, via: resourceable_id}
+  SharedEnvironmentVariable:
+    fields: ["id: int", "key: string", "value: text", "type: string", "team_id: int", "project_id: int", "environment_id: int", "server_id: int", "is_shown_once: bool"]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: Environment, kind: many-to-one, via: environment_id}
+      - {to: Server, kind: many-to-one, via: server_id}
+contracts:
+  rest-api:
+    kind: http
+    producer: teams
+    consumers: [coolify-api-clients, coolify-dashboard]
+    idempotency: "token abilities re-checked per request; rotated tokens invalidate the old secret (TEM-R10, TEM-R11)"
+    rules: "TEM-R08, TEM-R09, TEM-R10, TEM-R11"
+  deploy-queue:
+    kind: queue
+    producer: deployments
+    consumers: [servers]
+    idempotency: "queue admission deduplicates on application, commit, PR and image tag (DPL-R02)"
+    on_failure: "queued rows of deleted or unusable servers are skipped; cancellation honored between remote commands (DPL-R13, SRV-R12)"
+    rules: "DPL-R01, DPL-R02, DPL-R03, DPL-R05, DPL-R06, DPL-R13"
+  ssh-remote-ops:
+    kind: http
+    producer: servers
+    consumers: [ssh-target-servers]
+    idempotency: "SSH host key trusted on first verification; later changes raise alerts (SRV-R10)"
+    rules: "SRV-R01, SRV-R02, SRV-R03, SRV-R10"
+  git-webhooks:
+    kind: http
+    producer: deployments
+    consumers: [github, gitlab]
+    idempotency: "webhook secret verified before queueing; HMAC SHA-256 for GitHub (DPL-R15)"
+    on_failure: "invalid signatures rejected before any deployment is queued"
+    rules: "DPL-R10, DPL-R15"
+  secret-resolution:
+    kind: job
+    producer: variables
+    consumers: [deployments, applications]
+    idempotency: "external secret values resolved at deploy time, never stored (VAR-R08)"
+    on_failure: "failed fetch logs a warning because unresolved values cannot be redacted (VAR-R09)"
+    rules: "VAR-R01, VAR-R08, VAR-R09, VAR-R10"
+  health-monitoring:
+    kind: job
+    producer: applications
+    consumers: [servers]
+    idempotency: "composite status:health pair per application (APP-R07)"
+    on_failure: "unreachable server marks resources exited without touching remote state (SRV-R04)"
+    rules: "APP-R05, APP-R07, SRV-R03, SRV-R04"
+  team-notifications:
+    kind: event
+    producer: teams
+    consumers: [discord, slack, telegram, email, pushover]
+    idempotency: "one unreachable notification until the server recovers (SRV-R03)"
+    on_failure: "notification delivery failures do not block team or deployment operations"
+    rules: "TEM-R12, SRV-R03"
+external: ["coolify-api-clients", "coolify-dashboard", "ssh-target-servers", "github", "gitlab", "discord", "slack", "telegram", "email", "pushover", "docker-registries"]
+structure:
+  - "catalog/coolify/spec/"

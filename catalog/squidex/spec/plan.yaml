@@ -1,0 +1,190 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: ".NET / ASP.NET Core modular monolith (Squidex backend)"
+  data: "MongoDB or EF Core relational provider (PostgreSQL, MySQL, SQL Server)"
+  search: "Elasticsearch or Meilisearch for full-text search"
+  cache: "Redis for caching and pub/sub"
+  assets: "Pluggable IAssetManager: filesystem, Azure Blob or S3-compatible storage"
+  scripting: "Jint JavaScript sandbox for schema scripts and rule flows"
+  frontend: "Angular admin and content editor consuming the Management API"
+decisions:
+  D01:
+    decision: "Event-sourced core where every domain mutation raises events projected into read models"
+    because: "Gives full history, reliable projections and a single trigger source for rules and jobs (NF01, OPS-R01)."
+    rejected: "Direct CRUD persistence without an event log"
+    accepted_loss: "Read models are eventually consistent and projection failures need replay tooling"
+    revisit_when: "Projection lag or replay cost exceeds acceptable bounds at scale"
+  D02:
+    decision: "Support two persistence providers behind one domain model: MongoDB and EF Core relational stores"
+    because: "Self-hosters choose their database; document-style storage fits localized content while relational suits existing estates (A02)."
+    rejected: "Committing to a single database engine"
+    accepted_loss: "Every query must be expressed twice and provider-specific behavior is tested in CI"
+    revisit_when: "One provider is dropped upstream or a third becomes dominant"
+  D03:
+    decision: "Authorize with wildcard permission strings scoped per app, assigned to users and OAuth2 API clients via roles"
+    because: "Headless CMS clients need fine-grained, machine-checkable access without per-endpoint ACL tables (NF02, ACC-R01, ACC-R04)."
+    rejected: "Fixed user roles or resource-level ACL lists"
+    accepted_loss: "Permission strings are contractual; renaming them breaks integrations"
+    revisit_when: "Permission model needs resource-instance granularity"
+  D04:
+    decision: "Run schema scripts and rule flow steps inside a JavaScript sandbox (Jint) instead of compiled plugins"
+    because: "Tenants customize validation and automation without redeploying; sandboxing limits blast radius (SCH-R05, RUL-R06)."
+    rejected: "Compiled .NET extension assemblies for tenant scripts"
+    accepted_loss: "Sandboxed JS is slower than native code and cannot use full .NET APIs"
+    revisit_when: "Script workloads need native performance or richer APIs"
+data_model:
+  User:
+    fields: [id, email, displayName, isLocked, externalProvider]
+    relations: []
+  Team:
+    fields: [id, name, owners, contributors]
+    relations:
+      - {to: Contributor, kind: one-to-many, via: contributors}
+  App:
+    fields: [id, name, roles, clients, contributors]
+    relations:
+      - {to: Contributor, kind: one-to-many, via: contributors}
+      - {to: AppClient, kind: one-to-many, via: clients}
+      - {to: Content, kind: one-to-many, via: appId}
+      - {to: Rule, kind: one-to-many, via: appId}
+      - {to: HistoryEvent, kind: one-to-many, via: appId}
+      - {to: BackupJob, kind: one-to-many, via: appId}
+  Role:
+    fields: [name, permissions, isDefault]
+    relations:
+      - {to: Contributor, kind: one-to-many, via: role}
+      - {to: AppClient, kind: one-to-many, via: role}
+  Contributor:
+    fields: [id, role, isFrontend]
+    relations:
+      - {to: Role, kind: many-to-one, via: role}
+  AppClient:
+    fields: [name, secret, role, apiCallsLimit, apiTrafficLimit, allowAnonymous]
+    relations:
+      - {to: Role, kind: many-to-one, via: role}
+  Asset:
+    fields: [id, fileName, mimeType, fileSize, fileVersion, fileHash, slug, parentId, tags, metadata, isDeleted]
+    relations:
+      - {to: AssetFolder, kind: many-to-one, via: parentId}
+  AssetFolder:
+    fields: [id, name, parentId, isDeleted]
+    relations:
+      - {to: AssetFolder, kind: many-to-one, via: parentId}
+      - {to: Asset, kind: one-to-many, via: parentId}
+  AssetFile:
+    fields: [name, mimeType, size, hash]
+    relations: []
+  Content:
+    fields: [id, appId, schemaId, status, currentVersion, newVersion, scheduleJob, version]
+    relations:
+      - {to: App, kind: many-to-one, via: appId}
+      - {to: Schema, kind: many-to-one, via: schemaId}
+  ContentVersion:
+    fields: [status, data]
+    relations:
+      - {to: ContentData, kind: one-to-one, via: data}
+  ContentData:
+    fields: [fields, fieldValues]
+    relations: []
+  Workflow:
+    fields: [name, initial, steps, schemaIds, validateOnPublish]
+    relations:
+      - {to: WorkflowStep, kind: one-to-many, via: steps}
+  WorkflowStep:
+    fields: [transitions, color, noUpdate, validate]
+    relations: []
+  HistoryEvent:
+    fields: [id, appId, actor, action, resource, created, payload]
+    relations:
+      - {to: App, kind: many-to-one, via: appId}
+  Job:
+    fields: [id, type, status, progress, result]
+    relations: []
+  BackupJob:
+    fields: [id, appId, status, archiveUrl]
+    relations:
+      - {to: App, kind: many-to-one, via: appId}
+  Comment:
+    fields: [id, resource, text, author, resolved]
+    relations: []
+  Rule:
+    fields: [id, name, trigger, flow, isEnabled, appId]
+    relations:
+      - {to: App, kind: many-to-one, via: appId}
+      - {to: RuleTrigger, kind: many-to-one, via: trigger}
+      - {to: FlowDefinition, kind: many-to-one, via: flow}
+      - {to: RuleExecution, kind: one-to-many, via: ruleId}
+  RuleTrigger:
+    fields: [type, schemaIds, schedule, condition]
+    relations:
+      - {to: Rule, kind: one-to-many, via: trigger}
+  FlowDefinition:
+    fields: [steps, next]
+    relations:
+      - {to: FlowStep, kind: one-to-many, via: steps}
+  FlowStep:
+    fields: [type, action, next]
+    relations: []
+  RuleExecution:
+    fields: [id, ruleId, event, status, attempts]
+    relations:
+      - {to: Rule, kind: many-to-one, via: ruleId}
+  Schema:
+    fields: [id, name, type, category, fields, isPublished, previewUrls, scripts, fieldRules]
+    relations:
+      - {to: SchemaField, kind: one-to-many, via: fields}
+      - {to: FieldRule, kind: one-to-many, via: fieldRules}
+      - {to: Content, kind: one-to-many, via: schemaId}
+  SchemaField:
+    fields: [id, name, type, properties, isHidden, isLocked, isDisabled, partitioning, nestedFields]
+    relations: []
+  FieldRule:
+    fields: [field, condition, action]
+    relations:
+      - {to: Schema, kind: many-to-one, via: fieldRules}
+contracts:
+  management-api:
+    kind: http
+    producer: access
+    consumers: [admin-console, headless-frontend]
+    idempotency: "Set-style commands are upsert by id; retries are safe (ACC-R03)"
+    rules: "OAuth2 client credentials with role and limits -> ACC-R04, ACC-R05; permission checks per command -> NF02, ACC-R01"
+  published-content-api:
+    kind: http
+    producer: contents
+    consumers: [headless-frontend]
+    idempotency: "GET reads are side-effect free; anonymous clients see only published content (CNT-R13, NF03)"
+    rules: "published-scope default for public clients -> CNT-R13; workflow-validated status changes -> CNT-R03, CNT-R06"
+  asset-delivery-api:
+    kind: http
+    producer: assets
+    consumers: [headless-frontend]
+    idempotency: "Reads resolve slugs and tags into enriched results; writes are versioned by fileVersion (AST-R02, AST-R10)"
+    rules: "upload permission and version increment -> AST-R01, AST-R02; referrer-checked delete -> AST-R05"
+  event-store-projections:
+    kind: event
+    producer: operations
+    consumers: [access, schemas, contents, assets, rules]
+    idempotency: "Each mutation raises one event with a unique id; projections are idempotent on replay (OPS-R01)"
+    on_failure: "Events are persisted before projection; failed projections are retried by projection workers"
+    rules: "event store plus read-model projections -> OPS-R01; history recording -> OPS-R02"
+  background-jobs:
+    kind: job
+    producer: operations
+    consumers: [contents, assets]
+    idempotency: "Bulk update jobs iterate items with patch operations and can be re-run safely (CNT-R12, AST-R09)"
+    on_failure: "Job ends in failed status with progress and result exposed; client can retry (OPS-R04)"
+    rules: "job lifecycle and visibility -> OPS-R04; scheduled status changes -> CNT-R04"
+  rule-flow-actions:
+    kind: http
+    producer: rules
+    consumers: [webhook-endpoints]
+    idempotency: "Each rule execution is tracked with status and attempts so retries are observable (RUL-R09)"
+    rules: "trigger enrichment and flow steps -> RUL-R05, RUL-R07; manual simulation -> RUL-R08"
+external:
+  - oidc-provider
+  - asset-storage
+  - admin-console
+  - headless-frontend
+  - webhook-endpoints
+structure: "backend/src (Squidex core + Squidex.Data.* providers), backend/extensions (flow actions), frontend (Angular admin), sdk"

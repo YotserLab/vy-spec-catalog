@@ -1,0 +1,88 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: crawler
+prefix: CR
+summary: Background crawling pipeline that fetches link bookmarks, assesses reader-view readability, stores typed assets and fans out post-crawl jobs.
+patterns: [embedded-queue, strategy, ports-and-adapters]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: [LinkCrawlerQueue, LowPriorityCrawlerQueue]
+      worker: crawlerWorker
+    evidence: ["packages/shared-server/src/queues.ts", "apps/workers/workers/crawlerWorker.ts"]
+    note: "crawl requests are enqueued with idempotency keys and priorities, then polled by the crawler worker"
+  strategy:
+    roles:
+      context: crawlerWorker
+      strategy: crawlLink
+      impls: [localCrawler, remoteCrawler]
+    evidence: ["apps/workers/workers/crawler/localCrawler.ts", "apps/workers/workers/crawler/remoteCrawler.ts"]
+    note: "local fetch crawler or remote headless-browser crawler selected by configuration"
+  ports-and-adapters:
+    roles:
+      port: AssetStore
+      adapters: [assetstore-filesystem, assetstore-s3]
+    evidence: ["packages/shared/assetdb.ts", "packages/plugins/assetstore-filesystem/", "packages/plugins/assetstore-s3/"]
+    note: "downloaded assets are written through the AssetStore plugin port to filesystem or S3 adapters"
+entities:                   # Entity: [fields]
+  CrawlJob: [bookmarkId, crawlStatus, crawlStatusCode, crawledAt]
+  LinkAsset: [assetType, assetId, bookmarkId]
+  ReaderViewAssessment: [status, score, reasons, classifierVersion]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  CrawlJob: "pending -> success | failure"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  user: [trigger_crawl_via_save, read_crawled_content]
+  admin: [toggle_browser_crawling]
+  collaborator: [read_crawled_content_via_list]
+  anonymous: [na: crawled content requires an authenticated session or API key]
+rules:
+  CR-R01: "Each link bookmark tracks crawlStatus (pending, failure or success), crawlStatusCode (default 200) and crawledAt."
+  CR-R02: "A successful crawl stores title, description, author, publisher, publish/modify dates, image, favicon, htmlContent and a reader-view assessment (status readable/not_readable/uncertain/unavailable, score, reasons, classifier version)."
+  CR-R03: Crawling produces typed assets — banner image, screenshot, PDF, full-page archive, precrawled archive, video and html content — each recorded with its assetType and linked to the bookmark.
+  CR-R04: A caller may supply precrawledArchiveId on creation to attach an existing archive asset instead of downloading a fresh one.
+  CR-R05: Full-page archiving is gated by the crawler.fullPageArchive server config; rule-engine archive downloads always request offlineCopiesOnly archives on the low-priority queue.
+  CR-R06: Text and asset bookmarks are never crawled; asset bookmarks go through preprocessing that extracts text before summarization is enqueued.
+  CR-R07: After a crawl completes, post-crawl jobs are enqueued for inference (tagging and summarization), embeddings, search reindex, video processing and webhooks.
+  CR-R08: probeMetadataAt records when link metadata was last probed so crawl retries can skip re-fetching it.
+  CR-R09: readerViewStatus combined with available assets determines the preferred preview (reader view, screenshot or original page).
+  CR-R10: The crawler supports local and remote browser backends selected by configuration; the remote backend handles JavaScript-heavy pages.
+  CR-R11: "Stored htmlContent can be served as readable bookmark content in markdown or plain text format."
+  CR-R12: A failed crawl marks crawlStatus failure with the HTTP status code and keeps prior assets so a later retry can recover.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  CR-UC01:
+    priority: P1
+    story: User saves a link and the crawler fetches its content
+    rules: [CR-R01, CR-R02, CR-R03, CR-R07]
+    acceptance:
+      - "Given a new link bookmark, when the crawler job runs, then crawlStatus becomes success with metadata, readerView assessment and assets stored"
+      - "Given a completed crawl, when post-crawl jobs run, then tagging, summarization, embedding, search reindex and webhook jobs are enqueued"
+  CR-UC02:
+    priority: P1
+    story: User opens the reader view of a crawled article
+    rules: [CR-R02, CR-R09, CR-R11]
+    acceptance:
+      - "Given a bookmark assessed readable, when content is requested as markdown, then the stored htmlContent is converted and returned"
+      - "Given an uncertain assessment with a screenshot, when preview is chosen, then the screenshot is preferred"
+  CR-UC03:
+    priority: P2
+    story: Rule engine requests a full-page archive for matching bookmarks
+    rules: [CR-R05]
+    acceptance:
+      - "Given the downloadFullPageArchive action fires, when the crawl job runs, then archiveFullPage and offlineCopiesOnly are set on the low-priority queue"
+  CR-UC04:
+    priority: P2
+    story: Crawl fails on an unreachable site
+    rules: [CR-R12]
+    acceptance:
+      - "Given the target returns HTTP 500, when the crawl finishes, then crawlStatus is failure with crawlStatusCode 500"
+  CR-UC05:
+    priority: P3
+    story: User uploads a PDF as an asset bookmark
+    rules: [CR-R06]
+    acceptance:
+      - "Given an asset bookmark, when preprocessing runs, then text is extracted locally and no crawler job is enqueued"
+edge_cases:
+  - "JS-heavy page needing remote browser -> CR-R10"
+  - "Duplicate archive asset already owned -> CR-R04"
+  - "fullPageArchive disabled by config -> CR-R05"
+# Answers: "yes ID[, ID]" (cite rule CR-R01, NF01, A01 or D01) | "na: reason" | "?" (pending)

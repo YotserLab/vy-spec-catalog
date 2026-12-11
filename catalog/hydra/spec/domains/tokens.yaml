@@ -1,0 +1,123 @@
+domain: tokens
+prefix: TOK
+summary: Token endpoint grants, client authentication, refresh token rotation and reuse detection, introspection and revocation.
+patterns: [chain-of-responsibility, strategy, repository, observer]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      chain: fosite.Config.TokenEndpointHandlers
+      handler: [AuthorizeExplicitGrantHandler, RefreshTokenGrantHandler, ClientCredentialsGrantHandler, ResourceOwnerPasswordCredentialsGrantHandler, rfc7523.Handler, DeviceCodeTokenEndpointHandler]
+    evidence: ["fosite/access_request_handler.go", "fosite/compose/compose.go", "fosite/config_default.go"]
+    note: "Fosite.NewAccessRequest sends the grant down the chain; each CanHandleTokenEndpointRequest is tried until one handles the grant_type"
+  strategy:
+    roles:
+      strategy: "oauth2.CoreStrategy (AccessTokenStrategy, RefreshTokenStrategy, AuthorizeCodeStrategy)"
+      impls: [HMACSHAStrategy, DefaultJWTStrategy]
+    evidence: ["fosite/handler/oauth2/strategy.go", "fosite/handler/oauth2/strategy_hmacsha_prefixed.go", "fosite/handler/oauth2/strategy_jwt.go"]
+    note: "token signing/validation algorithm is interchangeable between HMAC and JWT strategies"
+  repository:
+    roles:
+      interfaces: [x.FositeStorer, fosite.Storage]
+      impl: sql.Persister
+    evidence: ["x/fosite_storer.go", "persistence/sql/persister_oauth2.go", "driver/registry_sql.go"]
+    note: "OAuth2Storage() returns the persister behind the fosite storage interface"
+  observer:
+    roles:
+      subject: oauth2.Handler
+      listeners: [AccessRequestHook, "refresh token hook", events.Trace]
+    evidence: ["oauth2/token_hook.go", "oauth2/refresh_hook.go", "oauth2/handler.go", "x/events/events.go"]
+    note: "token issuance and refresh invoke configured HTTP hooks and emit AccessTokenIssued, TokenExchangeError, AccessTokenRevoked trace events"
+entities:
+  AccessToken:
+  - id
+  - client_id
+  - subject
+  - scopes
+  - audience
+  - expires_at
+  RefreshToken:
+  - id
+  - signature
+  - client_id
+  - scopes
+  - audience
+  - issued_at
+  - expires_at
+  AuthorizationCode:
+  - signature
+  - client_id
+  - redirect_uri
+  - scopes
+  - code_challenge
+  - nonce
+states: "na: token validity is derived from session storage state (active/expired/revoked), not a separate entity"
+permissions:
+  client_app:
+  - exchange_code
+  - refresh_token
+  - client_credentials
+  - password_grant
+  - revoke_token
+  api_consumer:
+  - introspect_token
+rules:
+  TOK-R01: The token endpoint requires grant_type; supported grants are authorization_code, refresh_token, client_credentials, password, urn:ietf:params:oauth:grant-type:jwt-bearer, device_code and token exchange where enabled.
+  TOK-R02: The client must be registered for the requested grant type or unauthorized_client is returned.
+  TOK-R03: Confidential clients must authenticate per their token_endpoint_auth_method before any grant is processed.
+  TOK-R04: authorization_code exchange requires the code, redirect_uri matching issuance, client authentication and PKCE code_verifier when a challenge was stored.
+  TOK-R05: PKCE verification hashes the verifier per the stored method (S256 or plain) and compares to the stored challenge.
+  TOK-R06: A code can be redeemed once; storage-level transaction guarantees prevent double issuance.
+  TOK-R07: refresh_token grant requires the client to hold the refresh_token grant and the original token's client id must match.
+  TOK-R08: Refresh rotation issues a new refresh token each exchange; reuse of an inactive token revokes the whole token family and returns invalid_grant.
+  TOK-R09: Refresh may only narrow or keep scopes; the server can require specific scopes (refresh_token_scopes) to allow refresh at all.
+  TOK-R10: Audience granted at issuance is preserved on refresh and re-validated against client audience restrictions.
+  TOK-R11: Token lifespans (access, refresh, per-grant overrides) come from server config with optional per-client customization.
+  TOK-R12: Introspection requires client authentication and returns active=false for unknown, expired or revoked tokens.
+  TOK-R13: "Revocation is client-scoped: a client can revoke its own tokens; malformed tokens are ignored silently."
+  TOK-R14: client_credentials and password grants issue tokens without a user session; audience and scope rules still apply.
+use_cases:
+  TOK-UC01:
+    priority: P1
+    story: Client exchanges code for tokens
+    rules:
+    - TOK-R02
+    - TOK-R03
+    - TOK-R04
+    - TOK-R05
+    acceptance:
+    - Given a valid code and matching redirect_uri, when the token endpoint is called with PKCE verifier, then access and refresh tokens are issued
+    - Given a wrong redirect_uri or verifier, when exchange is attempted, then invalid_grant is returned
+    - Given a code already redeemed, when presented again, then invalid_grant is returned
+  TOK-UC02:
+    priority: P1
+    story: Refresh token rotation detects reuse
+    rules:
+    - TOK-R07
+    - TOK-R08
+    - TOK-R09
+    acceptance:
+    - Given a valid refresh token, when exchanged, then new tokens are issued and the old refresh token becomes inactive
+    - Given the old refresh token reused, when presented, then all related tokens are revoked and invalid_grant returned
+  TOK-UC03:
+    priority: P2
+    story: Resource server introspects a token
+    rules:
+    - TOK-R12
+    - TOK-R13
+    acceptance:
+    - Given an active access token, when introspected by an authorized client, then active=true with scope and audience claims
+    - Given an expired token, when introspected, then active=false
+  TOK-UC04:
+    priority: P2
+    story: Machine client uses client_credentials
+    rules:
+    - TOK-R02
+    - TOK-R03
+    - TOK-R14
+    acceptance:
+    - Given a confidential client with client_credentials grant, when it authenticates and requests a token, then an access token is issued without user context
+    - Given a public client attempting client_credentials, when it calls the token endpoint, then unauthorized_client is returned
+edge_cases:
+- refresh token presented by a different client id -> invalid_grant -> TOK-R07
+- scope expansion on refresh -> narrowed or rejected per policy -> TOK-R09
+- malformed revocation token -> silently ignored -> TOK-R13

@@ -1,0 +1,148 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: orders
+prefix: ORD
+summary: Orders with data-driven order states and flags, order history transitions, order details, stock movements, invoices and payments.
+patterns: [state-machine, plugin-architecture]
+pattern_details:
+  state-machine:
+    roles:
+      context: Order
+      states: [OrderState]
+      transitions: [OrderHistory.changeIdOrderState]
+    evidence: ["classes/order/OrderState.php", "classes/order/OrderHistory.php", "classes/order/Order.php"]
+    note: "order status points to OrderState rows whose flags drive invoice/paid/shipped side effects"
+  plugin-architecture:
+    roles:
+      registry: Hook
+      hooks: [actionOrderStatusUpdate, actionOrderStatusPostUpdate, actionOrderHistoryAddAfter, actionPaymentConfirmation]
+      impls: [classes/module modules]
+    evidence: ["classes/order/OrderHistory.php", "classes/Hook.php"]
+    note: "order state transitions emit hooks that modules subscribe to"
+entities:                   # Entity: [fields]
+  Order:
+    - id
+    - reference
+    - secure_key
+    - id_cart
+    - id_customer
+    - id_carrier
+    - current_state
+    - valid
+    - payment
+    - module
+    - total_paid
+    - total_paid_real
+    - total_products
+    - total_shipping
+    - total_discounts
+    - invoice_number
+    - delivery_number
+    - invoice_date
+    - delivery_date
+    - id_shop
+  OrderState:
+    - id
+    - name
+    - logable
+    - invoice
+    - delivery
+    - paid
+    - shipped
+    - send_email
+    - hidden
+    - unremovable
+    - color
+    - module_name
+  OrderHistory:
+    - id_order
+    - id_order_state
+    - id_employee
+    - date_add
+  OrderDetail:
+    - id_order
+    - id_product
+    - id_product_attribute
+    - product_quantity
+    - product_price
+    - total_price_tax_incl
+    - total_price_tax_excl
+    - tax_calculator
+  OrderPayment:
+    - order_reference
+    - amount
+    - payment_method
+    - transaction_id
+  OrderInvoice:
+    - id_order
+    - invoice_number
+    - delivery_number
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Order: "awaiting_payment -> payment_accepted -> preparation_in_progress -> shipped -> delivered | canceled | refund | payment_error"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  shopper:
+    - view_own_orders
+    - view_order_history
+  merchant_admin:
+    - change_order_status
+    - manage_order_states
+    - delete_order_product
+    - resend_order_email
+rules:
+  ORD-R01: Order states are configurable rows whose flags - logable, invoice, delivery, paid, shipped, send_email, hidden, unremovable - drive every side effect; transitions are not a fixed graph.
+  ORD-R02: Changing an order's status creates an OrderHistory row with the new state, the acting employee and timestamp, and fires order-status hooks before and after.
+  ORD-R03: The order's valid flag mirrors the new state's logable flag, so only logable states produce a valid order visible to accounting flows.
+  ORD-R04: When the target state has the invoice flag and the order lacks an invoice number, an invoice is generated and its number assigned per shop sequence.
+  ORD-R05: When the target state has the delivery flag and no delivery number exists, a delivery slip is generated and the delivery date is set.
+  ORD-R06: When the target state has the paid flag and an invoice has unpaid remainder, an OrderPayment is recorded for the rest and total_paid_real accumulates it.
+  ORD-R07: Order detail creation decrements stock for the product+combination+shop unless the target state is canceled or error, and marks outOfStock when stock goes negative under stock management.
+  ORD-R08: On status change, stock is adjusted when crossing logable boundaries or entering/leaving canceled/error states, and a shipped-flag flip records a stock movement for the unrefunded quantity.
+  ORD-R09: Product sale counters increment the first time an order becomes logable and decrement when it becomes unlogable, excluding pack products from stock adjustments.
+  ORD-R10: The first transition of an order containing virtual products into a logable state sends a download email with per-product secure download links and deadlines.
+  ORD-R11: Entering the payment-confirmation states triggers the payment confirmation hook so modules can finalize the payment asynchronously.
+  ORD-R12: Each order detail snapshots product price, quantity, taxes and the tax calculator result at purchase time; later catalog changes do not rewrite history.
+  ORD-R13: Payments link to invoices through order_invoice_payment; invoice numbers and delivery numbers are sequential per shop.
+  ORD-R14: Status changes to states flagged send_email email the customer; entering a shipping state enriches the template with the carrier tracking URL.
+  ORD-R15: Back-office product removal from an order deletes the detail row, refunds proportionally and adjusts stock and totals for the removed quantity.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  ORD-UC01:
+    priority: P1
+    story: Merchant advances an order through preparation, shipping and delivery
+    rules: [ORD-R01, ORD-R02, ORD-R03, ORD-R14]
+    acceptance:
+      - "Given an order in payment_accepted, when the merchant sets preparation_in_progress, then an OrderHistory row is created and the customer is emailed per the state flag"
+      - "Given an order in preparation, when it moves to shipped, then a stock movement is recorded and the delivery flag generates the delivery number"
+      - "Given the order reaches delivered, when history loads, then the full transition trail with employees and timestamps is visible"
+  ORD-UC02:
+    priority: P1
+    story: Order reaches a paid state and the unpaid invoice remainder is booked
+    rules: [ORD-R04, ORD-R05, ORD-R06, ORD-R13]
+    acceptance:
+      - "Given an order whose state has invoice flag and no invoice number, when status changes, then an invoice is generated with the next shop sequence number"
+      - "Given an invoice with unpaid remainder and a paid-flagged state, when status changes, then an OrderPayment records the rest and total_paid_real grows"
+  ORD-UC03:
+    priority: P1
+    story: Order is canceled and stock is restored
+    rules: [ORD-R03, ORD-R07, ORD-R08, ORD-R09]
+    acceptance:
+      - "Given a logable order with decremented stock, when it moves to canceled, then stock is restored and sale counters are removed"
+      - "Given an order in error state, when stock was already decremented, then the error transition does not double-decrement"
+  ORD-UC04:
+    priority: P2
+    story: Virtual product order delivers download links on first validation
+    rules: [ORD-R10]
+    acceptance:
+      - "Given an order with a virtual product in awaiting-payment state, when it first becomes logable, then a download email with secure links is sent once"
+      - "Given the order later changes between logable states, when status updates, then no duplicate download email is sent"
+  ORD-UC05:
+    priority: P3
+    story: Merchant removes a product line from an order
+    rules: [ORD-R15]
+    acceptance:
+      - "Given an order with two lines, when the merchant deletes one with partial quantity, then totals, stock and the order detail are adjusted for that quantity"
+edge_cases:                 # "situation -> ORD-R01" (each one points to a rule)
+  - "status set to same state -> ORD-R02"
+  - "payment state entered twice -> ORD-R11"
+  - "order canceled after partial refund -> ORD-R08"
+  - "invoice flag state reached without payment -> ORD-R04"
+  - "pack product status change -> ORD-R09"

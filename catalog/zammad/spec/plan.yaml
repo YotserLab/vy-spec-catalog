@@ -1,0 +1,180 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Ruby on Rails 8 monolith (app/) with service objects in app/services/service and Pundit policies"
+  api: "GraphQL schema in app/graphql/gql for the Vue apps; legacy REST controllers for the CoffeeScript frontend"
+  frontend: "Vue 3 + TypeScript apps (desktop/mobile) built with Vite and pnpm; legacy CoffeeScript/Spine frontend on the Rails asset pipeline"
+  database: "PostgreSQL via the pg gem; schema managed by Rails migrations"
+  realtime: "Redis-backed ActionCable/GraphQL subscriptions for live updates"
+  jobs: "Background processors for escalation, pending tickets, bulk updates and auto-unassign"
+decisions:
+  D01:
+    decision: "Single Rails monolith serving REST and GraphQL APIs to two frontends"
+    because: "Ticket writes must be transactional across articles, states and automation (TIC-R09, MAC-R12); one process keeps ticket-update transactions atomic"
+    rejected: "Separate API and worker services; would split the ticket transaction boundary the rules depend on"
+    accepted_loss: "Web and background load share one deployable; scaling is vertical or via process count"
+    revisit_when: "Ticket update throughput outgrows a single Puma/worker pool"
+  D02:
+    decision: "GraphQL with subscriptions over Redis for new features, REST kept for the legacy CoffeeScript frontend"
+    because: "New stack needs typed real-time updates for ticket lists; legacy clients cannot be rewritten at once"
+    rejected: "Forcing all clients onto GraphQL immediately; would break the maintained CoffeeScript UI"
+    accepted_loss: "Two API surfaces to keep consistent; schema changes must be reflected in both"
+    revisit_when: "The CoffeeScript frontend is fully retired"
+  D03:
+    decision: "Automation (triggers, macros) executes inside the ticket transaction with recursion limits and daily locks"
+    because: "TRG-R10..R13 and MAC-R12 require per-ticket loop tracking and atomic apply; ESC-R12 uses daily event locks for time-based dedup"
+    rejected: "Fully asynchronous trigger evaluation; ordering and recursion semantics would be lost"
+    accepted_loss: "Long automation chains lengthen the ticket transaction; bulk paths isolate per ticket instead (MAC-R13)"
+    revisit_when: "Automation depth or volume makes ticket transactions exceed acceptable latency"
+data_model:
+  Ticket:
+    fields: [id, number, title, group_id, state_id, priority_id, owner_id, customer_id, organization_id, note, first_response_at, close_at, last_close_at, last_contact_at, last_contact_agent_at, last_contact_customer_at, last_owner_update_at, article_count, escalation_at, pending_time, preferences, created_at, updated_at]
+    relations:
+      - {to: Group, kind: many-to-one, via: group_id}
+      - {to: State, kind: many-to-one, via: state_id}
+      - {to: Priority, kind: many-to-one, via: priority_id}
+      - {to: Article, kind: one-to-many, via: ticket_id}
+      - {to: TicketEscalation, kind: one-to-one, via: ticket_id}
+      - {to: SLAAssignment, kind: one-to-one, via: ticket_id}
+      - {to: TriggerExecution, kind: one-to-many, via: ticket_id}
+      - {to: EscalationEvent, kind: one-to-many, via: ticket_id}
+      - {to: DailyEventLock, kind: one-to-many, via: ticket_id}
+      - {to: MacroApplication, kind: one-to-many, via: ticket_id}
+      - {to: BulkUpdate, kind: many-to-many, via: ticket_ids}
+  Article:
+    fields: [id, ticket_id, type_id, sender_id, from, to, subject, body, internal, message_id, origin_by_id, preferences, created_at, updated_at]
+    relations:
+      - {to: Ticket, kind: many-to-one, via: ticket_id}
+      - {to: TriggerExecution, kind: one-to-many, via: article_id}
+  State:
+    fields: [id, name, state_type_id, next_state_id, ignore_escalation, default_create, default_follow_up, default_close, active]
+    relations:
+      - {to: Ticket, kind: one-to-many, via: state_id}
+      - {to: State, kind: many-to-one, via: next_state_id}
+  Priority:
+    fields: [id, name, default_create, ui_icon, ui_color, active]
+    relations:
+      - {to: Ticket, kind: one-to-many, via: priority_id}
+  Group:
+    fields: [id, name, active, assignment_timeout, follow_up_possible, reopen_time_in_days]
+    relations:
+      - {to: Ticket, kind: one-to-many, via: group_id}
+      - {to: Macro, kind: many-to-many, via: group_ids}
+  TicketEscalation:
+    fields: [ticket_id, escalation_at, first_response_escalation_at, update_escalation_at, close_escalation_at, first_response_in_min, first_response_diff_in_min, update_in_min, update_diff_in_min, close_in_min, close_diff_in_min]
+    relations:
+      - {to: Ticket, kind: one-to-one, via: ticket_id}
+  Calendar:
+    fields: [id, name, timezone, business_hours, public_holidays, default, ical_url, updated_at]
+    relations:
+      - {to: SLA, kind: one-to-many, via: calendar_id}
+  DailyEventLock:
+    fields: [id, lock_type, lock_activator, date, ticket_id, related_object_type, related_object_id, updated_at]
+    relations:
+      - {to: Ticket, kind: many-to-one, via: ticket_id}
+  EscalationEvent:
+    fields: [ticket_id, article_id, type, user_id, created_at]
+    relations:
+      - {to: Ticket, kind: many-to-one, via: ticket_id}
+  Macro:
+    fields: [id, name, perform, active, ux_flow_next_up, note, group_ids, created_at, updated_at]
+    relations:
+      - {to: Group, kind: many-to-many, via: group_ids}
+      - {to: MacroApplication, kind: one-to-many, via: id}
+  MacroApplication:
+    fields: [macro_id, ticket_id, user_id, input, executed, failed_reason]
+    relations:
+      - {to: Macro, kind: many-to-one, via: macro_id}
+      - {to: Ticket, kind: many-to-one, via: ticket_id}
+  BulkUpdate:
+    fields: [user_id, ticket_ids, total, processed_count, failed_ticket_ids, status]
+    relations:
+      - {to: Ticket, kind: many-to-many, via: ticket_ids}
+  AuditLog:
+    fields: [id, action_type, auditable_type, auditable_id, auditable_name, user_id, value_from, value_to, created_at]
+    relations:
+      - {to: Ticket, kind: many-to-one, via: auditable_id}
+  SLA:
+    fields: [id, name, condition, calendar_id, first_response_time, response_time, update_time, solution_time, created_at, updated_at]
+    relations:
+      - {to: Calendar, kind: many-to-one, via: calendar_id}
+      - {to: SLAAssignment, kind: one-to-many, via: id}
+  SLAAssignment:
+    fields: [ticket_id, sla_id, calendar_id, matched, fallback, assigned_at]
+    relations:
+      - {to: Ticket, kind: many-to-one, via: ticket_id}
+      - {to: SLA, kind: many-to-one, via: sla_id}
+      - {to: Calendar, kind: many-to-one, via: calendar_id}
+  Trigger:
+    fields: [id, name, condition, perform, activator, execution_condition_mode, disable_notification, active, note, created_at, updated_at]
+    relations:
+      - {to: TriggerExecution, kind: one-to-many, via: trigger_id}
+  TriggerExecution:
+    fields: [ticket_id, trigger_id, article_id, activator_type, loop_count, executed, skipped_reason]
+    relations:
+      - {to: Ticket, kind: many-to-one, via: ticket_id}
+      - {to: Trigger, kind: many-to-one, via: trigger_id}
+      - {to: Article, kind: many-to-one, via: article_id}
+  EmailAction:
+    fields: [recipient, subject, body, internal, include_attachments, sign, encryption]
+    relations:
+      - {to: Trigger, kind: many-to-one, via: trigger_id}
+  WebhookAction:
+    fields: [webhook_id, endpoint, payload, delivery_id, response_status, attempts]
+    relations:
+      - {to: Trigger, kind: many-to-one, via: trigger_id}
+contracts:
+  graphql_api:
+    kind: http
+    producer: "API client"
+    consumers: [tickets, escalations, macros, sla, triggers]
+    idempotency: "Mutations that change a ticket run inside the ticket update transaction; retries are safe because state transitions are validated (TIC-R09, MAC-R12)"
+    on_failure: "na: synchronous request/response; errors surface as GraphQL errors to the client"
+    rules: [TIC-R14, MAC-R08, SLA-R10]
+  rest_api:
+    kind: http
+    producer: "API client"
+    consumers: [tickets, escalations, macros, sla, triggers]
+    idempotency: "Legacy REST endpoints follow the same service layer and validations as GraphQL mutations"
+    on_failure: "na: synchronous request/response; errors return HTTP status codes to the client"
+    rules: [TIC-R01, TIC-R14, MAC-R08]
+  ticket_transaction_automation:
+    kind: event
+    producer: tickets
+    consumers: [triggers, macros, escalations]
+    idempotency: "Triggers are tracked per ticket in a recursion chain and daily locks deduplicate time-based events (TRG-R10, ESC-R12)"
+    on_failure: "Trigger failures are recorded in TriggerExecution.skipped_reason/failed_reason and do not roll back the committed ticket update (TRG-R15 analog, MAC-R13)"
+    rules: [TRG-R08, TRG-R09, TRG-R10, TRG-R11, TRG-R12, MAC-R12]
+  escalation_processor:
+    kind: job
+    producer: escalations
+    consumers: [tickets, escalations]
+    idempotency: "Daily event locks are unique per lock type, activator, ticket and date so a deadline fires once per day (ESC-R12)"
+    on_failure: "A failed batch leaves escalation_at unchanged; the next scan retries tickets still within the 15-minute lookahead window (ESC-R11)"
+    rules: [ESC-R11, ESC-R12, ESC-R13]
+  pending_processor:
+    kind: job
+    producer: tickets
+    consumers: [tickets, escalations]
+    idempotency: "Batches of 500 due tickets; state transitions are validated so reprocessing is safe (TIC-R08)"
+    on_failure: "Pending tickets remain pending with pending_time intact and are retried on the next run"
+    rules: [TIC-R08, MAC-R04, TRG-R07]
+  webhook_delivery:
+    kind: job
+    producer: triggers
+    consumers: ["webhook endpoint"]
+    idempotency: "One after-commit job per unique webhook id; delivery_id tracks attempts (TRG-R15)"
+    on_failure: "Failed requests are retried with backoff up to the configured attempt limit; response_status is persisted on the action (TRG-R15, NF04)"
+    rules: [TRG-R15, MAC-R10]
+  bulk_macro_update:
+    kind: job
+    producer: macros
+    consumers: [tickets]
+    idempotency: "Each ticket runs in its own transaction; processed_count and failed_ticket_ids track partial results (MAC-R13)"
+    on_failure: "Per-ticket failures are isolated and reported in failed_ticket_ids; the bulk update completes with partial success (MAC-R13, MAC-R14)"
+    rules: [MAC-R13, MAC-R14, MAC-R15]
+external:
+  - "API client"
+  - "SMTP server"
+  - "webhook endpoint"
+  - "SMS gateway"
+structure: "app/ (Rails backend: controller, manager/service, graphql, models), app/frontend/apps (Vue desktop/mobile), app/assets/javascripts (legacy CoffeeScript), config/"

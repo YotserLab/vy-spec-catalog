@@ -1,0 +1,91 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: access-control
+prefix: AUT
+summary: Authentication and authorization - users with ACL roles, sessions, OAuth clients, shares, passcode and public mode.
+patterns: [rbac-matrix, cache]
+pattern_details:
+  rbac-matrix:
+    roles:
+      actors: [admin, owner, user, guest]
+      resolver: auth/acl ACL type + Rules
+      matrix: [acl.Rules, acl.Grant]
+    evidence: ["internal/auth/acl/acl.go", "internal/auth/acl/rules.go", "internal/auth/acl/grant.go", "internal/auth/acl/permission.go"]
+    note: "ACL is map[Resource]Roles; Grants combine role, permission and resource bitmask checks with a ResourceDefault fallback"
+  cache:
+    roles:
+      cache: go-cache instances
+      entities: [AlbumCache, AuthSessionCache, AuthClientCache]
+      key: uid/session lookups
+    evidence: ["internal/entity/album_cache.go", "internal/entity/auth_session_cache.go", "internal/entity/auth_client_cache.go", "internal/entity/auth_cache_generation.go"]
+    note: "albums, auth sessions and OAuth clients are memoized in go-cache with generation-based invalidation"
+entities:                   # Entity: [fields]
+  User: [uid, name, email, role, scope, superAdmin, canLogin, expiresAt, webdav, mcp, basePath, uploadPath, verifiedAt]
+  Session: [id, userUid, clientUid, authProvider, authMethod, authScope, grantType, expires, timeout, lastActive, loginIp]
+  Client: [uid, userUid, name, role, type, url, authProvider, authScope, authExpires, secretHash]
+  UserShare: [userUid, shareUid, perm, expiresAt]
+  Passcode: [hash, enabled]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Session: "active -> expired | revoked"
+  User: "active -> disabled -> deleted"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  owner: [manage_users, manage_config, manage_sessions, manage_clients, manage_shares]
+  user: [manage_own_photos, view_own_library, manage_own_shares]
+  guest: [view_shared_only]
+  api_client: [scoped_api_access]
+rules:
+  AUT-R01: User accounts carry an ACL role - admin, guest or visitor - resolved through the central acl.Rules matrix that maps role, resource and action to a permission.
+  AUT-R02: Sessions have an absolute expiry and an idle timeout in seconds (-1 means infinite); a successful login regenerates the session token.
+  AUT-R03: API clients authenticate via OAuth2 grants with a client role (admin, instance, service, portal, client) and scope string checked through ScopePermits.
+  AUT-R04: Contributor-role users are confined to their configured BasePath and UploadPath and cannot browse outside it.
+  AUT-R05: User shares grant a permission bitmask (view, react, comment, upload, edit, share, all) on a target resource with an optional expiration.
+  AUT-R06: Users may be disabled (CanLogin false), given an ExpiresAt date, or soft-deleted; disabled users cannot authenticate.
+  AUT-R07: A passcode can protect the instance; in public mode the literal token "public" grants access while token validation is disabled.
+  AUT-R08: Admin endpoints require an admin-tier role; client and user sessions are denied administrative resources regardless of shares.
+  AUT-R09: WebDAV and MCP access are gated per user by dedicated flags plus the role's resource permission.
+  AUT-R10: Session records store provider, method, issuer, scope and grant type for audit; LoginIP and UserAgent capture the origin of each login.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  AUT-UC01:
+    priority: P1
+    story: User logs in and gets a session
+    rules: [AUT-R01, AUT-R02]
+    acceptance:
+      - "Given valid credentials, when login succeeds, then a Session is created with expiry and idle timeout and a fresh token"
+      - "Given an expired session, when a request arrives, then it is rejected and the user must log in again"
+  AUT-UC02:
+    priority: P1
+    story: API client uses OAuth2 client credentials
+    rules: [AUT-R03, AUT-R08]
+    acceptance:
+      - "Given a client with role client and read scope, when it calls a write endpoint, then the scope check denies it"
+      - "Given a client with admin role, when it calls an admin endpoint, then it is allowed"
+  AUT-UC03:
+    priority: P1
+    story: Owner shares photos with a guest via link
+    rules: [AUT-R05]
+    acceptance:
+      - "Given a share with PermView, when the guest opens it, then they can view but not edit the shared content"
+  AUT-UC04:
+    priority: P2
+    story: Admin disables a user account
+    rules: [AUT-R06, AUT-R08]
+    acceptance:
+      - "Given CanLogin set false, when the user attempts login, then authentication fails"
+      - "Given an ExpiresAt in the past, when the user authenticates, then the account is treated as expired"
+  AUT-UC05:
+    priority: P2
+    story: Contributor uploads only inside base path
+    rules: [AUT-R04]
+    acceptance:
+      - "Given a contributor with BasePath /uploads, when it requests files outside that path, then access is denied"
+  AUT-UC06:
+    priority: P3
+    story: Instance protected by passcode in public mode
+    rules: [AUT-R07]
+    acceptance:
+      - "Given passcode enabled, when a visitor without the code accesses the UI, then they are prompted before any content loads"
+edge_cases:                 # "situation -> AUT-R01" (each one points to a rule)
+  - "Session idle timeout hits while absolute expiry remains -> AUT-R02"
+  - "Share granted PermAll but target resource requires admin role -> AUT-R08"
+  - "Disabled user holding a still-valid session token -> AUT-R06"
+  - "Client token with wildcard scope '*' -> AUT-R03"

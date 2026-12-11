@@ -1,0 +1,94 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: stages
+prefix: STG
+summary: Pipeline stages and steps compiled from YAML into a dependency DAG and scheduled on runners matching platform and labels.
+patterns: [embedded-queue, state-machine]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: scheduler queue
+      items: Stage
+      workers: [scheduler, agent runners]
+      backend: [core.StageStore, schedulerRedis]
+    evidence: ["scheduler/queue/queue.go", "scheduler/queue/scheduler.go", "scheduler/queue/scheduler_redis.go"]
+    note: "stage scheduling is an in-process queue backed by the build datastore, with an optional Redis variant for multi-server"
+  state-machine:
+    roles:
+      entity: core.Stage
+      states: [StatusWaiting, StatusPending, StatusRunning, StatusPassing, StatusFailing, StatusSkipped, StatusKilled, StatusError]
+      graph: trigger/dag
+    evidence: ["core/stage.go", "core/status.go", "trigger/trigger.go", "trigger/dag/dag.go"]
+    note: "stages start waiting_on_dependencies and become schedulable only when every DependsOn node in the DAG completes"
+entities:                   # Entity: [fields]
+  Stage:
+  - name
+  - number
+  - kind
+  - type
+  - status
+  - os
+  - arch
+  - depends_on
+  - labels
+  - limit
+  - on_success
+  - on_failure
+  Step:
+  - number
+  - name
+  - image
+  - status
+  - exit_code
+  - detached
+states:
+  Stage: waiting_on_dependencies -> pending -> running -> success | failure | killed | error | skipped
+  Step: pending -> running -> success | failure | killed | error | skipped
+permissions:
+  developer: [read_stages, read_step_logs]
+  repo_admin: [read_stages, approve_blocked_stages]
+rules:
+  STG-R01: Each matched pipeline in the YAML becomes one stage; unnamed pipelines become a stage named default.
+  STG-R02: Stages declare depends_on names forming a DAG; a dependency cycle rejects the whole build at trigger time.
+  STG-R03: A stage starts pending only when it has no dependencies or all dependencies succeeded; otherwise it waits_on_dependencies.
+  STG-R04: Stages whose trigger status filter does not match the build outcome are marked skipped instead of executed.
+  STG-R05: A stage can request specific OS, architecture and labels so only compatible runners pick it up.
+  STG-R06: A stage with errignore continues the build even when its steps fail.
+  STG-R07: Per-stage concurrency limits and per-repository throttle cap how many stages run simultaneously.
+  STG-R08: Steps inside a stage run sequentially unless marked detached, which allows parallel execution.
+  STG-R09: The runner records each step's exit code and maps it to the step status success or failure.
+  STG-R10: Step logs stream to the server during execution so users can tail a running build.
+  STG-R11: A stage left incomplete by a server restart is resumed or failed rather than silently lost.
+use_cases:
+  STG-UC01:
+    priority: P1
+    story: Multi-stage pipeline runs in dependency order
+    rules:
+    - STG-R01
+    - STG-R02
+    - STG-R03
+    acceptance:
+    - Given a YAML with build then test stages where test depends_on build, when the build runs, then test waits until build succeeds
+    - Given a YAML with a dependency cycle, when the webhook triggers, then the build is created with an error status
+  STG-UC02:
+    priority: P1
+    story: Stage failure skips downstream stages by default
+    rules:
+    - STG-R03
+    - STG-R04
+    acceptance:
+    - Given a deploy stage depending on a failing test stage, when test fails, then deploy never runs and the build ends failure
+    - Given a stage filtered to only run on success, when the upstream fails, then the stage is marked skipped
+  STG-UC03:
+    priority: P2
+    story: Runner picks only stages matching its platform
+    rules:
+    - STG-R05
+    - STG-R07
+    acceptance:
+    - Given a stage requiring linux/arm64, when only an amd64 runner is connected, then the stage stays queued
+    - Given an arm64 runner connects, when capacity frees, then the stage is assigned to it
+edge_cases:
+- Stage depends on a skipped stage - the dependency is rewritten so the chain still executes -> STG-R03
+- errignore stage fails but the overall build can still succeed -> STG-R06
+- Detached steps run in parallel while sequential steps keep order -> STG-R08

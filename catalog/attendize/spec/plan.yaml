@@ -1,0 +1,139 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: PHP 7.3+ Laravel 6 monolith (app/Http/Controllers + app/Models + app/Services)
+  datastore: MySQL relational store
+  cache_queue: Redis optional for cache/queue; queue defaults to sync driver
+  frontend: server-rendered Blade views with jQuery, Bootstrap 3 and Vue 1
+  payments: Stripe via stripe-php and omnipay/stripe plus a Dummy gateway for offline/testing
+  mail: SMTP for order and ticket emails
+  web: "Apache/Nginx + PHP-FPM (docker-compose: web, worker, mysql, maildev, redis)"
+decisions:
+  D01:
+    decision: "Stock safety via session-scoped ReservedTickets rows with expiry inside the checkout DB transaction (NF01)."
+    because: "Holds are cheap, expire automatically and keep availability math inside one store."
+    rejected: "Redis-based holds or external inventory service."
+    accepted_loss: "Expired reservations linger until read; availability queries must filter expiry (TKT-R02)."
+    revisit_when: "High-concurrency onsales outgrow row-level holds."
+  D02:
+    decision: "Public order access by random order_reference and check-in by private_reference_number scoped to the event (NF04)."
+    because: "No accounts for buyers; unguessable references are the access control."
+    rejected: "Buyer accounts or signed URLs with short expiry."
+    accepted_loss: "Anyone holding the reference can view the order; QR tokens must stay private."
+    revisit_when: "GDPR/privacy requirements demand authenticated order access."
+  D03:
+    decision: "Money persisted as decimals with booking fee, organiser fee and tax computed at order time (NF03)."
+    because: "Fee rules change per event/account; persisting the computed amounts keeps orders auditable."
+    rejected: "Recomputing totals at read time from current fee config."
+    accepted_loss: "Fee formula changes do not retroactively affect existing orders."
+    revisit_when: "Multi-currency or fee-engine requirements appear."
+  D04:
+    decision: "Payments abstracted behind a PaymentGateway factory with Stripe implementations and a Dummy gateway (EVT-R05)."
+    because: "Events can enable offline payments or use the dummy gateway; Stripe SCA variants share one interface."
+    rejected: "Hard-coding Stripe calls in the checkout flow."
+    accepted_loss: "Gateway-specific features (3DS flows) leak slightly into the abstraction."
+    revisit_when: "A second real gateway (e.g. Mollie/Paystack) is added upstream."
+data_model:
+  Event:
+    fields: [id, account_id, organiser_id, user_id, title, description, start_date, end_date, on_sale_date, is_live, currency_id, venue_name, location_address, organiser_fee_fixed, organiser_fee_percentage, enable_offline_payments, offline_payment_instructions, ask_for_all_attendees_info, sales_volume]
+    relations:
+      - {to: Organiser, kind: many-to-one, via: organiser_id}
+      - {to: Ticket, kind: one-to-many, via: id}
+      - {to: Order, kind: one-to-many, via: id}
+      - {to: Attendee, kind: one-to-many, via: id}
+      - {to: EventAccessCode, kind: one-to-many, via: id}
+      - {to: ReservedTickets, kind: one-to-many, via: event_id}
+  Organiser:
+    fields: [id, account_id, name, tax_value, charge_tax]
+    relations:
+      - {to: Event, kind: one-to-many, via: organiser_id}
+  Ticket:
+    fields: [id, event_id, account_id, title, description, price, quantity_available, quantity_sold, min_per_person, max_per_person, start_sale_date, end_sale_date, is_hidden, is_paused, sort_order, sales_volume]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: ReservedTickets, kind: one-to-many, via: ticket_id}
+      - {to: OrderItem, kind: one-to-many, via: id}
+      - {to: Attendee, kind: one-to-many, via: ticket_id}
+  ReservedTickets:
+    fields: [id, ticket_id, event_id, session_id, quantity_reserved, expires]
+    relations:
+      - {to: Ticket, kind: many-to-one, via: ticket_id}
+      - {to: Event, kind: many-to-one, via: event_id}
+  EventAccessCode:
+    fields: [id, event_id, code, usage_count]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+  Order:
+    fields: [id, event_id, account_id, order_reference, order_status_id, first_name, last_name, email, amount, booking_fee, organiser_booking_fee, discount, taxamt, amount_refunded, is_payment_received, is_cancelled, is_refunded, is_partially_refunded, transaction_id, payment_gateway_id, payment_intent]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: OrderItem, kind: one-to-many, via: order_id}
+      - {to: Attendee, kind: one-to-many, via: order_id}
+  OrderItem:
+    fields: [id, order_id, title, quantity, unit_price, unit_booking_fee]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Ticket, kind: many-to-one, via: title}
+  Attendee:
+    fields: [id, event_id, order_id, ticket_id, account_id, first_name, last_name, email, reference_index, private_reference_number, has_arrived, arrival_time, is_cancelled, is_refunded]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Ticket, kind: many-to-one, via: ticket_id}
+      - {to: QuestionAnswer, kind: one-to-many, via: attendee_id}
+  QuestionAnswer:
+    fields: [id, attendee_id, event_id, account_id, question_id, answer_text]
+    relations:
+      - {to: Attendee, kind: many-to-one, via: attendee_id}
+      - {to: Event, kind: many-to-one, via: event_id}
+contracts:
+  checkout_reservation:
+    kind: http
+    producer: tickets
+    consumers: [orders]
+    idempotency: "Checkout session clears prior reservations before creating new ones; stock checks use unexpired ReservedTickets (TKT-R02, TKT-R10, ORD-R01)."
+    rules: [TKT-R02, TKT-R04, TKT-R05, TKT-R07, TKT-R10, ORD-R01, ORD-R02, ORD-R05]
+  order_completion:
+    kind: job
+    producer: orders
+    consumers: [attendees, events]
+    idempotency: "Completion creates exactly one attendee per ticket unit with a unique order_reference; stats increment once (ORD-R06, ORD-R07, ATT-R01, EVT-R07)."
+    on_failure: "Awaiting-payment orders stay unconfirmed until the organiser marks payment received or cancels (ORD-R05, ORD-R08, ORD-R09)."
+    rules: [ORD-R05, ORD-R06, ORD-R07, ORD-R08, ATT-R01, EVT-R07]
+  payment_refund:
+    kind: http
+    producer: orders
+    consumers: ["Stripe payment gateway (stripe-php, omnipay/stripe, StripeSCA)"]
+    idempotency: "Refund amount computed per selected attendee; repeated cancels are blocked once cancelled (ORD-R11, ORD-R12, ATT-R06)."
+    rules: [ORD-R10, ORD-R11, ORD-R12, ATT-R05, ATT-R06]
+  checkin_scan:
+    kind: http
+    producer: checkin
+    consumers: [attendees]
+    idempotency: "QR lookup by event_id plus private_reference_number; re-scan of arrived attendee errors with original arrival time (CHK-R02, CHK-R03, CHK-R04)."
+    rules: [CHK-R02, CHK-R03, CHK-R04, CHK-R05, CHK-R07]
+  ticket_delivery:
+    kind: job
+    producer: attendees
+    consumers: ["SMTP mail server for order and ticket emails"]
+    idempotency: "Order completion queues the confirmation email; organiser can resend the ticket email per attendee (ORD-R07, ATT-R07)."
+    on_failure: "Email failures do not roll back attendee creation; resend is available manually (ATT-R07)."
+    rules: [ORD-R07, ATT-R07, ATT-R08, ORD-R13]
+  attendee_import:
+    kind: job
+    producer: attendees
+    consumers: [orders]
+    idempotency: "Bulk import creates the same order/attendee/question-answer records as checkout, including free zero-amount orders (ATT-R03, ATT-R04)."
+    on_failure: "Import failures are reported per row; partial imports do not corrupt existing attendees (ATT-R04)."
+    rules: [ATT-R03, ATT-R04]
+external:
+  - "MySQL relational datastore"
+  - "Redis cache and queue (optional)"
+  - "Stripe payment gateway (stripe-php, omnipay/stripe, StripeSCA)"
+  - "Dummy offline payment gateway"
+  - "SMTP mail server for order and ticket emails"
+structure:
+  app/Http/Controllers: "per-area controllers (events, tickets, orders, attendees, check-in)"
+  app/Models: "Eloquent models for events, tickets, orders, attendees"
+  app/Services: "PaymentGateway factory and gateway implementations"
+  resources/views: "localized Blade templates (de, en, es, fr, it, ja)"
+  docker-compose.yml: "web, worker, mysql, maildev and redis services"

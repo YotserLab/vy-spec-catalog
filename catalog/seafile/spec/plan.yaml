@@ -1,0 +1,119 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  client: "C sync daemon (seafile daemon) built with autotools; libseafile core plus seafile CLI"
+  server_api: "HTTPS calls to a remote Seafile server (seafile-server + seahub), out of scope here"
+  storage: "local repo store of git-like commits and objects plus per-repo worktree directories"
+  crypto: "client-side repo encryption with password-derived keys and optional OS keyring cache"
+  config: "ccnet-style INI configuration files for accounts, repos and sync intervals"
+decisions:
+  D01:
+    decision: "Implement sync as a standalone C daemon separate from any GUI"
+    because: "Upstream haiwen/seafile at this commit is the sync client daemon only; the GUI lives in separate repos (seafile-client, seadroid, seafile-iOS)"
+    rejected: "Bundling a desktop UI or mobile client into the sync core"
+    accepted_loss: "Users need a separate client to configure and monitor the daemon"
+    revisit_when: "Upstream merges GUI and daemon into one repository again"
+  D02:
+    decision: "Detect and resolve divergence by committing local changes and merging remote commits into SFConflict files"
+    because: "NF03 and CF-R01: unmergeable changes produce conflict files with the literal ' (SFConflict ...' pattern instead of failing sync"
+    rejected: "Last-writer-wins or timestamp-based conflict resolution"
+    accepted_loss: "Users must manually resolve conflict files in the worktree"
+    revisit_when: "Upstream adopts a different conflict representation"
+  D03:
+    decision: "Keep repo encryption client-side with keys derived from the user password and repo salt"
+    because: "NF04 and EN-R02: encrypted repos never expose plaintext without the repo password; EN-R05 allows OS keyring caching after first unlock"
+    rejected: "Server-side encryption where the server holds the key material"
+    accepted_loss: "Losing the password makes repo data unrecoverable; key management is the user's responsibility"
+    revisit_when: "Upstream adds server-assisted key escrow or changes the KDF"
+  D04:
+    decision: "Register file locks on the server and mirror them as OS read-only marks in the worktree"
+    because: "LK-R01 registers the lock server-side with repo, path and owner; LK-R04 marks the worktree file read-only to prevent accidental writes"
+    rejected: "Locking only locally or only on the server"
+    accepted_loss: "Lock enforcement depends on both server availability and filesystem permissions"
+    revisit_when: "Upstream moves lock state fully client-side or into a different service"
+data_model:
+  LibraryRepo:
+    fields: [repo_id, name, server_url, encrypted]
+    relations:
+      - {to: Branch, kind: one-to-many, via: repo_id}
+      - {to: Worktree, kind: one-to-many, via: repo_id}
+      - {to: SyncTask, kind: one-to-many, via: repo_id}
+      - {to: SyncInfo, kind: one-to-many, via: repo_id}
+      - {to: FileLock, kind: one-to-many, via: repo_id}
+      - {to: EncryptedRepo, kind: one-to-one, via: repo_id}
+  Branch:
+    fields: [branch_id, repo_id, head_commit_id]
+    relations:
+      - {to: LibraryRepo, kind: many-to-one, via: repo_id}
+      - {to: Commit, kind: one-to-many, via: branch_id}
+      - {to: Worktree, kind: one-to-many, via: branch_id}
+  Commit:
+    fields: [commit_id, branch_id, root_id, encrypted, parent_ids]
+    relations:
+      - {to: Branch, kind: many-to-one, via: branch_id}
+      - {to: Commit, kind: many-to-many, via: parent_ids}
+      - {to: ConflictFile, kind: one-to-many, via: conflict_head_id}
+  Worktree:
+    fields: [path, repo_id, branch_id]
+    relations:
+      - {to: LibraryRepo, kind: many-to-one, via: repo_id}
+      - {to: Branch, kind: many-to-one, via: branch_id}
+  SyncTask:
+    fields: [repo_id, state, error, tx_id]
+    relations:
+      - {to: LibraryRepo, kind: many-to-one, via: repo_id}
+  SyncInfo:
+    fields: [repo_id, head_commit, err_cnt, need_fetch, need_upload, need_merge]
+    relations:
+      - {to: LibraryRepo, kind: many-to-one, via: repo_id}
+      - {to: SyncTask, kind: one-to-one, via: repo_id}
+  ConflictFile:
+    fields: [path, conflict_head_id, orig_path]
+    relations:
+      - {to: Commit, kind: many-to-one, via: conflict_head_id}
+  FileLock:
+    fields: [repo_id, file_path, locked_by, reason, timestamp]
+    relations:
+      - {to: LibraryRepo, kind: many-to-one, via: repo_id}
+  IgnoreRule:
+    fields: [pattern, source]
+  EncryptedRepo:
+    fields: [repo_id, enc_version, random_key, magic, repo_salt, enc_key]
+    relations:
+      - {to: LibraryRepo, kind: one-to-one, via: repo_id}
+contracts:
+  server_sync_api:
+    kind: http
+    producer: repos
+    consumers: [seafile_server]
+    idempotency: "Commits are content-addressed and upload resumes interrupted transfers; server repo and head IDs are tracked locally (RE-R01, RE-R02)"
+    rules: [RE-R01, RE-R02, RE-R03, RE-R05, SY-R01, SY-R08]
+  sync_scheduler:
+    kind: job
+    producer: sync
+    consumers: [repos, conflicts, locking, encryption]
+    idempotency: "SyncTask state machine is idempotent per repo: done, commit, init, fetch, merge, upload; err_cnt tracks consecutive failures (SY-R02, SY-R04)"
+    on_failure: "Three consecutive sync errors move the repo to the error state and status is exposed per repo (SY-R04, SY-R05); bandwidth caps bound retries (SY-R06)"
+    rules: [SY-R01, SY-R02, SY-R03, SY-R04, SY-R05, SY-R06, SY-R07, SY-R08]
+  lock_coordination:
+    kind: http
+    producer: locking
+    consumers: [seafile_server]
+    idempotency: "Locks are keyed by repo and file path with owner identity; unlock removes both server lock and worktree mark (LK-R01, LK-R06)"
+    rules: [LK-R01, LK-R02, LK-R03, LK-R04, LK-R05, LK-R06]
+  encrypted_repo_sync:
+    kind: http
+    producer: encryption
+    consumers: [seafile_server]
+    idempotency: "Encrypted blocks are verified after download by reindexing and comparing file IDs (EN-R07)"
+    rules: [EN-R01, EN-R02, EN-R03, EN-R04, EN-R05, EN-R06, EN-R07]
+  worktree_conflicts:
+    kind: screen
+    producer: conflicts
+    consumers: [repos]
+    idempotency: "Conflict files are deterministic given path and head commit; resolving by edit or delete makes the next sync treat them as normal changes (CF-R01, CF-R05)"
+    rules: [CF-R01, CF-R02, CF-R03, CF-R04, CF-R05, SY-R07]
+external:
+  - seafile_server
+  - os_keyring
+  - desktop_gui_client
+structure: "daemon/ (seafile daemon entrypoint), lib/ (libseafile sync core), common/ (shared C libraries), python/ (seaf-cli), tests/ and integration-tests/"

@@ -1,0 +1,230 @@
+stack:
+  language: Go
+  api: REST + GraphQL + gRPC
+  storage: LSM store + HNSW vector indexes per class
+  schema: classes with typed properties, named vectors, multi-tenancy
+  modules: vectorizer/reranker/generative plugin modules calling external providers
+  replication: per-class replication factor with sync writes and async repair
+  consistency: tunable consistency levels per query/write
+decisions:
+  D01:
+    decision: Modules call external providers for vectorization/ reranking/generation
+    because: MOD rules define module contracts; keeps core provider-agnostic
+    rejected: Built-in single provider — locks users to one vendor
+    accepted_loss: Module latency and external dependency per request
+    revisit_when: Local embedding models become first-class
+  D02:
+    decision: Per-class replication with sync write quorum and async repair
+    because: RPL rules require configurable consistency vs latency
+    rejected: Single-node or always-sync — no trade-off space
+    accepted_loss: Async mode risks stale reads
+    revisit_when: Stronger default consistency demanded
+  D03:
+    decision: Multi-tenancy via tenant key on objects with per-tenant shard routing
+    because: COL rules show tenant isolation without separate classes
+    rejected: Class-per-tenant — schema explosion
+    accepted_loss: Tenant count bounded by shard layout
+    revisit_when: Tenant-per-shard limits hit
+data_model:
+  Class:
+    fields:
+    - 'name: number'
+    - 'description: string'
+    - 'vectorizer: string'
+    - 'vector_index_type: string'
+    - 'vector_index_config: string'
+    - 'vector_config: string'
+    - 'properties: json'
+    - 'replication_config: string'
+    - 'multi_tenancy_config: number'
+    - 'inverted_index_config: string'
+    - 'object_ttl_config: string'
+    relations:
+    - to: Object
+      kind: one-to-many
+      via: class
+  Property:
+    fields:
+    - 'name: number'
+    - 'data_type: string'
+    - 'tokenization: number'
+    - 'index_filterable: string'
+    - 'index_searchable: string'
+    - 'index_range_filters: string'
+    - 'nested_properties: string'
+    - 'vectorize_property_name: bool'
+    - 'vectorizer: string'
+    relations: []
+  NamedVector:
+    fields:
+    - 'name: number'
+    - 'vector_index_type: string'
+    - 'vector_index_config: string'
+    - 'vectorizer: string'
+    relations: []
+  ModuleConfig:
+    fields:
+    - 'module_name: number'
+    - 'model: number'
+    - 'vectorize_class_name: bool'
+    - 'vectorize_property_name: bool'
+    - 'properties: json'
+    relations: []
+  PropertyVectorSettings:
+    fields:
+    - 'skip: bool'
+    - 'vectorize_property_name: bool'
+    - 'weight: number'
+    relations: []
+  Module:
+    fields:
+    - 'name: number'
+    - 'type: string'
+    - 'capabilities: string'
+    relations: []
+  Object:
+    fields:
+    - 'id: uuid'
+    - 'class: string'
+    - 'tenant: string'
+    - 'properties: json'
+    - 'vector: string'
+    - 'vectors: string'
+    - 'creation_time_unix: timestamp'
+    - 'update_time_unix: timestamp'
+    relations:
+    - to: Class
+      kind: many-to-one
+      via: class
+  CrossReference:
+    fields:
+    - 'beacon: string'
+    - 'schema: number'
+    relations: []
+  BatchResult:
+    fields:
+    - 'objects: string'
+    - 'per_object_errors: string'
+    - 'deletion_time: timestamp'
+    relations: []
+  ReplicationConfig:
+    fields:
+    - 'factor: string'
+    - 'deletion_strategy: string'
+    - 'async_config: string'
+    relations: []
+  Shard:
+    fields:
+    - 'name: number'
+    - 'replicas: string'
+    - 'physical: string'
+    - 'virtual: string'
+    relations: []
+  Replica:
+    fields:
+    - 'node: string'
+    - 'version: number'
+    - 'status: string'
+    relations: []
+  AsyncReplicationRun:
+    fields:
+    - 'frequency: string'
+    - 'hashtree_height: number'
+    - 'propagation_delay: number'
+    - 'propagation_batch_size: number'
+    relations: []
+  SearchParams:
+    fields:
+    - 'near_vector: string'
+    - 'near_text: string'
+    - 'near_object: string'
+    - 'hybrid: string'
+    - 'where_filter: string'
+    - 'sort: bool'
+    - 'limit: number'
+    - 'offset: number'
+    - 'certainty: string'
+    - 'distance: string'
+    - 'consistency_level: string'
+    relations: []
+  SearchResult:
+    fields:
+    - 'objects: string'
+    - 'score: number'
+    - 'certainty: string'
+    - 'vector: string'
+    relations: []
+contracts:
+  data_api:
+    kind: http
+    producer:
+    - collections
+    - objects
+    - search
+    consumers:
+    - weaviate-clients
+    - application-backends
+    idempotency: object upsert by UUID; batch returns per-object errors
+    rules:
+    - COL-R01
+    - OBJ-R01
+    - OBJ-R05
+    - SRH-R01
+    - SRH-R04
+    - SRH-R08
+  batch_import:
+    kind: job
+    producer:
+    - objects
+    consumers:
+    - collections
+    idempotency: BatchResult per-object status
+    on_failure: per-object errors reported; batch continues per OBJ rules
+    rules:
+    - OBJ-R05
+    - OBJ-R07
+    - OBJ-R10
+    - COL-R05
+  module_calls:
+    kind: http
+    producer:
+    - modules
+    consumers:
+    - embedding-providers
+    - generative-models
+    - rerankers
+    idempotency: provider call cached per input hash
+    on_failure: module error surfaces on request; configurable fallback per MOD rules
+    rules:
+    - MOD-R02
+    - MOD-R05
+    - MOD-R08
+    - MOD-R11
+    - SRH-R10
+  replication_sync:
+    kind: event
+    producer:
+    - replication
+    consumers:
+    - objects
+    - collections
+    idempotency: replica version vectors detect divergence
+    on_failure: async repair run heals diverged replicas per RPL rules
+    rules:
+    - RPL-R01
+    - RPL-R04
+    - RPL-R07
+    - RPL-R10
+    - RPL-R13
+external:
+- weaviate-clients
+- application-backends
+- embedding-providers
+- generative-models
+- rerankers
+structure:
+- adapters/handlers/ (REST, GraphQL, gRPC)
+- usecases/
+- entities/
+- modules/
+- adapters/repos/db/

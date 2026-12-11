@@ -1,0 +1,76 @@
+domain: outputs
+prefix: OUT
+summary: Output plugin routing by tag match, per-route delivery state, retry scheduling and flush semantics toward downstream systems.
+patterns: [mediator, embedded-queue, state]
+pattern_details:
+  mediator:
+    roles:
+      mediator: flb_router
+      colleagues: [flb_output_instance routes]
+    evidence: ["src/flb_router.c", "src/flb_router_condition.c", "src/flb_router_config.c"]
+    note: "router evaluates match/match_regex rules and fans each chunk out to output routes"
+  embedded-queue:
+    roles:
+      queue: flb_task retry queue
+      scheduler: flb_scheduler
+    evidence: ["src/flb_task.c", "src/flb_scheduler.c", "src/flb_engine_dispatch.c"]
+    note: "failed deliveries are rescheduled with exponential backoff+full jitter inside the engine"
+  state:
+    roles:
+      context: flb_route_output
+      states: [active, inactive, dropped]
+    evidence: ["include/fluent-bit/flb_router.h", "src/flb_task.c"]
+    note: "per-route status tracks whether an output still wants the chunk"
+entities:
+  OutputInstance:
+  - plugin
+  - match
+  - match_regex
+  - retry_limit
+  - timeout
+  - compression
+  - workers
+  - format
+states:
+  OutputInstance: configured -> active -> paused | failed | stopped
+permissions:
+  operator:
+  - configure_output
+  - set_retry_policy
+  - view_output_metrics
+rules:
+  OUT-R01: Each output section instantiates one plugin instance; a match or match_regex rule selects which tags route to it and a missing rule matches all tags.
+  OUT-R02: The same chunk may be delivered to multiple output instances, each keeping independent delivery state and retry counters per route.
+  OUT-R03: An output callback returns ok, retry, error or drop; retry requests a later redelivery, error is a permanent failure and drop discards the chunk for that route.
+  OUT-R04: A retry reschedules the chunk with exponential backoff plus full jitter; the attempt counter is tracked per output instance on the task.
+  OUT-R05: When a task's retry attempts for an output reach its retry_limit, rescheduling for that output stops; unlimited and none are expressed as special retry_limit values.
+  OUT-R06: A failed output does not prevent the same chunk from being delivered to other matched outputs.
+  OUT-R07: When a task has only one remaining route and it fails with filesystem storage enabled, the underlying input chunk is marked down so it can be recovered later.
+  OUT-R08: Outputs that require peer acknowledgement (e.g. forward protocol) treat a missing or negative acknowledgement as a retryable failure.
+  OUT-R09: Network timeouts for connect, read and write default to the global net service settings and can be overridden per output plugin.
+  OUT-R10: Outputs may compress outgoing payloads when a compression option is configured and serialize records in a chosen format such as msgpack or JSON.
+use_cases:
+  OUT-UC01:
+    priority: P1
+    story: Operator routes all tags to an HTTP output and failed sends are retried
+    rules:
+    - OUT-R01
+    - OUT-R03
+    - OUT-R04
+    - OUT-R05
+    acceptance:
+    - Given an output with match *, when a chunk flushes, then the plugin attempts delivery once per flush cycle
+    - Given the endpoint returns an error, when the callback signals retry, then the task is rescheduled with backoff until retry_limit is reached
+  OUT-UC02:
+    priority: P1
+    story: One chunk fans out to two outputs with independent failure handling
+    rules:
+    - OUT-R02
+    - OUT-R06
+    - OUT-R07
+    acceptance:
+    - Given two outputs matching the same tag and one failing, when the chunk flushes, then the healthy output still receives it while the failed one retries independently
+edge_cases:
+  - "Output endpoint down during restart backlog flush -> OUT-R04"
+  - "Forward peer closes connection without ACK -> OUT-R08"
+  - "retry_limit reached -> OUT-R05"

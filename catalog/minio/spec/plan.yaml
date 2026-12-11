@@ -1,0 +1,146 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go (single binary, go 1.24+)"
+  api: "S3 REST API over HTTP/HTTPS plus gRPC admin API"
+  storage: "erasure-coded objects striped across filesystem disks with per-disk xl.meta metadata"
+  authn: "AWS Signature V4/V2 and presigned URLs; admin API accepts only signed admin credentials"
+  authz: "IAM policies (user, group, bucket, service account, STS) evaluated per request"
+  persistence: "filesystem volumes only; no external database or broker"
+  deployment: "single binary or OCI container; scale-out via erasure sets across hosts"
+decisions:
+  D01:
+    decision: "Store per-disk xl.meta metadata next to each object part"
+    because: "enables checksum verification and quorum reads on every disk without a central catalog (NF01, NF02)"
+    rejected: "central metadata database"
+    accepted_loss: "metadata writes multiply by disk count and complicate upgrades"
+    revisit_when: "metadata overhead becomes measurable at small-object scale"
+  D02:
+    decision: "Authorize every request by evaluating IAM policy documents with explicit Deny precedence"
+    because: "S3-compatible clients expect policy semantics; union of user and group policies covers all principals (IAM-R03)"
+    rejected: "role-only access model without policies"
+    accepted_loss: "policy evaluation cost on each request"
+    revisit_when: "per-request policy evaluation latency becomes unacceptable"
+  D03:
+    decision: "Use quorum-based erasure coding instead of full replication for multi-disk setups"
+    because: "survives disk loss with less storage overhead and fails reads cleanly below quorum (NF02)"
+    rejected: "full replication of every object"
+    accepted_loss: "shard management and rebuild complexity"
+    revisit_when: "workloads require cross-site durability beyond erasure sets"
+  D04:
+    decision: "Run healing as an in-process background scanner over buckets"
+    because: "self-healing must work without external schedulers and skips disks already healing (HEAL rules, NF05)"
+    rejected: "external job queue or cron dependency"
+    accepted_loss: "heal work shares daemon CPU and IO"
+    revisit_when: "cluster sizes need dedicated heal workers"
+data_model:
+  User:
+    fields: [accessKey, secretKey, status, policyNames, memberOfGroups]
+    relations:
+      - {to: Group, kind: many-to-many, via: memberOfGroups}
+      - {to: Policy, kind: many-to-many, via: policyNames}
+  Group:
+    fields: [name, members, policyNames]
+    relations:
+      - {to: User, kind: many-to-many, via: members}
+      - {to: Policy, kind: many-to-many, via: policyNames}
+  Policy: [name, document, isBuiltin]
+  ServiceAccount:
+    fields: [name, parentUser, accessKey, secretKey, policyNames, expiresAt]
+    relations:
+      - {to: User, kind: many-to-one, via: parentUser}
+      - {to: Policy, kind: many-to-many, via: policyNames}
+  STSCredential:
+    fields: [accessKey, secretKey, sessionToken, parentUser, policies, expiresAt]
+    relations:
+      - {to: User, kind: many-to-one, via: parentUser}
+  BucketPolicy:
+    fields: [bucket, document]
+    relations:
+      - {to: Bucket, kind: many-to-one, via: bucket}
+  Bucket: [name, region, createdAt, versioning, objectLock, quota]
+  BucketVersioning:
+    fields: [bucket, status, prefixRules]
+    relations:
+      - {to: Bucket, kind: one-to-one, via: bucket}
+  LifecycleRule:
+    fields: [id, prefix, enabled, expiration, noncurrentVersionExpiration, transitions, deleteMarkerExpiration]
+    relations:
+      - {to: Bucket, kind: many-to-one, via: bucket}
+  ReplicationRule:
+    fields: [id, prefix, destination, status, existingObjectReplication]
+    relations:
+      - {to: Bucket, kind: many-to-one, via: bucket}
+  BucketNotification:
+    fields: [bucket, targetType, targetEndpoint, events]
+    relations:
+      - {to: Bucket, kind: many-to-one, via: bucket}
+  ErasureSet:
+    fields: [id, disks, parityBlocks, dataBlocks]
+    relations:
+      - {to: Disk, kind: many-to-many, via: disks}
+  Disk:
+    fields: [endpoint, state, format, capacity, usedSpace]
+    relations:
+      - {to: ErasureSet, kind: many-to-many, via: disks}
+  ObjectShard:
+    fields: [bucket, object, versionId, partIndex, disk, checksum, size]
+    relations:
+      - {to: Disk, kind: many-to-one, via: disk}
+      - {to: ObjectVersion, kind: many-to-one, via: "bucket+object+versionId"}
+  HealTask:
+    fields: [id, bucket, object, status, startedAt, finishedAt]
+    relations:
+      - {to: Object, kind: many-to-one, via: "bucket+object"}
+  DiskFormat: [version, compatible]
+  Object:
+    fields: [bucket, name, etag, size, contentType, metadata, versionId, deleteMarker]
+    relations:
+      - {to: Bucket, kind: many-to-one, via: bucket}
+      - {to: ObjectVersion, kind: one-to-many, via: name}
+  ObjectVersion:
+    fields: [versionId, isLatest, deleteMarker, size, modTime, retention, legalHold]
+    relations:
+      - {to: ObjectRetention, kind: one-to-one, via: versionId}
+      - {to: LegalHold, kind: one-to-one, via: versionId}
+  MultipartUpload:
+    fields: [id, bucket, object, initiatedAt, partsCount, checksumType]
+    relations:
+      - {to: Bucket, kind: many-to-one, via: bucket}
+      - {to: Object, kind: many-to-one, via: "bucket+object"}
+  ObjectPart:
+    fields: [uploadId, partNumber, etag, size, checksum]
+    relations:
+      - {to: MultipartUpload, kind: many-to-one, via: uploadId}
+  ObjectRetention:
+    fields: [mode, retainUntilDate]
+    relations:
+      - {to: ObjectVersion, kind: one-to-one, via: versionId}
+  LegalHold: [status]
+contracts:
+  s3_data_plane:
+    kind: http
+    producer: objects
+    consumers: ["S3 client"]
+    idempotency: "object PUT/DELETE converge per key and version; multipart complete is keyed by uploadId"
+    rules: [OBJ-R01, OBJ-R02, OBJ-R05, OBJ-R08]
+  bucket_admin_api:
+    kind: http
+    producer: buckets
+    consumers: ["S3 client", "mc CLI"]
+    idempotency: "bucket config PUTs are declarative documents validated before storage"
+    rules: [BKT-R01, BKT-R04, BKT-R07, BKT-R09]
+  authorization_pipeline:
+    kind: http
+    producer: access-control
+    consumers: [objects, buckets]
+    idempotency: "policy evaluation is pure; identical requests yield identical allow/deny"
+    rules: [IAM-R02, IAM-R03, IAM-R04, IAM-R05]
+  background_healing:
+    kind: job
+    producer: healing
+    consumers: [objects]
+    idempotency: "heal rewrites shards to canonical checksums, safe to rerun on the next scan"
+    on_failure: "failed heal tasks are recorded on HealTask and retried by later scan cycles"
+    rules: [HEAL-R01, HEAL-R04, HEAL-R06]
+external: ["S3 client", "mc CLI", "STS client", "admin console"]
+structure: "single Go module; cmd/ for binaries, internal/ for packages (api, auth, erasure, heal)"

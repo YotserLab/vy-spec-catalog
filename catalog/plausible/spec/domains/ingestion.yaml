@@ -1,0 +1,198 @@
+domain: ingestion
+prefix: ING
+summary: Validation of tracker event requests, the ordered drop pipeline, cookieless visitor identity and sessionization into buffered rows.
+patterns: [chain-of-responsibility, embedded-queue, strategy]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      handler: pipeline steps (drop_verification_agent, drop_datacenter_ip, drop_threat_ip, shield rules)
+      chain: process_unless_dropped reduce_while
+    evidence: ["lib/plausible/ingestion/event.ex"]
+    note: "each event passes through ordered drop_* pipeline steps until buffered or dropped with a reason"
+  embedded-queue:
+    roles:
+      queue: Plausible.Ingestion.WriteBuffer GenServer
+      backend: ClickHouse bulk insert
+      buffer: batched row binaries
+    evidence: ["lib/plausible/ingestion/write_buffer.ex", "lib/plausible/ingest_repo.ex"]
+    note: "events are cast into a GenServer buffer flushed on interval or size to ClickHouse"
+  strategy:
+    roles:
+      context: Plausible.Ingestion.Persistor.persist_event
+      strategy: backend selection by config/percent hash
+      impls: [Embedded, EmbeddedWithRelay, Remote]
+    evidence: ["lib/plausible/ingestion/persistor.ex", "lib/plausible/ingestion/persistor/embedded.ex", "lib/plausible/ingestion/persistor/embedded_with_relay.ex", "lib/plausible/ingestion/persistor/remote.ex"]
+    note: "persist backend chosen per user_id via phash2 percent rollout with Embedded fallback"
+entities:
+  EventRequest:
+  - remote_ip
+  - user_agent
+  - event_name
+  - uri
+  - hostname
+  - pathname
+  - referrer
+  - domains
+  - ip_classification
+  - hash_mode
+  - props
+  - scroll_depth
+  - engagement_time
+  - interactive
+  - tracker_script_version
+  - timestamp
+  ClickhouseEvent:
+  - site_id
+  - name
+  - hostname
+  - pathname
+  - user_id
+  - session_id
+  - meta_key
+  - meta_value
+  - timestamp
+  Session:
+  - session_id
+  - site_id
+  - user_id
+  - hostname
+  - entry_page
+  - exit_page
+  - is_bounce
+  - duration
+  - pageviews
+  - events
+  - referrer_source
+  - utm_source
+  - utm_medium
+  - utm_campaign
+  - country_code
+  - browser
+  - operating_system
+  - screen_size
+  - start
+  - timestamp
+  ShieldRule:
+  - id
+  - site_id
+  - action
+  - inet
+  - hostname
+  - page_path
+  - country_code
+  SessionSalt:
+  - salt
+  - inserted_at
+states:
+  EventRequest: received -> validated -> gated -> enriched -> buffered | dropped
+  Session: new -> updated -> expired
+permissions:
+  visitor:
+  - send_pageview
+  - send_custom_event
+  editor:
+  - manage_shield_rules
+  owner:
+  - configure_ingest_rate_limit
+rules:
+  ING-R01: An event request requires a JSON object body, a URL of at most 2000 bytes whose scheme is not data, an event name up to 120
+    characters accepting strings or integers, and a resolvable non-empty domain.
+  ING-R02: The domain field accepts a comma-separated list; one request fans out to one event per domain and each entry is sanitized by
+    trimming and stripping the leading www.; a missing domain falls back to the URL hostname.
+  ING-R03: The event hostname is the URL host without a leading www. or the literal (none) when absent; the pathname defaults to / and
+    appends the decoded fragment when hash mode is 1.
+  ING-R04: Per domain the gatekeeper drops events for unknown or non-regular sites as not_found, past accept_traffic_until as
+    payment_required, a zero ingest threshold as block and over-budget traffic as throttle; a rate-limiter internal error allows the event.
+  ING-R05: When the request referrer host is on the spam blocklist, every fanned-out event is dropped as spam_referrer before gatekeeping.
+  ING-R06: Events are dropped as bot when the user agent parses as a bot or Headless Chrome, as dc_ip or threat_ip per the IP classification
+    header and as verification_agent for the install-verification agent; a user-agent parse timeout lets the event through.
+  ING-R07: Shield rules drop events by hostname allowlist, page denylist and IP denylist evaluated before geolocation, and by country
+    denylist evaluated after geolocation resolves the remote IP, where anonymous VPNs map to country code A1.
+  ING-R08: Shield rule limits per site are 30 IP rules, 30 page rules, 30 country rules and 10 hostname rules.
+  ING-R09: The visitor user_id is SipHash of the current salt over user agent, remote IP, site domain and the hostname's registrable root
+    domain, and is nil when no salt exists.
+  ING-R10: Salts keep a current and a previous value; session lookup retries the user_id computed with the previous salt so sessions survive
+    rotation, and salts older than 48 hours are deleted.
+  ING-R11: A session matches an event only when the event timestamp is at most 30 minutes after the session's last timestamp; a pageview
+    creating a session sets entry page, exit page and hostname, while a first non-pageview leaves entry page empty and bounces unless
+    interactive, a flag only non-system events can unset.
+  ING-R12: Updating a session writes a sign -1 plus sign +1 row pair, recomputes duration, advances the exit page on pageviews and clears
+    is_bounce once a second pageview or an interactive non-pageview event arrives.
+  ING-R13: An engagement event requires a valid integer scroll depth clamped to 0-100 or an engagement time below 30 days; both missing
+    rejects the request, and an engagement event without a live session is dropped as no_session_for_engagement.
+  ING-R14: Session source is the utm_source, source or ref query parameter canonicalized through source aliases, else the referrer mapped
+    through custom sources and referer categorization; internal and localhost referrers are ignored, and an untagged medium is inferred as
+    (gclid) for Google plus gclid or (msclkid) for Bing plus msclkid.
+  ING-R15: Event props are capped at 30 entries, pairs with nested values or blank members are dropped silently, and a key over 300 bytes or
+    a value over 2000 bytes rejects the whole request; dropped events still answer 202 with an x-plausible-dropped count while only
+    schema-invalid events answer 400.
+use_cases:
+  ING-UC01:
+    priority: P1
+    story: Visitor pageview is validated and buffered into a new session
+    rules:
+    - ING-R01
+    - ING-R02
+    - ING-R03
+    - ING-R11
+    acceptance:
+    - Given a valid pageview payload, when the tracker posts it, then a 202 is returned and an event plus a new session are buffered
+    - Given a payload without a domain or URL, when it is posted, then validation returns 400 with field errors
+    - Given a URL with hash mode enabled, when the pageview arrives, then the pathname carries the decoded fragment
+  ING-UC02:
+    priority: P1
+    story: Ingestion policies drop abusive traffic without revealing the reason
+    rules:
+    - ING-R04
+    - ING-R05
+    - ING-R06
+    - ING-R07
+    - ING-R15
+    acceptance:
+    - Given a site over its ingest bucket, when events arrive, then they are dropped as throttle and the response is still 202
+    - Given a bot user agent, when an event arrives, then it is dropped as bot with a 202 and an x-plausible-dropped count
+    - Given a hostname allowlist shield, when an event from an unlisted hostname arrives, then it is dropped
+  ING-UC03:
+    priority: P1
+    story: Repeated events from one visitor share a session
+    rules:
+    - ING-R09
+    - ING-R10
+    - ING-R11
+    - ING-R12
+    acceptance:
+    - Given a pageview followed by a custom event within 30 minutes, when they arrive, then both land in the same session
+    - Given the salt rotated between two events of the same visitor, when the second arrives, then the previous-salt user id still finds the
+      session
+    - Given an interactive custom event after a single pageview, when it lands, then the session is no longer counted as a bounce
+  ING-UC04:
+    priority: P2
+    story: Tracker sends scroll depth and engagement heartbeats
+    rules:
+    - ING-R13
+    acceptance:
+    - Given an engagement event with no matching session, when it arrives, then it is dropped as no_session_for_engagement
+    - Given an engagement event with neither scroll depth nor engagement time, when it is posted, then the request is rejected as invalid
+    - Given a scroll depth of 150, when the event is processed, then the stored scroll depth is 100
+  ING-UC05:
+    priority: P2
+    story: Editor attaches custom properties to conversions
+    rules:
+    - ING-R15
+    acceptance:
+    - Given a request with 31 props, when it arrives, then only 30 entries are kept
+    - Given a prop value longer than 2000 bytes, when the request is posted, then the request is rejected
+  ING-UC06:
+    priority: P2
+    story: Session is attributed to campaign and referrer sources
+    rules:
+    - ING-R14
+    acceptance:
+    - Given a tagged utm_source, when the event arrives, then the session source is the canonicalized tag rather than the referrer host
+    - Given a Google click id without a tagged medium, when the event arrives, then utm_medium is inferred as (gclid)
+    - Given a referrer equal to the tracked site's own hostname, when the event arrives, then no source is attributed from it
+edge_cases:
+- Old cached tracker sending engagement time above 30 days is treated as missing -> ING-R13
+- Same browser on two subdomains of one registrable domain shares a visitor id while the same browser on another site does not -> ING-R09
+- A spam-blocklisted referrer drops all fanned-out domain copies before any per-domain gatekeeper check -> ING-R05
+- A user-agent parse timeout emits telemetry but never drops the event -> ING-R06

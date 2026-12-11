@@ -1,0 +1,183 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: Go
+  framework: OPA server + Rego compiler/evaluator as a single Go module
+  backend: policy engine serving HTTP API (/v1, /v0), CLI and embeddable library from one binary
+  storage: 'pluggable storage interface: in-memory default, disk, and HTTP remote backends with transactions'
+  distribution: signed policy+data bundles downloaded over HTTP(S) with ETag polling and atomic activation
+  plugins: bundle, discovery, decision-logs, status, server and REST plugins loaded via plugin interface
+  decision_logs: buffered upload to configured log service, file JSON-lines, or masked/dropped via Rego queries
+decisions:
+  D01:
+    decision: OPA ships as one Go binary usable as CLI, library and HTTP server
+    because: constraints allow a single binary with no mandatory services; NF01 requires the same deterministic
+      evaluator everywhere
+    rejected: separate compiler service and thin client
+    accepted_loss: large binary surface and in-process resource limits
+    revisit_when: server workloads need horizontal scaling beyond one process
+  D02:
+    decision: Policies are Rego compiled to AST with parse, type and capability checks before activation
+    because: NF01 purity and POL-R02/R05/R06 demand compile-time rejection of unsafe or unknown-builtin rules
+    rejected: interpreting arbitrary scripting languages at query time
+    accepted_loss: policy authors must learn Rego and capabilities
+    revisit_when: a workload cannot be expressed in Rego within latency budgets
+  D03:
+    decision: Storage is a pluggable interface with in-memory, disk and remote HTTP backends behind one contract
+    because: deployments range from sidecar to gateway; constraints infra_allowed permits remote storage over HTTP
+    rejected: a single fixed embedded database
+    accepted_loss: remote backends need change triggers (STO-R03) to invalidate caches
+    revisit_when: remote storage latency breaks NF02 snapshot consistency guarantees
+  D04:
+    decision: Policies and data distribute as signed bundles activated atomically as one snapshot
+    because: BND-R05 plus NF02 require readers to see a consistent policy+data set; ETag polling avoids re-downloads
+    rejected: per-document pushes to each OPA instance
+    accepted_loss: bundle publishers must package and sign releases
+    revisit_when: sub-second policy propagation becomes a hard requirement
+data_model:
+  PolicyModule:
+    fields:
+    - path
+    - package
+    - content
+    - parsed
+  Rule:
+    fields:
+    - name
+    - package
+    - body
+  Query:
+    fields:
+    - path
+    - query_text
+    - input
+  ResultSet:
+    fields:
+    - expressions
+    - bindings
+    - value
+  Request:
+    fields:
+    - method
+    - path
+    - params
+    - headers
+    - body
+    - identity
+  Route:
+    fields:
+    - method
+    - path
+    - handler
+  Bundle:
+    fields:
+    - name
+    - source
+    - revision
+    - etag
+    - state
+    relations:
+    - to: BundleSource
+      kind: many-to-one
+      via: source
+  BundleSource:
+    fields:
+    - name
+    - service
+    - resource
+    - polling
+    relations:
+    - to: Bundle
+      kind: one-to-many
+      via: source
+  DecisionEvent:
+    fields:
+    - decision_id
+    - timestamp
+    - req
+    - res
+    - metrics
+  Transaction:
+    fields:
+    - id
+    - snapshot
+  Backend:
+    fields:
+    - type
+    - config
+  Document:
+    fields:
+    - path
+    - value
+    - revision
+contracts:
+  decision-api:
+    kind: http
+    producer: API clients
+    consumers:
+    - api-server
+    - evaluation
+    - policies
+    - storage
+    idempotency: queries are read-only and deterministic; identical inputs yield identical results
+    on_failure: 'na: synchronous http'
+    rules:
+    - SRV-R01
+    - SRV-R03
+    - EVA-R01
+    - EVA-R11
+    - STO-R02
+  policy-write:
+    kind: http
+    producer: api-server
+    consumers:
+    - policies
+    - storage
+    idempotency: module upserts at the same package path replace atomically; PATCH applies document ops in one transaction
+    on_failure: failed writes leave the previous snapshot untouched
+    rules:
+    - POL-R02
+    - POL-R03
+    - SRV-R08
+  bundle-sync:
+    kind: http
+    producer: Bundle service
+    consumers:
+    - bundles
+    idempotency: ETag/If-None-Match polling plus revision check activates each bundle revision once
+    on_failure: activation failure preserves the last good bundle and records the error in status
+    rules:
+    - BND-R03
+    - BND-R05
+    - BND-R06
+    - BND-R07
+  decision-logging:
+    kind: event
+    producer: evaluation
+    consumers:
+    - decision-logs
+    idempotency: each decision carries a unique decision_id; mask/drop queries decide what is emitted
+    on_failure: upload failures retry with backoff; buffered events are not silently dropped
+    rules:
+    - LOG-R01
+    - LOG-R02
+    - LOG-R04
+    - LOG-R05
+  storage-change-watch:
+    kind: event
+    producer: storage
+    consumers:
+    - policies
+    idempotency: change triggers fire per revision; watchers reload caches idempotently
+    on_failure: watchers resubscribe; stale cache entries expire with the snapshot
+    rules:
+    - STO-R03
+    - STO-R05
+external:
+- Bundle service
+- Discovery service
+- Decision log service
+- API clients
+structure:
+- 'top-level Go packages: ast, compile, topdown, server, storage, plugins'
+- plugins/{bundle,discovery,logs,rest,server,status}/
+- v1/ versioned HTTP API

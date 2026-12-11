@@ -1,0 +1,86 @@
+domain: datasources
+prefix: DS
+summary: Datasources connect an application to an external database or API through a plugin; each datasource stores its configuration per environment and exposes schema introspection and connection tests.
+patterns: [plugin-architecture, cache, observer, soft-delete]
+pattern_details:
+  plugin-architecture:
+    roles:
+      port: PluginExecutor
+      plugins: [PostgresPlugin, MongoPlugin, RestApiPlugin, SnowflakePlugin, SmtpPlugin]
+      loader: [PluginManager, PluginExecutorHelper]
+      base: BasePlugin
+    evidence: ["app/server/appsmith-interfaces/src/main/java/com/appsmith/external/plugins/PluginExecutor.java", "app/server/appsmith-interfaces/src/main/java/com/appsmith/external/plugins/BasePlugin.java", "app/server/appsmith-plugins/"]
+    note: "PF4J ExtensionPoint executors loaded per plugin package; each implements datasource create/test/execute/getStructure"
+  cache:
+    roles:
+      cache: DatasourceContextServiceCEImpl
+      key: DatasourceContextIdentifier
+      stored: connection
+    evidence: ["app/server/appsmith-server/src/main/java/com/appsmith/server/services/ce/DatasourceContextServiceCEImpl.java", "app/server/appsmith-server/src/main/java/com/appsmith/server/domains/DatasourceContextIdentifier.java"]
+    note: "live connections memoized per (datasourceId, environmentId) in a concurrent map"
+  observer:
+    roles:
+      subject: DatasourceContextInvalidationPublisher
+      listeners: [DatasourceContextInvalidationSubscriber, InstanceRestartSubscriber]
+    evidence: ["app/server/appsmith-server/src/main/java/com/appsmith/server/services/ce/DatasourceContextInvalidationPublisher.java", "app/server/appsmith-server/src/main/java/com/appsmith/server/services/ce/DatasourceContextInvalidationSubscriber.java"]
+    note: "context invalidation broadcast across instances so stale connections are dropped"
+  soft-delete:
+    roles:
+      flagged: [Datasource, DatasourceStorage]
+      field: deletedAt
+    evidence: ["app/server/appsmith-server/src/main/java/com/appsmith/server/domains/Datasource.java"]
+    note: "datasource rows archived via deletedAt rather than removed"
+entities:
+  Datasource: [name, workspaceId, pluginId, pluginName, deletedAt]
+  DatasourceStorage: [datasourceId, environmentId, datasourceConfiguration, isValid, invalids, messages]
+  Plugin: [id, name, type, installed, deprecated, documentation]
+  DatasourceStructure: [datasourceId, environmentId, structure]
+states:
+  Datasource: "active -> archived (soft delete)"
+permissions:
+  workspace_admin: [create, read, manage, delete, execute]
+  workspace_developer: [create, read, manage, delete, execute]
+  workspace_viewer: [read, execute]
+rules:
+  DS-R01: Creating a datasource requires a name, a pluginId and a workspaceId; any missing field is rejected.
+  DS-R02: The referenced plugin must exist and be installed for the workspace; unknown or uninstallable plugins are rejected.
+  DS-R03: Saving a datasource validates the plugin-specific configuration and stores validity flags and error messages on the storage record.
+  DS-R04: Datasources created against a deprecated plugin are blocked for new query creation but existing bindings are preserved.
+  DS-R05: A datasource can be deleted only when no action references it; the check counts referencing actions and rejects with the count.
+  DS-R06: Deleting a datasource archives the storage record, removes its cached connection context and runs the plugin's pre-delete hook.
+  DS-R07: Sensitive configuration fields are stripped from datasources on export, fork and public views.
+  DS-R08: A test-connection endpoint validates the stored configuration against the real plugin executor and reports success or the plugin error.
+  DS-R09: Repeated failed connection tests are rate-limited to protect external databases from credential brute-force attempts.
+  DS-R10: Datasource schema introspection results are cached per datasource and environment as a structure document.
+  DS-R11: CE exposes a single default environment per workspace; datasource storage is keyed by environmentId.
+use_cases:
+  DS-UC01:
+    priority: P1
+    story: Developer registers a Postgres datasource
+    rules: [DS-R01, DS-R02, DS-R03]
+    acceptance:
+      - "Given an installed Postgres plugin, when a datasource with valid config is saved, then it is stored with a validity flag"
+      - "Given a missing name or pluginId, when saving, then the request is rejected"
+  DS-UC02:
+    priority: P1
+    story: Developer tests the connection before building queries
+    rules: [DS-R08, DS-R09]
+    acceptance:
+      - "Given a saved datasource, when the test endpoint runs, then it reports success or the underlying connection error"
+  DS-UC03:
+    priority: P1
+    story: Admin removes an unused datasource
+    rules: [DS-R05, DS-R06]
+    acceptance:
+      - "Given a datasource referenced by 3 actions, when deleted, then the request fails reporting 3 queries"
+      - "Given an unreferenced datasource, when deleted, then it and its storage are archived"
+  DS-UC04:
+    priority: P2
+    story: App is exported or forked
+    rules: [DS-R07]
+    acceptance:
+      - "Given a datasource with a password field, when the app is exported, then the secret value is not included"
+edge_cases:
+  - "Deprecated plugins keep existing queries working but block new ones -> DS-R04"
+  - "Datasource deletion counts actions first to prevent dangling bindings -> DS-R05"
+  - "Brute-force protection applies to the test endpoint, not just login -> DS-R09"

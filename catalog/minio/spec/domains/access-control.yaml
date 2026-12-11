@@ -1,0 +1,88 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: access-control
+prefix: IAM
+summary: Identity and access management - users, groups, policies, service accounts, STS credentials and request authorization.
+patterns: [strategy]
+pattern_details:
+  strategy:
+    roles:
+      context: authenticateRequest
+      strategy: authType
+      impls: [isReqAuthenticatedV2, validateAdminSignature, reqSignatureV4Verify]
+    evidence: ["cmd/auth-handler.go", "cmd/authtype_string.go"]
+    note: "getRequestAuthType classifies each request, then per-scheme verifiers run signature V4/V2, presigned, JWT or STS checks"
+entities:                   # Entity: [fields]
+  User: [accessKey, secretKey, status, policyNames, memberOfGroups]
+  Group: [name, members, policyNames]
+  Policy: [name, document, isBuiltin]
+  ServiceAccount: [name, parentUser, accessKey, secretKey, policyNames, expiresAt]
+  STSCredential: [accessKey, secretKey, sessionToken, parentUser, policies, expiresAt]
+  BucketPolicy: [bucket, document]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  User: "enabled -> disabled"
+  STSCredential: "issued -> expired | revoked"
+  ServiceAccount: "active -> deleted"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  root_admin: [create_user, delete_user, create_group, set_policy, attach_policy, create_service_account, assume_role, admin_api]
+  iam_user: [read_own_policies, self_service_credentials]
+  service_account: [inherit_parent_permissions]
+  anonymous: [bucket_policy_actions_only]
+rules:
+  IAM-R01: Root credentials configured via environment bypass every policy check, so the owner principal is allowed all actions.
+  IAM-R02: Every non-root request must carry a valid AWS Signature V4, V2 or presigned signature; missing or invalid signatures are rejected before authorization runs.
+  IAM-R03: Authorization for an authenticated user evaluates the union of policies attached to the user and to every group it belongs to; a request is allowed when any evaluated policy allows the action and none denies it.
+  IAM-R04: Explicit Deny statements in any evaluated policy take precedence over Allow statements.
+  IAM-R05: Anonymous requests (no credentials) are evaluated only against bucket policies; IAM identity policies never apply, and actions other than ListBuckets require an Allow in a bucket policy.
+  IAM-R06: Bucket policies are stored per bucket (max 20 KiB, mandatory Version) and can grant or deny actions to specific principals including anonymous users.
+  IAM-R07: Service accounts are child credentials of a parent user that can never exceed the parent user's effective permissions.
+  IAM-R08: STS temporary credentials are issued with a session policy that is intersected with the role or parent user's policies, so the result is always a subset of the parent permissions.
+  IAM-R09: Managed policies can be created, attached and detached from users, groups, service accounts and roles; built-in policies cannot be deleted.
+  IAM-R10: A disabled user cannot authenticate; enabling restores access with the same credentials.
+  IAM-R11: The admin API accepts only signed requests from admin credentials and automatically rejects anonymous, presigned, JWT and session-token requests.
+  IAM-R12: Policy Condition blocks are evaluated against request context values such as source IP, secure-transport flag, time and object-lock attributes.
+  IAM-R13: Policy document size and structure are validated on write; malformed JSON/XML is rejected before storage.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  IAM-UC01:
+    priority: P1
+    story: Admin creates a user and grants object access via policy
+    rules: [IAM-R01, IAM-R03, IAM-R09]
+    acceptance:
+      - "Given a user with an attached read-only policy, when the user GETs an allowed object, then the request succeeds"
+      - "Given the same user tries a DELETE, when the request is authorized, then it is rejected with AccessDenied because no policy allows it"
+  IAM-UC02:
+    priority: P1
+    story: Anonymous client reads a public bucket via bucket policy
+    rules: [IAM-R05, IAM-R06]
+    acceptance:
+      - "Given a bucket policy allowing s3:GetObject to *, when an unauthenticated GET is sent, then it succeeds"
+      - "Given no bucket policy grants the action, when an unauthenticated PUT is sent, then it is rejected"
+  IAM-UC03:
+    priority: P1
+    story: App uses a service account scoped to one bucket
+    rules: [IAM-R07]
+    acceptance:
+      - "Given a service account whose parent can access bucket A and B, when its policy only allows bucket A, then access to bucket B is denied"
+  IAM-UC04:
+    priority: P2
+    story: Admin issues short-lived STS credentials for a role
+    rules: [IAM-R08]
+    acceptance:
+      - "Given a session policy narrower than the role policy, when temporary credentials call an action outside the session policy, then it is denied"
+  IAM-UC05:
+    priority: P2
+    story: Admin disables a compromised user
+    rules: [IAM-R10]
+    acceptance:
+      - "Given a disabled user, when it sends a signed request, then authentication fails"
+  IAM-UC06:
+    priority: P2
+    story: Bucket policy explicit deny overrides user allow
+    rules: [IAM-R03, IAM-R04]
+    acceptance:
+      - "Given a bucket policy Deny on s3:DeleteObject for principal X, when user X deletes, then it is denied even though its IAM policy allows delete"
+edge_cases:                 # "situation -> IAM-R01" (each one points to a rule)
+  - "Service account attempting action allowed to parent but not in its own policy set -> IAM-R07"
+  - "Anonymous ListBuckets which is exempt from the bucket-policy requirement -> IAM-R05"
+  - "Request with valid signature but expired session token -> IAM-R08"
+  - "Policy attached to group granting access to all group members -> IAM-R03"

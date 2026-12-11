@@ -1,0 +1,178 @@
+domain: shop
+prefix: ORD
+summary: Ticket shop orders from cart reservation through payment, expiry, cancellation, refunds and the
+  waiting list.
+patterns: [state-machine, strategy, embedded-queue, observer]
+pattern_details:
+  state-machine:
+    roles:
+      entity: [Order, OrderPayment]
+      states: [STATUS_PENDING, STATUS_PAID, STATUS_EXPIRED, STATUS_CANCELED, PAYMENT_STATE_CREATED, PAYMENT_STATE_PENDING, PAYMENT_STATE_CONFIRMED, PAYMENT_STATE_FAILED, PAYMENT_STATE_CANCELED, PAYMENT_STATE_REFUNDED]
+    evidence: ["app/eventyay/base/models/orders.py"]
+    note: "orders and their payments each carry a fixed status vocabulary checked on every transition"
+  strategy:
+    roles:
+      context: OrderPayment
+      strategy: BasePaymentProvider
+      impls: [FreeOrderProvider, ManualPayment, BoxOfficeProvider, OffsettingProvider, GiftCardPayment, StripePaymentProvider]
+    evidence: ["app/eventyay/base/payment.py", "app/eventyay/base/signals.py"]
+    note: "payment providers share one interface; plugins add more via register_payment_providers"
+  embedded-queue:
+    roles:
+      broker: celery
+      jobs: [perform_order]
+    evidence: ["app/eventyay/base/services/orders.py", "app/eventyay/base/services/cart.py", "app/eventyay/celery_app.py"]
+    note: "checkout work runs as a ProfiledEventTask celery job with retries"
+  observer:
+    roles:
+      subject: Order
+      listeners: [order_placed, order_paid, order_canceled, order_expired]
+    evidence: ["app/eventyay/base/signals.py"]
+    note: "order lifecycle emits EventPluginSignals that plugins and core services subscribe to"
+entities:
+  Order:
+  - id
+  - code
+  - event_id
+  - status
+  - email
+  - customer_id
+  - secret
+  - datetime
+  - expires
+  - total
+  - testmode
+  - require_approval
+  - valid_if_pending
+  - cancellation_date
+  OrderPosition:
+  - id
+  - order_id
+  - item_id
+  - variation_id
+  - price
+  - secret
+  - canceled
+  - blocked
+  - voucher_id
+  OrderPayment:
+  - id
+  - order_id
+  - state
+  - amount
+  - payment_provider
+  OrderRefund:
+  - id
+  - order_id
+  - state
+  - amount
+  - payment_provider
+  OrderFee:
+  - id
+  - order_id
+  - fee_type
+  - value
+  - tax_rate
+  CartPosition:
+  - id
+  - cart_id
+  - event_id
+  - item_id
+  - expires
+  WaitingListEntry:
+  - id
+  - event_id
+  - email
+  - product_id
+states:
+  Order: pending -> paid | expired | canceled
+  OrderPosition: active -> canceled
+  OrderPayment: created -> pending -> confirmed | failed | canceled | refunded
+  OrderRefund: created -> transit -> done | failed | canceled | external
+  WaitingListEntry: waiting -> resolved | expired
+permissions:
+  attendee:
+  - place
+  - pay
+  - cancel_own
+  - join_waiting_list
+  organizer:
+  - approve
+  - cancel
+  - refund
+  - extend
+  device:
+  - view_orders
+rules:
+  ORD-R01: An order status is pending, paid, expired or canceled; canceled and expired are terminal for the
+    customer.
+  ORD-R02: An order expires at a deadline computed from payment terms and event settings; unpaid pending
+    orders past expiry are marked expired and their quota released.
+  ORD-R03: A pending order is treated as paid for check-in and downloads when valid_if_pending is set.
+  ORD-R04: An order flagged require_approval can only be approved or denied by the organizer; denying
+    cancels the order.
+  ORD-R05: Order payments move through created, pending, confirmed, failed, canceled and refunded; only
+    confirmed payments count toward the order total.
+  ORD-R06: Confirming a payment flips the order to paid when payments minus refunds cover the total.
+  ORD-R07: Refunds move through created, transit, done, failed, canceled or external states; a done refund
+    reduces the order pending sum and can leave the order underpaid.
+  ORD-R08: A buyer may self-cancel only when enabled by event settings, the order is pending or paid,
+    positions exist and deadline rules allow it.
+  ORD-R09: Cart positions reserve products for a limited time; expired cart positions release quota.
+  ORD-R10: Waiting list entries let attendees join sold-out products; when quota frees, entries are resolved
+    in order.
+  ORD-R11: Order codes and position secrets are random and order-level access requires both code and
+    secret.
+use_cases:
+  ORD-UC01:
+    priority: P1
+    story: Attendee buys tickets through cart and checkout
+    rules:
+    - ORD-R01
+    - ORD-R02
+    - ORD-R05
+    - ORD-R06
+    - ORD-R09
+    acceptance:
+    - Given available quota, when the attendee completes checkout, then a pending order with an expiry is
+      created and quota is reserved
+    - Given the payment provider confirms, when the payment is recorded, then the order becomes paid
+  ORD-UC02:
+    priority: P1
+    story: Unpaid order expires automatically
+    rules:
+    - ORD-R02
+    - ORD-R09
+    acceptance:
+    - Given a pending order past its expiry, when the periodic job runs, then it is marked expired and quota
+      released
+  ORD-UC03:
+    priority: P1
+    story: Attendee joins waiting list for a sold-out product
+    rules:
+    - ORD-R10
+    acceptance:
+    - Given a sold-out product, when the attendee joins the waiting list, then an entry is stored and they
+      are notified when a seat frees
+  ORD-UC04:
+    priority: P2
+    story: Organizer refunds a paid order
+    rules:
+    - ORD-R06
+    - ORD-R07
+    acceptance:
+    - Given a paid order, when the organizer issues a refund, then a refund record moves to done and the
+      order pending sum decreases
+  ORD-UC05:
+    priority: P2
+    story: Organizer approves an order requiring approval
+    rules:
+    - ORD-R04
+    acceptance:
+    - Given a pending order flagged require_approval, when the organizer approves, then the order proceeds;
+      denying cancels it
+edge_cases:
+- Payment confirmed after order expiry -> ORD-R02
+- Refund larger than remaining payments -> ORD-R07
+- Self-cancel on paid order with checked-in positions -> ORD-R08
+- Duplicate waiting list entry -> ORD-R10

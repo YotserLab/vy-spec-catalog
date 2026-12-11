@@ -1,0 +1,108 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  web: "single Go binary (go-gitea/gitea) serving HTTP and Git Smart HTTP plus templates and API routes"
+  orm: "XORM over SQLite, PostgreSQL or MySQL with migrations; unix timestamps stored as integers (NF04)"
+  git: "on-disk bare repositories under the data directory; the git binary performs fetch/push/merge operations"
+  jobs: "in-process queues plus cron-style schedulers for webhook delivery, action runs, mirrors and cleanup"
+  actions: "pull-based job dispatch: external runner hosts poll for tasks and report status back"
+  cache: "optional Redis for cache and session when running multiple instances"
+decisions:
+  D01:
+    decision: "Ship everything as one Go binary with an embedded template UI and REST API over one database"
+    because: "REP/ISS/ORG rules treat repos, issues and permissions as one transactional store; upstream targets single-host installs first"
+    rejected: "splitting git, API and UI into separate deployables"
+    accepted_loss: "very large instances must scale vertically or shard by deployment"
+    revisit_when: "a deployment exceeds single-host capacity"
+  D02:
+    decision: "Allocate shared per-repository numeric indexes (issues, action runs) atomically inside the creation transaction"
+    because: "NF02 requires gap-free indexes under concurrent creation"
+    rejected: "sequence-per-table or post-commit index assignment"
+    accepted_loss: "the index sequence serializes creation slightly per repository"
+    revisit_when: "index allocation shows up in write latency profiles"
+  D03:
+    decision: "Store webhook secrets, runner tokens and deploy keys encrypted or hashed; expose raw secrets only at creation"
+    because: "NF03 requires credentials to be unusable if the database leaks"
+    rejected: "plaintext token storage"
+    accepted_loss: "losing the encryption key invalidates stored credentials"
+    revisit_when: "a deployment moves to an external secret manager"
+  D04:
+    decision: "Resolve one effective permission per repository unit by combining ownership, collaborations and organization team modes"
+    because: "NF01 and ORG rules rank none/read/write/admin across units and teams"
+    rejected: "independent permission flags per feature"
+    accepted_loss: "permission resolution adds joins on every access check"
+    revisit_when: "permission checks dominate request latency"
+  D05:
+    decision: "Let actions runners poll the server for tasks instead of pushing jobs to runners"
+    because: "ACT rules describe registration tokens, task claiming and status reporting initiated by the runner"
+    rejected: "server-initiated push to runner endpoints"
+    accepted_loss: "runners behind NAT work, but dispatch latency depends on poll intervals"
+    revisit_when: "job pickup latency becomes a user-facing problem"
+data_model:
+  Repository: {fields: [id, owner_id, owner_name, lower_name, name, description, default_branch, is_private, is_empty, is_archived, is_mirror, is_fork, fork_id, is_template, template_id, status, trust_model, close_issues_via_commit_in_any_branch, object_format_name], relations: [{to: RepoUnit, kind: one-to-many, via: repo_id}, {to: DeployKey, kind: one-to-many, via: repo_id}, {to: ProtectedBranch, kind: one-to-many, via: repo_id}, {to: ProtectedTag, kind: one-to-many, via: repo_id}, {to: Collaboration, kind: one-to-many, via: repo_id}, {to: Issue, kind: one-to-many, via: repo_id}, {to: PullRequest, kind: one-to-many, via: base_repo_id}, {to: Webhook, kind: one-to-many, via: repo_id}, {to: ActionRun, kind: one-to-many, via: repo_id}]}
+  RepoUnit: {fields: [repo_id, type, config], relations: [{to: Repository, kind: many-to-one, via: repo_id}]}
+  DeployKey: {fields: [id, key_id, repo_id, name, key_type, fingerprint, token_hash, mode], relations: [{to: Repository, kind: many-to-one, via: repo_id}]}
+  ProtectedBranch: {fields: [id, repo_id, rule_name, priority, config], relations: [{to: Repository, kind: many-to-one, via: repo_id}, {to: MergeQueue, kind: one-to-one, via: protected_branch_id}]}
+  ProtectedTag: {fields: [id, repo_id, name_pattern, config], relations: [{to: Repository, kind: many-to-one, via: repo_id}]}
+  PullRequest: {fields: [id, type, status, conflicted_files, commits_ahead, commits_behind, changed_protected_files, issue_id, index, head_repo_id, head_branch, base_repo_id, base_branch, merge_base, allow_maintainer_edit, has_merged, merged_commit_id, merger_id, flow], relations: [{to: Issue, kind: many-to-one, via: issue_id}, {to: Repository, kind: many-to-one, via: head_repo_id}, {to: Repository, kind: many-to-one, via: base_repo_id}, {to: AutoMerge, kind: one-to-one, via: pull_id}]}
+  Review: {fields: [id, issue_id, reviewer_id, reviewer_team_id, type, official, dismissed, stale, commit_id], relations: [{to: Issue, kind: many-to-one, via: issue_id}]}
+  AutoMerge: {fields: [id, pull_id, doer_id, merge_style], relations: [{to: PullRequest, kind: many-to-one, via: pull_id}]}
+  MergeQueue: {fields: [protected_branch_id, merge_method], relations: [{to: ProtectedBranch, kind: many-to-one, via: protected_branch_id}]}
+  Issue: {fields: [id, repo_id, index, poster_id, title, content, content_version, milestone_id, is_closed, is_pull, is_locked, num_comments, deadline_unix, closed_unix], relations: [{to: Repository, kind: many-to-one, via: repo_id}, {to: Milestone, kind: many-to-one, via: milestone_id}, {to: PullRequest, kind: one-to-one, via: issue_id}, {to: Review, kind: one-to-many, via: issue_id}, {to: IssueDependency, kind: one-to-many, via: issue_id}, {to: IssuePin, kind: one-to-one, via: issue_id}, {to: TrackedTime, kind: one-to-many, via: issue_id}]}
+  Milestone: {fields: [id, repo_id, name, content, is_closed, num_issues, num_closed_issues, completeness, deadline_unix], relations: [{to: Repository, kind: many-to-one, via: repo_id}, {to: Issue, kind: one-to-many, via: milestone_id}]}
+  Label: {fields: [id, repo_id, org_id, name, exclusive, exclusive_order, description, color, archived_unix], relations: [{to: Repository, kind: many-to-one, via: repo_id}, {to: Organization, kind: many-to-one, via: org_id}]}
+  IssueDependency: {fields: [issue_id, dependency_id, type], relations: [{to: Issue, kind: many-to-one, via: issue_id}, {to: Issue, kind: many-to-one, via: dependency_id}]}
+  IssuePin: {fields: [issue_id, repo_id, is_pull, pin_order], relations: [{to: Issue, kind: many-to-one, via: issue_id}, {to: Repository, kind: many-to-one, via: repo_id}]}
+  TrackedTime: {fields: [id, issue_id, user_id, time, created], relations: [{to: Issue, kind: many-to-one, via: issue_id}]}
+  Organization: {fields: [id, lower_name, name, visibility, description], relations: [{to: OrgUser, kind: one-to-many, via: org_id}, {to: Team, kind: one-to-many, via: org_id}, {to: Label, kind: one-to-many, via: org_id}]}
+  OrgUser: {fields: [org_id, uid, is_public], relations: [{to: Organization, kind: many-to-one, via: org_id}]}
+  Team: {fields: [id, org_id, lower_name, name, description, access_mode, includes_all_repositories, can_create_org_repo, visibility], relations: [{to: Organization, kind: many-to-one, via: org_id}, {to: TeamUnit, kind: one-to-many, via: team_id}, {to: TeamRepo, kind: one-to-many, via: team_id}]}
+  TeamUnit: {fields: [org_id, team_id, type, access_mode], relations: [{to: Team, kind: many-to-one, via: team_id}, {to: Organization, kind: many-to-one, via: org_id}]}
+  TeamRepo: {fields: [org_id, team_id, repo_id], relations: [{to: Team, kind: many-to-one, via: team_id}, {to: Repository, kind: many-to-one, via: repo_id}]}
+  Collaboration: {fields: [id, repo_id, user_id, mode], relations: [{to: Repository, kind: many-to-one, via: repo_id}]}
+  Webhook: {fields: [id, repo_id, owner_id, is_system_webhook, url, name, http_method, content_type, secret, events, is_active, type, meta, last_status, header_authorization_encrypted], relations: [{to: Repository, kind: many-to-one, via: repo_id}, {to: HookTask, kind: one-to-many, via: hook_id}]}
+  HookTask: {fields: [id, hook_id, uuid, payload_content, payload_version, event_type, is_delivered, delivered, is_succeed, request_content, response_content], relations: [{to: Webhook, kind: many-to-one, via: hook_id}]}
+  ActionRun: {fields: [id, repo_id, index, title, workflow_id, schedule_id, ref, commit_sha, trigger_user_id, is_fork_pull_request, need_approval, approved_by, event, event_payload, trigger_event, status, version, workflow_repo_id, workflow_commit_sha, workflow_ref, is_scoped_run, latest_attempt_id], relations: [{to: Repository, kind: many-to-one, via: repo_id}, {to: Repository, kind: many-to-one, via: workflow_repo_id}, {to: ActionRunJob, kind: one-to-many, via: run_id}]}
+  ActionRunJob: {fields: [id, run_id, repo_id, job_id, runs_on, runs_on_group, status, task_id, started, stopped], relations: [{to: ActionRun, kind: many-to-one, via: run_id}, {to: Repository, kind: many-to-one, via: repo_id}, {to: ActionTask, kind: one-to-one, via: task_id}]}
+  ActionTask: {fields: [id, job_id, runner_id, status], relations: [{to: ActionRunJob, kind: many-to-one, via: job_id}, {to: ActionRunner, kind: many-to-one, via: runner_id}]}
+  ActionRunner: {fields: [id, uuid, name, owner_id, repo_id, description, base, repo_range, token_hash, agent_labels, group_id, ephemeral, is_disabled, last_online], relations: [{to: Repository, kind: many-to-one, via: repo_id}, {to: ActionRunnerGroup, kind: many-to-one, via: group_id}, {to: ActionTask, kind: one-to-many, via: runner_id}]}
+  ActionRunnerToken: {fields: [id, token, owner_id, repo_id, is_active], relations: [{to: Repository, kind: many-to-one, via: repo_id}]}
+  ActionRunnerGroup: {fields: [id, owner_id, name, includes_all_repositories]}
+  ActionVariable: {fields: [id, owner_id, repo_id, name, data], relations: [{to: Repository, kind: many-to-one, via: repo_id}]}
+contracts:
+  git_and_web_ui:
+    kind: screen
+    producer: repositories
+    consumers: [pull-requests, issues, organizations, webhooks]
+    rules: [REP-R01, REP-R02, REP-R03, REP-R04, ISS-R01, ORG-R01]
+  pull_request_flow:
+    kind: http
+    producer: pull-requests
+    consumers: [issues, repositories, webhooks]
+    rules: [PUL-R01, PUL-R02, PUL-R03, PUL-R04, PUL-R10, ISS-R03]
+  permission_resolution:
+    kind: http
+    producer: organizations
+    consumers: [repositories, pull-requests, issues]
+    rules: [ORG-R02, ORG-R03, ORG-R04, REP-R04, ISS-R02]
+  webhook_delivery:
+    kind: queue
+    producer: webhooks
+    consumers: ["webhook receiver endpoints"]
+    on_failure: "failed deliveries are retried with backoff and recorded on the HookTask with request and response content; last_status surfaces the outcome"
+    rules: [WEB-R01, WEB-R03, WEB-R04, WEB-R05, WEB-R10]
+  actions_dispatch:
+    kind: job
+    producer: actions
+    consumers: ["actions runner hosts"]
+    on_failure: "unclaimed tasks expire and runs time out per workflow settings; runner disconnects mark tasks failed and runs are re-dispatched or cancelled"
+    rules: [ACT-R01, ACT-R02, ACT-R03, ACT-R04, ACT-R05]
+external:
+  - "git clients over HTTP/SSH and the git binary on the host"
+  - "webhook receiver endpoints"
+  - "actions runner hosts"
+  - "LDAP/OAuth identity providers and SMTP server"
+structure:
+  - "main.go, cmd/: binary entrypoint and subcommands"
+  - "models/, modules/: XORM models and routers (repository, issue, actions, webhook)"
+  - "routers/, templates/, public/: HTTP routes and web UI"
+  - "custom/conf/app.example.ini: configuration reference"

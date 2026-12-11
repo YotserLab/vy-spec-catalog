@@ -1,0 +1,91 @@
+domain: bots
+prefix: BOT
+summary: Webhook agent bot registration, inbox attachment, event delivery, retries and failure handoff.
+patterns: [observer, embedded-queue, singleton]
+pattern_details:
+  observer:
+    roles:
+      subject: [Conversation, Message]
+      listeners: [AgentBotListener, WebhookListener, AutomationRuleListener, NotificationListener]
+    evidence: ["app/dispatchers/dispatcher.rb", "app/dispatchers/sync_dispatcher.rb", "app/dispatchers/async_dispatcher.rb", "app/listeners/agent_bot_listener.rb"]
+    note: "model callbacks dispatcher_dispatch events; the Wisper-based dispatcher fans them out to subscribed listeners"
+  embedded-queue:
+    roles:
+      queue: Sidekiq
+      jobs: [AgentBots::WebhookJob, EventDispatcherJob]
+      retry_policy: BOT-R11
+    evidence: ["app/jobs/agent_bots/webhook_job.rb", "app/jobs/event_dispatcher_job.rb", "Gemfile"]
+    note: "bot webhook posts run as Sidekiq jobs with 3 retries on 429/500"
+  singleton:
+    roles:
+      instances: [Dispatcher]
+      listeners: [AgentBotListener, WebhookListener, AutomationRuleListener]
+    evidence: ["app/dispatchers/dispatcher.rb", "app/listeners/agent_bot_listener.rb"]
+    note: "Dispatcher and every listener are module-level singletons wired in config/initializers/event_handlers.rb"
+entities:
+  AgentBot: [id, account_id, name, description, bot_type, outgoing_url, secret, bot_config, created_at, updated_at]
+  AgentBotInbox: [id, account_id, agent_bot_id, inbox_id, status, created_at, updated_at]
+  WebhookDelivery: [url, payload, event, delivery_id, timestamp, signature]
+states:
+  AgentBotInbox: "active -> inactive -> active"
+  WebhookDelivery: "queued -> delivered | retrying -> delivered | failed"
+permissions:
+  administrator: [create, update, destroy, reset_access_token, reset_secret, attach_to_inbox]
+  agent: [view]
+  agent_bot: [receive_events]
+  scheduler_job: [deliver_webhook, retry_webhook]
+rules:
+  BOT-R01: AgentBot bot_type currently supports only webhook, and account_id is optional; a bot without an account is a system bot.
+  BOT-R02: A conversation can assign only a bot whose account_id is null or matches the conversation account.
+  BOT-R03: AgentBot outgoing_url may be at most 2048 characters, and no webhook job is queued while outgoing_url is blank.
+  BOT-R04: An AgentBotInbox link requires inbox and bot, copies account_id from its inbox, and has status active or inactive with active as default.
+  BOT-R05: Activating an agent-bot inbox link is rejected when a conflicting active bot provider already exists on the inbox, including Dialogflow; Dialogflow activation is likewise rejected when an agent bot is active.
+  BOT-R06: Conversation opened, resolved, status-changed and updated events are sent to the active inbox bot and to the assigned AgentBot, deduplicated when both are the same bot.
+  BOT-R07: Message-created and message-updated events are sent only when the message is webhook-sendable; webwidget_triggered sends contact-inbox data plus event_info.
+  BOT-R08: Bot webhook delivery posts JSON with Accept and Content-Type application/json; when delivery_id exists it is sent as X-Chatwoot-Delivery.
+  BOT-R09: When a bot secret exists, delivery sends X-Chatwoot-Timestamp and X-Chatwoot-Signature as sha256=HMAC-SHA256(secret, timestamp.body).
+  BOT-R10: Webhook open and read timeouts use the configured positive WEBHOOK_TIMEOUT value or 5 seconds by default.
+  BOT-R11: Agent-bot webhooks retry only HTTP 429 and HTTP 500 failures, using the high queue with 3 attempts and a 3-second wait between retries.
+  BOT-R12: After final webhook failure for a message-created or message-updated payload, a pending conversation is opened unless the account keeps pending on bot failure, and an error activity message is queued.
+  BOT-R13: Only account administrators may create, update, destroy or reset credentials of agent bots; agents may list and view them.
+use_cases:
+  BOT-UC01:
+    priority: P1
+    story: Administrator attaches a webhook bot to an inbox
+    rules: [BOT-R02, BOT-R04, BOT-R05, BOT-R13]
+    acceptance:
+      - "Given an account-owned bot and no conflicting provider, when the administrator activates the link, then account_id is copied from the inbox"
+      - "Given an active Dialogflow hook, when an agent-bot link is activated, then validation rejects it"
+  BOT-UC02:
+    priority: P1
+    story: Bot receives a signed message-created webhook
+    rules: [BOT-R06, BOT-R07, BOT-R08, BOT-R09]
+    acceptance:
+      - "Given a webhook-sendable incoming message, when it is created, then the active inbox bot receives a message_created JSON payload"
+      - "Given a configured secret, when delivery is sent, then the signature header is the HMAC of timestamp dot body"
+  BOT-UC03:
+    priority: P1
+    story: Bot endpoint failure is retried and then handed off
+    rules: [BOT-R10, BOT-R11, BOT-R12]
+    acceptance:
+      - "Given the bot endpoint returns 429, when delivery runs, then the job is retried up to 3 attempts with 3-second waits"
+      - "Given final failure on a pending bot conversation, when retries are exhausted, then the conversation opens and an error activity is queued unless keep-pending is enabled"
+      - "Given the endpoint returns 404, when delivery runs, then no retry is scheduled"
+  BOT-UC04:
+    priority: P2
+    story: Bot without an outgoing URL is inert
+    rules: [BOT-R03]
+    acceptance:
+      - "Given a bot with blank outgoing_url, when a conversation event occurs, then no webhook job is queued"
+  BOT-UC05:
+    priority: P2
+    story: System bot is shared across accounts
+    rules: [BOT-R01, BOT-R02]
+    acceptance:
+      - "Given a bot with null account_id, when a conversation in any account assigns bots, then that bot is accessible"
+edge_cases:
+  - "Assigned bot is also the active inbox bot, so it receives only one copy -> BOT-R06"
+  - "Bot secret is blank, so no signature headers are sent -> BOT-R09"
+  - "WEBHOOK_TIMEOUT is zero or negative, so the 5-second default applies -> BOT-R10"
+  - "Voice-call or non-webhook-sendable message does not trigger bot events -> BOT-R07"
+  - "Inactive bot inbox link receives no events -> BOT-R04, BOT-R06"

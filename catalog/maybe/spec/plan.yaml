@@ -1,0 +1,157 @@
+# Technical plan for Maybe (spec_version 2). Business rules stay in domains/.
+stack:
+  backend: "Ruby on Rails 7.2 modular monolith (app/models + app/services per domain)"
+  database: "PostgreSQL via ActiveRecord"
+  cache_and_queue: "Redis with Sidekiq and sidekiq-cron for sync and import jobs"
+  frontend: "Hotwire (Turbo/Stimulus) server-rendered UI plus importmap assets"
+  external_integrations: "Plaid API for bank sync, Synth market-data API for prices and rates, SMTP for email"
+decisions:
+  D01:
+    decision: "Single Rails modular monolith with service objects per domain"
+    because: "NF03 requires multi-entity mutations inside one database transaction; a monolith keeps family-scoped writes atomic (NF02)."
+    rejected: "Splitting domains into separately deployed services would break transactional guarantees required by NF03."
+    accepted_loss: "All domains share one deployable unit and schema."
+    revisit_when: "Independent scaling or team ownership of domains becomes necessary."
+  D02:
+    decision: "Family row is the tenant boundary enforced through associations in every query"
+    because: "NF02 mandates that every financial record is reachable only through the family."
+    rejected: "Relying on database row-level security alone leaves application paths unscoped."
+    accepted_loss: "No cross-family reporting or super-admin aggregation without explicit bypasses."
+    revisit_when: "A multi-tenant hosted offering needs stronger isolation guarantees."
+  D03: "Money is stored per account currency and converted via same-date exchange rates with a 1:1 fallback (NF01)"
+  D04: "Background work runs on Sidekiq/Redis so sync and import jobs retry independently of web requests (NF04 eventual consistency)"
+data_model:
+  Account:
+    fields: ["id: uuid pk", "family_id: uuid fk", "name: string", "currency: char(3)", "balance: decimal", "cash_balance: decimal", "classification: enum", "status: enum", "accountable_type: string", "subtype: string", "plaid_account_id: uuid fk nullable", "import_id: uuid fk nullable"]
+    relations:
+      - {to: Family, kind: many-to-one, via: family_id}
+      - {to: PlaidAccount, kind: many-to-one, via: plaid_account_id}
+      - {to: Import, kind: many-to-one, via: import_id}
+  Accountable:
+    fields: ["depository: enum", "credit_card: enum", "investment: enum", "crypto: enum", "loan: enum", "property: enum", "vehicle: enum", "other_asset: enum", "other_liability: enum"]
+  Valuation:
+    fields: ["kind: string", "amount: decimal", "date: date"]
+  Budget:
+    fields: ["id: uuid pk", "family_id: uuid fk", "start_date: date", "end_date: date", "currency: char(3)", "budgeted_spending: decimal", "expected_income: decimal", "allocated_spending: decimal", "actual_spending: decimal", "available_to_spend: decimal", "available_to_allocate: decimal"]
+    relations:
+      - {to: Family, kind: many-to-one, via: family_id}
+      - {to: BudgetCategory, kind: one-to-many, via: budget_id}
+  BudgetCategory:
+    fields: ["id: uuid pk", "budget_id: uuid fk", "category_id: uuid fk", "budgeted_spending: decimal"]
+    relations:
+      - {to: Budget, kind: many-to-one, via: budget_id}
+      - {to: Category, kind: many-to-one, via: category_id}
+  Family:
+    fields: ["id: uuid pk", "name: string", "currency: char(3)", "locale: string", "country: string", "date_format: string", "latest_sync_completed_at: timestamp nullable"]
+    relations:
+      - {to: Account, kind: one-to-many, via: family_id}
+      - {to: User, kind: one-to-many, via: family_id}
+      - {to: Budget, kind: one-to-many, via: family_id}
+  User:
+    fields: ["id: uuid pk", "family_id: uuid fk", "email: string", "role: enum", "active: boolean", "otp_required: boolean", "default_period: string"]
+    relations:
+      - {to: Family, kind: many-to-one, via: family_id}
+      - {to: ApiKey, kind: one-to-many, via: user_id}
+      - {to: Invitation, kind: one-to-many, via: inviter_id}
+  Invitation:
+    fields: ["family_id: uuid fk", "inviter_id: uuid fk", "email: string", "role: enum", "token: string", "expires_at: timestamp", "accepted_at: timestamp nullable"]
+    relations:
+      - {to: Family, kind: many-to-one, via: family_id}
+      - {to: User, kind: many-to-one, via: inviter_id}
+  ApiKey:
+    fields: ["user_id: uuid fk", "display_key: string", "scopes: string", "source: string", "expires_at: timestamp nullable", "revoked_at: timestamp nullable"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Import:
+    fields: ["id: uuid pk", "family_id: uuid fk", "account_id: uuid fk nullable", "type: string", "status: enum", "col_sep: string", "number_format: string", "amount_type_strategy: string", "signage_convention: string", "error: text nullable"]
+    relations:
+      - {to: Family, kind: many-to-one, via: family_id}
+      - {to: Account, kind: many-to-one, via: account_id}
+  ImportRow:
+    fields: ["raw row data: csv cells"]
+  ImportMapping:
+    fields: ["account: string", "category: string", "tag: string", "merchant targets: string"]
+    relations:
+      - {to: Account, kind: many-to-one, via: account}
+      - {to: Category, kind: many-to-one, via: category}
+      - {to: Tag, kind: many-to-one, via: tag}
+  Security:
+    fields: ["ticker: string", "name: string", "exchange: string", "current_price: decimal nullable"]
+  Trade:
+    fields: ["security_id: uuid fk", "qty: decimal", "price: decimal", "currency: char(3)", "kind: enum buy|sell"]
+    relations:
+      - {to: Security, kind: many-to-one, via: security_id}
+  Holding:
+    fields: ["security_id: uuid fk", "qty: decimal", "price: decimal", "amount: decimal", "currency: char(3)", "date: date"]
+    relations:
+      - {to: Security, kind: many-to-one, via: security_id}
+  ExchangeRate:
+    fields: ["from_currency: char(3)", "to_currency: char(3)", "date: date", "rate: decimal"]
+  Sync:
+    fields: ["id: uuid pk", "syncable_type: string", "syncable_id: uuid", "parent_id: uuid fk nullable", "status: enum", "window_start_date: date", "window_end_date: date", "error: text nullable"]
+    relations:
+      - {to: Sync, kind: many-to-one, via: parent_id}
+  PlaidItem:
+    fields: ["family_id: uuid fk", "name: string", "access_token: encrypted string", "plaid_region: enum", "status: enum", "scheduled_for_deletion: boolean", "raw_payload: json"]
+    relations:
+      - {to: Family, kind: many-to-one, via: family_id}
+      - {to: PlaidAccount, kind: one-to-many, via: plaid_item_id}
+      - {to: Sync, kind: one-to-many, via: syncable_id}
+  PlaidAccount:
+    fields: ["plaid_item_id: uuid fk", "mask: string", "name: string", "type: string", "subtype: string"]
+    relations:
+      - {to: PlaidItem, kind: many-to-one, via: plaid_item_id}
+      - {to: Account, kind: one-to-many, via: plaid_account_id}
+  Entry:
+    fields: ["id: uuid pk", "account_id: uuid fk", "date: date", "name: string", "amount: decimal", "currency: char(3)", "entryable_type: string", "transfer_id: uuid fk nullable", "import_id: uuid fk nullable", "plaid_id: string nullable"]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Transfer, kind: many-to-one, via: transfer_id}
+      - {to: Import, kind: many-to-one, via: import_id}
+  Transaction:
+    fields: ["kind: string", "category_id: uuid fk nullable", "merchant_id: uuid fk nullable"]
+    relations:
+      - {to: Category, kind: many-to-one, via: category_id}
+  Transfer:
+    fields: ["inflow_transaction_id: uuid fk", "outflow_transaction_id: uuid fk", "status: enum"]
+    relations:
+      - {to: Entry, kind: many-to-one, via: inflow_transaction_id}
+      - {to: Entry, kind: many-to-one, via: outflow_transaction_id}
+  Category:
+    fields: ["name: string", "classification: enum", "parent_id: uuid fk nullable", "color: string"]
+    relations:
+      - {to: Category, kind: many-to-one, via: parent_id}
+      - {to: BudgetCategory, kind: one-to-many, via: category_id}
+  Tag:
+    fields: ["name: string"]
+contracts:
+  plaid_webhook:
+    kind: http
+    producer: plaid
+    consumers: [sync]
+    idempotency: "Webhook deliveries resolve to the same PlaidItem and sync tree; repeated deliveries are deduplicated by item state"
+    rules: [SYN-R06, SYN-R07]
+  sync_execution:
+    kind: job
+    producer: sync
+    consumers: [accounts, transactions, investments]
+    idempotency: "Sync windows upsert entries keyed by plaid_id; parent syncs finalize only after children complete"
+    on_failure: "Failed syncs store the error message; unresolved syncs are marked stale after 24h and caches invalidate on latest_sync_completed_at"
+    rules: [SYN-R01, SYN-R02, SYN-R03, SYN-R08, SYN-R09]
+  csv_import_publish:
+    kind: job
+    producer: imports
+    consumers: [accounts, transactions]
+    idempotency: "Publish is transactional per import; revert destroys all imported accounts and entries inside one transaction"
+    on_failure: "Failures transition to failed or revert_failed with the error stored; dry-run reports counts without writing domain data"
+    rules: [IMP-R04, IMP-R05, IMP-R06, IMP-R07]
+  market_data_lookup:
+    kind: http
+    producer: synth
+    consumers: [investments]
+    idempotency: "Prices and exchange rates are fetched per ticker, currency and date"
+    rules: [INV-R04, INV-R05, INV-R06]
+external:
+  - plaid
+  - synth
+structure: "na: spec mirrors the upstream Rails app layout (app/models, app/services, app/jobs); no new target layout is prescribed"

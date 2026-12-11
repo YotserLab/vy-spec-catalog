@@ -1,0 +1,114 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: issues
+prefix: ISC
+summary: Issue (Group) lifecycle, event aggregates, resolution, ignoring and regression handling.
+patterns: [embedded-queue]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: celery
+      workers: instrumented_task workers
+    evidence: [src/sentry/tasks/base.py, src/sentry/tasks/]
+    note: issue post-processing and related work run as celery tasks inside the sentry codebase
+entities:
+  Group:
+  - id
+  - project
+  - short_id
+  - status
+  - substatus
+  - level
+  - platform
+  - message
+  - culprit
+  - times_seen
+  - first_seen
+  - last_seen
+  - first_release
+  - resolved_at
+  - is_public
+  - assignee
+  - priority
+  Event:
+  - event_id
+  - group
+  - datetime
+  - release
+  - environment
+  - tags
+  - contexts
+  - size
+  GroupHistory:
+  - group
+  - status
+  - actor
+  - release
+states:
+  Group: unresolved -> resolved -> unresolved | ignored
+permissions:
+  member:
+  - view_issues
+  - resolve_issues
+  - ignore_issues
+  - assign_issues
+  - bookmark_issues
+  manager:
+  - delete_issues
+  owner:
+  - delete_issues
+rules:
+  ISC-R01: Every aggregated issue is a Group belonging to exactly one project with a unique short_id within the project.
+  ISC-R02: Group status is one of unresolved, resolved or ignored; substatus refines the state (ongoing, escalating, regressed, forever).
+  ISC-R03: Resolving a group records resolved_at, the actor and optionally the release or commit that fixed it.
+  ISC-R04: "Ignoring a group suppresses alerts until a condition is met: forever, until escalating, or until a user-defined condition."
+  ISC-R05: An ignored group can be un-ignored back to unresolved manually by an authorized member.
+  ISC-R06: When a new event arrives for a resolved group and its release is newer than the resolving release, the group becomes unresolved with substatus regressed.
+  ISC-R07: Events arriving within the regression race window (active_at close to last_seen) do not flip status back and forth.
+  ISC-R08: Each accepted event increments times_seen and updates last_seen; first_seen and first_release are immutable after creation.
+  ISC-R09: Groups track per-environment occurrences so the same issue can be resolved in one environment and open in another.
+  ISC-R10: Deleting a group is restricted to managers/owners and removes it and its events permanently.
+  ISC-R11: Issues can be assigned to a member or team, bookmarked and marked with priorities for triage.
+  ISC-R12: Group history records every status transition with actor and reason for audit.
+  ISC-R13: Muted/archived alerts do not re-fire for ignored groups until the ignore condition expires.
+  ISC-R14: An event older than the group's resolved_at does not count as a regression.
+  ISC-R15: Group search queries filter by status, substatus, level, release, environment and user-defined tags.
+use_cases:
+  ISC-UC01:
+    priority: P1
+    story: Member resolves an issue after deploying a fix
+    rules: [ISC-R03, ISC-R12]
+    acceptance:
+    - Given an unresolved group, when a member resolves it in release 1.2.3, then status becomes resolved with resolved_at set
+    - Given the group resolved, when a history query runs, then a set_resolved_in_release entry exists
+  ISC-UC02:
+    priority: P1
+    story: Regression detected when error recurs in newer release
+    rules: [ISC-R06, ISC-R07]
+    acceptance:
+    - Given a group resolved in release 1.0, when an event arrives tagged release 1.1, then the group returns to unresolved with substatus regressed
+    - Given an event with a release older than the resolving release, when it arrives, then the group stays resolved
+  ISC-UC03:
+    priority: P2
+    story: Member silences a noisy issue temporarily
+    rules: [ISC-R04, ISC-R05]
+    acceptance:
+    - Given an unresolved group, when ignored until escalating, then new events update counts but do not fire alerts
+    - Given an ignored group, when manually un-ignored, then status returns to unresolved
+  ISC-UC04:
+    priority: P2
+    story: Manager deletes a test issue created by mistake
+    rules: [ISC-R10]
+    acceptance:
+    - Given a member tries to delete a group, when the request runs, then it is rejected for insufficient scope
+    - Given a manager deletes a group, when done, then the group and its events are removed
+  ISC-UC05:
+    priority: P3
+    story: Member triages the issue list
+    rules: [ISC-R11, ISC-R15]
+    acceptance:
+    - Given several issues, when filtering by status unresolved and environment production, then only matching groups are listed
+edge_cases:
+- Two events for the same group arriving concurrently race on regression detection; the DB update is atomic -> ISC-R07
+- An event without a release cannot trigger regression since there is nothing newer to compare -> ISC-R06
+- Ignored-forever groups still accumulate times_seen and last_seen -> ISC-R04

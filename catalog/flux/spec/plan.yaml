@@ -1,0 +1,352 @@
+stack:
+  cli: Go single binary using Cobra; every command targets the Kubernetes API via kubeconfig (NF01)
+  controllers: 'six Go controllers: source, kustomize, helm, notification, image-reflector, image-automation'
+  api: Kubernetes CRDs reconciled against the Kubernetes API server as the only state store
+  sources: git repositories, OCI registries, Helm repositories and S3-compatible buckets producing OCI artifacts
+  delivery: kustomize and helm rendering performed by controllers, applied through the Kubernetes API
+decisions:
+  D01:
+    decision: Use the Kubernetes API server and CRDs as the sole state store; the flux CLI is stateless
+    because: GitOps convergence targets the cluster itself; constraints.infra_allowed includes Kubernetes and NF01 specifies
+      a kubeconfig-driven CLI with no daemon
+    rejected: a separate database or daemon tracking desired state
+    accepted_loss: cluster availability gates every operation
+    revisit_when: air-gapped or non-Kubernetes targets become a requirement
+  D02:
+    decision: Have sources publish immutable OCI artifacts on .status.artifact and pin downstream resources by digest
+    because: SRC-R10 guarantees reproducible, drift-detectable builds (KUS-R09)
+    rejected: controllers reading git directly at apply time
+    accepted_loss: extra artifact storage and a pull step per reconciliation
+    revisit_when: artifact storage costs dominate
+  D03:
+    decision: Commit image tag updates back to git or OCI instead of mutating cluster state directly
+    because: IMG-R04 keeps git as source of truth and preserves an auditable commit history
+    rejected: in-place image updates via kubectl
+    accepted_loss: requires write credentials to the source repository
+    revisit_when: commit latency or credential sprawl becomes a problem
+  D04:
+    decision: Route notifications through provider/alert/receiver CRDs with credentials in Secrets
+    because: NOT-R10 keeps delivery concerns inside the notification-controller rather than every controller
+    rejected: synchronous notification calls from each controller
+    accepted_loss: notification delivery is at-least-once via Kubernetes events
+    revisit_when: stronger delivery guarantees are required
+data_model:
+  FluxCLI:
+    fields:
+    - command
+    - namespace
+    - kubeconfig
+    - output
+  Tenant:
+    fields:
+    - name
+    - namespace
+    - target_namespace
+    - components
+  Plugin:
+    fields:
+    - name
+    - version
+    - source
+  HelmRelease:
+    fields:
+    - name
+    - namespace
+    - chart_spec
+    - interval
+    - timeout
+    - install
+    - upgrade
+    - test
+    - depends_on
+    - suspend
+    relations:
+    - to: HelmChartSpec
+      kind: one-to-one
+      via: chart_spec
+    - to: GitRepository
+      kind: many-to-one
+      via: chart_spec.sourceRef
+    - to: HelmRepository
+      kind: many-to-one
+      via: chart_spec.sourceRef
+    - to: Bucket
+      kind: many-to-one
+      via: chart_spec.sourceRef
+  HelmChartSpec:
+    fields:
+    - chart
+    - version
+    - source_ref
+    - interval
+    relations:
+    - to: HelmChart
+      kind: many-to-one
+      via: chart
+  HelmChartTemplate:
+    fields:
+    - spec
+    - values
+    - release_name
+    - target_namespace
+  ImageRepository:
+    fields:
+    - image
+    - interval
+    - secret_ref
+    - provider
+    - suspend
+  ImagePolicy:
+    fields:
+    - image_repository_ref
+    - policy
+    - filter_tags
+    - digest_semver
+    - numerical_order
+    relations:
+    - to: ImageRepository
+      kind: many-to-one
+      via: image_repository_ref
+  ImageUpdateAutomation:
+    fields:
+    - interval
+    - source_ref
+    - git_repository_ref
+    - git_writer
+    - checkout
+    - commit_author
+    - suspend
+    relations:
+    - to: ImagePolicy
+      kind: many-to-one
+      via: policy_ref
+    - to: GitRepository
+      kind: many-to-one
+      via: git_repository_ref
+  Kustomization:
+    fields:
+    - name
+    - namespace
+    - path
+    - source_ref
+    - prune
+    - wait
+    - interval
+    - timeout
+    - depends_on
+    - health_checks
+    - post_build
+    - suspend
+    relations:
+    - to: GitRepository
+      kind: many-to-one
+      via: source_ref
+    - to: OCIRepository
+      kind: many-to-one
+      via: source_ref
+    - to: Bucket
+      kind: many-to-one
+      via: source_ref
+    - to: DependencyReference
+      kind: one-to-many
+      via: depends_on
+  DependencyReference:
+    fields:
+    - name
+    - namespace
+    relations:
+    - to: Kustomization
+      kind: many-to-one
+      via: name
+  CrossNamespaceSourceReference:
+    fields:
+    - kind
+    - name
+    - namespace
+  Provider:
+    fields:
+    - name
+    - type
+    - secret_ref
+    - address
+    - suspend
+    - interval
+  Alert:
+    fields:
+    - name
+    - namespace
+    - provider_ref
+    - event_sources
+    - event_metadata
+    - summary
+    - suspend
+    relations:
+    - to: Provider
+      kind: many-to-one
+      via: provider_ref
+  Receiver:
+    fields:
+    - name
+    - namespace
+    - type
+    - secret_ref
+    - address
+    - events
+    - suspend
+  GitRepository:
+    fields:
+    - url
+    - ref
+    - secret_ref
+    - interval
+    - provider
+    - ignore
+    - suspend
+    relations:
+    - to: Artifact
+      kind: one-to-many
+      via: status.artifact
+  OCIRepository:
+    fields:
+    - url
+    - ref
+    - secret_ref
+    - interval
+    - layer_selector
+    - suspend
+    relations:
+    - to: Artifact
+      kind: one-to-many
+      via: status.artifact
+  HelmRepository:
+    fields:
+    - url
+    - type
+    - interval
+    - secret_ref
+    - suspend
+    relations:
+    - to: Artifact
+      kind: one-to-many
+      via: status.artifact
+  HelmChart:
+    fields:
+    - spec
+    - source_ref
+    - interval
+    - suspend
+    relations:
+    - to: HelmRepository
+      kind: many-to-one
+      via: source_ref
+    - to: Artifact
+      kind: one-to-many
+      via: status.artifact
+  Bucket:
+    fields:
+    - endpoint
+    - bucket_name
+    - region
+    - secret_ref
+    - interval
+    - suspend
+    relations:
+    - to: Artifact
+      kind: one-to-many
+      via: status.artifact
+  Artifact:
+    fields:
+    - path
+    - url
+    - digest
+    - last_update_time
+contracts:
+  source_reconcile:
+    kind: job
+    producer: sources
+    consumers:
+    - kustomizations
+    - helmreleases
+    idempotency: each poll converges to the remote revision; artifact digest pins make re-fetches idempotent
+    on_failure: a failed fetch sets Ready=False on the source; downstream resources keep the last good artifact (SRC-R07)
+    rules:
+    - SRC-R01
+    - SRC-R02
+    - SRC-R07
+    - SRC-R10
+  kustomization_apply:
+    kind: job
+    producer: kustomizations
+    consumers:
+    - Kubernetes API server
+    idempotency: prune and wait make repeated reconciliations converge to the same cluster state
+    on_failure: reconciliation retries on the next interval; failure surfaces as a Ready=False condition (KUS-R06,KUS-R12)
+    rules:
+    - KUS-R03
+    - KUS-R04
+    - KUS-R05
+    - KUS-R06
+    - KUS-R09
+    - KUS-R12
+  helmrelease_deploy:
+    kind: job
+    producer: helmreleases
+    consumers:
+    - Kubernetes API server
+    - Helm
+    idempotency: helm install/upgrade is release-name idempotent; dependsOn ordering prevents partial rollouts
+    on_failure: install/upgrade remediation retries per spec; test hooks run only when enabled (HR-R05,HR-R06)
+    rules:
+    - HR-R01
+    - HR-R02
+    - HR-R03
+    - HR-R05
+    - HR-R06
+    - HR-R07
+  image_update_commit:
+    kind: job
+    producer: image-automation
+    consumers:
+    - Git providers (GitHub/GitLab/Bitbucket/Gitea)
+    - OCI registries
+    idempotency: automation commits are marker-delimited and path-scoped; re-runs converge to the selected tag
+    on_failure: commit failure is reported on resource status; the next interval retries the scan/update (IMG-R10)
+    rules:
+    - IMG-R04
+    - IMG-R05
+    - IMG-R07
+    - IMG-R10
+  notification_dispatch:
+    kind: event
+    producer: notifications
+    consumers:
+    - Notification providers (Slack/Discord/webhook)
+    idempotency: alerts dedupe on resource event + provider; receivers forward each webhook once
+    on_failure: delivery failures surface on resource status conditions; the CLI performs no retries (NOT-R10)
+    rules:
+    - NOT-R01
+    - NOT-R02
+    - NOT-R03
+    - NOT-R04
+    - NOT-R10
+  cli_api_surface:
+    kind: http
+    producer: cli-operations
+    consumers:
+    - Kubernetes API server
+    idempotency: get/export/create/delete map to CRD operations; reconcile is an idempotent annotation
+    rules:
+    - CLI-R01
+    - CLI-R03
+    - CLI-R04
+    - CLI-R05
+    - CLI-R09
+external:
+- Kubernetes API server
+- Git providers (GitHub/GitLab/Bitbucket/Gitea)
+- OCI registries
+- S3/GCS/Azure Blob storage
+- Helm
+- Notification providers (Slack/Discord/webhook)
+- Git/OCI write targets for image automation
+structure: 'na: upstream repository layout is out of scope; the spec describes the product surface only'

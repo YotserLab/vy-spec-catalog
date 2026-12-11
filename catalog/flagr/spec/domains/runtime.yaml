@@ -1,0 +1,122 @@
+domain: runtime
+prefix: RUN
+summary: Flag snapshots, eval cache freshness, eval-only mode, optional transport auth, path traversal guard and mutation notifications.
+patterns: [cache, observer, ports-and-adapters, singleton]
+pattern_details:
+  cache:
+    roles:
+      cache: EvalCache
+      container: cacheContainer
+      source: evalCacheFetcher
+      freshness: lastSnapshotMaxID
+    evidence: ["pkg/handler/eval_cache.go", "pkg/handler/eval_cache_fetcher.go"]
+    note: "in-memory id/key/tag lookup rebuilt on interval, short-circuited when max flag_snapshot id is unchanged"
+  observer:
+    roles:
+      subject: Notification
+      listeners: [webhookNotifier]
+    evidence: ["pkg/notification/notifier.go", "pkg/notification/dispatch.go", "pkg/notification/webhook.go", "pkg/entity/flag_snapshot.go"]
+    note: "SendNotification fans out to the GetNotifiers list asynchronously after commitFlagMutation commits the snapshot tx"
+  ports-and-adapters:
+    roles:
+      port: evalCacheFetcher
+      adapters: [dbFetcher, jsonFileFetcher, jsonHTTPFetcher]
+      factory: newFetcher
+    evidence: ["pkg/handler/eval_cache_fetcher.go"]
+    note: "flag source chosen by DBDriver config: database, JSON file or JSON over HTTP for eval-only mode"
+  singleton:
+    roles:
+      instances: [singletonEvalCache, Notifiers]
+      accessors: [GetEvalCache, GetNotifiers]
+    evidence: ["pkg/handler/eval_cache.go", "pkg/notification/notifier.go"]
+    note: "sync.Once guards the shared eval cache and notifier list"
+entities:
+  FlagSnapshot:
+  - id
+  - flag_id
+  - updated_by
+  - flag_json
+  - created_at
+  EvalCache:
+  - lookup_by_flag_id
+  - lookup_by_flag_key
+  - lookup_by_tags
+  - max_snapshot_id
+  Notification:
+  - operation
+  - component_type
+  - component_id
+  - component_key
+  - subject
+  - flag_snapshot_id
+  - timestamp
+states:
+  FlagSnapshot: written -> polled -> superseded
+  EvalCache: stale -> rebuilding -> fresh
+  Notification: committed -> dispatched -> delivered | failed
+permissions:
+  operator:
+  - read_snapshots
+  - read_max_snapshot_id
+  - read_export
+  - configure_auth
+  api_client:
+  - poll_max_snapshot_id
+  - read_export
+rules:
+  RUN-R01: Every mutating write to flags or their children runs in one transaction that stores a flag_snapshot row containing the full flag JSON, the acting subject and the new snapshot id on the flag.
+  RUN-R02: The eval cache rebuilds its lookup maps only when the maximum flag_snapshot id changes; unchanged max id skips the rebuild on database drivers.
+  RUN-R03: GET flags snapshots max_id exposes the current maximum snapshot id so external consumers can poll for configuration changes.
+  RUN-R04: Eval-only mode, forced by the json_file and json_http drivers or FLAGR_EVAL_ONLY_MODE, registers no CRUD routes; reads under the flags API return 501 and writes return 403.
+  RUN-R05: In eval-only mode there is no snapshot table, so the eval cache refetches the JSON source on every poll interval and health reports evalOnlyMode true.
+  RUN-R06: When JWT auth is enabled, whitelisted path prefixes (health, evaluation, exposures, static) bypass authentication and a missing token yields a 307 redirect or 401 depending on configuration.
+  RUN-R07: When basic auth is enabled, the same whitelist applies and requests must present the configured username and password.
+  RUN-R08: Any request path containing a dot-dot segment, including URL-encoded or double-encoded forms and backslash separators, is rejected with 401 before authentication or route matching.
+  RUN-R09: The export endpoint serves the current eval cache as JSON so eval-only deployments and the read-only UI can read flag configuration without CRUD APIs.
+  RUN-R10: After a mutation transaction commits, a notification carrying operation, component type and id, subject and snapshot id is dispatched asynchronously; webhook delivery retries with backoff and never fails the API request.
+  RUN-R11: Notification webhooks POST a JSON payload containing a unified diff between the previous and new flag JSON to the configured webhook URL.
+use_cases:
+  RUN-UC01:
+    priority: P1
+    story: External consumer tracks flag changes via snapshots
+    rules:
+    - RUN-R01
+    - RUN-R02
+    - RUN-R03
+    acceptance:
+    - Given a flag update commits, when an external poller reads max_id, then the value increases and the next eval cache poll rebuilds lookups
+    - Given no writes occurred between polls, when the cache refreshes, then the max id is unchanged and the rebuild is skipped
+  RUN-UC02:
+    priority: P1
+    story: Operator deploys Flagr as a read-only eval edge
+    rules:
+    - RUN-R04
+    - RUN-R05
+    - RUN-R09
+    acceptance:
+    - Given the json_file driver, when a client calls POST evaluation, then evaluation works while POST flags returns 403 and GET flags returns 501
+    - Given the eval-only UI loads, when it reads health, then evalOnlyMode true makes it render read-only flag browsing from the export endpoint
+  RUN-UC03:
+    priority: P2
+    story: Operator protects the admin API with JWT
+    rules:
+    - RUN-R06
+    - RUN-R07
+    - RUN-R08
+    acceptance:
+    - Given JWT auth enabled, when an unauthenticated client posts to evaluation, then the whitelist allows it without a token
+    - Given JWT auth enabled, when an unauthenticated client calls a CRUD route, then the request is rejected or redirected per configuration
+    - Given a path like /api/v1/health/../flags, when any client requests it, then it is rejected with 401 before routing
+  RUN-UC04:
+    priority: P2
+    story: Downstream system receives flag change webhooks
+    rules:
+    - RUN-R10
+    - RUN-R11
+    acceptance:
+    - Given a flag segment is updated, when the transaction commits, then an async notification is dispatched with the diff payload
+    - Given the webhook endpoint is down, when delivery retries exhaust, then the API response remains successful
+edge_cases:
+- Eval cache lag after write -> clients may see stale variantKey for up to one refresh interval (RUN-R02)
+- Double-encoded dot-dot path -> rejected 401 (RUN-R08)
+- Webhook failure -> retried asynchronously, never blocks the mutation (RUN-R10)

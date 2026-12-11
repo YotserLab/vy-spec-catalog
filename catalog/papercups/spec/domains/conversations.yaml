@@ -1,0 +1,90 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: conversations
+prefix: CNV
+summary: Conversation and message lifecycle across channels, with read state, first-reply tracking, assignment, priority and archiving.
+patterns: [embedded-queue]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: Oban (Postgres-backed job queue)
+      jobs: [Workers.MessageCreatedActions, Workers.ArchiveStaleFreeTierConversations, Workers.SendAllConversationReminders]
+    evidence: ["lib/workers/message_created_actions.ex", "lib/workers/archive_stale_free_tier_conversations.ex", "lib/workers/send_all_conversation_reminders.ex", "lib/chat_api/messages.ex", "lib/chat_api/application.ex"]
+    note: "post-message side effects (activity marking, reopen/unread, archiving, reminders) run as Oban jobs inside the app"
+entities:                   # Entity: [fields]
+  Conversation: [id, status, priority, source, subject, read, archived_at, first_replied_at, closed_at, last_activity_at, assignee_id, account_id, customer_id, inbox_id, metadata, inserted_at, updated_at]
+  Message: [id, body, type, content_type, source, private, subject, sent_at, seen_at, conversation_id, account_id, customer_id, user_id, metadata]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Conversation: "open -> closed -> open"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  account_admin: [view, create, update, assign, archive, delete, tag]
+  agent: [view, create, update, assign, archive, reply]
+  customer: [view_own, send_message]
+  system_worker: [update_activity, archive_stale]
+rules:
+  CNV-R01: Conversation status is one of open or closed, defaulting to open; priority is priority or not_priority, defaulting to not_priority.
+  CNV-R02: Conversation source is one of chat, slack, email, sms, api or sandbox, defaulting to chat.
+  CNV-R03: status, account_id and customer_id are required on a conversation; inbox_id is optional.
+  CNV-R04: When a conversation's status changes to closed, closed_at and last_activity_at are set to now; when it changes to open, closed_at is cleared.
+  CNV-R05: read defaults to false; an agent reply marks the conversation read, a customer reply marks it unread and reopens a closed conversation, and a bot message marks it unread.
+  CNV-R06: The first agent reply in a conversation (first message carrying a user_id) sets first_replied_at and assigns the conversation to that agent.
+  CNV-R07: find_or_create_by_customer reuses the latest non-archived conversation matching account, customer and filters, or creates one when none exists.
+  CNV-R08: Archiving sets archived_at and archived conversations are excluded from account lists, counts and the customer widget view.
+  CNV-R09: The customer widget returns at most 3 most recent open, non-archived, chat-source conversations for the customer, excluding private messages.
+  CNV-R10: Message type is one of reply, note or bot; message source is one of chat, slack, mattermost, email, sms, api or sandbox.
+  CNV-R11: content_type defaults to text and private defaults to false on a message.
+  CNV-R12: account_id and conversation_id are required on a message; customer_id and user_id are optional depending on the sender.
+  CNV-R13: Every created message enqueues a background job that updates the conversation's last_activity_at.
+  CNV-R14: Conversation lists support filtering by status, priority, read, assignee (empty means unassigned), customer, inbox, source, tag, mention seen state and message body text, ordered by most recent message.
+  CNV-R15: The free-tier archiving worker archives non-priority, non-archived conversations on starter-plan accounts when both the conversation and its latest message are older than 30 days.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  CNV-UC01:
+    priority: P1
+    story: Customer starts a chat and an agent replies for the first time
+    rules: [CNV-R03, CNV-R05, CNV-R06]
+    acceptance:
+      - "Given a new chat conversation, when it is created, then status is open, read is false and source is chat"
+      - "Given a conversation with no agent messages, when the first agent reply is saved, then first_replied_at is set and the agent becomes assignee"
+      - "Given a closed conversation, when a customer sends a message, then status becomes open and read is false"
+  CNV-UC02:
+    priority: P1
+    story: Agent closes, reopens and archives a conversation
+    rules: [CNV-R01, CNV-R04, CNV-R08]
+    acceptance:
+      - "Given an open conversation, when status changes to closed, then closed_at and last_activity_at are set to now"
+      - "Given a closed conversation, when status changes to open, then closed_at is cleared"
+      - "Given an archived conversation, when the account list is queried, then it does not appear"
+  CNV-UC03:
+    priority: P1
+    story: Widget customer resumes an existing open chat
+    rules: [CNV-R07, CNV-R09]
+    acceptance:
+      - "Given an existing non-archived conversation for the customer, when find_or_create_by_customer runs, then the latest one is returned instead of creating a new one"
+      - "Given more than 3 open conversations, when the widget list is fetched, then only the 3 most recent are returned and private messages are hidden"
+  CNV-UC04:
+    priority: P2
+    story: Agent triages conversations with priority, assignment and tags
+    rules: [CNV-R01, CNV-R14]
+    acceptance:
+      - "Given conversations with mixed priorities, when filtered by priority=priority, then only prioritized ones are returned"
+      - "Given conversations with and without assignees, when filtered by empty assignee_id, then only unassigned ones are returned"
+  CNV-UC05:
+    priority: P2
+    story: System keeps conversation activity fresh and forgets stale threads
+    rules: [CNV-R13, CNV-R15]
+    acceptance:
+      - "Given a new message, when the background job runs, then the conversation last_activity_at is updated"
+      - "Given a starter-plan account with an old non-priority conversation, when the archiving worker runs, then the conversation is archived"
+  CNV-UC06:
+    priority: P3
+    story: Customer message containing a GitHub issue link links the issue
+    rules: [CNV-R10, CNV-R11]
+    acceptance:
+      - "Given a non-bot message with a subscribed GitHub issue URL, when post-creation hooks run, then the issue is linked to the customer and a private bot confirmation is posted"
+edge_cases:
+  - "Customer message on a closed conversation -> CNV-R05"
+  - "Bot message must not mark conversation read -> CNV-R05"
+  - "Private note in a conversation must not leak to the widget -> CNV-R09"
+  - "Second agent reply must not overwrite first_replied_at or assignee -> CNV-R06"
+  - "Conversation creation without inbox_id falls back to the account primary inbox -> INB-R06"
+  - "Reminder messages with is_reminder metadata count as customer activity for forgotten-conversation detection -> CNV-R14"

@@ -1,0 +1,134 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Java (Debezium connectors on the Connect SPI)"
+  runtime: "Kafka Connect workers, or standalone Debezium Engine/Server/embedded from the same connector code (NF04)"
+  capture: "Per-database capture plugins over JDBC drivers or native change streams"
+  delivery: "Change events emitted as Kafka records through Connect, or to engine-provided consumers"
+  offsets: "Pluggable offset stores: Kafka Connect offset topics, file, JDBC, Redis or NATS"
+  schema_handling: "Optional Schema Registry integration plus runtime single-message transforms"
+decisions:
+  D01:
+    decision: "Connectors are runtime-agnostic and run identically inside Kafka Connect and standalone engine hosts"
+    because: "constraints.infra_allowed includes kafka-connect and kafka; NF04 requires one connector codebase for both hosted and embedded deployments"
+    rejected: "Separate connector implementations per runtime"
+    accepted_loss: "The Connect record/offset abstractions leak into every connector"
+    revisit_when: "A runtime needs semantics the Connect SPI cannot express"
+  D02:
+    decision: "Each task runs a coordinator that executes a snapshot phase followed by a streaming phase"
+    because: "CON-R04 and SNAP-R01 to SNAP-R07 define snapshot modes that establish a consistent position before streaming resumes"
+    rejected: "Streaming-only capture with no snapshot phase"
+    accepted_loss: "Initial snapshots delay time-to-first-event on large tables (mitigated by chunking, NF03)"
+    revisit_when: "Use cases emerge that need pure streaming without any backfill"
+  D03:
+    decision: "Offsets are committed asynchronously relative to event emission, giving at-least-once delivery"
+    because: "NF02 decouples throughput from offset storage latency; CON-R11 and OFF-R07 document replay on crash"
+    rejected: "Synchronous offset commit per event (exactly-once claim)"
+    accepted_loss: "Consumers must deduplicate; a crash between emit and commit replays events"
+    revisit_when: "Downstream consumers cannot tolerate duplicates"
+  D04:
+    decision: "Offset persistence is pluggable so non-Kafka deployments can use file, JDBC, Redis or NATS stores"
+    because: "constraints allow jdbc/redis/nats and OFF-R02, OFF-R10, OFF-R11 define the store interface"
+    rejected: "Hard-coding Kafka Connect offset topics as the only backing store"
+    accepted_loss: "Each store backend needs its own failure and validation semantics"
+    revisit_when: "Offset store implementations diverge in recovery guarantees"
+  D05:
+    decision: "Incremental snapshots are driven by execute-snapshot signals with open/close window signals keeping streaming consistent"
+    because: "SNAP-R09 to SNAP-R13 let operators re-snapshot selected collections without restarting the task"
+    rejected: "Restart-based re-snapshotting for every incremental need"
+    accepted_loss: "Window bookkeeping adds state that must survive task failover"
+    revisit_when: "Signal-driven windows prove unreliable under partition-heavy sources"
+data_model:
+  Connector:
+    fields: [name, task_class, version]
+    relations: []
+  ConnectorTask:
+    fields: [id, config, offset_context, change_event_source_coordinator]
+    relations:
+      - {to: ConnectorConfig, kind: many-to-one, via: config}
+      - {to: OffsetContext, kind: many-to-one, via: offset_context}
+  ConnectorConfig:
+    fields: [hostname, port, database_include_list, table_include_list, snapshot_mode, tasks_max]
+    relations: []
+  ErrorHandler:
+    fields: [behavior, max_retries]
+    relations: []
+  ChangeEvent:
+    fields: [key, value, before, after, source, op, ts_ms, transaction]
+    relations: []
+  Envelope:
+    fields: [before, after, source, op, ts_ms, transaction]
+    relations: []
+  TopicNamingStrategy:
+    fields: [data_change_topic, schema_change_topic, heartbeat_topic, transaction_topic]
+    relations: []
+  OffsetContext:
+    fields: [partition, offset, transaction_context]
+    relations: []
+  OffsetStore:
+    fields: [type, location, flush_interval]
+    relations: []
+  OffsetCommitPolicy:
+    fields: [mode, interval]
+    relations: []
+  Snapshot:
+    fields: [mode, type, data_collections, chunk_size, window_open]
+    relations: []
+  IncrementalSnapshot:
+    fields: [id, data_collections, additional_condition, chunk_size, status]
+    relations: []
+  SnapshotSignal:
+    fields: [type, data, status]
+    relations: []
+contracts:
+  cdc-event-stream:
+    kind: event
+    producer: connectors
+    consumers: [Kafka, Debezium Engine]
+    idempotency: "At-least-once delivery; consumers deduplicate via source metadata and offsets (CON-R11, NF01)"
+    on_failure: "ErrorHandler routes failures to fail/skip/warn per config; a failed task restarts from the last committed offset (CON-R06, CON-R12)"
+    rules: [CON-R04, CON-R05, CON-R11, CON-R12, EVT-R01, EVT-R02]
+  schema-change-events:
+    kind: event
+    producer: events
+    consumers: [Schema Registry, Downstream Consumers]
+    idempotency: "DDL changes are emitted once per detected schema change on the schema topic (EVT-R06)"
+    on_failure: "Schema change emission failures follow the task error handler; the streaming position is preserved"
+    rules: [CON-R08, EVT-R06, EVT-R09]
+  heartbeat-events:
+    kind: event
+    producer: events
+    consumers: [Downstream Consumers]
+    idempotency: "Heartbeats fire at a configurable interval while data topics stay idle, advancing offsets (EVT-R07, OFF-R12)"
+    on_failure: "Heartbeat emission failure does not stop data capture; it retries on the next interval"
+    rules: [CON-R10, EVT-R07, OFF-R12]
+  offset-commit:
+    kind: job
+    producer: offsets
+    consumers: [Offset Stores]
+    idempotency: "Periodic commits flush positions at offset.flush.interval.ms; per-partition keys prevent cross-task sharing (OFF-R03, OFF-R09)"
+    on_failure: "Store failures surface through task error handling rather than silently dropping positions (OFF-R14)"
+    rules: [OFF-R01, OFF-R02, OFF-R03, OFF-R04, OFF-R05, OFF-R06, OFF-R07, OFF-R14]
+  snapshot-signals:
+    kind: event
+    producer: Signal Topic
+    consumers: [snapshots]
+    idempotency: "Execute/pause/resume/stop/window signals are idempotent state transitions on the running snapshot (SNAP-R09 to SNAP-R13)"
+    on_failure: "Unknown or malformed signals are rejected; the snapshot keeps its current window state"
+    rules: [CON-R09, SNAP-R09, SNAP-R11, SNAP-R12, SNAP-R13]
+  debezium-engine-delivery:
+    kind: event
+    producer: connectors
+    consumers: [Debezium Engine]
+    idempotency: "Engine delivers each record to the user-provided consumer with the same at-least-once semantics (CON-R15, NF04)"
+    on_failure: "Consumer exceptions route to the engine's error handling; offsets follow the configured commit policy"
+    rules: [CON-R15]
+external:
+  - Kafka
+  - Kafka Connect Runtime
+  - Source Databases (JDBC)
+  - Schema Registry
+  - Signal Topic
+  - Offset Stores
+  - Downstream Consumers
+  - Debezium Engine
+structure: "Maven multi-module: debezium-core (pipeline, offsets, snapshots), debezium-api, connector modules (postgres, mysql, mongodb, ...), debezium-engine, debezium-server"

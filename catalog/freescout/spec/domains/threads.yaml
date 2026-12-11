@@ -1,0 +1,93 @@
+domain: threads
+prefix: THR
+summary: Creation and maintenance of customer messages, agent replies, notes, drafts, line items, recipients, previews, timestamps and forwarding metadata.
+patterns: [state-machine, observer, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      entity: Thread
+      states: [draft, published, hidden, review]
+      constants: [STATE_DRAFT, STATE_PUBLISHED, STATE_HIDDEN, STATE_REVIEW]
+    evidence: ["app/Thread.php"]
+    note: "threads carry named states; only published threads count as normal communication"
+  observer:
+    roles:
+      subject: Thread
+      listeners: [ThreadObserver]
+    evidence: ["app/Observers/ThreadObserver.php", "app/Events/", "app/Providers/AppServiceProvider.php"]
+    note: "model observer registered in AppServiceProvider reacts to thread persistence; events include UserAddedNote and UserCreatedThreadDraft"
+  embedded-queue:
+    roles:
+      queue: Laravel queue
+      jobs: [SendReplyToCustomer, SendAutoReply, SendNotificationToUsers]
+    evidence: ["app/Jobs/SendReplyToCustomer.php", "app/Jobs/SendAutoReply.php", "app/Jobs/SendNotificationToUsers.php"]
+    note: "outbound replies and user notifications run as ShouldQueue jobs"
+entities:
+  Thread: [id, conversation_id, user_id, type, subtype, status, state, action_type, action_data, source_via, source_type, message_id, headers, from, to, cc, bcc, body, body_original, first, has_attachments, customer_id, created_by_user_id, created_by_customer_id, edited_by_user_id, edited_at, opened_at, send_status, imported, meta, created_at, updated_at]
+  Attachment: [id, thread_id, file_name, mime_type, embedded, file_dir]
+  LineItem: [id, conversation_id, action_type, action_data, status, state]
+states:
+  Thread: "draft -> published; published -> hidden; draft/review traffic states are not counted as normal published communication"
+  LineItem: "created -> published"
+permissions:
+  admin: [create, edit_permitted, delete_own_notes]
+  agent: [create, edit_permitted, delete_own_threads]
+  customer: [create_email_messages]
+  system: [create_lineitems, maintain_conversation_rollups]
+rules:
+  THR-R01: "Core thread types are customer, message, note and lineitem; chat exists as a type but is marked unused in the core model, custom module line-item action types are reserved from 100 through 1000, and workflow action constants exist only as comments with no core workflow line item produced."
+  THR-R02: "Customer threads have source_via customer and created_by_customer_id; message and note threads have source_via user and require the creating user id in the extended creation path."
+  THR-R03: "Extended thread creation fails when type or body is absent, when a customer thread has no customer, or when a message or note has no creating user."
+  THR-R04: "Thread recipient lists are sanitized to plain email arrays, deduplicated and stored as JSON; display-name input can create the corresponding customer before the plain address is stored."
+  THR-R05: "The first thread of a conversation is marked first, and the first extended thread also stamps the conversation creator and source according to whether it came from customer or user."
+  THR-R06: "Published customer and message threads increment conversation threads_count; notes and line items do not increment that count."
+  THR-R07: "Published customer or message threads, phone-conversation notes, and a note that is the only conversation thread update last_reply_at and last_reply_from from the thread time and source."
+  THR-R08: "A customer reply without an explicit status makes a non-spam inactive conversation active; an agent reply without an explicit status makes it pending in the extended creation path."
+  THR-R09: "A customer thread arriving in a deleted conversation restores the conversation to published before folder recalculation."
+  THR-R10: "Non-note web replies copy the conversation CC and BCC onto the thread unless explicit values were supplied; notes do not receive that automatic recipient copying."
+  THR-R11: "The latest published customer, message or note body becomes the conversation preview unless the thread is a forward wrapper; hidden, draft, review and line-item bodies do not update the preview."
+  THR-R12: "A user-created conversation or reply emits a can-undo event immediately and emits its final created/replied event only after the 15-second undo timeout."
+  THR-R13: "For imported threads with a supplied created_at, the timestamp is parsed as UTC and converted to the application timezone; non-imported threads use normal creation time."
+  THR-R14: "Attachment input without a file name, or without either base64 data or a file URL, is skipped; base64 data that cannot be decoded is also skipped, while valid attachments set has_attachments on both thread and conversation."
+  THR-R15: "Thread bodies are sanitized before rendering: plaintext with line breaks is converted to paragraphs, Outlook conditional markup is unwrapped or stripped, dangerous HTML is purified, and external links can receive target blank."
+use_cases:
+  THR-UC01:
+    priority: P1
+    story: Customer reply reopens active work
+    rules: [THR-R06, THR-R07, THR-R08, THR-R09]
+    acceptance:
+      - "Given a pending published conversation, when a customer reply thread is created without explicit status, then the conversation becomes active and last_reply_from is customer"
+      - "Given the conversation was deleted, when the customer reply is saved, then the conversation state becomes published before counters are updated"
+  THR-UC02:
+    priority: P1
+    story: Agent sends a reply and undo window is observed
+    rules: [THR-R08, THR-R10, THR-R12]
+    acceptance:
+      - "Given an active conversation with CC recipients, when the agent sends a web reply without overriding CC, then the thread copies the conversation CC and the conversation becomes pending"
+      - "Given the reply has just been created, when the undo window has not elapsed, then the final user_replied automation event is not yet emitted"
+  THR-UC03:
+    priority: P1
+    story: Agent adds an internal note
+    rules: [THR-R02, THR-R06, THR-R10, THR-R11]
+    acceptance:
+      - "Given a valid agent note, when it is published, then it does not increment threads_count or copy conversation CC automatically"
+      - "Given the note is the latest published content thread, when the observer runs, then the conversation preview reflects the note body"
+  THR-UC04:
+    priority: P2
+    story: API imports a historical thread with attachments
+    rules: [THR-R03, THR-R13, THR-R14]
+    acceptance:
+      - "Given imported thread data with a valid created_at and attachment data, when creation succeeds, then timestamps are converted from UTC and has_attachments is set"
+      - "Given attachment input with neither data nor file_url, when creation runs, then that attachment is skipped without failing the thread"
+  THR-UC05:
+    priority: P2
+    story: System writes assignment history without content recipients
+    rules: [THR-R01]
+    acceptance:
+      - "Given an assignment or status action, when the conversation change is saved, then a published lineitem records the action type rather than a customer-visible message"
+edge_cases:
+  - "Message-ID is absent from incoming email and an artificial identifier is generated upstream -> THR-R05"
+  - "A note is the only thread of an email conversation -> THR-R07"
+  - "Thread creation body is present but user id is missing for a message -> THR-R03"
+  - "Base64 attachment data decodes to false -> THR-R14"
+  - "A plaintext body contains line breaks but no HTML tags -> THR-R15"

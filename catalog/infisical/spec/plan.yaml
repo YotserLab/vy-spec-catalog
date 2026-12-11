@@ -1,0 +1,169 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "TypeScript modular monolith under backend/src (domains, services, queue) on Node.js"
+  frontend: "React + Vite admin dashboard"
+  database: "PostgreSQL for application data; optional ClickHouse for audit log storage"
+  queue: "Redis-backed job queues for secret sync, scheduled work and notifications"
+  crypto: "envelope encryption with per-project KMS keys plus blind indexes for secret names"
+  gateway: "optional Go gateway component for secret delivery into network-restricted environments"
+decisions:
+  D01:
+    decision: "Keep the backend as one modular TypeScript monolith with domain folders"
+    because: "secrets, access, identities, projects and audit share transactions and auth context; upstream organizes backend/src into domains and services"
+    rejected: "splitting each domain into its own deployable service"
+    accepted_loss: "one release cycle and shared blast radius"
+    revisit_when: "constraints require independent scaling of secret-sync workloads"
+  D02:
+    decision: "Encrypt secret values with AES-256-GCM under per-project KMS keys and store names via blind indexes"
+    because: "NF01 forbids plaintext at rest while SEC-R05 still allows name lookup"
+    rejected: "application-level single master key or plaintext name columns"
+    accepted_loss: "key management and rotation complexity per project"
+    revisit_when: "a managed KMS/HSM replaces the internal KMS domain"
+  D03:
+    decision: "Record audit events through a single buffered recorder drained idempotently into Postgres or ClickHouse"
+    because: "AUD-R01 to AUD-R07 need non-blocking writes with retention and corruption tolerance"
+    rejected: "synchronous audit writes on every request path"
+    accepted_loss: "brief windows where events sit in the buffer"
+    revisit_when: "audit completeness requirements forbid any buffering"
+  D04:
+    decision: "Push secret changes to configured destinations through queued sync jobs"
+    because: "SEC-R07 keeps secret writes fast while propagation is asynchronous and retriable"
+    rejected: "synchronous fan-out to every destination on write"
+    accepted_loss: "consumers may observe secrets slightly after the write commits"
+    revisit_when: "a destination requires read-your-writes consistency"
+  D05:
+    decision: "Ship an optional gateway component for network-restricted delivery"
+    because: "secrets often must reach private networks where the central API cannot be reached inbound"
+    rejected: "requiring inbound connectivity to every runtime"
+    accepted_loss: "another component to operate and secure"
+    revisit_when: "all deployments can reach the central API directly"
+data_model:
+  Project:
+    fields: [id, orgId, name, slug, type, deleteAfter, softDeletedAt, kmsKeyId, encryptVersion, hasDeleteProtection]
+    relations:
+    - {to: Environment, kind: one-to-many, via: projectId}
+    - {to: Folder, kind: one-to-many, via: projectId}
+    - {to: SecretTag, kind: one-to-many, via: projectId}
+    - {to: Privilege, kind: one-to-many, via: projectId}
+  Environment:
+    fields: [id, projectId, name, slug, position, deleteAfter, softDeletedAt]
+    relations:
+    - {to: Project, kind: many-to-one, via: projectId}
+    - {to: Folder, kind: one-to-many, via: envId}
+  Folder:
+    fields: [id, projectId, envId, name, path]
+    relations:
+    - {to: Project, kind: many-to-one, via: projectId}
+    - {to: Environment, kind: many-to-one, via: envId}
+    - {to: Secret, kind: one-to-many, via: folderId}
+    - {to: SecretImport, kind: one-to-many, via: folderId}
+    - {to: SecretImport, kind: one-to-many, via: sourceFolderId}
+    - {to: FolderGrant, kind: one-to-many, via: folderId}
+  Secret:
+    fields: [id, folderId, secretBlindIndex, type, version, userId, tags]
+    relations:
+    - {to: Folder, kind: many-to-one, via: folderId}
+    - {to: SecretVersion, kind: one-to-many, via: secretId}
+  SecretVersion:
+    fields: [id, secretId, version, encryptedValue, skipMultilineEncoding]
+    relations:
+    - {to: Secret, kind: many-to-one, via: secretId}
+  SecretImport:
+    fields: [id, folderId, sourceFolderId, isReplication, position]
+    relations:
+    - {to: Folder, kind: many-to-one, via: folderId}
+    - {to: Folder, kind: many-to-one, via: sourceFolderId}
+  SecretTag:
+    fields: [id, projectId, name]
+    relations:
+    - {to: Project, kind: many-to-one, via: projectId}
+  Membership:
+    fields: [id, scope, scopeOrgId, scopeProjectId, actorType, actorId, status]
+    relations:
+    - {to: Project, kind: many-to-one, via: scopeProjectId}
+    - {to: Grant, kind: one-to-many, via: membershipId}
+  Role:
+    fields: [id, slug, name, rules, isCustom]
+    relations:
+    - {to: Grant, kind: one-to-many, via: customRoleId}
+  Grant:
+    fields: [id, membershipId, role, customRoleId, isTemporary, startsAt, endsAt]
+    relations:
+    - {to: Membership, kind: many-to-one, via: membershipId}
+    - {to: Role, kind: many-to-one, via: customRoleId}
+  Privilege:
+    fields: [id, actorType, actorId, projectId, name, permissions]
+    relations:
+    - {to: Project, kind: many-to-one, via: projectId}
+  FolderGrant:
+    fields: [id, folderId, role]
+    relations:
+    - {to: Folder, kind: many-to-one, via: folderId}
+  AuditLogEntry:
+    fields: [id, orgId, projectId, event, actor, metadata, expiresAt]
+    relations:
+    - {to: Project, kind: many-to-one, via: projectId}
+  AuditLogPolicy:
+    fields: [planRetention, projectRetention, eventClassSwitches]
+    relations: []
+  Identity:
+    fields: [id, orgId, name, hasDeleteProtection, projectId]
+    relations:
+    - {to: Project, kind: many-to-one, via: projectId}
+    - {to: IdentityAuthMethod, kind: one-to-many, via: identityId}
+    - {to: IdentityAccessToken, kind: one-to-many, via: identityId}
+  IdentityAuthMethod:
+    fields: [id, identityId, authMethod, clientId, accessTokenTTL, accessTokenMaxTTL, lockoutEnabled, lockoutThreshold, lockoutDurationSeconds, clientSecretTrustedIps]
+    relations:
+    - {to: Identity, kind: many-to-one, via: identityId}
+    - {to: ClientSecret, kind: one-to-many, via: identityAuthMethodId}
+  ClientSecret:
+    fields: [id, identityAuthMethodId, clientSecretHash, clientSecretPrefix, isClientSecretRevoked, clientSecretTTL, clientSecretNumUses, clientSecretNumUsesLimit]
+    relations:
+    - {to: IdentityAuthMethod, kind: many-to-one, via: identityAuthMethodId}
+  IdentityAccessToken:
+    fields: [id, identityId, accessToken, accessTokenMaxTTL, accessTokenNumUses, accessTokenNumUsesLimit]
+    relations:
+    - {to: Identity, kind: many-to-one, via: identityId}
+contracts:
+  secret_read_write_api:
+    kind: http
+    producer: secrets
+    consumers: [api_clients]
+    idempotency: "writes record ordered commits per folder; blind-indexed names make lookups deterministic (SEC-R05, SEC-R11)"
+    rules: [SEC-R01, SEC-R05, SEC-R08, SEC-R11]
+  secret_sync_jobs:
+    kind: queue
+    producer: secrets
+    consumers: [external_secret_stores]
+    idempotency: "sync jobs are queued per write and safe to re-run"
+    on_failure: "failed sync jobs retry through the queue; the secret write itself is already committed (SEC-R07)"
+    rules: [SEC-R07]
+  audit_log_ingestion:
+    kind: queue
+    producer: audit
+    consumers: [clickhouse]
+    idempotency: "drain into Postgres or ClickHouse is idempotent on entry id (AUD-R06)"
+    on_failure: "corrupt or incomplete buffered entries are skipped and counted (AUD-R07)"
+    rules: [AUD-R01, AUD-R03, AUD-R06, AUD-R07]
+  machine_identity_login:
+    kind: http
+    producer: identities
+    consumers: [access]
+    idempotency: "login attempts are stateless; lockout counters bound brute force (IDN-R06)"
+    rules: [IDN-R04, IDN-R05, IDN-R06, IDN-R12, IDN-R13]
+  folder_commit_history:
+    kind: http
+    producer: secrets
+    consumers: [api_clients]
+    idempotency: "reverting a commit restores previous state as new versions, never rewrites history (SEC-R13)"
+    rules: [SEC-R11, SEC-R12, SEC-R13]
+external:
+- api_clients
+- external_secret_stores
+- clickhouse
+structure:
+- backend/src/domains
+- backend/src/services
+- backend/src/queue
+- frontend/src

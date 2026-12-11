@@ -1,0 +1,66 @@
+domain: subscriptions
+prefix: SUB
+summary: Recurring customer subscriptions that materialize lazily into proxy orders per order cycle.
+patterns: [proxy, embedded-queue]
+pattern_details:
+  proxy:
+    roles:
+      proxy: ProxyOrder
+      real: Spree::Order
+    evidence: ["app/models/proxy_order.rb"]
+    note: "ProxyOrder stands in for the real order per order cycle, deferring materialization until needed"
+  embedded-queue:
+    roles:
+      jobs: [SubscriptionPlacementJob, SubscriptionConfirmJob]
+    evidence: ["app/jobs/subscription_placement_job.rb", "app/jobs/subscription_confirm_job.rb"]
+    note: "ActiveJob/Sidekiq jobs place and confirm subscription orders per cycle"
+entities:
+  Subscription: [id, shop_id, customer_id, schedule_id, shipping_method_id, payment_method_id, begins_at, ends_at, paused_at, canceled_at]
+  SubscriptionLineItem: [id, subscription_id, variant_id, quantity]
+  Schedule: [id, order_cycle_ids]
+  ProxyOrder: [id, subscription_id, order_cycle_id, order_id, canceled_at]
+  SpreeOrder: [id, state, order_cycle_id]
+states:
+  Subscription: "pending -> active -> paused | canceled | ended"
+  ProxyOrder: "pending -> cart -> complete | canceled"
+permissions:
+  customer: [create, pause, resume, cancel_own]
+  enterprise_manager: [view_shop_subscriptions]
+  admin: [manage_subscriptions]
+  system: [sync_proxy_orders, cancel_past_due]
+rules:
+  SUB-R01: A subscription belongs to a shop enterprise, a customer, a schedule, shipping and payment methods and billing/shipping addresses, with line items via subscription_line_items.
+  SUB-R02: Subscription state is derived with priority canceled, paused, pending, ended, then active; active requires not canceled, not ended, not paused and begins_at in the past or null.
+  SUB-R03: Subscription payment methods are restricted to check and StripeSCA gateway types.
+  SUB-R04: Each subscription has one proxy order per order cycle of its schedule; the real order is created lazily through the order factory skipping stock checks.
+  SUB-R05: A proxy order is pending while it has no order or its cycle has not opened, and cart when its order is complete while the cycle remains open.
+  SUB-R06: Canceling a subscription sets canceled_at and cancels all proxy orders except explicitly kept ids inside one transaction.
+  SUB-R07: Proxy order cancel and resume are only allowed while the order cycle close time is still in the future.
+  SUB-R08: When a cycle opens or re-opens, subscriptions attached to its schedules have their proxy orders re-synced.
+  SUB-R09: A schedule's current_or_next_order_cycle is the earliest-closing cycle whose close time is still in the future.
+use_cases:
+  SUB-UC01:
+    priority: P1
+    story: Customer subscribes to weekly produce from a shop
+    rules: [SUB-R01, SUB-R02, SUB-R03, SUB-R04]
+    acceptance:
+      - "Given a shop schedule and customer, when a subscription is created, then proxy orders materialize lazily per cycle"
+      - "Given a disallowed payment method type, when saving, then it is rejected by the allowed-types constraint"
+  SUB-UC02:
+    priority: P1
+    story: Customer pauses or cancels a subscription before cycle close
+    rules: [SUB-R06, SUB-R07, SUB-R05]
+    acceptance:
+      - "Given an active subscription, when canceled with keep ids, then canceled_at is set and other proxy orders cancel in one transaction"
+      - "Given a cycle already closed, when cancel is attempted, then it is refused"
+  SUB-UC03:
+    priority: P2
+    story: System syncs subscriptions when a new cycle opens
+    rules: [SUB-R08, SUB-R09]
+    acceptance:
+      - "Given a schedule attached to a cycle that opens, when sync runs, then each subscription's proxy orders are recreated or updated"
+      - "Given multiple cycles, when current_or_next is queried, then the soonest closing unclosed cycle is returned"
+edge_cases:
+  - "Subscription begins in the future -> SUB-R02 reports pending, not active"
+  - "Proxy order for a closed cycle -> SUB-R07 blocks cancel/resume"
+  - "Order created before cycle opens -> SUB-R05 keeps proxy order pending until the cycle opens"

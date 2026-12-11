@@ -1,0 +1,217 @@
+# Technical plan for osticket (upstream osTicket/osTicket).
+stack:
+  app: "PHP monolith: staff control panel, client portal and API in one codebase"
+  web: "apache or nginx with php-fpm"
+  database: "MySQL/MariaDB with InnoDB"
+  jobs: "cron scripts (fetch_email, SLA escalation, overdue and task passes) per NF01"
+  mail: "POP3/IMAP inbound fetch and SMTP outbound for ticket-by-email"
+  api: "REST-style API authenticated by key bound to source IP"
+decisions:
+  D01:
+    decision: "Monolithic PHP app plus cron scripts, no queue workers or service split"
+    because: "osTicket targets simple shared-hosting style deployments; cron passes satisfy NF01 bounded-batch processing"
+    rejected: "microservices or a mandatory message broker"
+    accepted_loss: "long-running work must fit cron batch bounds"
+    revisit_when: "deployment constraints require asynchronous job queues"
+  D02:
+    decision: "Bitmask flags for permissions, ticket states and entity options"
+    because: "upstream convention packs state and capability into integer flag columns"
+    rejected: "normalized enum tables for every flag combination"
+    accepted_loss: "flag semantics are implicit; see assumption A03 on the priority-escalation check"
+    revisit_when: "flag combinations become unmanageable"
+  D03:
+    decision: "Ticket filters as declarative match-rules plus ordered actions"
+    because: "automated triage (assign, reject, tag, canned reply) is data-driven per installation"
+    rejected: "hardcoded event hooks per use case"
+    accepted_loss: "complex conditions need many FilterRule rows"
+    revisit_when: "rule expressiveness blocks real automation needs"
+  D04:
+    decision: "Thread model unifying replies, notes, referrals and audit events"
+    because: "NF03 requires every state change to leave reconstructible history"
+    rejected: "separate audit log plus message tables"
+    accepted_loss: "thread entries are polymorphic across object types"
+    revisit_when: "audit requirements demand a dedicated immutable log"
+data_model:
+  Ticket:
+    fields: ["id", "number", "user_id", "status_id", "dept_id", "sla_id", "topic_id", "staff_id", "team_id", "email_id", "source", "isoverdue", "isanswered", "duedate", "est_duedate", "closed", "reopened", "lastupdate", "created"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: TicketStatus, kind: many-to-one, via: status_id}
+      - {to: Department, kind: many-to-one, via: dept_id}
+      - {to: SlaPlan, kind: many-to-one, via: sla_id}
+      - {to: Staff, kind: many-to-one, via: staff_id}
+      - {to: Team, kind: many-to-one, via: team_id}
+      - {to: TicketDue, kind: one-to-many, via: ticket_id}
+      - {to: Collaborator, kind: one-to-many, via: thread_id}
+  TicketStatus: ["id", "name", "state", "flags", "sort"]
+  Thread: ["id", "object_id", "object_type"]
+  ThreadEntry:
+    fields: ["id", "thread_id", "type", "staff_id", "user_id", "poster", "body", "created"]
+    relations:
+      - {to: Thread, kind: many-to-one, via: thread_id}
+      - {to: Staff, kind: many-to-one, via: staff_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  ThreadReferral:
+    fields: ["id", "thread_id", "object_type", "object_id", "created"]
+    relations:
+      - {to: Thread, kind: many-to-one, via: thread_id}
+  Collaborator:
+    fields: ["id", "thread_id", "user_id", "isactive", "created"]
+    relations:
+      - {to: Thread, kind: many-to-one, via: thread_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  SlaPlan:
+    fields: ["id", "name", "grace_period", "schedule_id", "flags", "isactive", "notes"]
+    relations:
+      - {to: BusinessHoursSchedule, kind: many-to-one, via: schedule_id}
+      - {to: Ticket, kind: one-to-many, via: sla_id}
+      - {to: TicketDue, kind: one-to-many, via: sla_id}
+      - {to: Department, kind: one-to-many, via: sla_id}
+      - {to: Filter, kind: one-to-many, via: sla_id}
+  BusinessHoursSchedule: ["id", "name", "timezone_id", "description"]
+  TicketDue:
+    fields: ["ticket_id", "sla_id", "duedate", "est_duedate", "isoverdue"]
+    relations:
+      - {to: Ticket, kind: many-to-one, via: ticket_id}
+      - {to: SlaPlan, kind: many-to-one, via: sla_id}
+  Department:
+    fields: ["id", "name", "manager_id", "sla_id", "email_id", "tpl_id", "flags", "ispublic", "ticket_auto_response", "message_auto_response"]
+    relations:
+      - {to: Staff, kind: many-to-one, via: manager_id}
+      - {to: SlaPlan, kind: many-to-one, via: sla_id}
+      - {to: Staff, kind: one-to-many, via: dept_id}
+      - {to: DeptAccess, kind: one-to-many, via: dept_id}
+      - {to: Ticket, kind: one-to-many, via: dept_id}
+      - {to: Filter, kind: one-to-many, via: dept_id}
+      - {to: CannedResponse, kind: one-to-many, via: dept_id}
+  Staff:
+    fields: ["id", "dept_id", "role_id", "username", "email", "isactive", "isadmin", "onvacation", "assigned_only", "isvisible", "signature", "max_page_size"]
+    relations:
+      - {to: Department, kind: many-to-one, via: dept_id}
+      - {to: Role, kind: many-to-one, via: role_id}
+      - {to: DeptAccess, kind: one-to-many, via: staff_id}
+      - {to: TeamMembership, kind: one-to-many, via: staff_id}
+      - {to: Ticket, kind: one-to-many, via: staff_id}
+      - {to: ThreadEntry, kind: one-to-many, via: staff_id}
+  Team:
+    fields: ["id", "name", "isenabled", "notes"]
+    relations:
+      - {to: TeamMembership, kind: one-to-many, via: team_id}
+      - {to: Ticket, kind: one-to-many, via: team_id}
+      - {to: Filter, kind: one-to-many, via: team_id}
+  Role: ["id", "name", "permissions", "flags"]
+  DeptAccess:
+    fields: ["id", "staff_id", "dept_id", "role_id", "flags"]
+    relations:
+      - {to: Staff, kind: many-to-one, via: staff_id}
+      - {to: Department, kind: many-to-one, via: dept_id}
+      - {to: Role, kind: many-to-one, via: role_id}
+  TeamMembership:
+    fields: ["id", "team_id", "staff_id", "flags"]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+      - {to: Staff, kind: many-to-one, via: staff_id}
+  User:
+    fields: ["id", "org_id", "default_email_id", "name", "flags", "created", "updated"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: org_id}
+      - {to: UserAccount, kind: one-to-one, via: user_id}
+      - {to: UserEmail, kind: one-to-many, via: user_id}
+      - {to: OrganizationMembership, kind: one-to-many, via: user_id}
+      - {to: Ticket, kind: one-to-many, via: user_id}
+      - {to: ThreadEntry, kind: one-to-many, via: user_id}
+      - {to: Collaborator, kind: one-to-many, via: user_id}
+      - {to: OrgCollaborator, kind: one-to-many, via: user_id}
+  UserAccount:
+    fields: ["id", "user_id", "username", "status", "timezone_id", "lang", "registered"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Organization:
+    fields: ["id", "name", "manager", "domain", "account_manager_id", "sharing", "flags", "created", "updated"]
+    relations:
+      - {to: User, kind: one-to-many, via: org_id}
+      - {to: OrganizationMembership, kind: one-to-many, via: org_id}
+  UserEmail:
+    fields: ["id", "user_id", "address"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  OrganizationMembership:
+    fields: ["org_id", "user_id"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: org_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  OrgCollaborator:
+    fields: ["thread_id", "user_id", "isactive"]
+    relations:
+      - {to: Thread, kind: many-to-one, via: thread_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  Filter:
+    fields: ["id", "name", "execorder", "isactive", "target", "email_id", "match_all_rules", "stop_onmatch", "reject_ticket", "use_replyto_email", "disable_autoresponse", "dept_id", "status_id", "priority_id", "sla_id", "team_id", "staff_id", "topic_id", "canned_response_id"]
+    relations:
+      - {to: FilterRule, kind: one-to-many, via: filter_id}
+      - {to: FilterAction, kind: one-to-many, via: filter_id}
+      - {to: Department, kind: many-to-one, via: dept_id}
+      - {to: TicketStatus, kind: many-to-one, via: status_id}
+      - {to: SlaPlan, kind: many-to-one, via: sla_id}
+      - {to: Team, kind: many-to-one, via: team_id}
+      - {to: Staff, kind: many-to-one, via: staff_id}
+      - {to: CannedResponse, kind: many-to-one, via: canned_response_id}
+  FilterRule:
+    fields: ["id", "filter_id", "what", "how", "val", "isactive"]
+    relations:
+      - {to: Filter, kind: many-to-one, via: filter_id}
+  FilterAction:
+    fields: ["id", "filter_id", "type", "configuration", "sort"]
+    relations:
+      - {to: Filter, kind: many-to-one, via: filter_id}
+  CannedResponse:
+    fields: ["id", "dept_id", "title", "response", "notes", "isenabled", "created", "updated"]
+    relations:
+      - {to: Department, kind: many-to-one, via: dept_id}
+contracts:
+  email_ingest:
+    kind: job
+    producer: "Mail server (POP3/IMAP/SMTP)"
+    consumers: [tickets]
+    idempotency: "messages tracked by message id; re-fetch skips already-imported mail"
+    on_failure: "fetch errors logged; cron retries on next pass without losing the mailbox cursor"
+    rules: [TKT-R03, CUS-R05]
+  ticket_notifications:
+    kind: job
+    producer: tickets
+    consumers: ["Mail server (POP3/IMAP/SMTP)"]
+    idempotency: "auto-responses suppressed per ticket state; replies sent once per thread entry"
+    on_failure: "SMTP failure logged; ticket state unchanged and cron/queue retries delivery"
+    rules: [TKT-R08, TKT-R10]
+  sla_escalation:
+    kind: job
+    producer: sla
+    consumers: [tickets]
+    idempotency: "cron pass recomputes due/overdue from schedules; re-runs are idempotent"
+    on_failure: "failed ticket is skipped and retried on the next cron pass per NF01"
+    rules: [SLA-R05, SLA-R07, TKT-R11]
+  api_ticket_creation:
+    kind: http
+    producer: "API clients"
+    consumers: [tickets]
+    idempotency: "API key bound to source IP; duplicate submits create distinct tickets unless client dedupes"
+    rules: [TKT-R02, TKT-R04]
+  filter_pipeline:
+    kind: event
+    producer: tickets
+    consumers: [filters]
+    idempotency: "filters ordered by execorder with stop_onmatch; re-evaluation is deterministic per ticket state"
+    on_failure: "filter errors logged; ticket creation continues unfiltered rather than blocking intake"
+    rules: [FLT-R01, FLT-R04, TKT-R05]
+external:
+  - "Mail server (POP3/IMAP/SMTP)"
+  - "API clients"
+  - "LDAP/AD authentication backend"
+  - "Staff control panel (web UI)"
+  - "Client portal (web UI)"
+structure:
+  - "include/ and api/ PHP class libraries"
+  - "scp/ staff control panel"
+  - "pages/ client portal"
+  - "cron/ scheduled scripts"
+  - "setup/ installer and migrations"

@@ -1,0 +1,70 @@
+domain: ingestion
+prefix: ING
+summary: "Batch and OTLP ingestion pipeline that validates telemetry events, stages them in S3 and queues them for ClickHouse processing."
+patterns: [embedded-queue, adapter]
+pattern_details:
+  embedded-queue:
+    roles:
+      broker: "BullMQ on Redis"
+      queues: [IngestionQueue, IngestionSecondaryQueue, OtelIngestionQueue, DeadLetterRetryQueue]
+      producer: "POST /api/public/ingestion"
+      workers: [workerManager, IngestionService]
+    evidence: ["packages/shared/src/server/queues.ts", "worker/src/queues/workerManager.ts", "worker/src/services/IngestionService/index.ts"]
+    note: "events staged as S3 blobs then queued sharded by (projectId, entityId); S3 SlowDown diverts a project to the secondary queue"
+  adapter:
+    roles:
+      adaptee: "OTLP payloads"
+      adapter: processOtelEvents
+      target: "internal trace/observation/score event schema"
+    evidence: ["worker/src/features/otel-ingestion/processOtelEvents.ts", "worker/src/queues/otelIngestionQueue.ts"]
+    note: "OTLP endpoint payloads converted into the internal ingestion event model before merge"
+entities:
+  IngestionEvent: [id, type, body, project_id]
+  IngestionBatch: [events, source, attribution]
+  IngestionQueue: [project_id, entity_id, shard]
+states:
+  IngestionEvent: "received -> validated -> staged -> queued -> processed | rejected | sampled-out"
+permissions:
+  instrumented_app: [send trace, observation, score, dataset-run-item and sdk-log events]
+  api_client: [send events through the public ingestion endpoint with an authorized key]
+  worker: [consume queued events and merge them into ClickHouse]
+rules:
+  ING-R01: "POST /api/public/ingestion accepts a batch of typed events; each event is validated against a discriminated schema and invalid events are reported per id while valid ones proceed."
+  ING-R02: "Event types cover trace-create, event/span/generation/agent/tool/chain/retriever/evaluator/embedding/guardrail create and update, score-create, dataset-run-item-create, sdk-log and legacy observation-create/update."
+  ING-R03: "Events are grouped by ClickHouse entity type plus body.id so multiple updates to the same trace or observation are stored as one S3 blob before queueing."
+  ING-R04: "A validated batch is uploaded to S3 event storage and then each entity is enqueued to the Redis ingestion queue; an S3 upload failure aborts processing with an error."
+  ING-R05: "S3 SlowDown responses mark the project for the secondary ingestion queue so throttled projects keep ingesting on a separate lane."
+  ING-R06: "OTLP traces arrive through the OpenTelemetry-compatible endpoint and are normalized into the same ingestion event pipeline as SDK events."
+  ING-R07: "Ingestion requires a project-scoped API key carrying ingestion rights (Basic auth publicKey:secretKey); keys without a project scope are rejected."
+  ING-R08: "Optional per-project trace sampling deterministically keeps or drops events by SHA-256 hash of the traceId against a configured rate; invalid rates conservatively keep everything."
+  ING-R09: "Events arriving between 23:45 and 00:15 UTC get an extra queue delay to avoid duplicate out-of-order processing; scores and OTEL events skip the delay."
+  ING-R10: "sdk-log events are written to server logs and removed from further processing."
+  ING-R11: "Scores arriving through ingestion pass the same validateAndInflateScore choke point as the public scores endpoint, including config validation."
+  ING-R12: "Entity ids are sanitized before becoming S3 object key segments; oversized or invalid ids are reduced to a hashed safe segment."
+use_cases:
+  ING-UC01:
+    priority: P1
+    story: Instrumented app sends a batch of trace and generation events
+    rules: [ING-R01, ING-R02, ING-R03, ING-R04, ING-R07]
+    acceptance:
+      - "Given a valid batch with two updates to the same generation, when posted to /api/public/ingestion, then one S3 blob holds both events and one queue job is enqueued"
+      - "Given one malformed event in the batch, when posted, then the response reports that id as an error and the rest are accepted"
+  ING-UC02:
+    priority: P1
+    story: OTEL collector forwards spans to Langfuse
+    rules: [ING-R06, ING-R07]
+    acceptance:
+      - "Given an OTLP trace request with a project key, when posted to the otel endpoint, then spans are converted into ingestion events and stored"
+  ING-UC03:
+    priority: P2
+    story: High-volume project gets sampled or throttled gracefully
+    rules: [ING-R05, ING-R08, ING-R09]
+    acceptance:
+      - "Given a project configured at 10 percent sampling, when events arrive, then roughly one in ten traceIds is kept deterministically"
+      - "Given S3 SlowDown responses, when a batch is processed, then the project is flagged for the secondary queue"
+edge_cases:
+  - "Empty batch -> ING-R01"
+  - "Duplicate entity updates in one batch -> ING-R03"
+  - "Event near UTC midnight -> ING-R09"
+  - "Missing project scope on key -> ING-R07"
+  - "Invalid sample rate configured -> ING-R08"

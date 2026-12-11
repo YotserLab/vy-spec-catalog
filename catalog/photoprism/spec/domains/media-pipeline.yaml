@@ -1,0 +1,82 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: media-pipeline
+prefix: MED
+summary: File pipeline - thumbnails and derivatives, video transcoding sidecars, import worker and orphan cleanup.
+patterns: [embedded-queue, observer]
+pattern_details:
+  embedded-queue:
+    roles:
+      workers: [Index worker, Vision worker, Sync worker, Share worker, Purge worker]
+      scheduler: workers/scheduler.go NewJob
+      mutex: mutex worker guards
+    evidence: ["internal/workers/index.go", "internal/workers/vision.go", "internal/workers/sync.go", "internal/workers/scheduler.go"]
+    note: "indexing, vision, sync, share and purge run as in-process background workers guarded by mutexes and cron-scheduled jobs"
+  observer:
+    roles:
+      subject: index/import/upload completion
+      listeners: [event hub subscribers]
+    evidence: ["internal/event/hub.go", "internal/event/publish.go", "internal/event/publish_entities.go"]
+    note: "workers publish progress and completion notifications to a shared topic hub consumed by clients"
+entities:                   # Entity: [fields]
+  File: [uid, photoUid, fileName, fileType, fileRoot, fileSidecar, fileMissing, filePrimary, fileCodec]
+  Job: [kind, status, progress]
+  ImportJob: [path, move, removeExisting]
+  Thumb: [sizeName, width, height, url]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Job: "queued -> running -> done | failed"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  owner: [run_import, run_index, run_cleanup, regenerate_thumbs]
+  user: [upload_to_import, view_thumbs]
+  guest: [view_shared_thumbs]
+  api_client: [read_scoped]
+rules:
+  MED-R01: Thumbnails are generated per configured size into the thumbnail store as related files; only the primary file of a photo owns generated sidecars.
+  MED-R02: Video files flagged for AVC playback get a single transcoded sidecar shared by playback, conversion and background jobs; it is created once and reused.
+  MED-R03: Import and index flows never overwrite non-empty destination files unless force is set; replacing an empty file is allowed without force.
+  MED-R04: The import worker moves or copies files from the import path into originals preserving relative paths, then indexes them; a Move option deletes the source after success.
+  MED-R05: Files whose content does not match their extension are moved or copied into a refused-files location instead of being indexed as media.
+  MED-R06: Existing duplicates in originals may be removed during import only when the library demonstrably holds the identical content.
+  MED-R07: Cleanup deletes orphaned index entries (photos whose files vanished), stale thumbnails and leftover sidecar files outside originals.
+  MED-R08: Insufficient disk space aborts index and import runs early rather than filling the volume.
+  MED-R09: Indexing and importing wait for in-progress face-model migrations to finish before touching face data.
+  MED-R10: Files are discovered by walking configured roots with ignore rules; unsupported extensions are skipped.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  MED-UC01:
+    priority: P1
+    story: Import worker moves photos into the library
+    rules: [MED-R04, MED-R05]
+    acceptance:
+      - "Given /import/2024/a.jpg, when import runs with Move, then the file lands in originals/2024/a.jpg, the source is removed and the photo is indexed"
+      - "Given a .jpg whose bytes are actually a text file, when import scans it, then it is diverted to refused files"
+  MED-UC02:
+    priority: P1
+    story: Thumbnails generated on demand and cached
+    rules: [MED-R01]
+    acceptance:
+      - "Given a newly indexed photo, when thumbs are requested, then sized derivatives exist and subsequent requests are served from cache"
+      - "Given a related sidecar file, when thumbs generate, then it does not own separate generated sidecars"
+  MED-UC03:
+    priority: P1
+    story: Cleanup removes orphans after files were deleted externally
+    rules: [MED-R07]
+    acceptance:
+      - "Given a photo whose original file was deleted on disk, when cleanup runs, then the index entry and its thumbnails are removed"
+  MED-UC04:
+    priority: P2
+    story: Video gets an AVC playback sidecar
+    rules: [MED-R02, MED-R03]
+    acceptance:
+      - "Given an H.265 video, when playback is requested, then a single AVC transcode sidecar is created and reused by all consumers"
+      - "Given the destination sidecar already has content, when conversion runs without force, then it is not overwritten"
+  MED-UC05:
+    priority: P2
+    story: Import aborts on low disk space
+    rules: [MED-R08]
+    acceptance:
+      - "Given free space below the configured reserve, when index starts, then it aborts before processing files"
+edge_cases:                 # "situation -> MED-R01" (each one points to a rule)
+  - "Import source equals destination path -> MED-R04"
+  - "Non-empty destination exists during import without force -> MED-R03"
+  - "Face model migration in progress when import starts -> MED-R09"
+  - "Disk fills mid-run -> MED-R08"

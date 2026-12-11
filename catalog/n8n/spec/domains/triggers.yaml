@@ -1,0 +1,184 @@
+domain: triggers
+prefix: TRG
+summary: Publication-time validation and runtime registration of webhook, schedule
+  and polling triggers.
+patterns: [strategy]
+pattern_details:
+  strategy:
+    roles:
+      context: trigger activation
+      strategy: trigger kind
+      impls: [WebhookTriggerRegistrar, NonWebhookTriggerRegistrar, ScheduleTrigger, PollTrigger]
+    evidence: ["packages/cli/src/workflows/triggers/webhook-trigger-registrar.ts", "packages/cli/src/workflows/triggers/non-webhook-trigger-registrar.ts", "packages/core/src/execution-engine/poll-trigger-executor.ts", "packages/cli/src/workflows/triggers/workflow-trigger-activator.ts"]
+    note: "webhook, schedule and polling triggers register through kind-specific registrars behind the activator"
+entities:
+  TriggerNode:
+  - id
+  - name
+  - type
+  - typeVersion
+  - disabled
+  - parameters
+  - webhookId
+  WebhookEndpoint:
+  - workflowId
+  - webhookPath
+  - method
+  - node
+  - webhookId
+  - pathLength
+  PublicationTriggerStatus:
+  - workflowId
+  - nodeId
+  - versionId
+  - status
+  - triggerKind
+  - errorMessage
+  ScheduledJob:
+  - id
+  - name
+  - ownerType
+  - ownerId
+  - ownerMemberId
+  - taskType
+  - payload
+  - cronExpression
+  - timezone
+  - enabled
+  - nextRunAt
+  - maxAttempts
+  - timeoutSeconds
+  - misfirePolicy
+  PollerState:
+  - workflowId
+  - nodeId
+  - cursor
+  - consecutiveErrors
+  - backoffUntil
+states:
+  PublicationTriggerStatus: pending -> activated | failed
+  ScheduledJob: enabled -> materialized -> dispatched | skipped | dead_lettered |
+    disabled
+  PollerState: clean -> backing_off -> clean
+permissions:
+  project_admin:
+  - activate
+  - deactivate
+  - inspect_status
+  project_editor:
+  - activate
+  - deactivate
+  - inspect_status
+  project_viewer:
+  - inspect_status
+  system:
+  - register
+  - materialize
+  - dispatch
+  - retry
+  - reconcile
+  - backoff
+rules:
+  TRG-R01: 'A workflow cannot publish unless it has at least one enabled trigger-like
+    node: active trigger, poll trigger, webhook trigger or schedule trigger.'
+  TRG-R02: Publishing validates only enabled nodes reachable from a trigger-like start
+    node; missing required credentials, invalid required parameters or unknown node
+    types in reachable nodes block publication.
+  TRG-R03: An enabled reachable node with a required input that has no connected source
+    blocks publication; unreachable islands and nodes supplying only disabled consumers
+    do not.
+  TRG-R04: Every enabled trigger node must have a unique node id of at most 64 characters
+    when publication statuses are used; missing, duplicated or longer ids block publication.
+  TRG-R05: Webhook paths are normalized by trimming whitespace and one leading or
+    trailing slash; the pair (webhookPath, method) is the database primary key.
+  TRG-R06: Registering a webhook path already held by another workflow is rejected,
+    while the same workflow may refresh its own stale registration row.
+  TRG-R07: Publication is rejected when two nodes in the candidate workflow, or a
+    candidate node and another published workflow, resolve the same method and webhook
+    path.
+  TRG-R08: Dynamic webhook templates must include the node webhook id as their first
+    path segment, and routing chooses the candidate with the most matching static
+    segments.
+  TRG-R09: A Schedule Trigger deduplication key is workflowId, nodeId and the scheduled
+    firing instant in ISO format; redelivery of the same occurrence is skipped after
+    the execution handoff exists.
+  TRG-R10: A scheduled occurrence whose workflow is unpublished, missing a published
+    version, missing its node or blocked by policy is skipped rather than retried
+    forever.
+  TRG-R11: Poll triggers deliberately carry no deduplication key; duplicate occurrences
+    may poll twice and the later cursor write wins.
+  TRG-R12: A failed poll increments consecutiveErrors and backs off exponentially
+    up to 30 minutes; HTTP 401 or 403 is permanent and starts at 30 minutes, while
+    429 or Retry-After is transient with that wait as a floor capped at 1 hour.
+  TRG-R13: A successful poll clears consecutiveErrors and backoffUntil for that workflow
+    and node.
+  TRG-R14: Durable scheduled jobs default to at most 5 attempts and a 300-second attempt
+    timeout unless the registering owner overrides those values.
+use_cases:
+  TRG-UC01:
+    priority: P1
+    story: Editor publishes a workflow with a healthy trigger graph
+    rules:
+    - TRG-R01
+    - TRG-R02
+    - TRG-R03
+    - TRG-R04
+    acceptance:
+    - Given one enabled schedule trigger and all required inputs connected, when the
+      workflow publishes, then trigger registration starts
+    - Given no enabled trigger-like node, when publishing is attempted, then validation
+      rejects the workflow
+    - Given an unreachable node missing credentials, when publishing is attempted,
+      then that unreachable node does not block publication
+  TRG-UC02:
+    priority: P1
+    story: Webhook trigger exposes a unique public endpoint
+    rules:
+    - TRG-R05
+    - TRG-R06
+    - TRG-R07
+    - TRG-R08
+    acceptance:
+    - Given path /lead-capture/ and method POST, when registration happens, then the
+      stored path is lead-capture
+    - Given another published workflow owns POST lead-capture, when publication is
+      attempted, then a webhook conflict error is raised
+    - Given two dynamic templates match a request, when routing occurs, then the template
+      with more matching static segments wins
+  TRG-UC03:
+    priority: P1
+    story: Scheduler materializes a daily schedule occurrence exactly once
+    rules:
+    - TRG-R09
+    - TRG-R10
+    - TRG-R14
+    acceptance:
+    - Given a due schedule occurrence, when the handler runs, then an execution is
+      created with the occurrence-derived deduplication key
+    - Given the same occurrence is redelivered after handoff, when the handler runs
+      again, then no second execution is created
+    - Given the workflow was unpublished before the occurrence, when the handler runs,
+      then the occurrence is skipped
+  TRG-UC04:
+    priority: P2
+    story: Polling trigger survives source outages without hammering the API
+    rules:
+    - TRG-R11
+    - TRG-R12
+    - TRG-R13
+    acceptance:
+    - Given a poll fails with HTTP 429 and Retry-After 120 seconds, when failure is
+      recorded, then the next poll waits at least 120 seconds
+    - Given a poll fails with HTTP 401, when failure is recorded, then backoff is
+      30 minutes
+    - Given a later poll succeeds, when success is recorded, then failure counters
+      and backoff are cleared
+edge_cases:
+- Two triggers imported with the same node id collapse publication status rows ->
+  TRG-R04
+- Same workflow re-registers its webhook after an unclean shutdown -> TRG-R06
+- All-wildcard dynamic webhook template competes with a more specific template ->
+  TRG-R08
+- Scheduler crashes after creating the execution but before acknowledging the task
+  -> TRG-R09
+- Poll overlap causes duplicate cursor writes -> TRG-R11

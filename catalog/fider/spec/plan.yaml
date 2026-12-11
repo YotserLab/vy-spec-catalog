@@ -1,0 +1,363 @@
+stack:
+  backend: 'Go monolith: custom web package + CQRS bus dispatching commands/queries to SQL store services'
+  frontend: React + TypeScript SPA with SCSS, server-side rendered pages
+  database: PostgreSQL via raw SQL (dbx), numbered SQL migrations, full-text tsvector search
+  storage: 'Pluggable blob storage backends: filesystem, SQL or S3 for images and backups'
+  jobs: In-process background jobs for tenant deletion grace period and webhook delivery
+  auth: Email verification codes, per-tenant OAuth providers, session cookies
+  integrations: Outbound webhooks, Stripe/Paddle billing, SMTP email, Gravatar avatars
+decisions:
+  D01:
+    decision: Single Go binary serving API and SSR frontend behind PostgreSQL
+    because: Self-hosted multi-tenant deployment stays one process plus one database; matches constraints.infra_allowed and keeps operations minimal
+    rejected: Separate frontend/backend deployables and heavier orchestration stacks
+    accepted_loss: UI and API ship together; tiers cannot scale independently
+    revisit_when: constraints or NF require horizontal scaling of the web tier
+  D02:
+    decision: Raw SQL data access through a bus dispatcher instead of an ORM
+    because: Tenant-scoped queries and per-tenant sequential post numbering are explicit SQL; avoids ORM leakage across tenants (NF01)
+    rejected: GORM-style ORM with implicit global scopes
+    accepted_loss: Hand-written SQL must be kept in sync with migrations
+    revisit_when: Query complexity outgrows hand SQL maintenance
+  D03:
+    decision: Per-tenant resolution by subdomain/CNAME with tenant_id on every row
+    because: Multi-tenancy is core; scoping every table by tenant keeps isolation simple inside one database
+    rejected: Schema-per-tenant or database-per-tenant
+    accepted_loss: Every query must carry the tenant filter; cross-tenant analytics are harder
+    revisit_when: Tenant count or isolation requirements outgrow shared-schema filtering
+  D04:
+    decision: Webhook delivery with URL/content templates and SSRF guards; failures mark the webhook failed
+    because: Tenants need event push without polling; template validation plus SSRF checks keep it safe (ADM-R05 to ADM-R08)
+    rejected: Fixed-schema event payloads only
+    accepted_loss: Template errors surface only at delivery time
+    revisit_when: Delivery reliability or observability requirements increase
+data_model:
+  Tag:
+    fields:
+    - 'id: int'
+    - 'name: text'
+    - 'slug: text'
+    - 'color: text'
+    - 'is_public: bool'
+    - 'tenant_id: int'
+    relations:
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+  PostTag:
+    fields:
+    - 'post_id: int'
+    - 'tag_id: int'
+    - 'tenant_id: int'
+    relations:
+    - to: Post
+      kind: many-to-one
+      via: post_id
+    - to: Tag
+      kind: many-to-one
+      via: tag_id
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+  Webhook:
+    fields:
+    - 'id: int'
+    - 'name: text'
+    - 'type: text'
+    - 'status: text'
+    - 'url: text'
+    - 'content: text'
+    - 'http_method: text'
+    - 'http_headers: text'
+    - 'tenant_id: int'
+    relations:
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+  ModerationItem:
+    fields:
+    - 'type: text'
+    - 'id: int'
+    - 'post_id: int'
+    - 'post_number: int'
+    - 'title: text'
+    - 'content: text'
+    - 'created_at: timestamp'
+    - 'user_id: int'
+    relations:
+    - to: Post
+      kind: many-to-one
+      via: post_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+  Vote:
+    fields:
+    - 'id: int'
+    - 'post_id: int'
+    - 'user_id: int'
+    - 'created_at: timestamp'
+    - 'tenant_id: int'
+    relations:
+    - to: Post
+      kind: many-to-one
+      via: post_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+  Comment:
+    fields:
+    - 'id: int'
+    - 'post_id: int'
+    - 'parent_id: int'
+    - 'content: text'
+    - 'user_id: int'
+    - 'created_at: timestamp'
+    - 'edited_at: timestamp'
+    - 'edited_by_id: int'
+    - 'deleted_at: timestamp'
+    - 'deleted_by_id: int'
+    - 'is_approved: bool'
+    - 'tenant_id: int'
+    relations:
+    - to: Post
+      kind: many-to-one
+      via: post_id
+    - to: Comment
+      kind: many-to-one
+      via: parent_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+    - to: User
+      kind: many-to-one
+      via: edited_by_id
+    - to: User
+      kind: many-to-one
+      via: deleted_by_id
+  Reaction:
+    fields:
+    - 'comment_id: int'
+    - 'user_id: int'
+    - 'emoji: text'
+    relations:
+    - to: Comment
+      kind: many-to-one
+      via: comment_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+  Subscription:
+    fields:
+    - 'post_id: int'
+    - 'user_id: int'
+    - 'tenant_id: int'
+    relations:
+    - to: Post
+      kind: many-to-one
+      via: post_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+  User:
+    fields:
+    - 'id: int'
+    - 'name: text'
+    - 'email: text'
+    - 'role: text'
+    - 'status: text'
+    - 'is_trusted: bool'
+    - 'avatar_type: text'
+    - 'avatar_bkey: text'
+    - 'api_key: text'
+    - 'api_key_date: timestamp'
+    - 'security_stamp: text'
+    - 'tenant_id: int'
+    relations:
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+  UserProvider:
+    fields:
+    - 'user_id: int'
+    - 'provider: text'
+    - 'provider_uid: int'
+    - 'tenant_id: int'
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+  EmailVerification:
+    fields:
+    - 'id: int'
+    - 'email: text'
+    - 'name: text'
+    - 'key: text'
+    - 'code: text'
+    - 'kind: text'
+    - 'user_id: int'
+    - 'attempts: int'
+    - 'created_at: timestamp'
+    - 'expires_at: timestamp'
+    - 'verified_at: timestamp'
+    - 'tenant_id: int'
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+  Invitation:
+    fields:
+    - 'id: int'
+    - 'email: text'
+    - 'tenant_id: int'
+    - 'invited_by_id: int'
+    relations:
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+    - to: User
+      kind: many-to-one
+      via: invited_by_id
+  Post:
+    fields:
+    - 'id: int'
+    - 'number: int'
+    - 'title: text'
+    - 'slug: text'
+    - 'description: text'
+    - 'created_at: timestamp'
+    - 'user_id: int'
+    - 'status: text'
+    - 'response: text'
+    - 'response_date: timestamp'
+    - 'response_user_id: int'
+    - 'original_id: int'
+    - 'is_approved: bool'
+    - 'language: text'
+    - 'tenant_id: int'
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: User
+      kind: many-to-one
+      via: response_user_id
+    - to: Post
+      kind: many-to-one
+      via: original_id
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+  PostResponse:
+    fields:
+    - 'text: text'
+    - 'responded_at: timestamp'
+    - 'user_id: int'
+    - 'original_post_id: int'
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: Post
+      kind: many-to-one
+      via: original_post_id
+  Tenant:
+    fields:
+    - 'id: int'
+    - 'name: text'
+    - 'subdomain: text'
+    - 'cname: text'
+    - 'status: text'
+    - 'is_private: bool'
+    - 'is_feed_enabled: decimal'
+    - 'is_moderation_enabled: decimal'
+    - 'is_signup_disabled: bool'
+    - 'prevent_indexing: bool'
+    - 'is_email_auth_allowed: bool'
+    - 'is_pro: bool'
+    - 'locale: text'
+    - 'scheduled_deletion_at: timestamp'
+    - 'deletion_cancel_key: text'
+    - 'tenant_id: int'
+    relations: []
+  TenantBilling:
+    fields:
+    - 'tenant_id: int'
+    - 'stripe_subscription_id: int'
+    - 'paddle_subscription_id: int'
+    relations:
+    - to: Tenant
+      kind: many-to-one
+      via: tenant_id
+contracts:
+  rest_api:
+    kind: http
+    producer: Web client
+    consumers:
+    - posts
+    - interactions
+    - members
+    - tenancy
+    - administration
+    idempotency: Reads are safe; vote add/remove are no-ops when repeated (INT-R01); sign-in codes are single-use with attempt limits
+    rules: PST-R02, MEM-R02, INT-R01, TEN-R01
+  webhook_delivery:
+    kind: event
+    producer: administration
+    consumers:
+    - Webhook endpoints
+    idempotency: Each event renders templates and POSTs once per enabled webhook; delivery failures mark the webhook failed (ADM-R08)
+    rules: ADM-R05, ADM-R06, ADM-R07, ADM-R08
+    on_failure: Webhook is marked failed and stops being triggered until re-enabled (ADM-R08)
+  oauth_signin:
+    kind: http
+    producer: OAuth providers
+    consumers:
+    - members
+    idempotency: Callback links accounts by provider and UID; repeat sign-in resolves the same account
+    rules: MEM-R07
+  email_delivery:
+    kind: job
+    producer: members
+    consumers:
+    - SMTP server
+    idempotency: Codes expire in 15 minutes with at most 5 attempts; requesting a new code invalidates previous ones
+    rules: MEM-R02, MEM-R03, MEM-R04
+    on_failure: 'na: SMTP failures surface as sign-in errors; codes stay valid until expiry'
+  billing:
+    kind: http
+    producer:
+    - Stripe
+    - Paddle
+    consumers:
+    - tenancy
+    idempotency: Subscription id stored per tenant; checkout and portal redirects are repeatable
+    rules: TEN-R08
+external:
+- Web client
+- OAuth providers
+- Stripe
+- Paddle
+- SMTP server
+- Webhook endpoints
+- Gravatar
+structure:
+- app/
+- public/
+- migrations/
+- etc/

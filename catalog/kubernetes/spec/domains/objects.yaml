@@ -1,0 +1,108 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: objects
+prefix: OBJ
+summary: Kubernetes API object model and storage lifecycle - metadata validation, resourceVersion concurrency, graceful deletion with finalizers and cascading owner references.
+patterns: [repository, polymorphic-relation, state-machine]
+pattern_details:
+  repository:
+    roles:
+      repository: genericregistry.Store
+      storage: staging apiserver storage layer
+      consumers: [API handlers, controllers]
+    evidence: ["staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go"]
+    note: "generic registry Store wraps GuaranteedUpdate with resourceVersion conflict checks"
+  polymorphic-relation:
+    roles:
+      relation: metav1.OwnerReference
+      targets: [any API kind via apiVersion/kind/uid]
+    evidence: ["staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/types.go", "pkg/controller/garbagecollector/graph_builder.go"]
+    note: "owner references type+uid point at objects of arbitrary kinds; GC resolves them into a dependency graph"
+  state-machine:
+    roles:
+      states: [active, deletionTimestamp set, finalizers draining, removed]
+      context: API object metadata
+    evidence: ["staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go"]
+    note: "deletionTimestamp transitions object into graceful deletion; finalizers gate removal"
+entities:
+  ObjectMeta:
+  - name
+  - namespace
+  - uid
+  - resource_version
+  - generation
+  - labels
+  - annotations
+  - owner_references
+  - finalizers
+  - creation_timestamp
+  - deletion_timestamp
+  - deletion_grace_period_seconds
+  CustomResource:
+  - api_version
+  - kind
+  - spec
+  - status
+states:
+  ObjectMeta: active -> terminating -> deleted
+  CustomResource: created -> updated | deleted
+permissions:
+  cluster_admin: [create_any_object, update_any_object, delete_any_object, watch_and_list]
+  workload_owner: [create_objects_in_permitted_namespaces, update_own_objects, delete_own_objects]
+  pod: [read_api_via_service_account, limited_writes_per_rbac]
+rules:
+  OBJ-R01: Every object name must be a valid DNS subdomain of at most 253 characters; namespaced objects additionally require a namespace that is a valid DNS label.
+  OBJ-R02: Label keys and values are validated (name <= 63 chars, value <= 63 chars, alphanumeric plus - _ .); labels are used by selectors to associate objects.
+  OBJ-R03: An update carrying a stale resourceVersion is rejected with a conflict error (HTTP 409), implementing optimistic concurrency; unconditional updates bypass the check.
+  OBJ-R04: CreationTimestamp and UID are system-populated and read-only; a client may not set or change them.
+  OBJ-R05: Annotations are preserved on update by clients that do not own them; managedFields tracks which workflow owns which fields for apply/merge operations.
+  OBJ-R06: Setting a deletion request marks deletionTimestamp and the object enters graceful termination; the timestamp may be shortened but never unset or moved later.
+  OBJ-R07: An object with a non-empty finalizers list is not removed from storage even after deletionTimestamp passes; each finalizer must be cleared by its owner before deletion completes.
+  OBJ-R08: Finalizer entries may be removed in any order; once deletionTimestamp is set, finalizers can only be removed, never added.
+  OBJ-R09: Owner references form a dependency graph; deleting an owner with propagation policy Foreground blocks owner deletion until dependents are deleted, while Background deletes dependents after the owner is gone.
+  OBJ-R10: Propagation policy Orphan removes owner references from dependents so they survive the owner's deletion; orphanDependents and propagationPolicy may not both be set on a delete request.
+  OBJ-R11: Status subresources (e.g. /status) let controllers write status independently of spec; spec updates through the main resource must not overwrite status-owned fields.
+  OBJ-R12: A watch or list with a resourceVersion serves changes from that version; the server can send bookmarks to indicate progress without full object payloads.
+  OBJ-R13: An object's namespace must exist before namespaced objects are created in it, and objects in a namespace that is being terminated are rejected by admission.
+  OBJ-R14: server-side apply requires field ownership declared via managedFields; a field owned by another manager cannot be silently overwritten and conflicts surface as apply errors.
+  OBJ-R15: DeletionGracePeriodSeconds may only be shortened during graceful deletion; a zero value requests immediate deletion, bypassing the grace period.
+use_cases:
+  OBJ-UC01:
+    priority: P1
+    story: Workload owner creates a namespaced object and later updates it with optimistic concurrency
+    rules: [OBJ-R01, OBJ-R03, OBJ-R04]
+    acceptance:
+    - "Given a new Pod named demo in namespace default, when POSTed to the pods endpoint, then it is stored with server-assigned UID, creationTimestamp and resourceVersion"
+    - "Given an object at resourceVersion 5 edited concurrently, when an update with resourceVersion 4 arrives, then the API returns a 409 conflict"
+  OBJ-UC02:
+    priority: P1
+    story: Deleting an object with finalizers performs graceful termination before removal
+    rules: [OBJ-R06, OBJ-R07, OBJ-R08, OBJ-R15]
+    acceptance:
+    - "Given a Pod with a custom finalizer, when DELETE is issued, then deletionTimestamp is set and the object remains until the finalizer is removed"
+    - "Given deletionTimestamp already set, when a client adds a new finalizer, then the update is rejected"
+  OBJ-UC03:
+    priority: P1
+    story: Cascading deletion removes dependent objects according to propagation policy
+    rules: [OBJ-R09, OBJ-R10]
+    acceptance:
+    - "Given a Deployment owning ReplicaSets owning Pods, when the Deployment is deleted with Background propagation, then dependents are deleted after the owner is removed"
+    - "Given a delete with propagationPolicy Orphan, when the owner is removed, then dependents lose the ownerReference and keep running"
+  OBJ-UC04:
+    priority: P2
+    story: Controllers update status through the status subresource without touching spec
+    rules: [OBJ-R11]
+    acceptance:
+    - "Given a Deployment with spec.replicas=3, when the controller PATCHes status.availableReplicas, then spec fields remain unchanged and managedFields attribute the write to the status manager"
+  OBJ-UC05:
+    priority: P2
+    story: Clients list and watch objects incrementally using resourceVersion
+    rules: [OBJ-R03, OBJ-R12]
+    acceptance:
+    - "Given a list response with resourceVersion 42, when a watch starts at 42, then only changes after that version are delivered"
+edge_cases:
+- Object deleted while finalizers still block -> OBJ-R07
+- Grace period extended by client during termination -> OBJ-R15
+- Owner deleted before dependents finish terminating under Foreground -> OBJ-R09
+- Apply patch conflicts with another field manager -> OBJ-R14
+- Create inside a namespace already in Terminating phase -> OBJ-R13

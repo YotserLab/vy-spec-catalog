@@ -1,0 +1,77 @@
+domain: billing
+prefix: BIL
+summary: Billing accounts owning projects, subscription statuses gating active features, plans, trials and project lifecycle.
+patterns: [state, strategy, repository, embedded-queue]
+pattern_details:
+  state:
+    roles:
+      context: Account
+      states: [Active, ActiveTrial, ActivePaymentRetry, ActiveNoRenewal, Limited, NoPaymentMethod, Blocked, Cancelled]
+    evidence: ["clearflask-api/src/main/openapi/api-account.yaml", "clearflask-server/src/main/java/com/smotana/clearflask/store/AccountStore.java"]
+    note: "SubscriptionStatus enum gates features; set via AccountStore.updateStatus which updates statusChangedAt atomically"
+  strategy:
+    roles:
+      context: [BillingRouter, PlanStoreRouter]
+      strategy: [Billing, PlanStore]
+      impls: [StripeBilling, SelfHostBilling, NoOpBilling, StripePlanStore, SelfHostPlanStore, LegacyPlanStore]
+    evidence: ["clearflask-server/src/main/java/com/smotana/clearflask/billing/BillingRouter.java", "clearflask-server/src/main/java/com/smotana/clearflask/billing/PlanStoreRouter.java"]
+    note: "routers pick billing/plan-store implementation by deployment mode"
+  repository:
+    roles:
+      repositories: [AccountStore, CouponStore, PlanStore]
+      impls: [DynamoElasticAccountStore, DynamoCouponStore]
+    evidence: ["clearflask-server/src/main/java/com/smotana/clearflask/store/", "clearflask-server/src/main/java/com/smotana/clearflask/store/impl/"]
+  embedded-queue:
+    roles:
+      jobs: [StripeSyncService, StripeOverdueEscalationService, TrialEndingReminderService, ProjectDeletionService]
+    evidence: ["clearflask-server/src/main/java/com/smotana/clearflask/billing/StripeOverdueEscalationService.java", "clearflask-server/src/main/java/com/smotana/clearflask/core/email/"]
+    note: "ManagedService scheduled executors run billing maintenance inside the app"
+entities:
+  Account: [account_id, email, status, project_ids, plan, created]
+  Plan: [base_plan_id, title, period, pricing, perks, features]
+  Subscription: [status, period_end, provider]
+states:
+  Account: "active statuses (Active, ActiveTrial, ActivePaymentRetry, ActiveNoRenewal) -> Limited | NoPaymentMethod | Blocked | Cancelled"
+permissions:
+  admin: [manage_own_billing, create_projects, delete_projects]
+  super_admin: [manage_any_account, adjust_credits, reset_trials, manage_plans]
+rules:
+  BIL-R01: Every project belongs to exactly one billing account; account admins manage all projects of their account.
+  BIL-R02: Subscription status gates active roles - _ACTIVE endpoints require the account status to be one of the active enums.
+  BIL-R03: Plans define pricing per period, included admins, MAU units and feature perks.
+  BIL-R04: Billing integrates Stripe for checkout, customer portal, trials and webhooks; KillBill support exists in the codebase.
+  BIL-R05: Projects can only be created, listed and deleted through account-scoped admin endpoints.
+  BIL-R06: The account owner can delete a project which triggers an emailed confirmation before removal.
+  BIL-R07: Super admins can search accounts, impersonate login, swap project owners, adjust credits, reset Stripe trials and delete accounts.
+  BIL-R08: Account signup supports admin-assisted registration and SSO GUID binding.
+  BIL-R09: Usage of posts, votes, comments and deletions is recorded against the account for billing metering.
+  BIL-R10: Invoices are retrievable from the billing provider integration.
+use_cases:
+  BIL-UC01:
+    priority: P1
+    story: Account owner creates a project
+    rules: [BIL-R01, BIL-R05]
+    acceptance:
+      - "Given an account admin, when creating a project, then the project is owned by that account and manageable via admin endpoints"
+  BIL-UC02:
+    priority: P1
+    story: Subscription lapse restricts admin actions
+    rules: [BIL-R02]
+    acceptance:
+      - "Given an account whose subscription is not active, when calling an _ACTIVE admin endpoint, then access is denied while public content may remain"
+  BIL-UC03:
+    priority: P2
+    story: Owner deletes a project
+    rules: [BIL-R06]
+    acceptance:
+      - "Given the account owner, when requesting project deletion, then a confirmation email is sent before the project is removed"
+  BIL-UC04:
+    priority: P3
+    story: Super admin assists a customer
+    rules: [BIL-R07]
+    acceptance:
+      - "Given a super admin, when adjusting account credits or resetting a trial, then the operation applies across the account's projects"
+edge_cases:
+  - "ActiveTrial, ActivePaymentRetry and ActiveNoRenewal all count as active for _ACTIVE roles -> BIL-R02"
+  - "Deleting a project does not delete the owning account or its other projects -> BIL-R01"
+  - "Connect API token access is a separate role independent of user sessions -> BIL-R05"

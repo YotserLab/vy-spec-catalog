@@ -1,0 +1,92 @@
+domain: federation
+prefix: FED
+summary: "ActivityPub federation layer: signed inbox/outbox delivery, remote object fetching, tombstones, follow negotiation and relay subscriptions."
+patterns: [embedded-queue, ports-and-adapters]
+pattern_details:
+  embedded-queue:
+    roles:
+      pools: [delivery.WorkerPool, workers.FnWorkerPool]
+      queues: ["queue.StructQueue[Delivery]", queue.SimpleQueue]
+      jobs: [transport/delivery.Delivery, workers.FnWorker]
+    evidence: ["internal/transport/delivery/worker.go", "internal/transport/delivery/delivery.go", "internal/queue/struct.go", "internal/workers/worker_fn.go"]
+    note: "outbound ActivityPub deliveries and dereference work run on in-process worker pools fed by indexed queues"
+  ports-and-adapters:
+    roles:
+      port: pub.Database
+      adapter: federatingdb.DB
+      transport_adapter: transport.Transport
+      protocol: federatingActor
+    evidence: ["internal/federation/federatingdb/db.go", "internal/federation/federatingactor.go", "internal/transport/transport.go"]
+    note: "go-fed pub interfaces are implemented over the internal state/db, HTTP fetches go through the transport layer"
+entities:
+  Activity:
+  - id
+  - type
+  - actor_uri
+  - object_uri
+  - received_at
+  Tombstone:
+  - uri
+  - deleted_at
+  Relay:
+  - uri
+  - inbox_uri
+  - subscribed
+states:
+  Activity: "received -> processed | rejected | failed"
+permissions:
+  user:
+  - federate_outbound
+  - receive_federated_content
+  admin:
+  - configure_relay
+  - manage_domain_permissions
+  - view_federation_errors
+rules:
+  FED-R01: Every local object is published under a unique ActivityPub URI on the instance domain, separate from its public web URL.
+  FED-R02: Inbound activities arrive at actor inbox endpoints and must carry a valid HTTP signature from the claimed actor's public key.
+  FED-R03: Inbound activities from blocked accounts or blocked domains are rejected before processing.
+  FED-R04: Unknown or malformed activities are rejected with an error status and never partially applied.
+  FED-R05: Remote objects referenced by activities are fetched and cached locally; dereference failures are recorded as federation errors.
+  FED-R06: Outbound activities (create, update, delete, follow, boost, favourite) are signed and delivered to follower inboxes through a background queue.
+  FED-R07: Failed deliveries are retried with backoff; permanent failures mark the federation error without blocking local actions.
+  FED-R08: Deletes propagate as tombstones so remote copies are removed; undo activities remove the corresponding local record.
+  FED-R09: "Follow and follow-request negotiation happens over federation: accepts and rejects are delivered back to the origin inbox."
+  FED-R10: Account moves are federated as Move activities so followers and mentions redirect to the new URI.
+  FED-R11: An instance can subscribe to a relay to receive public statuses from the wider fediverse into its public timeline.
+  FED-R12: Domain permission rules (allow, block, silence) filter inbound and outbound federation per remote domain.
+use_cases:
+  FED-UC01:
+    priority: P1
+    story: Local status is delivered to remote followers
+    rules: [FED-R01, FED-R06, FED-R07]
+    acceptance:
+      - "Given a public status, when created, then a signed Create activity is queued to each follower inbox"
+      - "Given a follower inbox is down, when delivery fails, then it retries and the local status is unaffected"
+  FED-UC02:
+    priority: P1
+    story: Remote follow request arrives and is approved
+    rules: [FED-R02, FED-R03, FED-R09]
+    acceptance:
+      - "Given a signed Follow activity, when received, then a follow request is created for the target account"
+      - "Given the target is blocked locally, when the Follow arrives, then it is rejected"
+      - "Given the owner approves, when processed, then an Accept is delivered back to the remote inbox"
+  FED-UC03:
+    priority: P2
+    story: Remote status referencing unknown objects is ingested
+    rules: [FED-R05, FED-R12]
+    acceptance:
+      - "Given a Create activity for a remote note, when processed, then the status and referenced objects are fetched and stored"
+      - "Given the remote server is unreachable, when fetching fails, then a federation error is recorded and processing continues"
+  FED-UC04:
+    priority: P3
+    story: Admin configures relay and domain permissions
+    rules: [FED-R11, FED-R12]
+    acceptance:
+      - "Given a relay URI, when subscribed, then relayed public statuses appear in the public timeline"
+      - "Given a domain block rule, when activities from that domain arrive, then they are rejected"
+edge_cases:
+  - "Activity with invalid HTTP signature -> FED-R02"
+  - "Activity from blocked domain -> FED-R03"
+  - "Delivery endpoint returns permanent 4xx -> FED-R07"
+  - "Move target never resolves -> FED-R10"

@@ -1,0 +1,186 @@
+domain: messages
+prefix: MSG
+summary: Message sending to channels and direct conversations, editing, moving, deleting, resolving topics, scheduled delivery and retention archiving.
+patterns: [observer]
+pattern_details:
+  observer:
+    roles:
+      subject: "message send and realm mutations"
+      listeners: ["send_event_on_commit subscribers", "tornado event queue clients", "missed-message notification workers"]
+    evidence: ["zerver/lib/events.py", "zerver/actions/message_send.py", "zerver/tornado/django_api.py"]
+    note: "every mutation dispatches typed events through send_event_on_commit after the transaction commits; connected clients and notification workers consume them"
+entities:
+  Message:
+  - id
+  - sender_id
+  - recipient_id
+  - realm_id
+  - type
+  - subject
+  - content
+  - rendered_content
+  - rendered_content_version
+  - date_sent
+  - last_edit_time
+  - edit_history
+  - sending_client_id
+  - is_channel_message
+  - has_attachment
+  - has_image
+  - has_link
+  ArchivedMessage:
+  - id
+  - sender_id
+  - recipient_id
+  - realm_id
+  - subject
+  - content
+  - archive_transaction_id
+  ArchiveTransaction:
+  - id
+  - timestamp
+  - restored
+  - protect_from_deletion
+  - type
+  - realm_id
+  Reaction:
+  - id
+  - user_profile_id
+  - message_id
+  - emoji_name
+  - emoji_code
+  - reaction_type
+  ScheduledMessage:
+  - id
+  - sender_id
+  - recipient_id
+  - realm_id
+  - subject
+  - content
+  - rendered_content
+  - scheduled_timestamp
+  - delivery_type
+  - delivered
+  - failed
+  - reminder_target_message_id
+states:
+  Message: sent -> edited | moved -> deleted -> archived -> purged
+  ScheduledMessage: pending -> delivered | failed
+  Reaction: added -> removed
+permissions:
+  member:
+  - send
+  - edit_own_content
+  - delete_own_message
+  - move_messages
+  - resolve_topics
+  - schedule_messages
+  - react
+  moderator:
+  - send
+  - delete_any_message
+  - move_messages
+  admin:
+  - delete_any_message
+  guest:
+  - send
+  - react
+  bot:
+  - send
+  - react
+rules:
+  MSG-R01: Message content is normalized and truncated to 10000 characters with a truncation marker, and topics are truncated to 60 characters, rather than rejected.
+  MSG-R02: 'Channel messages require a topic honoring the effective topics policy: the empty topic is rejected when the policy disables it, and non-empty topics are rejected under empty-topic-only.'
+  MSG-R03: Direct messages store a non-printable control character as their database topic, never an empty string, and a group conversation reuses the same immutable recipient for the participant set.
+  MSG-R04: A direct message send must pass the realm's direct message permission group, and starting a brand-new group conversation additionally requires membership in the initiator group; bots and conversations among only bots or self are exempt.
+  MSG-R05: A sender cannot send a direct message to a recipient they are not permitted to access under the realm's user-access policy.
+  MSG-R06: Only the original sender can edit message content, editing is disabled realm-wide when allow_message_editing is off, and edits beyond the realm's content edit limit are rejected.
+  MSG-R07: Every content, topic or channel change appends an entry to the message's JSON edit history with the previous values, timestamp and acting user, and sets last_edit_time.
+  MSG-R08: Moving messages is gated by channel and realm move-permission groups; propagating an edit across a topic is limited to messages younger than the applicable within-channel or between-channels move limit, using the stricter limit when both apply.
+  MSG-R09: Deleting a message requires membership in a realm or channel delete-any group, or ownership of the message (or of the bot that sent it) plus the delete-own permission, and own-message deletion is refused after the realm's delete limit.
+  MSG-R10: Resolving a topic prepends a checkmark prefix and sends a resolve-topic notification from a system bot; undoing the resolve within a 60-second grace period deletes the notification instead of sending a new one.
+  MSG-R11: Stream wildcard mentions are allowed when the channel has at most 15 subscribers, otherwise the sender must belong to the realm's mention-many group; topic wildcards apply the same threshold to the topic's participant count.
+  MSG-R12: Mentioning a named user group requires the sender to be in that group's can_mention_group.
+  MSG-R13: Deleted messages are first copied with their reactions, submessages and user-message rows into archive tables inside an archive transaction, and archived data is permanently vacuumed about 30 days later unless the transaction is protected.
+  MSG-R14: Scheduled messages with delivery type send-later or remind are sent at their scheduled timestamp; a delivery failure sets the failed flag instead of silently dropping the entry, and reminders are delivered as direct messages to the requester.
+  MSG-R15: A reaction is unique per user, message, reaction type and emoji code, and the emoji code distinguishes the glyph independently of the user-chosen emoji name.
+use_cases:
+  MSG-UC01:
+    priority: P1
+    story: Member sends a message to a channel topic
+    rules:
+    - MSG-R01
+    - MSG-R02
+    - MSG-R11
+    - MSG-R12
+    acceptance:
+    - Given a channel that requires topics, when a member sends with an empty topic, then the send is rejected
+    - Given content longer than 10000 characters, when it is sent, then it is stored truncated with a marker
+    - Given a channel with more than 15 subscribers and a sender outside the mention-many group, when the message uses a channel wildcard mention, then the send is rejected
+  MSG-UC02:
+    priority: P1
+    story: User starts or continues a direct message conversation
+    rules:
+    - MSG-R03
+    - MSG-R04
+    - MSG-R05
+    acceptance:
+    - Given an existing group DM recipient set, when any participant sends, then the immutable recipient row is reused
+    - Given a sender outside the initiator group, when they start a new group conversation, then the send is rejected
+    - Given a recipient the sender cannot access, when they send a DM, then the send is rejected
+  MSG-UC03:
+    priority: P1
+    story: Sender edits a message within the allowed window
+    rules:
+    - MSG-R06
+    - MSG-R07
+    acceptance:
+    - Given the sender and a message within the edit limit, when they change content, then content, rendered content and edit history are updated
+    - Given a different user, when they try to edit the content, then the edit is rejected
+    - Given a realm with editing disabled, when any edit is attempted, then it is rejected
+  MSG-UC04:
+    priority: P1
+    story: User deletes a message
+    rules:
+    - MSG-R09
+    - MSG-R13
+    acceptance:
+    - Given a member with channel delete-any permission, when they delete another's message, then the message is archived and removed
+    - Given an own message older than the realm delete limit, when the sender deletes it, then the request is rejected
+    - Given a deleted message, when the archive is queried, then the message and its reactions exist in the archive tables
+  MSG-UC05:
+    priority: P2
+    story: Moderator moves messages between topics and channels
+    rules:
+    - MSG-R08
+    acceptance:
+    - Given messages older than the between-channels move limit, when a full propagation move is requested, then the old messages are left unmoved
+    - Given a user without the move permission group, when they move a message, then the move is rejected
+  MSG-UC06:
+    priority: P2
+    story: Participant resolves a topic and quickly undoes it
+    rules:
+    - MSG-R10
+    acceptance:
+    - Given a topic, when a permitted user resolves it, then its name gains the checkmark prefix and a system-bot notification is posted
+    - Given a resolve done 30 seconds ago, when the same user unresolves, then the previous notification message is deleted
+  MSG-UC07:
+    priority: P2
+    story: Member schedules a message for later delivery
+    rules:
+    - MSG-R14
+    acceptance:
+    - Given a scheduled message, when its timestamp arrives, then the worker delivers it as a normal message
+    - Given a delivery failure, when the worker runs, then the scheduled entry is marked failed and remains listed
+  MSG-UC08:
+    priority: P3
+    story: User reacts to a message with an emoji
+    rules:
+    - MSG-R15
+    acceptance:
+    - Given an existing reaction with the same user, message, type and emoji code, when the user reacts again, then the duplicate is rejected
+edge_cases:
+- A forged message is accepted only when the sender has the can_forge_sender flag in the same realm -> MSG-R06
+- An outgoing webhook bot is the only sender allowed to skip the channel access check when preparing messages -> MSG-R04
+- Deleting the notification message between resolve and unresolve produces a new notification rather than failing -> MSG-R10
+- A batch move hitting both topic and channel limits applies the stricter of the two deadlines -> MSG-R08

@@ -1,0 +1,109 @@
+# Technical plan for the Radicale extraction (Python CalDAV/CardDAV server).
+stack:
+  language: "Python 3"
+  server: "WSGI server (cheroot, hypercorn or waitress) or the built-in server via radicale.wsgi"
+  storage: "filesystem under a configured folder; .Radicale.props metadata, lock files, atomic rename writes"
+  auth: "pluggable backends: none, denyall, htpasswd, ldap, imap, dovecot, pam, oauth2, remote_user variants"
+  rights: "pluggable rights backends (authenticated, owner_only, owner_write, from_file) with per-path letters"
+  hooks: "email hook over SMTP and RabbitMQ hook publishing JSON notifications"
+  sharing: "CSV file or one pickled file per share as share-store backends"
+decisions:
+  D01:
+    decision: "Store all persistent data as files under a single configured storage folder with no database server."
+    because: "NF01 fixes filesystem-only persistence and constraints.infra_forbidden bans external databases."
+    rejected: "A SQL or NoSQL database backend for principals, collections and shares"
+    accepted_loss: "No ad-hoc queries; collection listings scan directories and lock files serialize writers (NF03)."
+    revisit_when: "If a deployment ever needs multi-node shared storage or SQL reporting."
+  D02:
+    decision: "Implement auth, rights, groups, hooks and sharing as pluggable backends selected by configuration."
+    because: "ACC-R01 and ACC-R06 enumerate the built-in backends; the operator picks per deployment within constraints.infra_allowed."
+    rejected: "A single hardcoded authentication and rights mechanism"
+    accepted_loss: "Every backend combination must be exercised by the test matrix."
+    revisit_when: "If one backend becomes dominant enough to inline."
+  D03:
+    decision: "Serve CalDAV/CardDAV semantics directly over HTTP with a thin WSGI app instead of a third-party DAV framework."
+    because: "DAV-R01 through DAV-R14 implement RFC 4918/6638/4791 behavior including locks, sync tokens and free/busy; a thin stack matches NF05/NF06."
+    rejected: "Adopting a full-featured CalDAV framework"
+    accepted_loss: "Protocol edge cases are maintained in-house."
+    revisit_when: "If RFC coverage requirements grow beyond the current method set."
+data_model:
+  Principal:
+    fields: [username, groups, auth_type, path, collections]
+    relations:
+      - {to: Collection, kind: one-to-many, via: path}
+  RightsGrant:
+    fields: [path, letters]
+    relations:
+      - {to: Collection, kind: many-to-one, via: path}
+  Collection:
+    fields: [path, tag, props, etag]
+    relations:
+      - {to: Principal, kind: many-to-one, via: path}
+      - {to: Item, kind: one-to-many, via: href}
+      - {to: Share, kind: one-to-many, via: path_mapped}
+  Item:
+    fields: [href, etag, uid, component]
+    relations:
+      - {to: Collection, kind: many-to-one, via: href}
+  DavRequest:
+    fields: [method, path, headers, body]
+  DavResponse:
+    fields: [status, headers, body]
+  HookConfig:
+    fields: [type, smtp_server, rabbitmq_endpoint, dry_run]
+  Share:
+    fields: [share_type, path_or_token, path_mapped, owner, user, permissions, enabled_by_owner, enabled_by_user, hidden_by_owner, hidden_by_user, properties, actions]
+    relations:
+      - {to: Principal, kind: many-to-one, via: owner}
+      - {to: Principal, kind: many-to-one, via: user}
+      - {to: Collection, kind: many-to-one, via: path_mapped}
+  ShareStore:
+    fields: [backend, location]
+    relations:
+      - {to: Share, kind: one-to-many, via: location}
+contracts:
+  dav-endpoint:
+    kind: http
+    producer: dav-protocol
+    consumers: ["CalDAV/CardDAV clients"]
+    idempotency: "DAV methods are safe per RFC semantics; PUT/DELETE are idempotent by href (DAV-R03, COL-R09)"
+    rules: [DAV-R01, DAV-R02, DAV-R03, DAV-R05, DAV-R11, DAV-R12]
+  request-dispatch:
+    kind: http
+    producer: dav-protocol
+    consumers: [collections, access, sharing]
+    idempotency: "Dispatch is read-only until the handler mutates storage under lock (COL-R05)"
+    rules: [DAV-R05, DAV-R06, ACC-R11, SHR-R05, SHR-R06]
+  auth-backends:
+    kind: http
+    producer: access
+    consumers: ["LDAP server", "IMAP server", "OAuth2 provider"]
+    idempotency: "Login checks are cached per backend; failed logins add randomized delay (ACC-R04, DAV-R08)"
+    rules: [ACC-R01, ACC-R03, ACC-R04, ACC-R12]
+  change-notifications:
+    kind: event
+    producer: collections
+    consumers: ["RabbitMQ broker", "SMTP server"]
+    idempotency: "One notification per deleted member/collection; dry-run mode logs without publishing (HK-R02, HK-R06)"
+    on_failure: "Hook failures fall back to the none hook with a logged warning; storage writes are not rolled back (HK-R01, HK-R07)"
+    rules: [HK-R01, HK-R02, HK-R03, HK-R05, HK-R06, HK-R07]
+  sharing-management:
+    kind: http
+    producer: sharing
+    consumers: ["CalDAV/CardDAV clients"]
+    idempotency: "Share create/update via /.sharing/v1 is gated by rights letters M/m/S/G/g and T/t (SHR-R12)"
+    rules: [SHR-R01, SHR-R03, SHR-R12, SHR-R13]
+  web-ui:
+    kind: screen
+    producer: dav-protocol
+    consumers: ["Web UI"]
+    rules: [DAV-R14]
+external:
+  - "CalDAV/CardDAV clients"
+  - "Web UI"
+  - "RabbitMQ broker"
+  - "SMTP server"
+  - "LDAP server"
+  - "IMAP server"
+  - "OAuth2 provider"
+structure: "na: upstream single-package layout (radicale/) already mirrors the domain split"

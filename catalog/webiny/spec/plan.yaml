@@ -1,0 +1,415 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "TypeScript/Node.js packages under packages/ (api-*, app-*) composed at deploy time"
+  api: "GraphQL API built on graphql-tools schema composition per feature package"
+  compute: "AWS Lambda via api-composition-aws-* handlers or standalone Node.js via api-composition-standalone-*"
+  data: "DynamoDB (api-*-ddb packages) or PostgreSQL (api-*-pg/sql packages) per deployment flavor"
+  search: "OpenSearch/Elasticsearch indexers with dedicated sync task packages (api-sync-ddb-to-opensearch, api-headless-cms-ddb-es)"
+  storage: "S3 object storage (api-file-manager-s3, api-object-storage-s3) or local disk in standalone"
+  tasks: "background-tasks via SNS/SQS on AWS or the in-process scheduler in standalone (api-scheduler-aws/standalone)"
+  tenancy: "tenant context resolved per request; all tenant data stored and queried under that scope (NF01)"
+decisions:
+  D01:
+    decision: "Package-per-feature architecture (api-headless-cms, api-website-builder, api-file-manager, api-aco) composed by webiny.config.* at deploy time"
+    because: "Features stay optional and independently versioned; upstream ships aws, ddb, pg, os and standalone composition variants"
+    rejected: "A single monolithic API package"
+    accepted_loss: "Cross-package contracts must be versioned and composition is non-trivial"
+    revisit_when: "The package count makes composition unmanageable"
+  D02:
+    decision: "Pluggable storage backends: DynamoDB or PostgreSQL selected per deployment"
+    because: "constraints.infra_allowed permits both; the AWS flavor defaults to DynamoDB while standalone/self-host uses SQL"
+    rejected: "A single mandated database engine for all deployments"
+    accepted_loss: "Query patterns must be expressed twice across ddb and sql packages"
+    revisit_when: "One backend clearly dominates usage"
+  D03:
+    decision: "Domain events are emitted before and after lifecycle mutations so extensions, webhooks and audit can react or veto"
+    because: "NF05: subscribers need both hooks to enforce workflow publish rules and audit trails"
+    rejected: "Direct webhook/audit calls inside each mutation"
+    accepted_loss: "Event consumers add coupling and can veto legitimate mutations"
+    revisit_when: "Event bus reliability becomes a bottleneck"
+  D04:
+    decision: "Webhook deliveries are signed POSTs retried with exponential backoff honoring Retry-After"
+    because: "NF04 and OPS-R03: receivers need verifiable, replay-safe deliveries without tight coupling"
+    rejected: "Fire-and-forget webhook calls"
+    accepted_loss: "Delivery log storage and retry scheduling cost"
+    revisit_when: "Receiver ecosystems standardize on a different delivery protocol"
+  D05:
+    decision: "Tenant isolation is enforced at the storage layer under a resolved tenant context"
+    because: "NF01 and ACC-R01: every tenant-owned read and write must be scoped or data leaks across tenants"
+    rejected: "Tenant checks only at the GraphQL resolver layer"
+    accepted_loss: "Storage APIs carry tenant keys on every call"
+    revisit_when: "A database-level row-security feature covers all backends"
+data_model:
+  Tenant:
+    fields:
+      - "id: string"
+      - "name: string"
+      - "parent: string"
+      - "status: enum"
+      - "createdOn: timestamp"
+    relations:
+      - {to: AdminUser, kind: one-to-many, via: tenant}
+      - {to: Role, kind: one-to-many, via: tenant}
+      - {to: Team, kind: one-to-many, via: tenant}
+      - {to: ApiKey, kind: one-to-many, via: tenant}
+      - {to: WbPage, kind: one-to-many, via: tenant}
+  AdminUser:
+    fields:
+      - "id: string"
+      - "email: string"
+      - "displayName: string"
+      - "tenant: string"
+      - "roles: list"
+      - "teams: list"
+      - "external: boolean"
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenant}
+      - {to: Role, kind: many-to-many, via: roles}
+      - {to: Team, kind: many-to-many, via: teams}
+  Role:
+    fields:
+      - "id: string"
+      - "name: string"
+      - "permissions: json"
+      - "tenant: string"
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenant}
+  Team:
+    fields:
+      - "id: string"
+      - "name: string"
+      - "roles: list"
+      - "tenant: string"
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenant}
+      - {to: Role, kind: many-to-many, via: roles}
+  ApiKey:
+    fields:
+      - "id: string"
+      - "name: string"
+      - "slug: string"
+      - "token: string"
+      - "permissions: json"
+      - "createdBy: string"
+      - "tenant: string"
+    relations:
+      - {to: Tenant, kind: many-to-one, via: tenant}
+      - {to: AdminUser, kind: many-to-one, via: createdBy}
+  ContentModelGroup:
+    fields:
+      - "id: string"
+      - "name: string"
+      - "slug: string"
+      - "description: string"
+      - "createdBy: string"
+      - "createdOn: timestamp"
+    relations:
+      - {to: ContentModel, kind: one-to-many, via: group}
+  ContentModel:
+    fields:
+      - "modelId: string"
+      - "singularApiName: string"
+      - "pluralApiName: string"
+      - "group: string"
+      - "fields: list"
+      - "layout: json"
+      - "tags: list"
+      - "titleFieldId: string"
+      - "descriptionFieldId: string"
+      - "imageFieldId: string"
+      - "settings: json"
+    relations:
+      - {to: ContentModelGroup, kind: many-to-one, via: group}
+      - {to: ModelField, kind: one-to-many, via: fields}
+      - {to: Entry, kind: one-to-many, via: modelId}
+  ModelField:
+    fields:
+      - "id: string"
+      - "fieldId: string"
+      - "type: string"
+      - "label: string"
+      - "tags: list"
+      - "validation: json"
+      - "predefinedValues: list"
+      - "settings: json"
+    relations: []
+  Entry:
+    fields:
+      - "id: string"
+      - "entryId: string"
+      - "modelId: string"
+      - "version: integer"
+      - "status: enum"
+      - "locked: boolean"
+      - "values: json"
+      - "location: json"
+      - "createdBy: string"
+      - "savedBy: string"
+      - "live: json"
+    relations:
+      - {to: ContentModel, kind: many-to-one, via: modelId}
+      - {to: EntryRevision, kind: one-to-many, via: entryId}
+  EntryRevision:
+    fields:
+      - "id: string"
+      - "entryId: string"
+      - "version: integer"
+      - "status: enum"
+      - "values: json"
+      - "revisionDescription: string"
+    relations:
+      - {to: Entry, kind: many-to-one, via: entryId}
+  File:
+    fields:
+      - "id: string"
+      - "key: string"
+      - "name: string"
+      - "type: string"
+      - "size: integer"
+      - "tags: list"
+      - "alt: string"
+      - "title: string"
+      - "meta: json"
+      - "location: string"
+    relations:
+      - {to: UploadSession, kind: one-to-one, via: key}
+  Folder:
+    fields:
+      - "id: string"
+      - "title: string"
+      - "slug: string"
+      - "parentId: string"
+      - "type: string"
+      - "permissions: json"
+    relations:
+      - {to: Folder, kind: many-to-one, via: parentId}
+  FileSettings:
+    fields:
+      - "srcPrefix: string"
+      - "tenant: string"
+    relations: []
+  UploadSession:
+    fields:
+      - "id: string"
+      - "key: string"
+      - "parts: list"
+    relations:
+      - {to: File, kind: many-to-one, via: key}
+  Webhook:
+    fields:
+      - "id: string"
+      - "name: string"
+      - "url: string"
+      - "topics: list"
+      - "signingSecret: string"
+      - "enabled: boolean"
+    relations:
+      - {to: WebhookDelivery, kind: one-to-many, via: webhookId}
+  WebhookDelivery:
+    fields:
+      - "id: string"
+      - "webhookId: string"
+      - "topic: string"
+      - "payload: json"
+      - "status: enum"
+      - "attempts: integer"
+      - "responseTime: integer"
+    relations:
+      - {to: Webhook, kind: many-to-one, via: webhookId}
+  ScheduledTask:
+    fields:
+      - "id: string"
+      - "type: string"
+      - "payload: json"
+      - "executeOn: timestamp"
+      - "status: enum"
+    relations: []
+  AuditLogEntry:
+    fields:
+      - "id: string"
+      - "action: string"
+      - "actor: string"
+      - "resource: string"
+      - "before: json"
+      - "after: json"
+      - "createdOn: timestamp"
+    relations: []
+  WbPage:
+    fields:
+      - "id: string"
+      - "entryId: string"
+      - "location: string"
+      - "status: enum"
+      - "version: integer"
+      - "locked: boolean"
+      - "properties: json"
+      - "metadata: json"
+      - "bindings: json"
+      - "elements: json"
+      - "tenant: string"
+    relations:
+      - {to: Entry, kind: many-to-one, via: entryId}
+      - {to: Tenant, kind: many-to-one, via: tenant}
+      - {to: PageRevision, kind: one-to-many, via: entryId}
+  PageRevision:
+    fields:
+      - "id: string"
+      - "entryId: string"
+      - "version: integer"
+      - "status: enum"
+      - "title: string"
+      - "values: json"
+    relations:
+      - {to: WbPage, kind: many-to-one, via: entryId}
+  Layout:
+    fields:
+      - "id: string"
+      - "slug: string"
+      - "properties: json"
+      - "elements: json"
+      - "bindings: json"
+    relations: []
+  GlobalComponent:
+    fields:
+      - "id: string"
+      - "name: string"
+      - "elements: json"
+      - "language: string"
+    relations: []
+  Variant:
+    fields:
+      - "id: string"
+      - "experimentId: string"
+      - "name: string"
+      - "status: enum"
+      - "properties: json"
+      - "elements: json"
+    relations:
+      - {to: Experiment, kind: many-to-one, via: experimentId}
+  Experiment:
+    fields:
+      - "id: string"
+      - "name: string"
+      - "status: enum"
+      - "variants: list"
+    relations:
+      - {to: Variant, kind: one-to-many, via: variants}
+  Redirect:
+    fields:
+      - "id: string"
+      - "redirectFrom: string"
+      - "redirectTo: string"
+      - "redirectType: enum"
+      - "isEnabled: boolean"
+    relations: []
+  Workflow:
+    fields:
+      - "id: string"
+      - "name: string"
+      - "models: list"
+      - "steps: list"
+      - "createdBy: string"
+      - "savedBy: string"
+    relations:
+      - {to: WorkflowStep, kind: one-to-many, via: steps}
+  WorkflowStep:
+    fields:
+      - "id: string"
+      - "title: string"
+      - "type: string"
+      - "config: ReviewStepConfig"
+      - "notifications: list"
+    relations:
+      - {to: ReviewStepConfig, kind: one-to-one, via: config}
+      - {to: ReviewAssignment, kind: one-to-many, via: step}
+  ReviewStepConfig:
+    fields:
+      - "teams: list"
+      - "strategy: enum"
+      - "allowManualPick: boolean"
+      - "rules: list"
+    relations: []
+  RoutingRule:
+    fields:
+      - "id: string"
+      - "conditions: json"
+      - "target: string"
+    relations: []
+  ReviewAssignment:
+    fields:
+      - "id: string"
+      - "step: string"
+      - "assignee: string"
+      - "status: enum"
+      - "decidedBy: string"
+    relations:
+      - {to: WorkflowStep, kind: many-to-one, via: step}
+      - {to: AdminUser, kind: many-to-one, via: assignee}
+contracts:
+  graphql-management-api:
+    kind: http
+    producer: access
+    consumers: [webiny-admin-ui, api-client]
+    idempotency: "Reads are idempotent; mutations enforce tenant scope and permission cascade per request (ACC-R01, ACC-R10)"
+    rules: [ACC-R01, ACC-R06, ACC-R07, ACC-R10]
+  content-crud-api:
+    kind: http
+    producer: cms
+    consumers: [webiny-admin-ui, api-client]
+    idempotency: "Entry create/update/delete follow revision and publish lifecycle; deleted entries restore from bin (CMS-R10, CMS-R15)"
+    rules: [CMS-R01, CMS-R06, CMS-R10, CMS-R12, CMS-R15]
+  entry-domain-events:
+    kind: event
+    producer: cms
+    consumers: [operations, workflows, website-builder]
+    idempotency: "Before/after events let consumers react or veto; consumers must tolerate replayed events (NF05)"
+    on_failure: "Event dispatch failures surface as mutation errors; webhook deliveries spawned by events retry independently (OPS-R03)"
+    rules: [OPS-R01, CMS-R10, WF-R06]
+  webhook-delivery:
+    kind: http
+    producer: operations
+    consumers: [webhook-endpoint]
+    idempotency: "Deliveries are signed per webhook secret; receivers dedupe by delivery id (OPS-R02)"
+    rules: [OPS-R02, OPS-R03, OPS-R04]
+  scheduled-tasks:
+    kind: job
+    producer: operations
+    consumers: [cms, website-builder]
+    idempotency: "Scheduled publish runs are guarded by the same publish rules as immediate publishes (OPS-R06)"
+    on_failure: "Failed runs retry on the next scheduler tick; cloud backend uses SQS redrive, standalone re-queues in-process"
+    rules: [OPS-R05, OPS-R06, WB-R13]
+  file-upload-api:
+    kind: http
+    producer: files
+    consumers: [webiny-admin-ui, api-client]
+    idempotency: "Multipart sessions resume per part; single-shot uploads are atomic per file record (FIL-R02)"
+    rules: [FIL-R02, FIL-R03, FIL-R06, FIL-R07]
+  search-index-sync:
+    kind: job
+    producer: cms
+    consumers: [opensearch-cluster]
+    idempotency: "Index tasks are keyed by entry revision; replays converge to the latest indexed state"
+    on_failure: "Dedicated es-tasks packages retry failed index operations; reads fall back until sync completes"
+    rules: [CMS-R06]
+  workflow-review-flow:
+    kind: event
+    producer: workflows
+    consumers: [cms, operations]
+    idempotency: "Review assignments move pending->approved/rejected once; stale assignments are cancelled on entry delete (WF-R09)"
+    on_failure: "Rejected or expired reviews leave the entry unpublished; force-publish markers bypass only immediate paths (WF-R07)"
+    rules: [WF-R04, WF-R06, WF-R08, WF-R09]
+  audit-and-notifications:
+    kind: job
+    producer: operations
+    consumers: [smtp-server]
+    idempotency: "Audit entries are append-only; notification transports dedupe by step event"
+    on_failure: "Mailer failures retry through the scheduler; audit writes are transactional with the triggering mutation"
+    rules: [OPS-R07, OPS-R08, WF-R10]
+external:
+- webiny-admin-ui
+- api-client
+- webhook-endpoint
+- opensearch-cluster
+- smtp-server
+- aws-s3
+structure: "na: upstream monorepo of deployable packages under packages/; composition chosen by webiny.config.* files"

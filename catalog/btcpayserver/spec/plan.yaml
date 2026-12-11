@@ -1,0 +1,163 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "C# on ASP.NET Core"
+  persistence: "PostgreSQL via EF Core (Npgsql) plus Dapper for hot queries"
+  chain_access: "NBXplorer for on-chain tracking and Lightning node clients for off-chain payments"
+  extensibility: "bundled plugin system (webhooks ship as a plugin)"
+  deployment: "single Docker container plus postgres and NBXplorer sidecars"
+decisions:
+  D01:
+    decision: "Invoice lifecycle is a status plus exception_status pair driven by an InvoiceWatcher reacting to payment events and deadlines"
+    because: "payments arrive asynchronously from chain and Lightning watchers; transitions must be re-evaluated rather than written directly (INV-R07..INV-R13)"
+    rejected: "direct state writes on payment callbacks"
+    accepted_loss: "status is only as fresh as the last watcher evaluation"
+    revisit_when: "payment sources become synchronous webhooks only"
+  D02:
+    decision: "Top-up invoices are created with price zero and adopt the net amount of their first positive payment"
+    because: "they fund pull payment balances and fiat refunds without a preset amount (PP-R12, INV-R01)"
+    rejected: "requiring an amount upfront like standard invoices"
+    accepted_loss: "the invoice price is unknown until paid"
+    revisit_when: "pull payment funding moves to a different mechanism"
+  D03:
+    decision: "Authorization is permission-set based: per-store roles carry permission lists, API keys carry scoped permission sets, and the last store-modify holder cannot be removed"
+    because: "merchants delegate access without sharing credentials, and stores must never be orphaned (AC-R02..AC-R05, NF02)"
+    rejected: "a single global admin flag per user"
+    accepted_loss: "every endpoint must resolve the caller's effective permission set"
+    revisit_when: "fine-grained per-resource ACLs are required"
+  D04:
+    decision: "Webhooks are a bundled plugin delivering serialized, HMAC-SHA256-signed HTTP POSTs per subscription"
+    because: "merchants need ordered, verifiable event delivery without running extra infrastructure (WH-R03..WH-R07, NF04)"
+    rejected: "a separate message broker for outbound events"
+    accepted_loss: "delivery is at-least-once with application-level ordering per subscription"
+    revisit_when: "delivery volume demands broker-backed fan-out"
+data_model:
+  Invoice:
+    fields: ["id: uuid", "store_id: ref", "type: enum", "status: enum", "exception_status: enum", "currency: string", "price: decimal", "tax_included: bool", "payment_tolerance: decimal", "expiration_time: int", "monitoring_expiration: int", "speed_policy: enum", "default_payment_method: string", "redirect_automatically: bool", "lazy_payment_methods: bool", "archived: bool", "metadata: json", "payment_methods: json"]
+    relations:
+      - {to: Store, kind: many-to-one, via: store_id}
+      - {to: Payment, kind: one-to-many, via: invoice_id}
+  Payment:
+    fields: ["id: uuid", "invoice_id: ref", "payment_method: enum", "status: enum", "received_amount: decimal", "invoice_paid_amount_net: decimal", "invoice_paid_amount_gross: decimal", "received_time: timestamp"]
+    relations:
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+  PullPayment:
+    fields: ["id: uuid", "store_id: ref", "name: string", "description: text", "currency: string", "amount: decimal", "divisibility: int", "minimum_claim: decimal", "starts_at: timestamp", "expires_at: timestamp", "archived: bool", "auto_approve_claims: bool", "supported_payout_methods: list", "bolt11_expiration: int", "view_link: string"]
+    relations:
+      - {to: Store, kind: many-to-one, via: store_id}
+      - {to: Payout, kind: one-to-many, via: pull_payment_id}
+  Payout:
+    fields: ["id: uuid", "store_id: ref", "pull_payment_id: ref", "destination: string", "payout_method_id: string", "original_amount: decimal", "original_currency: string", "payout_amount: decimal", "payout_currency: string", "state: enum", "revision: int", "payment_proof: string", "metadata: json", "date: timestamp"]
+    relations:
+      - {to: Store, kind: many-to-one, via: store_id}
+      - {to: PullPayment, kind: many-to-one, via: pull_payment_id}
+  PaymentRequest:
+    fields: ["id: uuid", "store_id: ref", "amount: decimal", "currency: string", "status: enum", "expirable: bool", "expiry: timestamp", "archived: bool", "allow_custom_payment_amounts: bool", "form_id: ref", "form_response: json", "description: text", "email: string"]
+    relations:
+      - {to: Store, kind: many-to-one, via: store_id}
+  Store:
+    fields: ["id: uuid", "name: string", "website: string", "default_currency: string", "invoice_expiration: int", "monitoring_expiration: int", "payment_tolerance: decimal", "speed_policy: enum", "redirect_automatically: bool", "lazy_payment_methods: bool", "allow_zero_amount_invoices: bool", "no_active_user: bool", "archived: bool"]
+    relations:
+      - {to: Invoice, kind: one-to-many, via: store_id}
+      - {to: PullPayment, kind: one-to-many, via: store_id}
+      - {to: Payout, kind: one-to-many, via: store_id}
+      - {to: PaymentRequest, kind: one-to-many, via: store_id}
+      - {to: StorePaymentMethodCriteria, kind: one-to-many, via: store_id}
+      - {to: StoreRole, kind: one-to-many, via: store_id}
+      - {to: UserStore, kind: one-to-many, via: store_id}
+      - {to: APIKey, kind: one-to-many, via: store_id}
+      - {to: WebhookSubscription, kind: one-to-many, via: store_id}
+  StorePaymentMethodCriteria:
+    fields: ["id: uuid", "store_id: ref", "payment_method_id: string", "currency_code: string", "amount: decimal", "above: bool"]
+    relations:
+      - {to: Store, kind: many-to-one, via: store_id}
+  User:
+    fields: ["id: uuid", "email: string", "is_server_admin: bool"]
+    relations:
+      - {to: UserStore, kind: one-to-many, via: user_id}
+  StoreRole:
+    fields: ["id: uuid", "store_id: ref", "role_name: string", "permissions: list"]
+    relations:
+      - {to: Store, kind: many-to-one, via: store_id}
+      - {to: UserStore, kind: one-to-many, via: role_id}
+  UserStore:
+    fields: ["user_id: ref", "store_id: ref", "role_id: ref"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Store, kind: many-to-one, via: store_id}
+      - {to: StoreRole, kind: many-to-one, via: role_id}
+  APIKey:
+    fields: ["id: uuid", "store_id: ref", "permissions: list", "label: string"]
+    relations:
+      - {to: Store, kind: many-to-one, via: store_id}
+  WebhookSubscription:
+    fields: ["id: uuid", "store_id: ref", "url: string", "secret: string", "active: bool", "automatic_redelivery: bool", "authorized_events: list"]
+    relations:
+      - {to: Store, kind: many-to-one, via: store_id}
+      - {to: WebhookDelivery, kind: one-to-many, via: webhook_id}
+  WebhookDelivery:
+    fields: ["id: uuid", "webhook_id: ref", "event_type: string", "event_payload: json", "status: enum", "http_code: int", "error_message: string", "delivery_time: timestamp", "is_redelivery: bool", "original_delivery_id: ref"]
+    relations:
+      - {to: WebhookSubscription, kind: many-to-one, via: webhook_id}
+      - {to: WebhookDelivery, kind: many-to-one, via: original_delivery_id}
+contracts:
+  greenfield_invoices_api:
+    kind: http
+    producer: invoices
+    consumers: ["btcpay api clients", "btcpay web ui"]
+    idempotency: "Invoice creation is idempotent per caller key; updates use optimistic locking with bounded retries (INV-R02, NF03)"
+    rules: [INV-R01, INV-R02, INV-R05, INV-R07, INV-R10, INV-R12, INV-R14]
+  pull_payments_api:
+    kind: http
+    producer: pull_payments
+    consumers: ["btcpay api clients", "btcpay customers"]
+    idempotency: "Claims validate remaining balance, minimum claim, supported methods and destination dedup before creating a payout (PP-R04..PP-R08)"
+    rules: [PP-R02, PP-R04, PP-R05, PP-R06, PP-R08, PP-R10, PP-R12]
+  payouts_api:
+    kind: http
+    producer: payouts
+    consumers: ["btcpay api clients", "btcpay web ui"]
+    idempotency: "Payout state changes increment a revision counter so concurrent updates are detected (PO-R07)"
+    rules: [PO-R01, PO-R02, PO-R03, PO-R04, PO-R05, PO-R08]
+  payment_requests_api:
+    kind: http
+    producer: payment_requests
+    consumers: ["btcpay api clients", "btcpay customers"]
+    idempotency: "Contributions are derived by summing linked invoice payments; paying reuses a pending invoice for the remaining amount (PR-R03, PR-R04)"
+    rules: [PR-R01, PR-R03, PR-R04, PR-R06, PR-R07]
+  store_admin_api:
+    kind: http
+    producer: stores
+    consumers: ["btcpay web ui", "server admins"]
+    idempotency: "na: request/response administration endpoints"
+    rules: [ST-R01, ST-R02, ST-R03, ST-R05, ST-R07, ST-R08]
+  chain_payment_events:
+    kind: event
+    producer: nbxplorer
+    consumers: [invoices]
+    idempotency: "Payment detection feeds the InvoiceWatcher, which re-evaluates coverage, expiration and monitoring deadlines idempotently (INV-R07..INV-R11)"
+    on_failure: "Unconfirmed or late payments leave the invoice in its current state; expired invoices that later get paid keep expired status with a paid-late exception (INV-R08)"
+    rules: [INV-R07, INV-R08, INV-R09, INV-R10, INV-R11]
+  webhook_delivery:
+    kind: event
+    producer: webhooks
+    consumers: ["merchant webhook endpoints"]
+    idempotency: "Deliveries are serialized per subscription so events arrive in emission order; redelivery creates a new delivery referencing the original (WH-R06, WH-R07)"
+    on_failure: "Automatic redelivery retries on 5xx, 408, 429 or missing HTTP code with 10s/1m/10m backoff; deliveries record HttpSuccess, HttpError or Failed (WH-R04, WH-R05)"
+    rules: [WH-R02, WH-R03, WH-R04, WH-R05, WH-R06, WH-R07, WH-R08]
+  checkout_screen:
+    kind: screen
+    producer: invoices
+    consumers: ["btcpay customers"]
+    idempotency: "na: checkout renders payment methods filtered by store criteria and invoice state (INV-R05, ST-R02, ST-R05)"
+    rules: [INV-R05, ST-R02, ST-R05]
+external:
+  - "postgresql"
+  - "nbxplorer"
+  - "lightning nodes"
+  - "exchange rate providers"
+  - "btcpay api clients"
+  - "btcpay web ui"
+  - "btcpay customers"
+  - "merchant webhook endpoints"
+  - "server admins"
+structure: "na: upstream solution layout (BTCPayServer/, BTCPayServer.Data/, BTCPayServer.Client/) plus Docker packaging"

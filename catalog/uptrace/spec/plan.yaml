@@ -1,0 +1,156 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go (cmd/uptrace boots the server via uber/fx dependency injection)"
+  api: "HTTP/gRPC handlers for UI, OTLP, Vector, Prometheus and CloudWatch endpoints"
+  metadata_db: "PostgreSQL for users, projects, dashboards, alert config (pkg/org)"
+  telemetry_db: "ClickHouse for spans, traces, span events/links, logs and metrics (LowCardinality hot columns)"
+  frontend: "Vue SPA (out of scope for backend rules)"
+  alerting: "pkg/madalarm in-process alert evaluation with email templates"
+decisions:
+  D01:
+    decision: "Split storage: PostgreSQL for metadata, ClickHouse for telemetry"
+    because: "NF01 separates mutable project/user state from high-volume append-only span data; ClickHouse columnar storage matches trace/metric query patterns"
+    rejected: "Single PostgreSQL for everything, or Elasticsearch for telemetry"
+    accepted_loss: "Two databases to operate, migrate and back up"
+    revisit_when: "Telemetry volume outgrows a single ClickHouse cluster"
+  D02:
+    decision: "Project-scoped ingestion auth via DSN token instead of user sessions or API keys per client"
+    because: "NF02/ACC-R06 let instrumented services ship data without user credentials; tokens are embedded in DSN-style config"
+    rejected: "JWT or basic auth on ingestion endpoints"
+    accepted_loss: "Token leakage grants write access to one project's telemetry stream"
+    revisit_when: "Tenancy requirements demand per-service credentials or ingestion quotas"
+  D03:
+    decision: "Single shared user namespace: every authenticated user sees every project, no per-resource roles"
+    because: "A03 records that the OSS edition deliberately omits RBAC; ACC-R04 encodes it"
+    rejected: "Role-based access control copied from Uptrace Cloud"
+    accepted_loss: "No isolation between teams sharing one OSS instance"
+    revisit_when: "Deployments need team-level project isolation"
+  D04:
+    decision: "Prometheus-compatible remote read/write endpoints alongside native TQL/MQL"
+    because: "ING-R03/ING-R04 and ING-R10 let existing Prometheus/Grafana clients integrate without a collector"
+    rejected: "OTLP-only ingestion with a mandatory collector"
+    accepted_loss: "Two query languages (TQL/MQL plus PromQL pass-through) to maintain"
+    revisit_when: "Native query coverage makes the Prometheus bridge redundant"
+data_model:
+  User:
+    fields: ["id: integer pk", "email: string unique", "password_hash: bcrypt", "name: string", "avatar: string", "notify_by_email: boolean", "auth_token: string"]
+    relations:
+      - {to: Session, kind: one-to-many, via: user_email}
+  Project:
+    fields: ["id: integer pk", "name: string", "token: string dsn", "pinned_attrs: list", "group_by_env: boolean", "prom_compat: boolean"]
+    relations:
+      - {to: Span, kind: one-to-many, via: project_id}
+      - {to: Dashboard, kind: one-to-many, via: project_id}
+      - {to: IngestRequest, kind: one-to-many, via: project_id}
+      - {to: SpanQuery, kind: one-to-many, via: project_id}
+  Session:
+    fields: ["user_email: fk User", "jwt: string", "expires_at: timestamp"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_email}
+  AlertCheck:
+    fields: ["input_values: list numbers", "bounds: min/max", "duration: duration", "firing_for: duration"]
+    relations: []
+  AlertResult:
+    fields: ["firing_count: integer", "firing_for_count: integer", "first_value: number"]
+    relations:
+      - {to: AlertCheck, kind: one-to-one, via: check}
+  IngestRequest:
+    fields: ["project_id: fk Project", "protocol: enum otlp|vector|prometheus|cloudwatch", "payload: bytes"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: IngestBatch, kind: one-to-one, via: request}
+  IngestBatch:
+    fields: ["spans: list", "logs: list", "timeseries: list"]
+    relations:
+      - {to: IngestRequest, kind: many-to-one, via: request}
+  Metric:
+    fields: ["name: string", "type: enum", "unit: string", "attrs: map"]
+    relations: []
+  Dashboard:
+    fields: ["name: string", "project_id: fk Project", "rows: list", "panels: list"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: GridRow, kind: one-to-many, via: dashboard_id}
+  GridRow:
+    fields: ["dashboard_id: fk Dashboard", "panels: list"]
+    relations:
+      - {to: Dashboard, kind: many-to-one, via: dashboard_id}
+  SpanQuery:
+    fields: ["project_id: fk Project", "filter: TQL", "group_by: list", "time_range: range", "pagination: cursor"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: SpanResult, kind: one-to-one, via: query}
+  SpanResult:
+    fields: ["spans: list", "total: integer", "stats: percentiles"]
+    relations: []
+  TraceView:
+    fields: ["trace_id: string", "root_span: Span", "span_tree: nested"]
+    relations:
+      - {to: Trace, kind: many-to-one, via: trace_id}
+  Span:
+    fields: ["id: string", "trace_id: fk Trace", "parent_id: string", "project_id: fk Project", "system: string", "group_id: string", "kind: enum", "name: string", "display_name: string", "time: timestamp micros", "duration: micros", "duration_self: micros", "status_code: enum", "status_message: string", "attrs: map", "events: list", "links: list"]
+    relations:
+      - {to: Trace, kind: many-to-one, via: trace_id}
+      - {to: Project, kind: many-to-one, via: project_id}
+  Trace:
+    fields: ["trace_id: string", "root_span: Span", "spans: list", "services: list", "duration: micros"]
+    relations:
+      - {to: Span, kind: one-to-many, via: trace_id}
+  LogRecord:
+    fields: ["timestamp: timestamp", "severity: enum", "body: string", "trace_id: string", "span_id: string", "attrs: map"]
+    relations:
+      - {to: Trace, kind: many-to-one, via: trace_id}
+contracts:
+  otlp_ingest:
+    kind: http
+    producer: opentelemetry_collectors
+    consumers: ingestion
+    idempotency: "batches are accepted or rejected atomically per ING-R09; retried batches may duplicate spans"
+    rules: [ING-R01, ING-R06, ING-R07, ING-R09]
+  vector_logs_ingest:
+    kind: http
+    producer: vector
+    consumers: ingestion
+    idempotency: "NDJSON lines are parsed independently; partial lines fail the batch per ING-R02/ING-R09"
+    rules: [ING-R02, ING-R06]
+  prometheus_remote_write:
+    kind: http
+    producer: prometheus
+    consumers: ingestion
+    idempotency: "snappy-compressed write requests upsert time series; retries are naturally idempotent per sample timestamp"
+    rules: [ING-R03, ING-R06, ING-R10]
+  prometheus_remote_read:
+    kind: http
+    producer: grafana
+    consumers: ingestion
+    idempotency: "read-only query; repeated calls return the same stored series"
+    rules: [ING-R04, ING-R10]
+  ui_session_api:
+    kind: http
+    producer: web_browser
+    consumers: access
+    idempotency: "JWT cookie sessions expire after 7 days (ACC-R02); login is not idempotent-safe to retry blindly"
+    rules: [ACC-R01, ACC-R02, ACC-R03, ACC-R04]
+  alert_email:
+    kind: job
+    producer: alerts
+    consumers: [smtp_server]
+    idempotency: "firing state is recomputed per evaluation; duplicate sends possible while firing persists"
+    on_failure: "SMTP failure leaves the alert state unchanged; next evaluation retries the notification"
+    rules: [ALT-R04, ALT-R05, ALT-R06]
+external:
+  - opentelemetry_collectors
+  - instrumented_applications
+  - vector
+  - prometheus
+  - grafana
+  - cloudwatch
+  - smtp_server
+  - web_browser
+  - oidc_provider
+structure:
+  - "cmd/uptrace: server entrypoint wired with fx"
+  - "pkg/org: users, projects, sessions in PostgreSQL"
+  - "pkg/tracing, pkg/metrics: ClickHouse telemetry storage and query"
+  - "pkg/madalarm: alert check evaluation and email templates"
+  - "config/: uptrace.yml, ClickHouse and compose examples"

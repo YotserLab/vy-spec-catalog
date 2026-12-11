@@ -1,0 +1,175 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go server (temporalio/temporal) implementing the temporal.api protobuf contract; clients are SDKs in any language"
+  api: "gRPC frontend service exposing StartWorkflowExecution, Signal, Query, Update and admin/operator APIs"
+  roles: "separate Go services frontend, history, matching and worker sharing one persistence layer (service/)"
+  history_store: "append-only history persisted per run via the persistence layer; pluggable backends SQL (postgres/mysql/sqlite), Cassandra and NoSQL (WFX-R09, NF02)"
+  visibility: "standard visibility from SQL/Cassandra and advanced visibility via Elasticsearch/OpenSearch with eventually consistent upserts (NF03, WFX-R12)"
+  task_queues: "matching service dispatches workflow and activity tasks to pollers; sticky queues cached per worker (WFX-R07, WFX-R08)"
+  deployment: "Helm charts and docker-compose; single-process dev mode via temporal server start-dev"
+decisions:
+  D01:
+    decision: "Every workflow state transition is appended to an immutable history event log and executions resume by replaying it"
+    because: "durable execution requires surviving worker and server crashes without losing progress (WFX-R09, NF02)"
+    rejected: "keeping workflow state only in worker memory or a mutable row"
+    accepted_loss: "history grows unboundedly; long runs need continue-as-new to bound it"
+    revisit_when: "history size makes replay latency unacceptable"
+  D02:
+    decision: "Task dispatch is centralized in a matching service with normal and sticky task-queue partitions"
+    because: "workflow-task latency (10s default timeout, NF01) needs sticky caching of workflow state on one worker with fallback to the normal queue (WFX-R07, WFX-R08)"
+    rejected: "letting workers discover each other directly"
+    accepted_loss: "an extra service hop on every task dispatch"
+    revisit_when: "dispatch latency dominates workflow throughput"
+  D03:
+    decision: "Closed-workflow visibility is updated through upserts and is eventually consistent"
+    because: "list and count queries must not block on history writes; upserts keep search indexes decoupled from execution (WFX-R12, NF03)"
+    rejected: "synchronously indexing every history event"
+    accepted_loss: "closed workflows appear in listings only after the upsert lands"
+    revisit_when: "users demand read-your-writes consistency on closed runs"
+  D04:
+    decision: "Persistence is pluggable across SQL, Cassandra and NoSQL stores behind one persistence interface"
+    because: "self-hosted deployments differ in datastore choice and the constraints allow cassandra, postgresql, mysql and sqlite (constraints.infra_allowed)"
+    rejected: "committing to a single datastore"
+    accepted_loss: "every persistence feature must be implemented per backend"
+    revisit_when: "a backend falls behind on a required feature"
+data_model:
+  WorkflowExecution:
+    fields: [namespace, workflow_id, run_id, status, start_time, close_time, history_length, search_attributes]
+    relations:
+    - {to: Namespace, kind: many-to-one, via: namespace}
+    - {to: HistoryEvent, kind: one-to-many, via: run_id}
+    - {to: WorkflowTask, kind: one-to-many, via: run_id}
+    - {to: TaskQueue, kind: many-to-one, via: task_queue}
+    - {to: SearchAttribute, kind: many-to-many, via: search_attributes}
+  WorkflowTask:
+    fields: [task_queue, attempt, scheduled_time, start_to_close_timeout, schedule_to_start_timeout]
+    relations:
+    - {to: TaskQueue, kind: many-to-one, via: task_queue}
+    - {to: WorkflowExecution, kind: many-to-one, via: run_id}
+  TaskQueue:
+    fields: [name, kind, normal_partition, sticky_partition]
+    relations:
+    - {to: WorkflowTask, kind: one-to-many, via: name}
+    - {to: ActivityTask, kind: one-to-many, via: name}
+  HistoryEvent:
+    fields: [event_id, event_type, attributes]
+    relations:
+    - {to: WorkflowExecution, kind: many-to-one, via: run_id}
+  Signal:
+    fields: [signal_name, input, identity, header]
+    relations:
+    - {to: WorkflowExecution, kind: many-to-one, via: run_id}
+  Query:
+    fields: [query_type, args]
+    relations:
+    - {to: WorkflowExecution, kind: many-to-one, via: run_id}
+  WorkflowUpdate:
+    fields: [update_id, name, input, validator_result, outcome]
+    relations:
+    - {to: WorkflowExecution, kind: many-to-one, via: run_id}
+    - {to: HistoryEvent, kind: many-to-one, via: update_id}
+  ExternalWorkflow:
+    fields: [workflow_id, run_id, first_execution_run_id]
+    relations:
+    - {to: WorkflowExecution, kind: many-to-one, via: workflow_id}
+  ActivityTask:
+    fields: [activity_id, activity_type, task_queue, attempt, scheduled_time, timeouts]
+    relations:
+    - {to: TaskQueue, kind: many-to-one, via: task_queue}
+    - {to: WorkflowExecution, kind: many-to-one, via: run_id}
+    - {to: ActivityRetryPolicy, kind: many-to-one, via: timeouts}
+    - {to: ActivityHeartbeat, kind: one-to-one, via: activity_id}
+  ActivityRetryPolicy:
+    fields: [initial_interval, backoff_coefficient, maximum_interval, maximum_attempts, non_retryable_error_types]
+    relations:
+    - {to: ActivityTask, kind: one-to-many, via: timeouts}
+  ActivityHeartbeat:
+    fields: [details, cancel_requested, last_heartbeat_time]
+    relations:
+    - {to: ActivityTask, kind: one-to-one, via: activity_id}
+  Namespace:
+    fields: [id, name, state, description, owner, data, retention_period, history_archival_state, visibility_archival_state, replication_config, config_version]
+    relations:
+    - {to: NamespaceReplicationConfig, kind: one-to-one, via: replication_config}
+    - {to: SearchAttribute, kind: one-to-many, via: id}
+    - {to: WorkflowExecution, kind: one-to-many, via: namespace}
+    - {to: Schedule, kind: one-to-many, via: namespace}
+  NamespaceReplicationConfig:
+    fields: [active_cluster_name, clusters, state, failover_history, cluster_replication_ramps]
+    relations:
+    - {to: Namespace, kind: one-to-one, via: namespace}
+  SearchAttribute:
+    fields: [name, type, namespace_alias]
+    relations:
+    - {to: Namespace, kind: many-to-one, via: namespace_alias}
+    - {to: WorkflowExecution, kind: many-to-many, via: name}
+  Schedule:
+    fields: [schedule_id, namespace, spec, action, policies, state, info]
+    relations:
+    - {to: Namespace, kind: many-to-one, via: namespace}
+    - {to: ScheduleSpec, kind: one-to-one, via: spec}
+    - {to: SchedulePolicies, kind: one-to-one, via: policies}
+    - {to: ScheduleAction, kind: one-to-one, via: action}
+    - {to: ScheduleActionResult, kind: one-to-many, via: schedule_id}
+    - {to: WorkflowExecution, kind: one-to-many, via: workflow_id}
+  ScheduleSpec:
+    fields: [intervals, crons, calendars, skip, jitter]
+    relations:
+    - {to: Schedule, kind: one-to-one, via: spec}
+  SchedulePolicies:
+    fields: [overlap_policy, catchup_window]
+    relations:
+    - {to: Schedule, kind: one-to-one, via: policies}
+  ScheduleAction:
+    fields: [start_workflow, workflow_id, task_queue, workflow_type]
+    relations:
+    - {to: Schedule, kind: one-to-one, via: action}
+    - {to: TaskQueue, kind: many-to-one, via: task_queue}
+    - {to: WorkflowExecution, kind: one-to-many, via: workflow_id}
+  ScheduleActionResult:
+    fields: [scheduled_time, started_time, workflow_id, run_id, status]
+    relations:
+    - {to: Schedule, kind: many-to-one, via: schedule_id}
+    - {to: WorkflowExecution, kind: many-to-one, via: run_id}
+contracts:
+  workflow_lifecycle_api:
+    kind: http
+    producer: sdk_clients
+    consumers: [workflows]
+    idempotency: "StartWorkflowExecution is idempotent per workflow_id under the configured reuse/conflict policies (WFX-R02, WFX-R03, SIG-R05)"
+    rules: [WFX-R01, WFX-R02, WFX-R03, WFX-R04, WFX-R05, WFX-R06, SIG-R05, SIG-R06]
+  task_dispatch:
+    kind: queue
+    producer: workflows
+    consumers: [worker_poller]
+    idempotency: "task attempts are leased; a crashed worker's attempt times out and is retried (WFX-R07, ACT-R02)"
+    on_failure: "missed heartbeats and timeouts mark the attempt timed_out and the retry policy reschedules it (ACT-R02, ACT-R08)"
+    rules: [WFX-R07, WFX-R08, ACT-R01, ACT-R02, ACT-R08]
+  activity_execution:
+    kind: queue
+    producer: activities
+    consumers: [worker_poller]
+    idempotency: "activity execution is at-least-once; callers must make activities idempotent (ACT-R09)"
+    on_failure: "retry policy reschedules failures with exponential backoff until maximum attempts or a non-retryable error fails the activity (ACT-R03, ACT-R04, ACT-R12)"
+    rules: [ACT-R01, ACT-R03, ACT-R04, ACT-R05, ACT-R09, ACT-R12]
+  signal_query_update:
+    kind: http
+    producer: sdk_clients
+    consumers: [signals]
+    idempotency: "queries are read-only; signals and updates append history events only when processed by a workflow task (SIG-R01, SIG-R02)"
+    rules: [SIG-R01, SIG-R02, SIG-R03, SIG-R04, SIG-R07, SIG-R08, SIG-R10]
+  namespace_admin:
+    kind: http
+    producer: operators
+    consumers: [namespaces]
+    idempotency: "namespace updates use config_version guarded writes so concurrent updates conflict instead of overwriting (NSP-R05)"
+    rules: [NSP-R01, NSP-R02, NSP-R03, NSP-R04, NSP-R05, NSP-R06, NSP-R09]
+  schedule_triggers:
+    kind: job
+    producer: schedules
+    consumers: [workflows]
+    idempotency: "each trigger is keyed by scheduled_time; buffered starts run once per recorded action time (SCH-R04, SCH-R05)"
+    on_failure: "missed triggers replay only inside the catchup window; overlap policy decides skip/buffer/cancel/terminate for running workflows (SCH-R03, SCH-R05)"
+    rules: [SCH-R01, SCH-R02, SCH-R03, SCH-R04, SCH-R05, SCH-R07, SCH-R08]
+external: [sdk_clients, worker_poller, operators]
+structure: "Go monorepo: service/{frontend,history,matching,worker}, common/persistence/{sql,cassandra,nosql,visibility}, api/ protobuf definitions, schema/ for datastore migrations"

@@ -1,0 +1,151 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: invoices
+prefix: INV
+summary: Invoice lifecycle for sales, purchase, return and commission invoices with items, party roles, statuses, payment coverage checks and accounting transaction reversal.
+patterns: [state-machine, repository]
+pattern_details:
+  state-machine:
+    roles:
+      context: Invoice
+      states: [PaymentApplication]
+    evidence: ["applications/accounting/src/main/groovy/org/apache/ofbiz/accounting/invoice/InvoiceServicesScript.groovy", "framework/common/src/main/java/org/apache/ofbiz/common/status/StatusWorker.java"]
+    note: "status changes validated against StatusValidChange; paid state derived from PaymentApplication coverage"
+  repository:
+    roles:
+      repository: Delegator
+      queries: [EntityQuery]
+    evidence: ["framework/entity/src/main/java/org/apache/ofbiz/entity/Delegator.java", "framework/entity/src/main/java/org/apache/ofbiz/entity/GenericDelegator.java"]
+    note: "entity engine exposes collection-like persistence over the datamodel"
+entities:
+  Invoice:
+  - invoiceId
+  - invoiceTypeId
+  - partyIdFrom
+  - partyId
+  - roleTypeId
+  - statusId
+  - invoiceDate
+  - dueDate
+  - paidDate
+  - currencyUomId
+  - recurrenceInfoId
+  - billingAccountId
+  InvoiceItem:
+  - invoiceId
+  - invoiceItemSeqId
+  - invoiceItemTypeId
+  - productId
+  - quantity
+  - amount
+  - taxableFlag
+  - uomId
+  InvoiceStatus:
+  - statusId
+  - invoiceId
+  - statusDate
+  - changeByUserLoginId
+  InvoiceRole:
+  - invoiceId
+  - partyId
+  - roleTypeId
+  - percentage
+  AcctgTrans:
+  - acctgTransId
+  - acctgTransTypeId
+  - description
+  - transactionDate
+  - isPosted
+  - postedDate
+  - invoiceId
+  - paymentId
+  AcctgTransEntry:
+  - acctgTransId
+  - acctgTransEntrySeqId
+  - glAccountId
+  - amount
+  - debitCreditFlag
+  - currencyUomId
+  - reconcileStatusId
+states:
+  Invoice: INVOICE_IN_PROCESS -> INVOICE_READY -> INVOICE_APPROVED -> INVOICE_PAID | INVOICE_CANCELLED | INVOICE_WRITEOFF
+permissions:
+  accountant:
+  - create
+  - update
+  - approve
+  - cancel
+  - post
+  order_manager:
+  - create
+  - view
+  system:
+  - create
+  - update
+  - cancel
+rules:
+  INV-R01: Invoice types include SALES_INVOICE, PURCHASE_INVOICE, CUST_RTN_INVOICE, PURC_RTN_INVOICE and COMMISSION_INVOICE, which route receivable versus payable handling.
+  INV-R02: Every invoice is created with status INVOICE_IN_PROCESS and content cannot be changed once it leaves that status.
+  INV-R03: Invoice item sequence ids are 5-digit padded numbers unique within the invoice.
+  INV-R04: The billed party attaches via partyId and roleTypeId, additional parties via InvoiceRole rows with a participation percentage.
+  INV-R05: Invoice dates, currencyUomId, description, referenceNumber and optional recurrenceInfoId are stored on the header; amounts derive from items.
+  INV-R06: When creation completes, the invoice moves to INVOICE_READY, except purchase invoices which stay INVOICE_IN_PROCESS unless the store auto-approve setting applies.
+  INV-R07: Setting an invoice to INVOICE_READY triggers matching payment applications and payment capture by invoice through post-commit handlers.
+  INV-R08: An invoice becomes INVOICE_PAID only when applied receipts and disbursements cover it; voiding or removing payments reverts it to INVOICE_READY.
+  INV-R09: Invoice status transitions are validated against StatusValidChange and recorded in InvoiceStatus history rows.
+  INV-R10: Cancelling an invoice sets INVOICE_CANCELLED, reverses its accounting transactions by copying entries with inverted amounts, and resets order billing links.
+  INV-R11: Return invoices (CUST_RTN_INVOICE, PURC_RTN_INVOICE) are generated from return items and adjustments with mapped invoice item types.
+  INV-R12: Accounting transactions post AcctgTransEntry rows per GL account with debitCreditFlag, currency, due date and reconcile status, and are marked posted with isPosted and postedDate.
+  INV-R13: Invoice item types resolve per invoice type through the InvoiceItemTypeMap so the same return reason maps to the right item type.
+use_cases:
+  INV-UC01:
+    priority: P1
+    story: Completing an order produces a sales invoice ready for payment
+    rules:
+    - ORD-R09
+    - INV-R02
+    - INV-R03
+    - INV-R06
+    acceptance:
+    - Given a completed order, when the order invoice is created, then the invoice starts INVOICE_IN_PROCESS with padded item sequence ids
+    - Given all invoice content is in place, when creation finishes, then the status becomes INVOICE_READY
+  INV-UC02:
+    priority: P1
+    story: Customer payment covers the invoice and it is marked paid
+    rules:
+    - INV-R07
+    - INV-R08
+    - PMT-R06
+    acceptance:
+    - Given an INVOICE_READY sales invoice, when a receipt payment application covers the full amount, then checkPaymentInvoices sets the status to INVOICE_PAID
+    - Given a partially paid invoice, when more applications arrive, then it stays unpaid until fully covered
+  INV-UC03:
+    priority: P1
+    story: Accountant cancels an unpaid invoice
+    rules:
+    - INV-R09
+    - INV-R10
+    acceptance:
+    - Given an unpaid invoice, when it is cancelled, then its status becomes INVOICE_CANCELLED and its accounting transactions are reversed
+    - Given a cancelled commission invoice, when the cancel commits, then its invoice item associations are removed
+  INV-UC04:
+    priority: P2
+    story: System generates a customer return invoice from an approved return
+    rules:
+    - INV-R11
+    - INV-R13
+    - RTN-R07
+    acceptance:
+    - Given a completed return with items and adjustments, when the return invoice is generated, then it uses CUST_RTN_INVOICE with mapped item types
+  INV-UC05:
+    priority: P2
+    story: Accountant posts an accounting transaction to the ledger
+    rules:
+    - INV-R12
+    acceptance:
+    - Given an invoice or payment event, when its accounting transaction posts, then balanced debit and credit entries per GL account are created and marked posted
+edge_cases:
+- Invoice edited after leaving INVOICE_IN_PROCESS -> INV-R02
+- Payment coverage removed after invoice marked paid -> INV-R08
+- Purchase invoice auto-approval depends on store setting -> INV-R06
+- Invoice cancelled with linked order billing -> INV-R10

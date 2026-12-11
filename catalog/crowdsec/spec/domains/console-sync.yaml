@@ -1,0 +1,100 @@
+domain: console-sync
+prefix: CON
+summary: 'Outbound synchronization with Crowdsec services: CAPI pulls the community blocklist and allowlists while pushing alerts, and PAPI syncs decisions for enrolled machines.'
+patterns: [embedded-queue, observer]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: apic.alertToPush
+      worker: apic.Push
+      scheduler: [time.Ticker, currentPushSchedule]
+    evidence: ["pkg/apiserver/apic.go"]
+    note: "alerts accumulate in a buffered channel/cache and a ticker-driven routine pushes them to CAPI under a cooldown"
+  observer:
+    roles:
+      subject: papi
+      listeners: [LongPollClient]
+    evidence: ["pkg/longpollclient/client.go", "pkg/apiserver/papi.go"]
+    note: "PAPI long-poll emits Event values on a channel that enrolled machines consume as they arrive"
+entities:
+  ConsoleCredentials:
+  - login
+  - machine_id
+  - enrolled
+  - token
+  CommunityBlocklist:
+  - origin
+  - scenario
+  - decisions
+  - pull_cursor
+  AllowlistLink:
+  - id
+  - name
+  - content
+states:
+  ConsoleCredentials: unenrolled -> enrolled -> revoked
+  CommunityBlocklist: stale -> updated
+permissions:
+  operator:
+  - configure_console_sync
+  - read_sync_state
+  capi_service:
+  - serve_blocklist
+  - receive_alerts
+  papi_console:
+  - receive_decision_sync
+rules:
+  CON-R01: The CAPI client authenticates with console credentials; when the machine is not enrolled, decision synchronization is disabled but alert push may still run.
+  CON-R02: The community blocklist is pulled from CAPI links; each update replaces older decisions of the same origin and value inside one transaction.
+  CON-R03: Community decisions whose values are locally allowlisted or whitelisted are filtered out before insertion.
+  CON-R04: Alerts are pushed to CAPI as signals honoring per-scenario trust and console sharing configuration; oversized batches are split by item count and byte size.
+  CON-R05: Console allowlists are pulled and applied both to new alerts and retroactively to existing decisions.
+  CON-R06: Deleted local decisions are propagated to the console through a dedicated channel so remote copies expire consistently.
+  CON-R07: PAPI syncs decisions and alerts for machines enrolled in a console, forwarding deletions through the same channel.
+  CON-R08: Pull scheduling uses randomized intervals so many instances do not synchronize in lockstep.
+  CON-R09: Console-synced alerts keep their origin markers so the UI can distinguish community decisions from local ones.
+  CON-R10: The sync state, enrollment status and last pull cursors are persisted so restarts resume without reprocessing.
+use_cases:
+  CON-UC01:
+    priority: P1
+    story: Instance pulls the community blocklist and enforces it locally
+    rules:
+    - CON-R01
+    - CON-R02
+    - CON-R03
+    acceptance:
+    - Given valid console credentials, when the blocklist pull runs, then community decisions are stored and older same-value entries are replaced atomically
+    - Given a community decision for an allowlisted IP, when applied, then it is filtered out
+  CON-UC02:
+    priority: P1
+    story: Instance shares alerts with the console while respecting privacy config
+    rules:
+    - CON-R04
+    - CON-R09
+    acceptance:
+    - Given generated alerts, when the push runs, then they are sent as signals filtered by scenario trust and sharing configuration
+    - Given a batch exceeding size limits, when sent, then it is split into compliant chunks
+  CON-UC03:
+    priority: P2
+    story: Operator configures console enrollment and allowlist sync
+    rules:
+    - CON-R01
+    - CON-R05
+    - CON-R07
+    acceptance:
+    - Given an enrolled machine, when PAPI sync runs, then decisions and alerts propagate to the console including deletions
+    - Given console allowlists, when pulled, then they suppress matching alerts and expire matching decisions
+  CON-UC04:
+    priority: P3
+    story: Fleet of instances avoids synchronized pulls
+    rules:
+    - CON-R08
+    - CON-R10
+    acceptance:
+    - Given many instances on the same schedule, when pulls are computed, then randomized jitter spreads them over time
+    - Given a restart, when sync resumes, then persisted cursors prevent reprocessing already-synced items
+edge_cases:
+- A machine not enrolled in the console skips PAPI sync but keeps local enforcement -> CON-R01
+- Community decisions are deduplicated per origin and value inside the update transaction -> CON-R02
+- Alerts pushed to CAPI carry scenario trust so the console can weight community vs local signals -> CON-R04
+- Local allowlist edits trigger a retroactive pass over stored decisions -> CON-R05

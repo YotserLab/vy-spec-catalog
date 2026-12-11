@@ -1,0 +1,74 @@
+domain: incidents
+prefix: INC
+summary: Incidents correlated from alerts by CEL rules with grouping, thresholds, naming templates, merging and resolution policies.
+patterns: [state-machine, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      entity: Incident
+      states: [FIRING, RESOLVED, ACKNOWLEDGED, MERGED, DELETED]
+    evidence: ["keep/api/models/db/incident.py", "keep/api/bl/incidents_bl.py"]
+    note: "IncidentStatus enum tracks lifecycle including merged-into and deleted terminal states"
+  embedded-queue:
+    roles:
+      queue: arq
+      worker: process_incident_task
+    evidence: ["keep/api/tasks/process_incident_task.py"]
+    note: "incident correlation runs as a queued background task per event batch"
+entities:
+  Incident: [id, tenantId, runningNumber, status, severity, forcedSeverity, userGeneratedName, generatedSummary, assignee, ruleId, ruleFingerprint, resolveOn, alertsCount, affectedServices, sources, incidentType, isVisible, isPredicted, isCandidate, mergedIntoIncidentId, mergedAt, mergedBy]
+  AlertToIncident: [alertId, incidentId, tenantId, timestamp, isCreatedByAi]
+  Rule: [id, tenantId, name, definitionCel, timeframe, groupingCriteria, threshold, createOn, resolveOn, incidentNameTemplate, incidentPrefix, requireApprove, multiLevel, isDeleted]
+states:
+  Incident: "firing -> acknowledged | resolved | merged | deleted"
+permissions:
+  admin: [create, read, update, delete, merge, assign, manage_rules]
+  noc: [read, update, assign, merge]
+rules:
+  INC-R01: A rule matches an alert when its CEL definition evaluates true against the alert payload.
+  INC-R02: Alerts are grouped into incidents by a rule fingerprint computed from the rule's grouping criteria fields.
+  INC-R03: An incident stays invisible until the number of firing alerts reaches the rule threshold; create_on=any makes it visible on the first alert while all requires every rule group matched.
+  INC-R04: A rule with require_approve keeps the incident hidden until a human approves it.
+  INC-R05: The incident resolves automatically according to resolve_on - all alerts resolved, first resolved, last resolved or never.
+  INC-R06: Manually changing an incident to resolved sets its end time; changing to resolved or acknowledged enriches all linked alert fingerprints with the status.
+  INC-R07: Changing incident status self-assigns the acting user as assignee and writes audit records for assign and status change.
+  INC-R08: The incident name comes from incident_name_template where {{ alert.field }} placeholders merge distinct values across linked alerts; incident_prefix prepends PREFIX-runningNumber.
+  INC-R09: running_number is a per-tenant auto-incrementing sequence assigned at creation.
+  INC-R10: Incidents are typed manual, ai, rule or topology depending on what created them.
+  INC-R11: Merging sets merged_into_incident_id, merged_at and merged_by on the source incident and marks it merged.
+  INC-R12: Deleting an incident is a hard delete that removes it and its alert links and emits a deleted workflow event.
+  INC-R13: Each alert linked to an incident updates last-seen and the incident's affected services and sources.
+  INC-R14: Alerts carrying previous_status maintenance skip incident creation when they predate the last resolved alert of the same fingerprint.
+  INC-R15: When an alert resolves, incidents linked to it are re-evaluated and may auto-resolve.
+use_cases:
+  INC-UC01:
+    priority: P1
+    story: Rule creates an incident when threshold of grouped alerts is reached
+    rules: [INC-R01, INC-R02, INC-R03, INC-R09]
+    acceptance:
+      - "Given a rule grouping by host with threshold 3, when 3 firing alerts for one host arrive, then a visible incident is created with the next running number"
+      - "Given fewer alerts than the threshold, when they arrive, then the incident stays invisible"
+  INC-UC02:
+    priority: P1
+    story: Incident auto-resolves when all alerts resolve
+    rules: [INC-R05, INC-R15]
+    acceptance:
+      - "Given an incident with resolve_on all, when the last linked alert resolves, then the incident status becomes resolved"
+      - "Given resolve_on never, when all alerts resolve, then the incident stays firing"
+  INC-UC03:
+    priority: P1
+    story: Analyst acknowledges and assigns an incident
+    rules: [INC-R06, INC-R07]
+    acceptance:
+      - "Given a firing incident, when an analyst sets it acknowledged, then linked alerts are enriched and the analyst becomes assignee"
+  INC-UC04:
+    priority: P2
+    story: Two incidents are merged into one
+    rules: [INC-R11]
+    acceptance:
+      - "Given two firing incidents, when one is merged into the other, then the source is marked merged with merged_by and merged_at"
+edge_cases:
+  - "Rule CEL invalid on an alert -> INC-R01"
+  - "Alert resolves during maintenance recovery -> INC-R14"
+  - "Incident deleted while alerts linked -> INC-R12"
+  - "Template variable missing on alerts -> INC-R08"

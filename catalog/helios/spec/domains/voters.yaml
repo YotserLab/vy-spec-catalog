@@ -1,0 +1,84 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: voters
+prefix: VOT
+summary: "Voter roster management: CSV/TSV voter file upload and background processing, account and password voters, aliases, eligibility rules, open registration, voter modification limits and voter listing."
+patterns: [embedded-queue, plugin-architecture]
+pattern_details:
+  embedded-queue:
+    roles:
+      jobs: [voter_file_process, notify_admin_opted_out_voters]
+      queue: django_tasks
+    evidence: ["helios/tasks.py"]
+    note: "uploaded voter files are parsed by a queued task stamping processing_started_at/finished_at on VoterFile"
+  plugin-architecture:
+    roles:
+      registry: AUTH_SYSTEMS
+      plugins: [password, google, facebook, github, gitlab, cas, linkedin, yahoo, ldap]
+      capabilities: [check_constraint, list_categories, generate_constraint, send_message, update_status]
+    evidence: ["helios_auth/auth_systems/__init__.py", "helios/models.py", "helios/views.py"]
+    note: "auth modules registered by name; optional capabilities detected via hasattr drive eligibility constraints and voter types"
+entities:
+  Voter: [uuid, election, user, voter_login_id, voter_password, voter_name, voter_email, alias, vote, vote_hash, cast_at]
+  VoterFile: [election, voter_file_content, uploaded_at, processing_started_at, processing_finished_at, num_voters, num_skipped]
+states:
+  VoterFile: uploaded -> processing -> processed
+  Voter: registered -> voted -> removed
+permissions:
+  election_admin: [upload_voter_file, delete_voter, clear_voters, list_voters, download_voter_csv, email_voters]
+  voter: [view_own_ballots, vote]
+  public_visitor: [list_voters_when_election_public, list_cast_ballots_when_election_public]
+rules:
+  VOT-R01: A voter file is parsed as CSV or tab-separated text; each row needs at least an auth-system type in column one and a voter id in column two, with optional email in column three and display name in column four, and rows with fewer than two fields are skipped.
+  VOT-R02: Password-type voters get no user account and receive a randomly generated password; other voter types resolve or create a user keyed by auth system and user id.
+  VOT-R03: Rows already on the voter list, listed twice in the file, or skipped for opt-out are not added; num_voters counts only newly created voters and num_skipped counts the rest.
+  VOT-R04: A voter whose email is on the opt-out list is never added, and the skipped opted-out voters are reported to the election admin by email.
+  VOT-R05: When the election uses voter aliases, each new voter receives the next sequential alias of the form V plus a number, assigned under a row lock on the election.
+  VOT-R06: Voter uploads, single deletions and clearing the whole roster are forbidden once tallying has started or an encrypted tally exists.
+  VOT-R07: Deleting a voter who has cast a vote notifies that voter by email and writes an election log entry; deleting a voter who has not voted after freeze is only logged.
+  VOT-R08: Clearing voters deletes every voter of an unfrozen election and logs how many were removed.
+  VOT-R09: With open registration, an eligible logged-in user reaching ballot confirmation is registered automatically; password-type users can never self-register into an election.
+  VOT-R10: Eligibility is evaluated only while registration is open; a user is eligible when any eligibility case matches their auth system, and an election with no eligibility list admits any non-password user.
+  VOT-R11: Voter rosters, per-voter ballots and the cast-ballot list are exposed as JSON to anyone who can view the election, including anonymous visitors of public elections.
+  VOT-R12: A voter's current vote is replaced only by a cast vote with a later cast_at; older re-casts never overwrite it.
+  VOT-R13: A voter password is generated once from an unambiguous alphabet and can never be regenerated for the same voter.
+  VOT-R14: The voter CSV export is visible to anyone who can view the election; non-admins see name, voter type, alias, ballot tracker and cast time while login id and email columns appear only for admins, and an optional text query narrows the rows.
+  VOT-R15: The eligibility endpoint accepts POST only from election admins, refuses private elections, and maps closed, open or limited registration onto openreg plus an optional single auth-system constraint; unlike the dedicated registration toggle it does not check whether the election is frozen.
+use_cases:
+  VOT-UC01:
+    priority: P1
+    story: Admin uploads a voter file and voters are created in bulk
+    rules: [VOT-R01, VOT-R02, VOT-R03, VOT-R04]
+    acceptance:
+      - "Given a valid CSV with auth type, id, email and name columns, when the admin confirms the upload, then a background task creates one voter per new row and reports the count to the admin"
+      - "Given a row whose voter already exists in the election, when the file is processed, then the row is skipped and counted in num_skipped"
+      - "Given a password voter row with an invalid email, when the file is previewed, then processing reports the file as unprocessable"
+  VOT-UC02:
+    priority: P1
+    story: Eligible users register themselves in an open election
+    rules: [VOT-R09, VOT-R10]
+    acceptance:
+      - "Given an open-registration election with no eligibility list, when a logged-in non-password user reaches ballot confirmation, then a voter record is created automatically"
+      - "Given a closed-registration election, when a user tries to register, then the request is forbidden"
+      - "Given a password-type user, when they try to self-register in another election, then registration is refused"
+  VOT-UC03:
+    priority: P2
+    story: Admin maintains the roster before tallying starts
+    rules: [VOT-R05, VOT-R06, VOT-R07, VOT-R08]
+    acceptance:
+      - "Given an unfrozen election with aliases enabled, when voters are added, then they receive sequential V-numbered aliases"
+      - "Given tallying has started, when the admin tries to upload or delete voters, then the operation is denied"
+      - "Given a voter who already voted, when the admin deletes them, then the voter is emailed that their vote was removed and the event is logged"
+  VOT-UC04:
+    priority: P2
+    story: Public observes who cast ballots in a public election
+    rules: [VOT-R11, VOT-R12]
+    acceptance:
+      - "Given a public frozen election, when an anonymous visitor lists cast ballots, then they see the last cast vote per voter ordered by cast time"
+      - "Given a voter who cast twice, when their votes are listed, then both cast votes remain as history while only the latest counts"
+edge_cases:
+- Excel tab-separated exports are detected by a leading auth-type-plus-tab first line and parsed with tab delimiter -> VOT-R01
+- Case-insensitive auth systems like GitHub match existing users case-insensitively so uploads never create case-only duplicates -> VOT-R02
+- Requeued voter file processing finds processing_finished_at set and returns early instead of double counting -> VOT-R03
+- Opted-out voters skipped during file processing are emailed to the admin separately from the success count -> VOT-R04
+- The eligibility endpoint lacks the frozen check that the dedicated registration toggle has, so open registration can still be changed after freeze through it -> VOT-R15

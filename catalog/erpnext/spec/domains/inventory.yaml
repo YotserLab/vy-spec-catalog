@@ -1,0 +1,103 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: inventory
+prefix: INV
+summary: Item master, warehouse hierarchy, perpetual stock ledger with valuation and serial/batch tracking, and material requests driving replenishment.
+patterns: [category-tree, event-sourcing, embedded-queue, template-method]
+pattern_details:
+  category-tree:
+    roles:
+      node: [Warehouse, ItemGroup]
+      parent: [parent_warehouse, parent_item_group]
+      machinery: NestedSet
+    evidence: ["erpnext/stock/doctype/warehouse/warehouse.py", "erpnext/setup/doctype/item_group/item_group.py"]
+    note: "warehouses and item groups are nested-set trees; group warehouses aggregate stock of their children"
+  event-sourcing:
+    roles:
+      log: StockLedgerEntry
+      projection: Bin
+      cancellation: is_cancelled
+    evidence: ["erpnext/stock/doctype/stock_ledger_entry/stock_ledger_entry.py", "erpnext/stock/doctype/repost_item_valuation/repost_item_valuation.py"]
+    note: "stock and valuation derive from append-only SLE rows; cancellations flag is_cancelled and RepostItemValuation recomputes future entries"
+  embedded-queue:
+    roles:
+      broker: "frappe.enqueue"
+      jobs: [enqueue_reposting_entry, enqueue_parallel_reposting, run_parallel_reposting]
+    evidence: ["erpnext/stock/doctype/repost_item_valuation/repost_item_valuation.py", "erpnext/hooks.py"]
+    note: "repost jobs enqueue per entry and run via scheduler_events cron"
+  template-method:
+    roles:
+      abstract: StockController
+      concrete: [DeliveryNote, PurchaseReceipt, StockEntry]
+    evidence: ["erpnext/controllers/stock_controller.py"]
+    note: "StockController fixes the sl_entries/gl_entries posting skeleton for all stock vouchers"
+entities:                   # Entity: [fields]
+  Item: [item_code, item_name, item_group, stock_uom, is_stock_item, has_variants, variant_of, is_purchase_item, is_sales_item, is_customer_provided_item, has_serial_no, has_batch_no, valuation_method, opening_stock, valuation_rate, company]
+  ItemUOM: [uom, conversion_factor]
+  Warehouse: [name, warehouse_name, parent_warehouse, is_group, warehouse_type, company, account, default_in_transit_warehouse, disabled]
+  StockLedgerEntry: [item_code, warehouse, posting_date, posting_time, actual_qty, qty_after_transaction, valuation_rate, stock_value, stock_value_difference, voucher_type, voucher_no, is_cancelled, batch_no, serial_no, serial_and_batch_bundle]
+  MaterialRequest: [name, material_request_type, transaction_date, schedule_date, status, transfer_status, per_ordered, per_received, items, company]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  MaterialRequest: "Draft -> Stopped | Cancelled | Pending | Partially Ordered | Ordered | Transferred | Issued | Received | Partially Received"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  stock_user: [create, read, update, submit, cancel]
+  admin: [configure_settings]
+  system: [post_ledger, recompute_status]
+rules:
+  INV-R01: "Item code is required, unique, becomes the document name and is stripped of whitespace; item group and stock unit of measure are mandatory on every item."
+  INV-R02: "The is_stock_item flag separates stock-tracked items from service or description-only items; only stock items post stock ledger entries."
+  INV-R03: "Valuation method is one of FIFO, Moving Average, LIFO or Standard Cost per item and company, and the current valuation rate is recomputed from ledger postings."
+  INV-R04: "Each item lists its usable units of measure with positive conversion factors; the stock UOM must have conversion factor exactly 1 and is auto-added when missing."
+  INV-R05: "Opening stock requires a stock item with positive quantity, a valuation rate and a default warehouse resolved from Item Default or the company default; a stock ledger entry is posted on save."
+  INV-R06: "A customer-provided item cannot be marked as a purchase item and cannot carry a valuation rate."
+  INV-R07: "Item templates with has_variants cannot hold stock; variant items generated from the template carry the stock fields and their item code is derived from template and attribute values."
+  INV-R08: "Warehouses form a tree through parent_warehouse where the parent must be a group in the same company, and a warehouse with existing stock ledger entries cannot be converted to a group nor have children removed."
+  INV-R09: "A warehouse cannot be disabled while it holds stock, and a default in-transit warehouse must be of type Transit, non-group and belong to the same company."
+  INV-R10: "Every stock movement posts an immutable Stock Ledger Entry carrying actual quantity sign, running qty_after_transaction, valuation rate, stock value difference and voucher reference; an individual ledger entry cannot be cancelled, only its source voucher."
+  INV-R11: "Ledger posting date must fall inside the company's fiscal year, and back-dated postings before the last transaction for the same item and warehouse are rejected unless the acting user holds the Stock Settings role allowed for back-dated transactions."
+  INV-R12: "Outward stock movements for serial- or batch-tracked items must reference the serial/batch through a bundle, and serial numbers validate that their last inward inventory dimensions match the transaction dimensions."
+  INV-R13: "Negative stock is rejected when the transaction would drive the warehouse balance below zero, unless the Stock Settings allow_negative_stock flag permits it; group warehouses never accept direct postings."
+  INV-R14: "Material Request types are Purchase, Material Transfer, Material Issue, Manufacture, Subcontracting and Customer Provided, and its status derives from per_ordered and per_received: Pending, Partially Ordered, Ordered, Partially Received, Received, Transferred or Issued."
+  INV-R15: "Purchase-type material requests cannot be submitted for items without a default supplier, stopped requests reject new order quantities, and transfer status progresses Not Started -> In Transit -> Completed for material transfers."
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  INV-UC01:
+    priority: P1
+    story: Stock user receives stock and the ledger reflects it
+    rules: [INV-R02, INV-R10]
+    acceptance:
+      - "Given a submitted purchase receipt for a stock item, when the stock ledger is posted, then an entry with positive actual_qty and updated qty_after_transaction exists"
+      - "Given an attempt to cancel a single Stock Ledger Entry, when submitted, then the operation is rejected and the voucher must be cancelled"
+  INV-UC02:
+    priority: P1
+    story: Stock user cannot oversell stock
+    rules: [INV-R13]
+    acceptance:
+      - "Given 5 units on hand and allow_negative_stock disabled, when a delivery of 6 units posts, then the transaction is rejected"
+      - "Given a group warehouse, when a stock entry targets it, then the posting is blocked"
+  INV-UC03:
+    priority: P1
+    story: Stock user tracks serial numbers on outward movement
+    rules: [INV-R12]
+    acceptance:
+      - "Given a serial-tracked item delivered without a serial and batch bundle, when the delivery note is submitted, then validation fails"
+      - "Given a serial whose last inward dimension differs from the selected warehouse dimension, when posting, then the entry is rejected"
+  INV-UC04:
+    priority: P2
+    story: Purchase user raises a material request that drives ordering
+    rules: [INV-R14, INV-R15]
+    acceptance:
+      - "Given a Purchase material request for an item without default supplier, when submitted, then validation fails"
+      - "Given a submitted purchase request partially ordered, when status recomputes, then it becomes Partially Ordered"
+  INV-UC05:
+    priority: P2
+    story: Admin structures warehouses and items
+    rules: [INV-R01, INV-R08, INV-R09]
+    acceptance:
+      - "Given a warehouse with stock ledger entries, when converting it to a group, then the operation is rejected"
+      - "Given a leaf warehouse with a stock balance, when disabling it, then validation fails"
+edge_cases:                 # "situation -> INV-R01" (each one points to a rule)
+  - "Back-dated posting before last transaction by unauthorized user -> INV-R11"
+  - "Opening stock without valuation rate -> INV-R05"
+  - "Posting to group warehouse -> INV-R13"
+  - "Serial number moved to different inventory dimension -> INV-R12"
+  - "Item template used directly for stock -> INV-R07"

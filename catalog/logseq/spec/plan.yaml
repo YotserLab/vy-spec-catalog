@@ -1,0 +1,147 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  core: "Clojure/ClojureScript deps/ modules implementing the entity graph as datoms on a datascript fork"
+  frontend: "React UI (Reagent/Hiccup) inside Electron desktop and Capacitor mobile shells"
+  database: "in-memory datom store (datascript fork); optional persistence via db-sync worker and D1"
+  sync: "optional self-hosted Logseq Sync server for multi-device replication"
+  storage: "markdown files for file-graph compatibility and graph database files"
+decisions:
+  D01:
+    decision: "Pages, blocks, journals, properties and classes are stored as datom entities in one polymorphic entity model"
+    because: "every content type shares the same refs, ordering and class-tag mechanics, so a single store serves pages, queries and properties (GRP-R01, GRP-R02, NF03)"
+    rejected: "a normalized relational schema with per-type tables"
+    accepted_loss: "queries must be compiled to Datalog instead of plain SQL"
+    revisit_when: "Datalog evaluation becomes the bottleneck on large graphs"
+  D02:
+    decision: "Sibling order uses fractional-indexing string keys generated between neighbors"
+    because: "inserts and moves never renumber existing siblings, keeping concurrent edits cheap (NF02, OUT-R11)"
+    rejected: "integer positions with bulk reordering on every move"
+    accepted_loss: "order keys are opaque strings that cannot be compared numerically"
+    revisit_when: "ordering collisions or key-length growth are observed"
+  D03:
+    decision: "The graph is local-first and owned by the local user; sync is an optional replication layer"
+    because: "privacy and offline use are core product values; no account system gates content (A02)"
+    rejected: "mandatory server-side accounts and hosted databases"
+    accepted_loss: "conflict resolution is deferred to the sync layer"
+    revisit_when: "multi-device conflict reports become frequent"
+  D04:
+    decision: "Schema migrations are gated by a major.minor version stored inside the graph"
+    because: "each graph upgrades independently and offline devices cannot be reached for coordinated migration (NF04, GRP-R10)"
+    rejected: "external migration registry coupled to app releases"
+    accepted_loss: "migration code must ship inside every graph copy"
+    revisit_when: "graph formats diverge across released versions"
+data_model:
+  Graph:
+    fields: [id, schema_version, storage_backend]
+    relations:
+    - {to: Entity, kind: one-to-many, via: uuid}
+  Entity:
+    fields: [uuid, entity_type, name, title, tags, parent, page, order, created_at, updated_at, deleted_at, deleted_by_ref, original_parent, original_page, original_order]
+    relations:
+    - {to: Page, kind: many-to-one, via: page}
+    - {to: Entity, kind: many-to-one, via: parent}
+    - {to: RecyclePage, kind: many-to-one, via: deleted_by_ref}
+  JournalEntity:
+    fields: [uuid, journal_day, title_format]
+    relations:
+    - {to: Entity, kind: one-to-one, via: uuid}
+  FileEntity:
+    fields: [path, content, size, last_modified_at]
+    relations: []
+  Class:
+    fields: [uuid, title, extends, properties, built_in, private]
+    relations:
+    - {to: TagAttachment, kind: one-to-many, via: class}
+    - {to: Property, kind: one-to-many, via: classes}
+  TagAttachment:
+    fields: [entity, class, tags]
+    relations:
+    - {to: Entity, kind: many-to-one, via: entity}
+    - {to: Class, kind: many-to-one, via: class}
+  Page:
+    fields: [uuid, title, name, parent, order, journal_day, alias, tags]
+    relations:
+    - {to: Page, kind: many-to-one, via: parent}
+    - {to: Block, kind: one-to-many, via: page}
+    - {to: NamespacePage, kind: one-to-many, via: parent}
+    - {to: Entity, kind: one-to-one, via: uuid}
+  NamespacePage:
+    fields: [uuid, title, parent]
+    relations:
+    - {to: Page, kind: many-to-one, via: parent}
+  Block:
+    fields: [uuid, title, content, parent, page, order, collapsed, created_from_property]
+    relations:
+    - {to: Block, kind: many-to-one, via: parent}
+    - {to: Page, kind: many-to-one, via: page}
+    - {to: Property, kind: many-to-one, via: created_from_property}
+    - {to: PageBlock, kind: one-to-one, via: uuid}
+  PageBlock:
+    fields: [uuid, title, parent, order]
+    relations:
+    - {to: PageBlock, kind: many-to-one, via: parent}
+  JournalPage:
+    fields: [uuid, journal_day, title, name, blocks]
+    relations:
+    - {to: Page, kind: one-to-one, via: uuid}
+    - {to: Block, kind: many-to-many, via: blocks}
+  JournalClass:
+    fields: [uuid, title_format]
+    relations:
+    - {to: Class, kind: one-to-one, via: uuid}
+  Property:
+    fields: [uuid, ident, title, type, cardinality, public, hide, view_context, closed_values, default_value, classes]
+    relations:
+    - {to: Class, kind: many-to-many, via: classes}
+    - {to: PropertyValue, kind: one-to-many, via: uuid}
+    - {to: Block, kind: one-to-many, via: created_from_property}
+  PropertyValue:
+    fields: [uuid, value, title, created_from_property, order]
+    relations:
+    - {to: Property, kind: many-to-one, via: created_from_property}
+  Query:
+    fields: [id, title, query, collapsed, result_count]
+    relations:
+    - {to: SimpleQueryRule, kind: one-to-many, via: id}
+  SimpleQueryRule:
+    fields: [operator, operands, datalog_rule]
+    relations: []
+  RecyclePage:
+    fields: [uuid, title, hidden, built_in]
+    relations:
+    - {to: Entity, kind: one-to-many, via: deleted_by_ref}
+contracts:
+  datalog_query_pipeline:
+    kind: http
+    producer: queries
+    consumers: [graph, outliner, pages]
+    idempotency: "queries are read-only evaluations; identical DSL/Datalog input yields identical results (QRY-R10)"
+    rules: [QRY-R01, QRY-R04, QRY-R10, QRY-R11]
+  simple_query_dsl:
+    kind: http
+    producer: queries
+    consumers: [graph]
+    idempotency: "DSL filters compile deterministically into datom rules, so re-evaluation is side-effect free (QRY-R02, QRY-R05, NF03)"
+    rules: [QRY-R02, QRY-R03, QRY-R05, QRY-R06, QRY-R07]
+  outliner_transactions:
+    kind: http
+    producer: outliner
+    consumers: [graph]
+    idempotency: "each save applies as one atomic transaction; retries on the same uuid are rejected, not duplicated (OUT-R01, NF01)"
+    rules: [OUT-R01, OUT-R08, OUT-R09, OUT-R12, GRP-R09]
+  graph_sync_replication:
+    kind: event
+    producer: graph
+    consumers: [db_sync]
+    idempotency: "datom-level ops carry uuids and timestamps so replays converge to the same graph state (GRP-R12)"
+    on_failure: "failed sync pushes are retried on reconnect; unresolved conflicts surface as divergent entity versions for manual resolution (GRP-R09)"
+    rules: [GRP-R01, GRP-R09, GRP-R12]
+  graph_migrations:
+    kind: job
+    producer: graph
+    consumers: [graph]
+    idempotency: "migrations are gated by the stored major.minor version and apply at most once per version step (NF04, GRP-R10)"
+    on_failure: "a failed migration leaves the graph at its previous version so the next open retries the same step (GRP-R10)"
+    rules: [GRP-R10, GRP-R12]
+external: [db_sync, sync_server]
+structure: "deps/{db,outliner,graph-parser,graph-lifecycle,db-sync,common}, src/{main,electron,resources}; Clojure(Script) monorepo with bb.edn tasks"

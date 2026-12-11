@@ -1,0 +1,99 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: runs
+prefix: RUN
+summary: Workflow and task run lifecycle, DAG scheduling, retries with backoff, cancellation, replay, idempotency and child workflows in Hatchet.
+patterns: [state-machine, repository, event-sourcing, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      context: WorkflowRun
+      states: [PENDING, QUEUED, RUNNING, SUCCEEDED, FAILED, CANCELLING, CANCELLED, BACKOFF]
+      impls: [V1TaskStatus]
+    evidence: ["sql/schema/v0.sql", "pkg/enums/subsets.gen.go", "pkg/scheduling/v1/scheduler.go"]
+    note: "WorkflowRunStatus is a Postgres enum; task runs narrow to V1TaskStatus QUEUED/RUNNING/COMPLETED/FAILED/CANCELLED"
+  repository:
+    roles:
+      store: Repository
+      impls: [TasksRepository, DurableEventsRepository, DispatcherRepository, SchedulerRepository]
+    evidence: ["pkg/repository/repository.go", "pkg/repository/durable_events.go", "pkg/repository/dispatcher.go"]
+    note: "single Repository interface exposes per-aggregate repositories over sqlc queries"
+  event-sourcing:
+    roles:
+      log: durable_events
+      projector: IngestDurableTaskEvent
+    evidence: ["pkg/repository/durable_events.go", "pkg/repository/mq.go"]
+    note: "task lifecycle is driven by durable events ingested into an append-only log and replayed by the engine"
+  embedded-queue:
+    roles:
+      scheduler: scheduler
+      jobs: [queuer, worker]
+    evidence: ["pkg/scheduling/v1/scheduler.go", "pkg/scheduling/v1/queuer.go", "pkg/scheduling/v1/worker.go"]
+    note: "the engine schedules and dispatches task runs in-process against Postgres"
+entities:                   # Entity: [fields]
+  WorkflowRun: [external_id, workflow_name, status, priority, input, additional_metadata, parent_run_id, child_index, child_key, idempotency_key]
+  TaskRun: [external_id, readable_id, workflow_run_id, status, retry_count, error, output, parents, worker_id]
+  WorkflowVersion: [name, version, tasks, event_triggers, cron_triggers, on_failure_task, concurrency, idempotency, requires_auth]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  WorkflowRun: "queued -> running -> completed | failed | cancelled"
+  TaskRun: "queued -> running -> completed | failed | cancelled | evicted"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  workflow_developer: [trigger, list, describe, cancel, replay, branch_durable_task]
+  tenant_api_token: [trigger, list, describe, cancel, replay]
+  worker: [receive_assignment, report_success, report_failure, heartbeat]
+rules:
+  RUN-R01: A workflow run and each of its task runs have statuses QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED or EVICTED, and terminal states are COMPLETED, FAILED and CANCELLED.
+  RUN-R02: A workflow run's status is derived from its task runs; a single uniform status wins, any FAILED makes the run failed, otherwise any QUEUED/RUNNING/EVICTED makes it running, and any CANCELLED makes it cancelled.
+  RUN-R03: EVICTED means the task was lost by its worker and is still treated as RUNNING by clients and status derivation until it is retried or re-failed.
+  RUN-R04: Each task declares an execution timeout that terminates a run longer than the limit and a schedule timeout that fails a task that could not be assigned in time.
+  RUN-R05: A task retries on failure a configurable number of times with an exponential backoff factor and a maximum backoff in seconds.
+  RUN-R06: A task that exceeds its maximum reassignment count fails with a maximum-reassignment error instead of being reassigned again.
+  RUN-R07: Task parents form a DAG; a task becomes schedulable only after all its parent tasks complete successfully.
+  RUN-R08: A workflow may declare an on-failure task that runs when the workflow run fails.
+  RUN-R09: A child workflow run is deduplicated by parent run id, parent task run id and child index or child key, so repeated triggers of the same child reuse the existing run.
+  RUN-R10: Runs can be cancelled or replayed by external id or by filters on status, time range, workflow id and additional metadata.
+  RUN-R11: Workflow idempotency uses a CEL expression evaluated per trigger; the TTL method expires keys by time while the STATUS method keeps the key while the existing run is active, with a maximum lifetime as fallback.
+  RUN-R12: An idempotent trigger that collides with an existing run reports the collision and returns the existing run's external id instead of starting a duplicate.
+  RUN-R13: A workflow may require an engine-attached auth context so that only triggers carrying a valid context can start it.
+  RUN-R14: Every task run consumes a configurable priority; trigger-level and workflow-level priority defaults propagate to all tasks of the run.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  RUN-UC01:
+    priority: P1
+    story: Developer triggers a workflow run and workers execute its task DAG to completion
+    rules: [RUN-R01, RUN-R02, RUN-R07]
+    acceptance:
+      - "Given a registered workflow version with tasks, when the workflow is triggered, then a run is created in QUEUED/RUNNING and root tasks become schedulable"
+      - "Given all task runs of a run complete, when status is derived, then the run status becomes COMPLETED"
+      - "Given one task run fails permanently, when status is derived, then the run status becomes FAILED"
+  RUN-UC02:
+    priority: P1
+    story: Developer configures retries so transient failures recover automatically
+    rules: [RUN-R04, RUN-R05]
+    acceptance:
+      - "Given a task fails with retries left, when the failure is reported, then a new attempt is scheduled with exponential backoff capped by the maximum"
+      - "Given a task runs longer than its execution timeout, when the timeout expires, then the attempt fails and retry or termination applies"
+  RUN-UC03:
+    priority: P2
+    story: Operator cancels or replays runs by id or by filter
+    rules: [RUN-R10]
+    acceptance:
+      - "Given several runs in a status range, when cancel is called with a filter, then matching runs transition to CANCELLED"
+      - "Given a completed run, when replay is called with its external id, then the run is re-executed"
+  RUN-UC04:
+    priority: P2
+    story: Developer uses idempotency to safely retry triggers
+    rules: [RUN-R11, RUN-R12]
+    acceptance:
+      - "Given a workflow with an idempotency expression, when two triggers produce the same key, then the second reports a collision and returns the existing run id"
+      - "Given a TTL-method key older than its TTL, when triggered again, then a new run starts"
+  RUN-UC05:
+    priority: P3
+    story: Workflow spawns child workflows that deduplicate safely
+    rules: [RUN-R09]
+    acceptance:
+      - "Given a parent task triggers a child twice with the same index, when the second trigger arrives, then the existing child run is returned instead of a duplicate"
+edge_cases:               # "situation -> RUN-R01" (each one points to a rule)
+- "Worker dies mid-task leaving the run RUNNING forever -> RUN-R03"
+- "Trigger repeats while the first run is still active -> RUN-R12"
+- "Child workflow triggered twice with same child key -> RUN-R09"
+- "Task cannot be scheduled within its schedule timeout -> RUN-R04"

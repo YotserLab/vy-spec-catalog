@@ -1,0 +1,83 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: states
+prefix: STA
+summary: "State machine: state types and terminal states, server-side orchestration policies for flow runs, retry, pause, suspend, cancel and crash semantics."
+patterns: [state-machine, chain-of-responsibility]
+pattern_details:
+  state-machine:
+    roles:
+      context: FlowRun / TaskRun
+      states: [scheduled, pending, running, completed, failed, cancelled, crashed, paused, cancelling]
+    evidence: ["src/prefect/client/schemas/objects.py", "src/prefect/states.py", "src/prefect/server/orchestration/core_policy.py"]
+    note: "StateType enum drives transitions; terminal states release concurrency leases"
+  chain-of-responsibility:
+    roles:
+      handler: BaseOrchestrationRule
+      chain: [RetryFailedFlows, WaitForScheduledTime, HandlePausingFlows, PreventResultDataLoss, SecureFlowConcurrencySlots, ReleaseFlowConcurrencySlots, CacheInsertion, CacheRetrieval, EnqueueScheduledTasks, MarkLateRunsPolicy]
+    evidence: ["src/prefect/server/orchestration/rules.py", "src/prefect/server/orchestration/core_policy.py", "src/prefect/server/orchestration/policies.py"]
+    note: "each proposed transition passes through an ordered rule list; rules accept, reject or transform the proposed state"
+entities:
+  State:
+  - type
+  - name
+  - timestamp
+  - message
+  - data
+  - state_details
+  FlowRunState:
+  - flow_run_id
+  - state
+  TaskRunState:
+  - task_run_id
+  - state
+states:
+  FlowRunState: scheduled -> pending -> running -> completed | failed | cancelled | crashed
+  TaskRunState: scheduled -> pending -> running -> completed | failed | crashed | cancelled
+permissions:
+  operator: [propose_state, force_state, read_history]
+  worker_operator: [propose_state]
+  viewer: [read_history]
+rules:
+  STA-R01: State types are scheduled, pending, running, completed, failed, cancelled, crashed, paused, cancelling plus internal awaiting and late variants.
+  STA-R02: Terminal states are completed, cancelled, failed and crashed; no transition leaves a terminal state.
+  STA-R03: Every flow state transition is proposed to the server and accepted or rejected by orchestration policies.
+  STA-R04: Orchestration rules may reject a proposed state and instruct the client to enter a different state instead.
+  STA-R05: An awaiting-retry state carries a scheduled time; the run is not eligible until that time passes.
+  STA-R06: Cancelling is transitional; if the worker does not confirm cancellation within the timeout the run is marked crashed.
+  STA-R07: Pausing a flow stops scheduling of its remaining task runs until the flow is resumed.
+  STA-R08: Reaching a terminal state releases held flow-level and deployment-level concurrency leases.
+  STA-R09: Crashed indicates infrastructure failure such as a dead worker, distinct from failed which indicates user code error.
+  STA-R10: A guard rejects transitions that would discard already persisted result data, including forced transitions.
+  STA-R11: Every accepted state transition appends a timestamped record to the run state history.
+  STA-R12: States carry optional name, message, data payload and state details that persist across transitions.
+use_cases:
+  STA-UC01:
+    priority: P1
+    story: Server accepts or rejects a proposed flow state
+    rules:
+    - STA-R03
+    - STA-R04
+    acceptance:
+    - Given a running flow proposing failed with retries remaining, when orchestration evaluates, then the transition is rejected in favor of awaiting retry
+  STA-UC02:
+    priority: P1
+    story: Terminal state frees concurrency capacity
+    rules:
+    - STA-R02
+    - STA-R08
+    acceptance:
+    - Given a flow holding a deployment concurrency lease, when it completes, then the lease is released and a waiting run may start
+  STA-UC03:
+    priority: P2
+    story: Cancellation times out into crashed
+    rules:
+    - STA-R06
+    - STA-R09
+    acceptance:
+    - Given a cancelling run whose worker never confirms, when the timeout expires, then the run is marked crashed
+edge_cases:
+- Force transition still runs guard policies -> STA-R10
+- Retry state scheduled in the future -> STA-R05
+- Duplicate state proposal -> STA-R03
+- State history grows unbounded -> STA-R11

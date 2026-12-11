@@ -1,0 +1,114 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language_runtime: PHP on PHP-FPM behind Apache or nginx
+  datastore: MySQL/MariaDB, PostgreSQL or SQLite through PDO
+  cache_locking: Redis for cache, distributed locking and transactional file locking
+  api: SabreDAV WebDAV for files plus OCS provisioning endpoints
+  background: cron.php or AJAX-triggered maintenance jobs
+  apps: shipped and group-enabled apps providing DAV endpoints and provisioning APIs
+decisions:
+  D01:
+    decision: PHP monolith where apps are plugins contributing DAV collections, OCS endpoints and provisioning APIs
+    because: upstream nextcloud/server is a single PHP codebase with an app framework; APP rules define the lifecycle this shape enables
+    rejected: a fixed set of hardcoded features without the app layer
+    accepted_loss: app boundaries add indirection to every feature area
+    revisit_when: core features stabilize enough to merge apps into core
+  D02:
+    decision: files addressed by normalized virtual paths over per-user storage roots
+    because: FIL-R01 to FIL-R03 require personal roots, quota enforcement and external storage mounts in one path model
+    rejected: opaque file ids without a hierarchical path namespace
+    accepted_loss: path normalization and filename policy must run on every operation
+    revisit_when: a storage backend cannot support the path model
+  D03:
+    decision: shares materialize as mounts inside the recipient tree exposing only granted permissions
+    because: FIL-R05 and SHA rules require unified access through the same file APIs
+    rejected: a separate share-access code path outside the file tree
+    accepted_loss: share state must stay consistent with the underlying file tree
+    revisit_when: mount-per-share overhead grows beyond acceptable request cost
+  D04:
+    decision: trash bin and versions as first-class file lifecycle instead of hard delete
+    because: FIL-R09, FIL-R10 and VER-R01 to VER-R04 specify retention-driven deletion and restoration
+    rejected: immediate physical deletion on user delete
+    accepted_loss: storage grows until retention jobs purge entries
+    revisit_when: retention guarantees can move to the storage backend
+
+data_model:
+  User:
+    fields: [uid, display_name, quota, backend, enabled, created_at]
+  Group:
+    fields: [gid, display_name, members, created_at]
+    relations:
+      - {to: User, kind: many-to-many, via: members}
+  LoginThrottle:
+    fields: [ip, action, attempts, last_attempt]
+  AppInfo:
+    fields: [id, name, version, types, shipped]
+  AppState:
+    fields: [app_id, enabled, enabled_for_groups]
+    relations:
+      - {to: AppInfo, kind: many-to-one, via: app_id}
+  File:
+    fields: [path, owner, size, mimetype, mtime, etag]
+    relations:
+      - {to: User, kind: many-to-one, via: owner}
+  StorageMount:
+    fields: [path, storage, owner, permissions]
+    relations:
+      - {to: User, kind: many-to-one, via: owner}
+  Share:
+    fields: [id, share_type, node_id, shared_with, shared_by, share_owner, permissions, token, password_hash, expiration_date, target, parent]
+    relations:
+      - {to: File, kind: many-to-one, via: node_id}
+      - {to: User, kind: many-to-one, via: shared_by}
+      - {to: User, kind: many-to-one, via: share_owner}
+  Version:
+    fields: [file_id, revision, timestamp, size, mimetype, author]
+    relations:
+      - {to: File, kind: many-to-one, via: file_id}
+      - {to: User, kind: many-to-one, via: author}
+  TrashItem:
+    fields: [file_id, original_location, deleted_at, deleted_by, size]
+    relations:
+      - {to: File, kind: many-to-one, via: file_id}
+      - {to: User, kind: many-to-one, via: deleted_by}
+
+contracts:
+  webdav_api:
+    kind: http
+    producer: webdav_client
+    consumers: [files]
+    idempotency: "na: DAV methods carry their own semantics; etags per NF05 drive client sync conflict detection"
+    rules: [FIL-R01, FIL-R02, FIL-R03, FIL-R06, FIL-R07, FIL-R08]
+  ocs_provisioning:
+    kind: http
+    producer: provisioning_client
+    consumers: [accounts, apps]
+    idempotency: provisioning calls are standard create/update operations over user and app state
+    rules: [ACC-R01, ACC-R05, APP-R01, APP-R04]
+  share_access:
+    kind: http
+    producer: public_visitor
+    consumers: [shares, files]
+    idempotency: share access resolves through the same file APIs with share-granted permissions per FIL-R05
+    rules: [SHA-R01, SHA-R02, SHA-R03, SHA-R04, FIL-R05]
+  retention_maintenance:
+    kind: job
+    producer: versions-trash
+    consumers: [files]
+    idempotency: retention rules expire versions by configured min/max days per VER-R03
+    on_failure: expired entries are purged by the next cron run; failures are retried on the next maintenance cycle
+    rules: [FIL-R09, FIL-R10, VER-R01, VER-R03, VER-R04]
+  external_storage:
+    kind: http
+    producer: files
+    consumers: [external_storage]
+    idempotency: "na: external backends decide their own idempotency; broken mounts stay listed but error on access per FIL-R04"
+    rules: [FIL-R04, FIL-R03]
+
+external: [webdav_client, provisioning_client, public_visitor, external_storage]
+structure:
+  - apps/ (shipped and third-party apps)
+  - core/ (framework, DAV server, OCS, share and files logic)
+  - 3rdparty/ (SabreDAV and vendored libraries)
+  - lib/ (private app framework and service classes)
+  - cron.php (background job entrypoint)

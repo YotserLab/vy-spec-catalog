@@ -1,0 +1,193 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Python Flask monolith composed of Invenio modules (invenio-app-rdm) with SQLAlchemy models"
+  database: "PostgreSQL or MySQL via SQLAlchemy; JSON schemas validate record metadata"
+  search: "Elasticsearch or OpenSearch index populated asynchronously for published records"
+  queue: "Celery workers on Redis or RabbitMQ for indexing, files and scheduled tasks"
+  files: "invenio-files object/multipart storage backends for record files"
+  frontend: "Jinja templates with Vue 3 components; REST APIs via invenio-rest/Flask-RESTful"
+decisions:
+  D01:
+    decision: "Compose the product as a modular Flask monolith of Invenio extension modules"
+    because: "records, files, communities, requests, users and moderation share one access policy and database; upstream ships invenio-app-rdm as a module composition"
+    rejected: "splitting domains into separate services"
+    accepted_loss: "tight module coupling and one release cycle"
+    revisit_when: "constraints require independent scaling of search or file workloads"
+  D02:
+    decision: "Model content as drafts that publish into versioned records with persistent identifiers"
+    because: "REC-R01 to REC-R12 require a draft/publish lifecycle, PID resolution and embargo semantics"
+    rejected: "editing published records in place"
+    accepted_loss: "publish is a separate step and drafts must be cleaned up"
+    revisit_when: "draft retention or versioning rules change"
+  D03:
+    decision: "Decide all access through the invenio-access permission policy"
+    because: "NF01/NF02 require one check point for records, files and requests, including community-scoped visibility"
+    rejected: "per-endpoint ad-hoc permission checks"
+    accepted_loss: "every endpoint must declare actions and policies"
+    revisit_when: "fine-grained per-field permissions become necessary"
+  D04:
+    decision: "Index published records asynchronously via Celery while drafts never enter the index"
+    because: "REC-R10/NF02 forbid draft leakage; async indexing keeps publish fast"
+    rejected: "synchronous indexing inside the publish request"
+    accepted_loss: "a short window where a published record is not yet searchable"
+    revisit_when: "search freshness requirements demand synchronous indexing"
+  D05:
+    decision: "Validate all record metadata against configurable JSON schemas on create and publish"
+    because: "REC-R03 needs schema enforcement before data is accepted or published"
+    rejected: "free-form metadata without validation"
+    accepted_loss: "schema maintenance per community"
+    revisit_when: "communities need per-community schema overrides beyond configuration"
+data_model:
+  Record:
+    fields: [id, metadata, revision_id, created, updated, links, access]
+    relations:
+    - {to: RecordVersion, kind: many-to-one, via: revision_id}
+    - {to: PersistentIdentifier, kind: one-to-many, via: record_id}
+    - {to: RecordVersion, kind: one-to-many, via: record_id}
+    - {to: FileBucket, kind: one-to-many, via: record_id}
+  Draft:
+    fields: [id, metadata, files, created, updated]
+    relations: []
+  RecordVersion:
+    fields: [version_id, record_id, metadata]
+    relations:
+    - {to: Record, kind: many-to-one, via: record_id}
+  PersistentIdentifier:
+    fields: [pid_type, pid_value, record_id, status]
+    relations:
+    - {to: Record, kind: many-to-one, via: record_id}
+  FileBucket:
+    fields: [record_id, draft, files]
+    relations:
+    - {to: Record, kind: many-to-one, via: record_id}
+    - {to: FileEntry, kind: one-to-many, via: bucket_id}
+  FileEntry:
+    fields: [key, size, checksum, bucket_id, status]
+    relations:
+    - {to: FileBucket, kind: many-to-one, via: bucket_id}
+    - {to: FileInstance, kind: many-to-one, via: checksum}
+  FileInstance:
+    fields: [uri, checksum, last_check, created]
+    relations:
+    - {to: FileEntry, kind: one-to-many, via: checksum}
+  Community:
+    fields: [slug, name, description, visibility, type, metadata]
+    relations:
+    - {to: CommunityMember, kind: one-to-many, via: community_id}
+    - {to: SubCommunity, kind: one-to-many, via: parent_id}
+  CommunityMember:
+    fields: [community_id, user_id, role]
+    relations:
+    - {to: Community, kind: many-to-one, via: community_id}
+    - {to: User, kind: many-to-one, via: user_id}
+  CommunityPage:
+    fields: [slug, title, content]
+    relations: []
+  SubCommunity:
+    fields: [parent_id, slug]
+    relations:
+    - {to: Community, kind: many-to-one, via: parent_id}
+  Request:
+    fields: [id, type, topic, creator, receiver, status, data, created, updated]
+    relations:
+    - {to: AccessToken, kind: one-to-many, via: request_id}
+    - {to: RequestPayload, kind: one-to-one, via: id}
+  RequestPayload:
+    fields: [comment, reason, message, consent]
+    relations: []
+  AccessToken:
+    fields: [request_id, token, expires_at]
+    relations:
+    - {to: Request, kind: many-to-one, via: request_id}
+  ModerationQueue:
+    fields: [type, hits, aggregations]
+    relations: []
+  ModerationRequest:
+    fields: [id, type, topic, status, payload]
+    relations:
+    - {to: Request, kind: one-to-one, via: id}
+  AuditLogEntry:
+    fields: [action, actor, target, timestamp, details]
+    relations: []
+  User:
+    fields: [id, email, profile, is_active, confirmed_at]
+    relations:
+    - {to: UserProfile, kind: one-to-one, via: user_id}
+    - {to: NotificationPreference, kind: one-to-many, via: user_id}
+    - {to: CommunityMember, kind: one-to-many, via: user_id}
+  EmailDomain:
+    fields: [domain, status]
+    relations: []
+  UserProfile:
+    fields: [full_name, affiliation, orcid, links]
+    relations:
+    - {to: User, kind: one-to-one, via: user_id}
+  NotificationPreference:
+    fields: [channel, event_type, enabled]
+    relations:
+    - {to: User, kind: many-to-one, via: user_id}
+contracts:
+  records_rest_api:
+    kind: http
+    producer: records
+    consumers: [api_clients]
+    idempotency: "draft creation and publish are idempotent per record revision; PIDs resolve stably (REC-R04, REC-R05)"
+    rules: [REC-R01, REC-R02, REC-R03, REC-R09]
+  search_indexing:
+    kind: queue
+    producer: records
+    consumers: [search_engine]
+    idempotency: "index operations are keyed by record revision and safe to replay"
+    on_failure: "failed index operations retry via Celery; the database remains the source of truth (REC-R10)"
+    rules: [REC-R10]
+  files_api:
+    kind: http
+    producer: files
+    consumers: [api_clients]
+    idempotency: "init-upload-commit flow makes retried uploads converge to one file entry (FIL-R01)"
+    rules: [FIL-R01, FIL-R02, FIL-R04, FIL-R08]
+  requests_flow:
+    kind: http
+    producer: requests
+    consumers: [api_clients]
+    idempotency: "request status transitions are guarded; duplicate accepts are rejected (REQ-R03)"
+    rules: [REQ-R01, REQ-R02, REQ-R03, REQ-R06, REQ-R07]
+  community_request_flow:
+    kind: http
+    producer: requests
+    consumers: [communities]
+    idempotency: "inclusion, invitation and subcommunity requests are typed and single-outcome (COM-R05, COM-R06, COM-R07)"
+    rules: [COM-R05, COM-R06, COM-R07, REQ-R06, REQ-R07]
+  scheduled_request_cleanup:
+    kind: job
+    producer: requests
+    consumers: [requests]
+    idempotency: "expiry and token cleanup are idempotent sweeps over status and expires_at"
+    on_failure: "failed sweeps rerun on the next schedule; expired items stay until processed"
+    rules: [REQ-R04, REQ-R09]
+  scheduled_file_checks:
+    kind: job
+    producer: files
+    consumers: [files]
+    idempotency: "checksum verification recomputes and compares; reruns are read-only until repair"
+    on_failure: "unhealthy files are reported to admins in a daily digest; no automatic deletion (FIL-R05)"
+    rules: [FIL-R05]
+  record_embargo_lift:
+    kind: job
+    producer: records
+    consumers: [records]
+    idempotency: "embargo lift is a one-way status transition guarded by the configured date (REC-R08)"
+    on_failure: "embargoed records stay restricted until the scheduled task succeeds; reruns are idempotent"
+    rules: [REC-R08]
+  oauth_token_issuer:
+    kind: http
+    producer: users
+    consumers: [api_clients]
+    idempotency: "tokens are issued per user session and scoped to user permissions (USR-R07)"
+    rules: [USR-R07]
+external:
+- api_clients
+- search_engine
+structure:
+- invenio_app_rdm
+- modules (inventio-rdm-records, inventio-communities, inventio-requests)

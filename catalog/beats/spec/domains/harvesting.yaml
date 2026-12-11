@@ -1,0 +1,121 @@
+domain: harvesting
+prefix: HV
+summary: File-oriented inputs — prospector file discovery, per-file harvesters, registry cursors persisted only after output ACK, and file lifecycle rules.
+patterns: [observer, strategy, repository]
+pattern_details:
+  observer:
+    roles:
+      subjects: [FSWatcher]
+      events: [FSEvent, Operation]
+      listeners: [fileProspector.onFSEvent, fileProspector.onRemove, fileProspector.onRename]
+      sink: FSEventSink
+    evidence: ["filebeat/input/filestream/internal/input-logfile/fswatch.go", "filebeat/input/filestream/prospector.go"]
+    note: "ScanOnce emits OpCreate/OpWrite/OpDelete/OpRename/OpTruncate events; prospector reacts per operation"
+  strategy:
+    roles:
+      context: fileProspector
+      strategy: fileIdentifier
+      dispatcher: identifierFactories
+      impls: [newINodeDeviceIdentifier, newPathIdentifier, newINodeMarkerIdentifier, newFingerprintIdentifier]
+    evidence: ["filebeat/input/filestream/identifier.go", "filebeat/input/filestream/identifier_fingerprint.go", "filebeat/input/filestream/identifier_inode_deviceid.go"]
+    note: "file identity selected by config: native, path, inode_marker or fingerprint"
+  repository:
+    roles:
+      repositories: [store, sourceStore, states]
+      records: [state, resource]
+      backend: statestore.States
+    evidence: ["filebeat/input/filestream/internal/input-logfile/store.go", "filebeat/input/filestream/internal/input-logfile/store_cache.go"]
+    note: "registry keys persist cursor only after ACK; in-flight updates live in resource.pendingCursorValue"
+entities:
+  InputConfig:
+  - id
+  - paths
+  - ignore_older
+  - ignore_inactive
+  - harvester_limit
+  - clean_inactive
+  - clean_removed
+  - close_on_state_change
+  - delete_enabled
+  File:
+  - path
+  - fingerprint
+  - inode
+  - modtime
+  - size
+  Harvester:
+  - source
+  - offset
+  - parsers
+  - reader
+  RegistryEntry:
+  - key
+  - cursor
+  - in_sync_state
+  - ttl
+states:
+  File: discovered -> harvested -> inactive -> removed
+  Harvester: starting -> reading -> parked -> stopped
+  RegistryEntry: dirty -> in_sync -> cleaned
+permissions:
+  operator:
+  - configure_inputs
+  - view_input_status
+  - delete_registry_entries
+rules:
+  HV-R01: A prospector discovers files matching configured path globs and emits create, write, rename and delete filesystem events.
+  HV-R02: ignore_older skips files whose modification time is older than the configured threshold at discovery time.
+  HV-R03: ignore_inactive skips files whose modification time is not newer than a configured cutoff timestamp.
+  HV-R04: Each active file gets one harvester that reads new content incrementally from its stored position; idle files hold no reader goroutine.
+  HV-R05: harvester_limit caps simultaneously open files per input; excess files queue FIFO and are promoted when a slot frees.
+  HV-R06: A file cursor is written to the persistent registry only after the output acknowledges the events carrying those positions; unacknowledged offsets stay in memory.
+  HV-R07: Entries carrying pending unacknowledged updates cannot be garbage-collected by registry cleaning.
+  HV-R08: clean_inactive removes registry entries for files inactive longer than the duration; clean_removed drops state when the file is deleted.
+  HV-R09: close.on_state_change stops the harvester when the file becomes inactive, renamed or removed, per configured flags.
+  HV-R10: A renamed file updates its registry key to the new path instead of restarting from offset zero.
+  HV-R11: take_over migrates legacy input registry entries into the new input's keys on first start.
+  HV-R12: With delete.enabled the input removes a file only after it has been fully harvested and its harvester stopped, after a grace period.
+  HV-R13: Parsers attached to a harvester transform raw lines into structured event fields before publishing; parse failures are reported without stopping the harvester.
+  HV-R14: An input ID must be unique per input; duplicate IDs are rejected unless allow_deprecated_id_duplication is set.
+use_cases:
+  HV-UC01:
+    priority: P1
+    story: Operator points an input at log paths and the beat tails new content continuously
+    rules:
+    - HV-R01
+    - HV-R02
+    - HV-R04
+    acceptance:
+    - Given a glob matching active log files, when the input starts, then each file gets a harvester reading from its registry position
+    - Given a file last modified before ignore_older, when the prospector scans it, then no harvester is created for it
+  HV-UC02:
+    priority: P1
+    story: Beat restart resumes where it left off without re-reading shipped lines
+    rules:
+    - HV-R06
+    - HV-R07
+    acceptance:
+    - Given events ACKed by the output, when the beat restarts, then harvesters resume from the persisted cursor
+    - Given events not yet ACKed, when the beat crashes, then those lines are re-read on restart
+  HV-UC03:
+    priority: P2
+    story: Operator bounds file descriptor usage on hosts with many files
+    rules:
+    - HV-R05
+    acceptance:
+    - Given harvester_limit smaller than matching files, when all slots are busy, then remaining files queue until a harvester closes
+  HV-UC04:
+    priority: P2
+    story: Registry hygiene removes state for files that will never return
+    rules:
+    - HV-R08
+    - HV-R09
+    - HV-R10
+    - HV-R11
+    acceptance:
+    - Given a file deleted from disk, when clean_removed applies, then its registry entry is dropped
+    - Given a file renamed in place, when the rename event arrives, then the registry key follows the new path
+edge_cases:
+- File truncated or rotated below the stored offset triggers a copy-truncate or rotation strategy instead of blind continuation -> HV-R10
+- ignore_older boundary file modified exactly at the threshold is still skipped -> HV-R02
+- Registry entry with pending updates survives clean_inactive until ACKs arrive -> HV-R07

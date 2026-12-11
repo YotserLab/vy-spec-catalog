@@ -1,0 +1,118 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: access
+prefix: ACC
+summary: Multi-tenant access control - tenants, users, roles, policy statements, permission
+  evaluation, invitations, password reset and account lifecycle.
+patterns: [rbac-matrix, plugin-architecture, soft-delete]
+pattern_details:
+  rbac-matrix:
+    roles:
+      resolver: PolicyStatementParser
+      matrix: "policy statements (action x resource URN x effect)"
+      actors: [super_user, product_creator, authenticated_user]
+      resources: "urn:x-adapt:<tenantid>/api/<path>"
+    evidence: ["lib/permissions.js", "lib/helpers.js"]
+    note: "role statements merged with per-user policy docs; an explicit deny short-circuits all allows"
+  plugin-architecture:
+    roles:
+      seam: AuthPlugin
+      plugins: ["plugins/auth/local"]
+      registry: _authPlugins
+    evidence: ["lib/auth.js", "plugins/auth/local/index.js"]
+    note: "authentication is a pluggable AuthPlugin (authenticate/disavow/register hooks); local is bundled"
+  soft-delete:
+    roles:
+      flag: _isDeleted
+      entities: [tenant]
+    evidence: ["lib/tenantmanager.js"]
+    note: "API tenant delete sets _isDeleted; a separate hard delete also removes the tenant filesystem"
+entities:                   # Entity: [fields]
+  Tenant: [id, name, display_name, is_master, is_deleted, database]
+  User: [id, tenant_id, email, first_name, last_name, password_hash, roles, is_deleted,
+    failed_login_count]
+  Role: [id, name, version, statement]
+  Policy: [id, user_id, statement]
+  PasswordReset: [id, user_id, token, expires]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Tenant: "active -> deleted"
+  User: "active -> deleted"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  admin: [manage_tenants, manage_users, manage_roles, assign_roles, reset_passwords]
+  author: [invite_user, read_users, update_self]
+  member: [read_self, update_self, authenticate]
+rules:
+  ACC-R01: Authorization is evaluated per request from policy statements of shape effect
+    (allow or deny), action list and resource URN urn:x-adapt:<tenantid><path>; a matching deny
+    short-circuits and wins over any allow.
+  ACC-R02: Effective statements are the union of the caller's role statements - with the
+    {{tenantid}} placeholder replaced by the caller tenant - and the caller's own policy
+    documents.
+  ACC-R03: The HTTP method maps to an action (post=create, get=read, put/patch=update,
+    delete=delete), the resource URN is built from the caller tenant id and request path, and
+    requests matching the built-in ignore-route list bypass the check entirely.
+  ACC-R04: Three default roles ship with the system - Super Admin allows all actions on
+    urn:x-adapt:*/*, Authenticated User grants read-only access to user, output, shared,
+    subscribed and autocomplete resources, and Course Creator grants broad content, asset,
+    output and plugin read/write access.
+  ACC-R05: Role names are unique; creating a role whose name already exists fails.
+  ACC-R06: Tenant names are unique and required; the database name is derived from the name
+    with unsafe characters stripped and must be at most 64 characters, defaulting other
+    connection fields to the global database configuration.
+  ACC-R07: Only the master tenant receives a filesystem with the Adapt framework installed;
+    non-master tenants are created without a framework filesystem.
+  ACC-R08: Deleting a tenant through the API is a soft delete that sets is_deleted; a separate
+    hard delete removes the tenant record and its filesystem directory.
+  ACC-R09: Self-service profile update only accepts whitelisted fields and requires the payload
+    id and previous email to match the session user; password changes are bcrypt-hashed and
+    reset the failed login counter.
+  ACC-R10: An administrator resetting another user's password is only permitted when SMTP is
+    not configured, and the reset notifies the user by email when possible.
+  ACC-R11: Deleting a user requires delete permission on the user's tenant-scoped URN resource;
+    bulk user actions only support delete and restore by toggling is_deleted.
+  ACC-R12: Inviting a user requires create permission on the invite endpoint and sends an email
+    containing a link to the password-reset flow.
+  ACC-R13: Login is rejected for users whose tenant record is missing or flagged is_deleted.
+  ACC-R14: Password reset is token based - a reset token is stored, retrievable by token value,
+    and completing the reset replaces the stored bcrypt hash.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  ACC-UC01:
+    priority: P1
+    story: Admin creates a tenant and its first users
+    rules: [ACC-R06, ACC-R07]
+    acceptance:
+      - "Given no tenant with that name, when created, then a tenant record with derived db
+        config exists and only a master tenant gets a framework filesystem"
+  ACC-UC02:
+    priority: P1
+    story: Author manages course access through roles and policies
+    rules: [ACC-R01, ACC-R02, ACC-R04]
+    acceptance:
+      - "Given a user with the Course Creator role, when calling a content endpoint, then the
+        role statements allow the action unless a deny statement matches"
+  ACC-UC03:
+    priority: P1
+    story: Member updates own profile and password
+    rules: [ACC-R09]
+    acceptance:
+      - "Given a logged-in user, when updating own profile with matching id and previous email,
+        then only whitelisted fields change and a new password is stored hashed"
+  ACC-UC04:
+    priority: P2
+    story: Admin deletes a tenant without losing data irreversibly
+    rules: [ACC-R08]
+    acceptance:
+      - "Given an existing tenant, when deleted via API, then is_deleted is set and the record
+        remains until a hard delete removes it with its filesystem"
+  ACC-UC05:
+    priority: P2
+    story: User recovers access via password reset token
+    rules: [ACC-R14]
+    acceptance:
+      - "Given a reset token was issued, when retrieved by token, then the reset record is
+        returned and completing the flow stores a new bcrypt hash"
+edge_cases:                 # "situation -> ACC-Rxx"
+  - "request path matches an ignored route such as login or lang -> ACC-R03"
+  - "role statement resource contains {{tenantid}} placeholder -> ACC-R02"
+  - "user bulk-deleted then restored -> ACC-R11"
+  - "tenant name reused after soft delete -> ACC-R06"

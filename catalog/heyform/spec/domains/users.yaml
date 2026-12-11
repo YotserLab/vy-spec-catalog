@@ -1,0 +1,78 @@
+# User accounts, sessions, verification and account lifecycle.
+domain: users
+prefix: USR
+summary: Heyform accounts with email/OAuth login, device sessions, verification codes and scheduled deletion.
+patterns: [repository, strategy, embedded-queue]
+pattern_details:
+  repository:
+    roles:
+      ports: [UserRepository, SocialAccountRepository, ThirdPartyOauthRepository]
+      impls: [MongoUserRepository, PgUserRepository]
+      selector: DATABASE_DIALECT
+    evidence: ["packages/server/src/repository/user/user.repository.ts", "packages/server/src/repository/user/mongo-user.repository.ts", "packages/server/src/repository/user/pg-user.repository.ts", "packages/server/src/database/database.module.ts"]
+    note: "abstract repositories with Mongo and Postgres implementations chosen by DATABASE_DIALECT"
+  strategy:
+    roles:
+      context: social-login.service
+      strategy: SocialLogin
+      impls: [AppleSocialLogin, GoogleSocialLogin, OidcSocialLogin]
+    evidence: ["packages/server/src/utils/social-login/index.ts", "packages/server/src/utils/social-login/apple.ts", "packages/server/src/utils/social-login/google.ts", "packages/server/src/utils/social-login/oidc.ts"]
+    note: "login providers expose a common getAuthUrl/getToken/getUserInfo contract"
+  embedded-queue:
+    roles:
+      jobs: [MailQueue]
+      queue: bull
+    evidence: ["packages/server/src/queue/mail.queue.ts", "packages/server/src/service/mail.service.ts"]
+    note: "verification-code and account-lifecycle emails are enqueued through a Bull processor"
+entities:
+  User: [id, email, name, passwordHash, emailVerified, isBlocked, isDeletionScheduled, deletionScheduledAt, lang, socialAccounts]
+  Session: [userId, deviceId, lastSeenAt, expiresAt]
+  VerificationCode: [key, code, expiresAt]
+states:
+  User: "active -> deletion_scheduled -> deleted"
+  Session: "active -> expired | revoked"
+permissions:
+  user: [manage own account, sessions, email, password, deletion]
+  owner: [na: workspace ownership is covered in workspaces domain]
+rules:
+  USR-R01: "Accounts are identified by a unique email; login accepts password or social OAuth providers linked to the account."
+  USR-R02: "Passwords are stored only as bcrypt hashes; plaintext values are never persisted."
+  USR-R03: "A successful login creates or renews a session keyed by device id, expiring after the configured session max age (15 days by default)."
+  USR-R04: "Credential attempts are rate-limited per key: at most 5 failures inside a 15-minute window before requests are rejected."
+  USR-R05: "Email verification codes are 6-digit numeric codes valid for a bounded time, with at most 5 outstanding codes per key."
+  USR-R06: "A verification code is single-use: it is consumed on first check and rejected when expired or unknown."
+  USR-R07: "Resending a verification code is throttled by a short cooldown and a daily cap per address (20/day by default)."
+  USR-R08: "Account deletion requires an emailed confirmation code; verifying it schedules deletion after a grace interval (2 days by default) that can be cancelled."
+  USR-R09: "When the grace period ends, the user is removed from every workspace and project, social accounts are deleted, and the user record is deleted."
+  USR-R10: "A user who is the last owner of a workspace cannot leave it silently: the workspace and its forms are dissolved instead."
+  USR-R11: "Changing the account email requires a verification code sent to the new address."
+  USR-R12: "Every authentication event (login, OAuth, failures) is recorded as a user activity for audit."
+  USR-R13: "Password reset uses a single-use emailed code; on success all existing sessions of the user are invalidated and an alert email is sent."
+  USR-R14: "Sessions are carried in cookies configured for the deployment (HttpOnly/Secure/SameSite) and cross-origin access is restricted by CORS configuration."
+use_cases:
+  USR-UC01:
+    priority: P1
+    story: User registers and verifies email to activate the account
+    rules: [USR-R01, USR-R05, USR-R06]
+    acceptance:
+      - "Given a new email, when the user registers and submits the emailed code, then the account is verified and can log in"
+      - "Given a used or expired code, when the user submits it again, then it is rejected"
+  USR-UC02:
+    priority: P1
+    story: User logs in and stays signed in across sessions
+    rules: [USR-R03, USR-R04]
+    acceptance:
+      - "Given valid credentials, when the user logs in, then a device session is created with the configured max age"
+      - "Given 6 failed attempts in 15 minutes, when another attempt arrives, then it is rejected until the window resets"
+  USR-UC03:
+    priority: P2
+    story: User schedules and cancels account deletion
+    rules: [USR-R08, USR-R09, USR-R10]
+    acceptance:
+      - "Given a valid deletion code, when confirmed, then deletion is scheduled and an alert email is sent"
+      - "Given a scheduled deletion, when the user cancels before the deadline, then the account stays active"
+edge_cases:
+  - "Verification code replay -> USR-R06"
+  - "Brute-force login burst -> USR-R04"
+  - "Last workspace owner deletes account -> USR-R10"
+  - "Resend code spam -> USR-R07"

@@ -1,0 +1,153 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Java 21, Maven multi-module build"
+  framework: "Apache James server modules (core, mailet, mailbox, protocols) wired with Guice"
+  protocols: "SMTP, IMAP, POP3, LMTP, ManageSieve, JMAP over Netty"
+  queue: "Persistent mail queue with pluggable backends (RabbitMQ, Pulsar, memory)"
+  storage: "Pluggable repository backends: Cassandra, JPA, PostgreSQL, in-memory; blob store optional"
+  deployment: "Guice-based application distributions; Docker images and a distributed-app for clustering"
+decisions:
+  D01:
+    decision: "Process accepted mail asynchronously through a persistent queue and a configurable mailet pipeline"
+    because: "Inbound SMTP cannot block on delivery; mailets retry with configurable counts and the pipeline composes rewrite, match and delivery steps (NF01, RTE-R04, RTE-R05)"
+    rejected: "Synchronous delivery inside the SMTP session"
+    accepted_loss: "Delivery is eventually consistent; senders get acceptance before final delivery"
+    revisit_when: "Queue backends cannot sustain required throughput for large deployments"
+  D02:
+    decision: "Resolve recipient rewrites recursively through the mapping table with a fixed depth limit"
+    because: "Forward, group, alias, domain and regex mappings can chain; unbounded recursion would loop forever (NF02, ALI-R05)"
+    rejected: "Single-pass non-recursive resolution"
+    accepted_loss: "Deeply chained aliases fail with TooManyMappingException instead of resolving"
+    revisit_when: "Real deployments need chains deeper than the configured limit"
+  D03:
+    decision: "Keep domains, users, mailboxes, aliases and quotas behind repository APIs with pluggable Cassandra, JPA and PostgreSQL backends"
+    because: "Operators choose storage per deployment while behavior stays identical; mailbox data can also persist through event-store backends (NF04)"
+    rejected: "A single hard-coded database schema"
+    accepted_loss: "Repository abstraction limits backend-specific query optimizations"
+    revisit_when: "A backend cannot implement a repository contract efficiently"
+  D04:
+    decision: "Enforce mailbox, sieve and global quotas inside the storage layer, rejecting with OverQuotaException"
+    because: "Quota checks must be atomic with the write they guard, including deliveries and script uploads (NF03, MBX-R07, SIV-R05)"
+    rejected: "Quota checks in protocol handlers before storage"
+    accepted_loss: "Quota accounting adds overhead to every mailbox mutation"
+    revisit_when: "Quota precision requirements exceed what storage-level counters provide"
+data_model:
+  User:
+    fields: ["username: string unique case-insensitive", "password: string hashed"]
+    relations:
+      - {to: Username, kind: many-to-one, via: username}
+      - {to: MailboxPath, kind: one-to-many, via: user}
+      - {to: SieveScript, kind: one-to-many, via: username}
+      - {to: SMTPSession, kind: one-to-many, via: authenticatedUser}
+      - {to: MappingSource, kind: one-to-many, via: user}
+  Username:
+    fields: ["localPart: string lower-cased", "domainPart: string"]
+    relations:
+      - {to: Domain, kind: many-to-one, via: domainPart}
+  MappingSource:
+    fields: ["user: string local part", "domain: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+      - {to: Domain, kind: many-to-one, via: domain}
+  Mapping:
+    fields: ["type: enum Address|Regex|Domain|DomainAlias|Error|Forward|Group|Alias", "value: string"]
+    relations: []
+  Mappings:
+    fields: ["resolvedSet: set of Mapping"]
+    relations:
+      - {to: Mapping, kind: one-to-many, via: resolvedSet}
+  Domain:
+    fields: ["domainName: string", "normalizedDomainName: string lower-cased IDNA"]
+    relations:
+      - {to: DomainList, kind: many-to-one, via: domainName}
+      - {to: Username, kind: one-to-many, via: domainPart}
+      - {to: MappingSource, kind: one-to-many, via: domain}
+  DomainList:
+    fields: ["domains: set of Domain"]
+    relations:
+      - {to: Domain, kind: one-to-many, via: domains}
+  Mailbox:
+    fields: ["mailboxId: uuid", "path: MailboxPath", "name: string", "uidValidity: int", "uidNext: int", "highestModSeq: int"]
+    relations:
+      - {to: MailboxPath, kind: many-to-one, via: path}
+      - {to: MailboxACL, kind: one-to-many, via: path}
+      - {to: CurrentQuotas, kind: one-to-one, via: mailboxId}
+  MailboxPath:
+    fields: ["namespace: string #private", "user: string", "name: string hierarchy path"]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+  MailboxACL:
+    fields: ["path: MailboxPath", "entries: map user|group|special -> rights"]
+    relations:
+      - {to: MailboxPath, kind: many-to-one, via: path}
+  CurrentQuotas:
+    fields: ["count: int messages", "size: int bytes"]
+    relations:
+      - {to: Mailbox, kind: many-to-one, via: mailboxId}
+  SMTPSession:
+    fields: ["remoteIP: string", "heloName: string", "mailFrom: address", "rcptToList: list", "relayingAllowed: bool", "authenticatedUser: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: authenticatedUser}
+      - {to: Mail, kind: one-to-many, via: session}
+  Mail:
+    fields: ["sender: address", "recipients: list", "attributes: map"]
+    relations: []
+  MailetProcessor:
+    fields: ["name: string", "matchers: list", "mailets: list"]
+    relations:
+      - {to: Mail, kind: one-to-many, via: pipeline}
+  SieveScript:
+    fields: ["username: string", "scriptName: string", "content: script", "isActive: bool", "activationDate: datetime"]
+    relations:
+      - {to: User, kind: many-to-one, via: username}
+  ScriptName:
+    fields: ["value: string"]
+    relations: []
+  SieveQuotaRepository:
+    fields: ["spaceUsed: int"]
+    relations: []
+contracts:
+  smtp_ingress:
+    kind: http
+    producer: ["remote MTA servers", "mail clients"]
+    consumers: [routing]
+    idempotency: "na: SMTP sessions are per-connection; duplicate recipients are suppressed by fast-fail checks (RTE-R03)"
+    rules: "SMTP dialogue validates sender, recipients and relay permission before queueing -> RTE-R01, RTE-R02, RTE-R03, RTE-R09"
+  mailet_pipeline:
+    kind: queue
+    producer: [routing]
+    consumers: [aliases, mailboxes, sieve]
+    idempotency: "Loop prevention drops messages that re-enter the same path; per-recipient processing makes partial delivery safe (RTE-R08)"
+    on_failure: "Mailbox errors retry per mailet retry count; exhausted retries route failed recipients to bounce processing (RTE-R05, RTE-R07)"
+    rules: "Queued mail flows through rewrite, matchers, sieve filtering and local delivery -> RTE-R04, RTE-R05, ALI-R05, SIV-R06, MBX-R09"
+  remote_delivery:
+    kind: job
+    producer: [routing]
+    consumers: ["remote MTA servers"]
+    idempotency: "Delivery attempts follow configured delay patterns; MX fallback and gateway hosts make retries deterministic (RTE-R06)"
+    on_failure: "Exhausted retries send DSN bounces only to failed recipients; partial delivery bounces just the failed subset (RTE-R07, RTE-R10)"
+    rules: "Remote delivery resolves MX records, retries with backoff and generates bounce notifications -> RTE-R06, RTE-R07, RTE-R08, RTE-R10"
+  managesieve_api:
+    kind: http
+    producer: ["mail clients"]
+    consumers: [sieve]
+    idempotency: "na: script operations are per-user CRUD; activation is an atomic single-active-script switch (SIV-R02)"
+    rules: "ManageSieve stores, activates, renames and deletes per-user scripts under quota -> SIV-R01..SIV-R05, SIV-R07, SIV-R08"
+  jmap_api:
+    kind: http
+    producer: ["JMAP clients"]
+    consumers: [mailboxes, accounts]
+    idempotency: "na: JMAP methods map onto the same mailbox and account repositories (A02)"
+    rules: "JMAP exposes the same mailboxes, quotas and credentials as the protocol APIs -> USR-R05, USR-R06, MBX-R07"
+  webadmin_api:
+    kind: http
+    producer: ["administrators"]
+    consumers: [domains, accounts, aliases, mailboxes, sieve]
+    idempotency: "na: admin operations are direct repository mutations"
+    rules: "Administrators manage domains, users, mappings and quotas through webadmin, CLI or JMX -> DOM-R06, USR-R05, ALI-R08, MBX-R06"
+external: ["remote MTA servers", "mail clients", "JMAP clients", "administrators", "DNS servers"]
+structure:
+  core: "core/ domain APIs (domain, user, recipient rewrite)"
+  protocols: "protocols/ (smtp, imap, pop3, lmtp, managesieve, jmap)"
+  backends: "backends-common/ (cassandra, jpa, postgres, blob, queue)"
+  server: "server/ applications and mailet pipeline configuration"

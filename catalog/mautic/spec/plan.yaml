@@ -1,0 +1,252 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP Symfony monolith (Mautic bundles) serving admin UI and REST API"
+  database: "MySQL/MariaDB via Doctrine ORM; all marketing entities in one schema"
+  queue: "Symfony Messenger transports with configurable DSN plus a database-backed message queue for sends"
+  scheduler: "CLI cron commands processing campaigns, segments and the email message queue in bounded batches"
+  mail: "Symfony Mailer transports to SMTP relays or ESP APIs"
+  tracking: "matomo.js-style tracking endpoint resolving or creating contacts per request"
+  frontend: "server-rendered Twig/JS admin UI (out of spec scope)"
+decisions:
+  D01:
+    decision: "One Symfony monolith keeps contacts, campaigns, emails, forms, points and segments in a single MySQL schema."
+    because: "Campaign membership, event logs and send stats need transactional joins across these entities (CAM-R01, EML-R07)."
+    rejected: "Separate data stores per marketing channel."
+    accepted_loss: "Large installs must rely on batched cron runs (NF01) rather than isolated scaling."
+    revisit_when: "Contact volume outgrows single-database write capacity."
+  D02:
+    decision: "Campaigns, segment rebuilds and message sends are driven by CLI cron commands over queued database records."
+    because: "NF01 bounds each run by a contact limiter, so no always-on broker is required for correctness."
+    rejected: "Real-time stream processing for every tracked behavior."
+    accepted_loss: "Marketing actions lag until the next cron tick."
+    revisit_when: "Sub-minute campaign or send latency becomes a requirement."
+  D03:
+    decision: "One Mautic instance serves one organization; access control is role-based per bundle with own/other/full levels."
+    because: "A03 and NF03 scope permissions by record ownership without tenant isolation."
+    rejected: "Multi-tenant schema-per-organization deployment."
+    accepted_loss: "Agencies must run separate installs per client."
+    revisit_when: "Multi-tenant hosting becomes a product goal."
+  D04:
+    decision: "Contacts deduplicate on admin-defined unique identifier fields resolved during tracking and form submission."
+    because: "CON-R01 and CON-R09 merge and identify contacts through configurable identifier fields."
+    rejected: "A single fixed email-as-primary-key model."
+    accepted_loss: "Identifier configuration is per-install and must be maintained by admins."
+    revisit_when: "Identity resolution needs cross-channel probabilistic stitching."
+data_model:
+  Campaign:
+    fields: [id, name, description, publish_up, publish_down, is_published, allow_restart, republish_behavior, created_by]
+    relations:
+      - {to: CampaignEvent, kind: one-to-many, via: campaign_id}
+      - {to: CampaignMember, kind: one-to-many, via: campaign_id}
+      - {to: EventLog, kind: one-to-many, via: campaign_id}
+  CampaignEvent:
+    fields: [id, campaign_id, parent_id, type, event_type, name, trigger_mode, trigger_date, trigger_interval, trigger_interval_unit, trigger_hour, trigger_restricted_start_hour, trigger_restricted_stop_hour, trigger_restricted_days_of_week, channel, channel_id, properties, decision_path]
+    relations:
+      - {to: Campaign, kind: many-to-one, via: campaign_id}
+      - {to: CampaignEvent, kind: many-to-one, via: parent_id}
+  CampaignMember:
+    fields: [id, campaign_id, lead_id, date_added, manually_removed, date_last_exited, rotation]
+    relations:
+      - {to: Campaign, kind: many-to-one, via: campaign_id}
+      - {to: Contact, kind: many-to-one, via: lead_id}
+  EventLog:
+    fields: [id, campaign_id, event_id, lead_id, rotation, trigger_date, is_scheduled, system_triggered, date_triggered, channel, channel_id, non_action_path_taken]
+    relations:
+      - {to: Campaign, kind: many-to-one, via: campaign_id}
+      - {to: CampaignEvent, kind: many-to-one, via: event_id}
+      - {to: Contact, kind: many-to-one, via: lead_id}
+  FailedEventLog:
+    fields: [id, log_id, date_added, reason]
+    relations:
+      - {to: EventLog, kind: many-to-one, via: log_id}
+  Contact:
+    fields: [id, owner_id, date_added, date_identified, date_modified, last_active, points, stage_id, fields, preferred_locale, timezone]
+    relations:
+      - {to: LeadDevice, kind: one-to-many, via: lead_id}
+      - {to: DoNotContact, kind: one-to-many, via: lead_id}
+      - {to: CompanyMembership, kind: one-to-many, via: lead_id}
+      - {to: MergeRecord, kind: one-to-many, via: merged_id}
+      - {to: MergeRecord, kind: one-to-many, via: contact_id}
+      - {to: Stat, kind: one-to-many, via: lead_id}
+      - {to: FrequencyRule, kind: one-to-many, via: lead_id}
+      - {to: MessageQueueEntry, kind: one-to-many, via: lead_id}
+      - {to: Submission, kind: one-to-many, via: lead_id}
+      - {to: GroupContactScore, kind: one-to-many, via: contact_id}
+      - {to: PointChangeLog, kind: one-to-many, via: lead_id}
+      - {to: TriggerLog, kind: one-to-many, via: lead_id}
+      - {to: SegmentMembership, kind: one-to-many, via: lead_id}
+  ContactField:
+    fields: [id, alias, label, type, object, is_required, is_unique_identifier, is_publicly_updatable, default_value, properties]
+    relations: []
+  IpAddress:
+    fields: [id, ip_address, ip_details]
+    relations:
+      - {to: PointChangeLog, kind: one-to-many, via: ip_address_id}
+      - {to: TriggerLog, kind: one-to-many, via: ip_address_id}
+  LeadDevice:
+    fields: [id, lead_id, tracking_id, device, device_os, signature]
+    relations:
+      - {to: Contact, kind: many-to-one, via: lead_id}
+  DoNotContact:
+    fields: [id, lead_id, channel, channel_id, reason, comments, date_added]
+    relations:
+      - {to: Contact, kind: many-to-one, via: lead_id}
+  Company:
+    fields: [id, score, fields]
+    relations:
+      - {to: CompanyMembership, kind: one-to-many, via: company_id}
+  CompanyMembership:
+    fields: [id, company_id, lead_id, is_primary, manually_added, manually_removed]
+    relations:
+      - {to: Company, kind: many-to-one, via: company_id}
+      - {to: Contact, kind: many-to-one, via: lead_id}
+  Tag:
+    fields: [id, tag]
+    relations: []
+  MergeRecord:
+    fields: [id, merged_id, contact_id, date_added, name]
+    relations:
+      - {to: Contact, kind: many-to-one, via: merged_id}
+      - {to: Contact, kind: many-to-one, via: contact_id}
+  Email:
+    fields: [id, name, subject, email_type, template, language, is_published, publish_up, publish_down, sent_count, read_count, variant_sent_count, variant_read_count, variant_start_date, variant_parent_id, translation_parent_id, unsubscribe_form_id, send_to_dnc]
+    relations:
+      - {to: Email, kind: many-to-one, via: variant_parent_id}
+      - {to: Email, kind: many-to-one, via: translation_parent_id}
+      - {to: Form, kind: many-to-one, via: unsubscribe_form_id}
+      - {to: Stat, kind: one-to-many, via: email_id}
+  Stat:
+    fields: [id, email_id, lead_id, list_id, email_address, date_sent, is_read, date_read, retry_count, source, tokens, open_count, last_opened, tracking_hash]
+    relations:
+      - {to: Email, kind: many-to-one, via: email_id}
+      - {to: Contact, kind: many-to-one, via: lead_id}
+      - {to: Segment, kind: many-to-one, via: list_id}
+      - {to: EmailReply, kind: one-to-many, via: stat_id}
+  FrequencyRule:
+    fields: [id, lead_id, channel, channel_id, frequency_number, frequency_time, pause_from_date, pause_to_date, preferred_channel, date_added]
+    relations:
+      - {to: Contact, kind: many-to-one, via: lead_id}
+  EmailReply:
+    fields: [id, stat_id, message_id]
+    relations:
+      - {to: Stat, kind: many-to-one, via: stat_id}
+  MessageQueueEntry:
+    fields: [id, lead_id, channel, channel_id, date_published, max_attempts, attempts, success, status, last_attempt, date_sent, priority, scheduled_date]
+    relations:
+      - {to: Contact, kind: many-to-one, via: lead_id}
+  Form:
+    fields: [id, name, alias, form_type, description, post_action, post_action_property, in_kiosk_mode, render_style, no_index, is_published, publish_up, publish_down]
+    relations:
+      - {to: FormField, kind: one-to-many, via: form_id}
+      - {to: FormAction, kind: one-to-many, via: form_id}
+      - {to: Submission, kind: one-to-many, via: form_id}
+  FormField:
+    fields: [id, form_id, type, label, alias, order, is_required, mapped_field, mapped_object, validation, save_result, conditions]
+    relations:
+      - {to: Form, kind: many-to-one, via: form_id}
+  FormAction:
+    fields: [id, form_id, type, name, order, properties]
+    relations:
+      - {to: Form, kind: many-to-one, via: form_id}
+  Submission:
+    fields: [id, form_id, lead_id, tracking_id, date_submitted, referer, page_id, results, deleted_lead_id]
+    relations:
+      - {to: Form, kind: many-to-one, via: form_id}
+      - {to: Contact, kind: many-to-one, via: lead_id}
+      - {to: Contact, kind: many-to-one, via: deleted_lead_id}
+  PointAction:
+    fields: [id, name, type, delta, repeatable, group_id, properties, is_published]
+    relations:
+      - {to: PointGroup, kind: many-to-one, via: group_id}
+      - {to: PointChangeLog, kind: one-to-many, via: point_id}
+  PointGroup:
+    fields: [id, name, description]
+    relations:
+      - {to: GroupContactScore, kind: one-to-many, via: group_id}
+      - {to: PointTrigger, kind: one-to-many, via: group_id}
+  GroupContactScore:
+    fields: [id, contact_id, group_id, score]
+    relations:
+      - {to: Contact, kind: many-to-one, via: contact_id}
+      - {to: PointGroup, kind: many-to-one, via: group_id}
+  PointTrigger:
+    fields: [id, name, points, color, trigger_existing_leads, group_id, is_published]
+    relations:
+      - {to: PointGroup, kind: many-to-one, via: group_id}
+      - {to: TriggerEvent, kind: one-to-many, via: trigger_id}
+  TriggerEvent:
+    fields: [id, trigger_id, type, name, properties, order]
+    relations:
+      - {to: PointTrigger, kind: many-to-one, via: trigger_id}
+      - {to: TriggerLog, kind: one-to-many, via: event_id}
+  PointChangeLog:
+    fields: [id, point_id, lead_id, ip_address_id, date_fired, delta]
+    relations:
+      - {to: PointAction, kind: many-to-one, via: point_id}
+      - {to: Contact, kind: many-to-one, via: lead_id}
+      - {to: IpAddress, kind: many-to-one, via: ip_address_id}
+  TriggerLog:
+    fields: [id, event_id, lead_id, ip_address_id, date_fired]
+    relations:
+      - {to: TriggerEvent, kind: many-to-one, via: event_id}
+      - {to: Contact, kind: many-to-one, via: lead_id}
+      - {to: IpAddress, kind: many-to-one, via: ip_address_id}
+  Segment:
+    fields: [id, name, alias, description, filters, is_global, is_preference_center, last_built_date, category_id]
+    relations:
+      - {to: SegmentMembership, kind: one-to-many, via: leadlist_id}
+  SegmentMembership:
+    fields: [id, leadlist_id, lead_id, date_added, manually_added, manually_removed]
+    relations:
+      - {to: Segment, kind: many-to-one, via: leadlist_id}
+      - {to: Contact, kind: many-to-one, via: lead_id}
+  SegmentFilter:
+    fields: [field, object, type, operator, value, glue, properties]
+    relations: []
+contracts:
+  tracking_hit:
+    kind: http
+    producer: "Tracked website"
+    consumers: [contacts]
+    idempotency: "untrackable requests create no contact and no IP row; repeatable hits resolve the same device-tracked contact"
+    rules: [CON-R04, CON-R05, CON-R14]
+  form_submission:
+    kind: http
+    producer: "Public visitor"
+    consumers: [forms, contacts]
+    idempotency: "submissions resolve the contact by unique identifiers and merge anonymous tracked contacts deterministically"
+    rules: [FRM-R01, FRM-R04, FRM-R08]
+  campaign_event_dispatch:
+    kind: job
+    producer: campaigns
+    consumers: [emails, points]
+    idempotency: "event executions are keyed by campaign, event, lead and rotation so reruns do not double-fire actions"
+    on_failure: "failed event executions are stored in the failed log and retried by the scheduled campaign cron"
+    rules: [CAM-R02, CAM-R05, CAM-R11, PTS-R09]
+  message_queue_send:
+    kind: queue
+    producer: emails
+    consumers: ["SMTP/ESP transport"]
+    idempotency: "each queue entry tracks attempts up to max_attempts and sends once per scheduled date"
+    on_failure: "a failed send deletes the just-created stat row and decrements sent count; queue retries honor max_attempts"
+    rules: [EML-R05, EML-R06, EML-R07]
+  segment_rebuild:
+    kind: job
+    producer: segments
+    consumers: [segments]
+    idempotency: "rebuild adds only non-member matches and removes stale member rows, so reruns converge"
+    on_failure: "segments referencing deleted fields, tables or segments are skipped and the failure recorded"
+    rules: [SEG-R04, SEG-R07]
+  email_tracking_pixel:
+    kind: http
+    producer: "Email recipient"
+    consumers: [emails]
+    idempotency: "the tracking hash authenticates each hit so repeated pixel loads update the same stat row"
+    rules: [EML-R07, EML-R08, CON-R08]
+external:
+  - "Tracked website"
+  - "Public visitor"
+  - "Email recipient"
+  - "SMTP/ESP transport"
+  - "REST API client"
+structure: "na: spec describes the upstream mautic codebase layout, not a new greenfield structure"

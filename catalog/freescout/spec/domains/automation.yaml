@@ -1,0 +1,108 @@
+domain: automation
+prefix: AUT
+summary: Core email-fetching automation, threading and duplicate suppression, customer identity switching, email reply defaults, bounce linkage and auto-reply loop protection.
+patterns: [embedded-queue, observer, plugin-architecture]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: Laravel queue
+      jobs: [SendAutoReply, TriggerAction, UpdateFolderCounters, SendAlert, SendNotificationToUsers, RestartQueueWorker]
+      commands: [FetchEmails, FetchMonitor]
+    evidence: ["app/Jobs/", "app/Console/Commands/FetchEmails.php"]
+    note: "fetch, notification and counter maintenance run as queued jobs and scheduled console commands"
+  observer:
+    roles:
+      subject: Conversation
+      listeners: [SendAutoReply, SendNotificationToUsers, UpdateMailboxCounters, ProcessSwiftMessage]
+    evidence: ["app/Listeners/", "app/Events/"]
+    note: "listeners on UserReplied, CustomerReplied and UserCreatedConversation trigger auto-replies, notifications and counter refreshes"
+  plugin-architecture:
+    roles:
+      hooks: Eventy
+      delayed_actions: TriggerAction
+      plugins: ["Modules/*"]
+    evidence: ["app/Jobs/TriggerAction.php", "composer.json"]
+    note: "TriggerAction queues Eventy action names so modules run delayed automation hooks"
+entities:
+  FetchCommand: [days, unseen, debug, identifier, mailboxes]
+  SendLog: [id, thread_id, message_id, email, mail_type, status, customer_id, user_id, status_message, created_at]
+  AutoReplyJob: [conversation, thread, mailbox, customer]
+  Message: [message_id, in_reply_to, references, from, reply_to, to, cc, bcc, subject, body, attachments, headers, date]
+  IncomingMessage: [message_id, mailbox_id, seen, imported]
+  AutoReply: [conversation_id, customer_id, queued, status]
+states:
+  IncomingMessage: "unseen -> fetched -> marked seen; duplicate -> marked seen without import; processing error -> logged"
+  AutoReply: "eligible customer-created conversation -> queued -> accepted or send_error; suppressed -> no queued send"
+permissions:
+  system: [fetch_email, thread_messages, create_customers, mark_seen, queue_auto_replies, log_send_results]
+rules:
+  AUT-R01: "The fetch command retrieves unread messages by default for the last three days, with unread/all choice, day window, mailbox subset and debugging controlled by options or configuration; the sender is normally the first valid Reply-To address, falling back to From when Reply-To is absent, malformed or ends in an unknown domain, while an agent reply is authenticated using the actual From header rather than Reply-To."
+  AUT-R03: "A message without a usable From is logged as an error, marked seen and not imported."
+  AUT-R04: "When Message-ID is absent, an artificial Message-ID is generated from sender and raw body; duplicate Message-IDs already stored on threads are marked seen without importing again, while legitimate new emails or multi-mailbox copies with the same Message-ID receive a mailbox-scoped artificial identifier and duplicate checking is repeated."
+  AUT-R06: "Jira Message-IDs are normalized by removing the variable suffix so follow-ups from the same Jira issue thread into one conversation, but only when the normalized identifier is not already present."
+  AUT-R07: "Previous-thread detection uses In-Reply-To, References and an embedded FreeScout message marker extracted from the HTML body."
+  AUT-R08: "A customer email with no previous thread creates a published email conversation with type email, source email, customer creator, subject, preview, mailbox and customer identity; its first thread is marked first."
+  AUT-R09: "If a reply arrives from an email different from the conversation customer, the conversation customer changes only when that sender has not previously participated as customer, alternate customer email, or in From, To, CC or BCC of prior customer or agent message threads; otherwise the original customer is restored after events."
+  AUT-R10: "Customer replies update conversation CC from the incoming To and CC while excluding mailbox primary or alias addresses, keep existing BCC unless new BCC values are present, make non-spam inactive conversations active, and undelete deleted conversations."
+  AUT-R11: "If saving the first customer thread fails after its new conversation was prepared, the new conversation is permanently deleted before the exception is rethrown."
+  AUT-R12: "For an agent reply imported from email, the mailbox default assignee mode is applied in this order of modes: anyone forces unassigned, replying-if-unassigned assigns only when no assignee exists, replying always assigns the sender, and keep-current leaves assignment unchanged."
+  AUT-R13: "For an agent reply imported from email, the mailbox default status after replying replaces the current status unless configured as keep-current; status-change hooks receive the changed-on-reply flag and the folder is recalculated."
+  AUT-R14: "A delivery-status attachment marks the incoming thread as a bounce before customer-created or customer-replied events fire; when the bounced Message-ID identifies an earlier customer reply or auto-reply thread, the original thread is marked delivery error and linked to the bounce."
+  AUT-R15: "Auto-replies are considered only for non-imported conversations in mailboxes with auto-reply enabled, and are suppressed for auto-responder threads, bounce threads, spam conversations, internal mailbox customer addresses, conversations with auto-reply disabled in metadata, or a module filter returning false."
+  AUT-R16: "Auto-reply loop protection uses a rolling 180-minute window: at ten or more recent auto-replies to the customer no reply is sent, and at two or more no reply is sent when another conversation from the customer in that window has the same subject."
+  AUT-R17: "Queued auto-replies are sent only when the customer has an email, include Auto-Submitted auto-replied plus In-Reply-To and References to the triggering thread when available, use a generated auto-reply Message-ID on the mailbox domain, prefer the receiving alias when alias replies are enabled, log each recipient as accepted or send error, and rethrow unexpected exceptions after activity and send-log recording."
+use_cases:
+  AUT-UC01:
+    priority: P1
+    story: Fetcher creates a conversation from a new customer email
+    rules: [AUT-R01, AUT-R07, AUT-R08, AUT-R10]
+    acceptance:
+      - "Given a valid unseen email with no reply references, when fetching runs, then a published email conversation and first customer thread are created in the target mailbox"
+      - "Given the message has no usable sender, when fetching runs, then the error is logged, the message is marked seen and no conversation is created"
+  AUT-UC02:
+    priority: P1
+    story: Fetcher suppresses duplicate mail without losing multi-mailbox copies
+    rules: [AUT-R04, AUT-R04]
+    acceptance:
+      - "Given a Message-ID already imported for the same mailbox copy, when fetching sees it again, then it is marked seen and skipped"
+      - "Given the same message must be imported into another mailbox, when extra import is required, then a mailbox-scoped artificial Message-ID allows a distinct thread"
+  AUT-UC03:
+    priority: P1
+    story: Agent email reply applies mailbox defaults
+    rules: [AUT-R12, AUT-R13]
+    acceptance:
+      - "Given default assignee mode replying-if-unassigned and no current assignee, when the agent reply is imported, then the replying agent becomes assignee"
+      - "Given default status keep-current, when the agent reply is imported, then the existing conversation status remains unchanged"
+  AUT-UC04:
+    priority: P1
+    story: Auto-reply is sent once for an eligible new customer conversation
+    rules: [AUT-R15, AUT-R17, AUT-R17]
+    acceptance:
+      - "Given auto-reply is enabled and no suppression condition applies, when a customer creates a conversation, then an auto-reply job is queued to the customer email"
+      - "Given the queued send succeeds, when the job finishes, then a send log row records the auto-reply recipient as accepted"
+  AUT-UC05:
+    priority: P2
+    story: Auto-reply loop protection suppresses repeated replies
+    rules: [AUT-R15, AUT-R16]
+    acceptance:
+      - "Given ten auto-replies to the customer in the last 180 minutes, when another eligible conversation arrives, then no auto-reply is queued"
+      - "Given two recent auto-replies and another same-subject conversation from that customer in the window, when a new conversation arrives, then no auto-reply is queued"
+  AUT-UC06:
+    priority: P2
+    story: Bounce marks the original outbound thread as failed
+    rules: [AUT-R14]
+    acceptance:
+      - "Given a delivery-status attachment references an earlier reply Message-ID, when the bounce is imported, then the new thread is marked bounce and the original thread send status becomes delivery error"
+  AUT-UC07:
+    priority: P3
+    story: Reply from a new participant preserves the original customer
+    rules: [AUT-R09]
+    acceptance:
+      - "Given the sender already appears in prior thread recipients, when the reply is processed, then the conversation keeps the original customer after events"
+      - "Given the sender has never participated, when the reply is processed, then the conversation customer changes to the sender"
+edge_cases:
+  - "Reply-To exists but ends in an unknown-domain address -> AUT-R01"
+  - "The incoming message has no Message-ID header -> AUT-R04"
+  - "A Jira follow-up uses the same normalized issue identifier already stored -> AUT-R06"
+  - "The customer email is itself another FreeScout mailbox address -> AUT-R15"
+  - "The auto-reply job times out after 120 seconds -> AUT-R17"

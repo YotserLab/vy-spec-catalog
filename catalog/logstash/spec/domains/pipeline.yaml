@@ -1,0 +1,69 @@
+domain: pipeline
+prefix: PL
+summary: Pipeline lifecycle, worker/batch execution model, ordered processing and graceful shutdown ordering for Logstash pipelines.
+patterns: [command, mediator]
+pattern_details:
+  command:
+    roles:
+      command: [PipelineAction::Create, PipelineAction::Reload, PipelineAction::Stop, PipelineAction::Delete, PipelineAction::StopAndDelete, PipelineAction::Recover]
+      invoker: LogStash::Agent
+      receiver: [PipelinesRegistry, JavaPipeline]
+    evidence: ["logstash-core/lib/logstash/pipeline_action/", "logstash-core/lib/logstash/agent.rb"]
+    note: "pipeline lifecycle ops are action objects with execute(agent, pipelines_registry) and a class-level ORDERING used to sort convergent actions"
+  mediator:
+    roles:
+      mediator: PipelineBus
+      colleagues: [PipelineOutput, PipelineInput]
+    evidence: ["logstash-core/src/main/java/org/logstash/plugins/pipeline/PipelineBus.java", "logstash-core/src/main/java/org/logstash/plugins/pipeline/AbstractPipelineBus.java", "logstash-core/src/main/java/org/logstash/plugins/pipeline/PipelineBusV2.java"]
+    note: "pipeline-to-pipeline addressing routes events through the bus (AbstractPipelineBus/PipelineBusV2) instead of direct pipeline references"
+entities:
+  Pipeline:
+  - id
+  - workers
+  - batch size
+  - batch delay
+  - queue type
+  - ordered
+states:
+  Pipeline: created -> starting -> running -> stopping -> stopped | crashed
+permissions:
+  operator:
+  - start_pipeline
+  - stop_pipeline
+  - reload_pipeline
+rules:
+  PL-R01: Each pipeline has a unique pipeline.id; the default single pipeline is named main.
+  PL-R02: Pipeline startup registers outputs and filters first, then starts worker threads, and starts input plugins last.
+  PL-R03: "Shutdown reverses startup order: inputs stop first, workers drain in-flight batches, then filters and outputs close."
+  PL-R04: pipeline.workers controls how many threads execute the filter-plus-output stage; it defaults to the number of available CPU cores.
+  PL-R05: Events are grouped into batches of up to pipeline.batch.size, or flushed early after pipeline.batch.delay milliseconds of waiting for more input.
+  PL-R06: When a batch grows beyond the configured chunking factor during filtering, it is split into smaller chunks based on pipeline.batch.size before reaching outputs.
+  PL-R07: With pipeline.ordered enabled, each worker processes batches in arrival order; with it disabled, workers may process batches concurrently out of order.
+  PL-R08: With pipeline.unsafe_shutdown enabled, shutdown does not wait for in-flight batches to finish, risking data loss for speed.
+  PL-R09: A pipeline that crashes is marked crashed and its metrics reflect the failure instead of silently continuing.
+  PL-R10: Worker threads report stalling when a batch takes longer than expected, surfacing slow filters or outputs via metrics.
+use_cases:
+  PL-UC01:
+    priority: P1
+    story: Operator starts Logstash with a single main pipeline and events flow input to output
+    rules:
+    - PL-R01
+    - PL-R02
+    - PL-R04
+    - PL-R05
+    acceptance:
+    - Given a valid config string, when the agent starts, then outputs and filters register before workers and inputs start
+    - Given pipeline.workers 2 and batch.size 100, when 250 events arrive, then they are processed in batches across two worker threads
+  PL-UC02:
+    priority: P1
+    story: Operator stops the pipeline and pending events drain before exit
+    rules:
+    - PL-R03
+    - PL-R08
+    acceptance:
+    - Given a running pipeline with in-flight batches, when shutdown is requested, then inputs stop accepting events and workers finish current batches before outputs close
+    - Given pipeline.unsafe_shutdown true, when shutdown is requested, then workers do not wait for batch completion
+edge_cases:
+  - "Worker thread dies mid-batch -> PL-R09"
+  - "Slow output stalls batch beyond delay -> PL-R10"
+  - "Shutdown with full queue and unsafe_shutdown false -> PL-R03"

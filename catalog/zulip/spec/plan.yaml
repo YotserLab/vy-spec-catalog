@@ -1,0 +1,213 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Python/Django monolith (zerver/) with models, REST API (zerver/views) and management commands"
+  realtime: "Tornado server (zerver/tornado) consuming a RabbitMQ event queue to push events to web and mobile clients"
+  database: "PostgreSQL with per-recipient UserMessage rows and full-text search; Redis/Memcached for caching"
+  frontend: "TypeScript web app and mobile apps calling the JSON REST API"
+  tenancy: "Realm-scoped data isolation; every entity carries realm_id and cross-realm sends are rejected (NF04)"
+decisions:
+  D01:
+    decision: "Django monolith plus a Tornado push tier fed by a RabbitMQ event queue"
+    because: "NF01 requires per-recipient unread rows written at send time; the event queue decouples Django request handling from long-lived client connections"
+    rejected: "Websockets inside Django workers; request workers cannot hold persistent connections at chat scale"
+    accepted_loss: "Two runtime processes (Django + Tornado) plus the queue must be deployed and monitored together"
+    revisit_when: "Event queue throughput or fan-out outgrows a single RabbitMQ cluster"
+  D02:
+    decision: "Denormalized per-user state (UserMessage flags, UserTopic, Subscription overrides) instead of computing unread state at read time"
+    because: "NF01 makes unread/mention queries per-user lookups; computing them per conversation would scan all subscribers per message"
+    rejected: "Read-time aggregation over messages; cost grows with channel size and message history"
+    accepted_loss: "Every send writes N UserMessage rows and flag updates must lock rows in consistent order (NF02)"
+    revisit_when: "Fan-out cost per message exceeds what batched inserts can sustain"
+  D03:
+    decision: "Realm as the tenant boundary with realm_id on every entity and system-group-based permissions"
+    because: "NF04 requires hard tenant isolation; RLM-R02/RLM-R03 store policies as user-group references so legacy enum policies keep working"
+    rejected: "Shared-schema tenancy without realm scoping; cross-tenant leaks would be possible"
+    accepted_loss: "Every query must carry realm filtering; missing a scope leaks or hides data"
+    revisit_when: "A deployment model needs isolation stronger than row-level realm scoping"
+data_model:
+  Realm:
+    fields: [id, name, description, string_id, org_type, plan_type, invite_required, date_created, deactivated, scheduled_deletion_date, default_language, waiting_period_threshold, message_content_edit_limit_seconds, message_content_delete_limit_seconds, move_messages_within_stream_limit_seconds, move_messages_between_streams_limit_seconds, message_retention_days, message_edit_history_visibility_policy, topics_policy, message_content_allowed_in_email_notifications, enable_spectator_access, push_notifications_enabled, direct_message_permission_group_id, direct_message_initiator_group_id, can_access_all_users_group_id]
+    relations:
+      - {to: RealmDomain, kind: one-to-many, via: id}
+      - {to: UserProfile, kind: one-to-many, via: id}
+      - {to: Stream, kind: one-to-many, via: id}
+      - {to: Message, kind: one-to-many, via: realm_id}
+      - {to: PreregistrationUser, kind: one-to-many, via: realm_id}
+      - {to: MultiuseInvite, kind: one-to-many, via: realm_id}
+      - {to: RealmAuditLog, kind: one-to-many, via: realm_id}
+      - {to: DefaultStream, kind: one-to-many, via: realm_id}
+  RealmDomain:
+    fields: [realm_id, domain, allow_subdomains]
+    relations:
+      - {to: Realm, kind: many-to-one, via: realm_id}
+  PreregistrationUser:
+    fields: [id, email, realm_id, referred_by_id, invited_as, status, multiuse_invite_id]
+    relations:
+      - {to: Realm, kind: many-to-one, via: realm_id}
+      - {to: UserProfile, kind: many-to-one, via: referred_by_id}
+      - {to: MultiuseInvite, kind: many-to-one, via: multiuse_invite_id}
+  MultiuseInvite:
+    fields: [id, referred_by_id, invited_as, realm_id, status]
+    relations:
+      - {to: Realm, kind: many-to-one, via: realm_id}
+      - {to: UserProfile, kind: many-to-one, via: referred_by_id}
+  RealmAuditLog:
+    fields: [id, realm_id, acting_user_id, modified_user_id, event_type, event_time, extra_data]
+    relations:
+      - {to: Realm, kind: many-to-one, via: realm_id}
+      - {to: UserProfile, kind: many-to-one, via: acting_user_id}
+      - {to: UserProfile, kind: many-to-one, via: modified_user_id}
+  UserProfile:
+    fields: [id, realm_id, email, delivery_email, full_name, date_joined, role, is_active, is_deleted, is_bot, bot_type, bot_owner_id, is_staff, is_mirror_dummy, long_term_idle, last_active_message_id, api_key, uuid, tos_version, timezone, avatar_source, presence_enabled, can_forge_sender, can_create_users, can_change_user_emails, rate_limits, resolved_topic_notice_auto_read_policy, email_notifications_batching_period_seconds]
+    relations:
+      - {to: Realm, kind: many-to-one, via: realm_id}
+      - {to: Message, kind: one-to-many, via: sender_id}
+      - {to: UserMessage, kind: one-to-many, via: user_profile_id}
+      - {to: Subscription, kind: one-to-many, via: user_profile_id}
+      - {to: Reaction, kind: one-to-many, via: user_profile_id}
+      - {to: NotificationData, kind: one-to-one, via: user_id}
+      - {to: PushDeviceToken, kind: one-to-many, via: user_profile_id}
+      - {to: UserPresence, kind: one-to-one, via: user_profile_id}
+      - {to: NamedUserGroup, kind: one-to-many, via: creator_id}
+      - {to: UserProfile, kind: many-to-one, via: bot_owner_id}
+  NamedUserGroup:
+    fields: [id, usergroup_ptr_id, realm_id, name, description, is_system_group, deactivated, creator_id, can_add_members_group_id, can_remove_members_group_id, can_join_group_id, can_leave_group_id, can_manage_group_id, can_mention_group_id]
+    relations:
+      - {to: Realm, kind: many-to-one, via: realm_id}
+      - {to: UserProfile, kind: many-to-one, via: creator_id}
+  Stream:
+    fields: [id, name, realm_id, description, rendered_description, date_created, creator_id, deactivated, invite_only, is_web_public, history_public_to_subscribers, message_retention_days, subscriber_count, first_message_id, is_recently_active, topics_policy, folder_id, recipient_id, can_send_message_group_id, can_add_subscribers_group_id, can_remove_subscribers_group_id, can_administer_channel_group_id, can_subscribe_group_id, can_create_topic_group_id, can_resolve_topics_group_id, can_delete_any_message_group_id, can_delete_own_message_group_id, can_move_messages_within_channel_group_id, can_move_messages_out_of_channel_group_id]
+    relations:
+      - {to: Realm, kind: many-to-one, via: realm_id}
+      - {to: UserProfile, kind: many-to-one, via: creator_id}
+      - {to: Message, kind: one-to-many, via: recipient_id}
+      - {to: Subscription, kind: one-to-many, via: recipient_id}
+      - {to: DefaultStream, kind: one-to-many, via: stream_id}
+      - {to: UserTopic, kind: one-to-many, via: stream_id}
+  Subscription:
+    fields: [id, user_profile_id, recipient_id, active, is_user_active, is_muted, color, pin_to_top, desktop_notifications, audible_notifications, push_notifications, email_notifications, wildcard_mentions_notify]
+    relations:
+      - {to: UserProfile, kind: many-to-one, via: user_profile_id}
+      - {to: Stream, kind: many-to-one, via: recipient_id}
+  DefaultStream:
+    fields: [realm_id, stream_id]
+    relations:
+      - {to: Realm, kind: many-to-one, via: realm_id}
+      - {to: Stream, kind: many-to-one, via: stream_id}
+  Message:
+    fields: [id, sender_id, recipient_id, realm_id, type, subject, content, rendered_content, rendered_content_version, date_sent, last_edit_time, edit_history, sending_client_id, is_channel_message, has_attachment, has_image, has_link]
+    relations:
+      - {to: UserProfile, kind: many-to-one, via: sender_id}
+      - {to: Stream, kind: many-to-one, via: recipient_id}
+      - {to: Realm, kind: many-to-one, via: realm_id}
+      - {to: Reaction, kind: one-to-many, via: message_id}
+      - {to: UserMessage, kind: one-to-many, via: message_id}
+      - {to: ScheduledMessage, kind: one-to-one, via: reminder_target_message_id}
+  ArchivedMessage:
+    fields: [id, sender_id, recipient_id, realm_id, subject, content, archive_transaction_id]
+    relations:
+      - {to: ArchiveTransaction, kind: many-to-one, via: archive_transaction_id}
+      - {to: Realm, kind: many-to-one, via: realm_id}
+  ArchiveTransaction:
+    fields: [id, timestamp, restored, protect_from_deletion, type, realm_id]
+    relations:
+      - {to: Realm, kind: many-to-one, via: realm_id}
+      - {to: ArchivedMessage, kind: one-to-many, via: id}
+  Reaction:
+    fields: [id, user_profile_id, message_id, emoji_name, emoji_code, reaction_type]
+    relations:
+      - {to: UserProfile, kind: many-to-one, via: user_profile_id}
+      - {to: Message, kind: many-to-one, via: message_id}
+  ScheduledMessage:
+    fields: [id, sender_id, recipient_id, realm_id, subject, content, rendered_content, scheduled_timestamp, delivery_type, delivered, failed, reminder_target_message_id]
+    relations:
+      - {to: UserProfile, kind: many-to-one, via: sender_id}
+      - {to: Realm, kind: many-to-one, via: realm_id}
+      - {to: Message, kind: many-to-one, via: reminder_target_message_id}
+  NotificationData:
+    fields: [user_id, dm_email_notify, dm_push_notify, mention_email_notify, mention_push_notify, stream_push_notify, stream_email_notify, topic_wildcard_mention_email_notify, stream_wildcard_mention_push_notify, followed_topic_push_notify, followed_topic_email_notify, online_push_enabled, sender_is_muted, disable_external_notifications]
+    relations:
+      - {to: UserProfile, kind: one-to-one, via: user_id}
+  PushDeviceToken:
+    fields: [id, user_profile_id, kind, token]
+    relations:
+      - {to: UserProfile, kind: many-to-one, via: user_profile_id}
+  ScheduledMessageNotificationEmail:
+    fields: [id, user_profile_id, scheduled_timestamp]
+    relations:
+      - {to: UserProfile, kind: many-to-one, via: user_profile_id}
+  UserPresence:
+    fields: [id, user_profile_id, realm_id, last_active_time, last_connected_time, last_update_id]
+    relations:
+      - {to: UserProfile, kind: many-to-one, via: user_profile_id}
+      - {to: Realm, kind: many-to-one, via: realm_id}
+  UserMessage:
+    fields: [id, user_profile_id, message_id, flags]
+    relations:
+      - {to: UserProfile, kind: many-to-one, via: user_profile_id}
+      - {to: Message, kind: many-to-one, via: message_id}
+  UserTopic:
+    fields: [id, user_profile_id, stream_id, recipient_id, topic_name, visibility_policy, last_updated]
+    relations:
+      - {to: UserProfile, kind: many-to-one, via: user_profile_id}
+      - {to: Stream, kind: many-to-one, via: stream_id}
+  MutedUser:
+    fields: [id, user_profile_id, muted_user_id, date_muted]
+    relations:
+      - {to: UserProfile, kind: many-to-one, via: user_profile_id}
+      - {to: UserProfile, kind: many-to-one, via: muted_user_id}
+  OnboardingUserMessage:
+    fields: [id, realm_id, message_id, flags]
+    relations:
+      - {to: Realm, kind: many-to-one, via: realm_id}
+      - {to: Message, kind: many-to-one, via: message_id}
+contracts:
+  message_send_api:
+    kind: http
+    producer: "API client"
+    consumers: [messages, streams, users, unreads, notifications]
+    idempotency: "Message ids are server-assigned; retries create new messages, edits are append-only in edit_history (MSG-R07)"
+    on_failure: "na: synchronous REST response; validation errors return 400 with the failing rule"
+    rules: [MSG-R01, MSG-R02, MSG-R04, MSG-R06, STM-R04, UNR-R01]
+  realtime_event_push:
+    kind: event
+    producer: messages
+    consumers: ["chat client", unreads]
+    idempotency: "Each event carries a per-user update id; clients resume from last_update_id without gaps (UNR-R01, NTF-R09)"
+    on_failure: "Disconnected clients miss pushes but recover state via the REST API on reconnect; presence events are ephemeral (NTF-R10)"
+    rules: [UNR-R01, NTF-R09, NTF-R10, MSG-R10]
+  outgoing_webhook:
+    kind: event
+    producer: messages
+    consumers: ["outgoing webhook bot"]
+    idempotency: "Each outgoing webhook message is delivered once per configured trigger; bots are realm-scoped users (USR-R07, USR-R09)"
+    on_failure: "Failed webhook deliveries are logged and dropped; the message itself is unaffected"
+    rules: [USR-R07, USR-R09, MSG-R04]
+  mobile_push:
+    kind: job
+    producer: notifications
+    consumers: ["push service"]
+    idempotency: "Push is gated per user and realm; marking a message read clears the active-mobile-push flag and sends a revocation (NTF-R12, NTF-R11)"
+    on_failure: "Push delivery failures do not affect message state; tokens are per-device and revoked on failure"
+    rules: [NTF-R03, NTF-R11, NTF-R12, UNR-R08]
+  email_notification:
+    kind: job
+    producer: notifications
+    consumers: ["SMTP server"]
+    idempotency: "Missed-message emails are batched per recipient with a per-user batching period (NTF-R04)"
+    on_failure: "Email failures are retried by the queue; content is omitted entirely when the realm disables it (NTF-R05)"
+    rules: [NTF-R04, NTF-R05, NTF-R13]
+  scheduled_message_delivery:
+    kind: job
+    producer: messages
+    consumers: [messages]
+    idempotency: "Delivered/failed flags make delivery single-shot; reminders target an existing message id (MSG-R14)"
+    on_failure: "Failed scheduled messages set failed=true and notify the sender instead of retrying silently (MSG-R14)"
+    rules: [MSG-R14]
+external:
+  - "API client"
+  - "chat client"
+  - "outgoing webhook bot"
+  - "push service"
+  - "SMTP server"
+structure: "zerver/ (Django app: models, views, lib, tornado, management), zproject/ (settings), corporate/ (frontend assets), api_docs/"

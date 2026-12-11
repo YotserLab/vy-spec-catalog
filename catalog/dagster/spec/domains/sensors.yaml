@@ -1,0 +1,68 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: sensors
+prefix: SEN
+summary: Sensor definitions whose tick functions inspect external state and return run requests, with a persisted cursor, throttle interval and idempotent run keys.
+patterns: [observer, iterator]
+pattern_details:
+  observer:
+    roles:
+      subject: external_state
+      listeners: [SensorDefinition, SensorResult, RunRequest]
+    evidence: ["python_modules/dagster/dagster/_core/definitions/sensor_definition.py"]
+    note: "tick_fn polls outside systems each interval and emits RunRequest objects when it observes actionable state"
+  iterator:
+    roles:
+      iterator: SensorEvaluationContext
+      cursor: context.cursor
+      resume: [update_cursor, cursor_updated]
+    evidence: ["python_modules/dagster/dagster/_core/definitions/sensor_definition.py"]
+    note: "the persisted cursor hands each tick the position reached last time, making replay resumable"
+entities:
+  SensorDefinition: [name, tick_fn, target, minimum_interval_seconds, default_status]
+  SensorContext: [cursor, last_run_key, instance, resources]
+  SensorTick: [sensor_name, status, timestamp, run_requests, skip_reason, error]
+  RunRequest: [run_key, job_name, run_config, tags, partition_key, asset_selection]
+states:
+  SensorTick: "evaluating -> success | failure | skipped"
+permissions:
+  engineer: [define_sensor, define_run_status_sensor, set_minimum_interval, set_default_status]
+  automation_daemon: [evaluate_sensor_tick, persist_cursor, submit_run_request]
+  operator: [start_sensor, stop_sensor, view_sensor_ticks, reset_cursor]
+rules:
+  SEN-R01: A sensor tick function runs on each daemon evaluation and must return a skip reason or one or more run requests, or a combined result containing both.
+  SEN-R02: The sensor cursor is a persisted opaque string passed into every tick and updated by the tick so state survives daemon restarts.
+  SEN-R03: A sensor evaluates at most once per minimum interval, which defaults to 30 seconds, preventing tighter polling than configured.
+  SEN-R04: A sensor defaults to stopped status at load time unless an explicit running default is set, mirroring schedule behavior.
+  SEN-R05: Each submitted run request may carry a run key; if the key already launched a run, the duplicate request is skipped idempotently.
+  SEN-R06: A tick that raises an exception is recorded as a failed sensor tick with the error, and evaluation resumes on the next interval.
+  SEN-R07: A run status sensor monitors another job's run status transitions and yields run requests when configured statuses occur, such as failure.
+  SEN-R08: Run requests submitted by sensors follow the same config validation and launch path as schedule requests.
+  SEN-R09: A sensor targeting an asset selection produces run requests that materialize the selected assets; requests can also seed backfills when the target supports them.
+  SEN-R10: Skipped ticks are recorded with a reason so operators can see why no run was launched.
+  SEN-R11: The tick context exposes the cursor, instance and bound resources so the sensor can read external systems and write checkpoint state.
+use_cases:
+  SEN-UC01:
+    priority: P1
+    story: Sensor polls an external system and launches a run per new item
+    rules: [SEN-R01, SEN-R02, SEN-R05, SEN-R11]
+    acceptance:
+      - "Given a sensor whose cursor holds the last processed id, when a tick sees new items, then it returns one run request per item and updates the cursor"
+      - "Given a run request whose run key was already used, when the tick resubmits it, then the duplicate run is skipped"
+  SEN-UC02:
+    priority: P1
+    story: Throttle and failure behavior keep polling bounded
+    rules: [SEN-R03, SEN-R06]
+    acceptance:
+      - "Given minimum_interval_seconds 60, when ticks arrive faster, then evaluations are spaced at least 60 seconds apart"
+      - "Given a tick that raises, when the next interval arrives, then a new evaluation is attempted and the error is visible in tick history"
+  SEN-UC03:
+    priority: P2
+    story: Run status sensor reacts to failed runs of a monitored job
+    rules: [SEN-R07]
+    acceptance:
+      - "Given a monitored job whose run just failed, when the sensor evaluates, then it yields a run request targeting the remediation job"
+edge_cases:
+  - "Tick returns nothing meaningful -> recorded as skipped with reason (SEN-R10)"
+  - "Cursor not updated on a tick -> next tick re-reads the same window (SEN-R02)"
+  - "Sensor disabled while a tick is queued -> SEN-R04"

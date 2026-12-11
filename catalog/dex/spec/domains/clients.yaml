@@ -1,0 +1,128 @@
+domain: clients
+prefix: CLI
+summary: OAuth2 client registration data, authorization request validation, connector selection, consent, MFA chain policy and cross-client audience trust.
+patterns: [chain-of-responsibility]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      handler: mfa.Handler
+      chain: [Client.MFAChain, DefaultMFAChain]
+    evidence: ["server/mfa/handler.go"]
+    note: "the ordered MFA authenticator chain advances through CompleteStep until every factor is validated"
+entities:
+  Client:
+  - id
+  - secret
+  - redirect_uris
+  - post_logout_redirect_uris
+  - backchannel_logout_uri
+  - refresh_token_lifetime
+  - trusted_peers
+  - public
+  - name
+  - logo_url
+  - allowed_connectors
+  - mfa_chain
+  - sso_shared_with
+  - client_credentials_claims
+  AuthRequest:
+  - id
+  - client_id
+  - response_types
+  - scopes
+  - redirect_uri
+  - nonce
+  - state
+  - force_approval_prompt
+  - prompt
+  - max_age
+  - auth_time
+  - expiry
+  - logged_in
+  - claims
+  - connector_id
+  - connector_data
+  - pkce
+  - hmac_key
+  - mfa_validated
+states:
+  AuthRequest: pending -> authenticated -> mfa_pending -> consent_pending -> approved -> issued | rejected | expired
+permissions:
+  end_user:
+  - authorize_client
+  - approve_consent
+  client_app:
+  - initiate_authorization
+  connector_admin:
+  - create_client
+  - update_client
+  - delete_client
+  - list_clients
+rules:
+  CLI-R01: client_id must resolve to a stored or static client; an unknown ID produces a displayed HTML error and is never redirected to the client.
+  CLI-R02: redirect_uri must exactly equal a registered redirectURIs entry; a public client with no registered URIs additionally accepts only the out-of-band URN, the device callback path, or http loopback URIs.
+  CLI-R03: An invalid client_id, unregistered redirect_uri or disallowed connector selection is shown as an HTML error page, never redirected to the client.
+  CLI-R04: scope must contain openid; the recognized set is openid, offline_access, email, profile, groups, federated:id and audience:server:client_id:<peer>, anything else yields invalid_scope.
+  CLI-R05: A cross-client audience scope is honored only when the peer client lists the requester in trustedPeers; a client implicitly trusts itself.
+  CLI-R06: code_challenge_method defaults to plain when absent, must be one of the configured methods (default S256 and plain), and PKCE can be enforced server-wide.
+  CLI-R07: response_type accepts combinations of code, id_token and token drawn from the server-enabled set; token alone is invalid, implicit types require nonce, and token with the out-of-band redirect is rejected.
+  CLI-R08: An optional connector_id must name an existing connector allowed for the client and permitted for the derived grant type - device callback maps to device_code, implicit types to implicit, everything else to authorization_code.
+  CLI-R09: prompt accepts none, login, consent and select_account; approval_prompt=force or prompt=consent forces the approval screen and max_age must be a non-negative integer.
+  CLI-R10: prompt=none never renders login, MFA or consent; it either issues silently or redirects with login_required, interaction_required or consent_required.
+  CLI-R11: Consent is skipped when disabled server-wide or when previously granted scopes cover the requested ones with openid excluded; approval records the granted scopes on the user identity.
+  CLI-R12: A client may declare an ordered MFA chain of configured authenticator IDs; an empty chain falls back to the server default and unknown IDs fail config validation.
+  CLI-R13: refreshTokenLifetime must be standalone or session; any other value fails configuration validation.
+  CLI-R14: Public clients cannot use the client_credentials grant and cannot hold ID-JAG policies, and every ID-JAG audienceClientIDs entry must appear in allowedAudiences.
+  CLI-R15: post_logout_redirect_uri must exactly match a client's registered postLogoutRedirectURIs and requires a valid id_token_hint.
+use_cases:
+  CLI-UC01:
+    priority: P1
+    story: Client application runs the authorization code flow
+    rules:
+    - CLI-R01
+    - CLI-R02
+    - CLI-R04
+    - CLI-R07
+    acceptance:
+    - Given a registered confidential client and a matching redirect_uri, when the browser hits /auth with code response_type and openid scope, then an auth request is stored and login begins
+    - Given an unregistered redirect_uri, when the request arrives, then an HTML error is displayed and nothing is redirected
+    - Given response_type token without nonce or with the oob redirect, when the request arrives, then it is rejected with invalid_request
+  CLI-UC02:
+    priority: P1
+    story: End user reviews and approves client scopes
+    rules:
+    - CLI-R11
+    acceptance:
+    - Given skipApprovalScreen disabled and no prior consent, when the user finishes login, then the approval screen lists the requested scopes
+    - Given the user approves, when the consent is persisted, then a later request for a subset of those scopes skips the screen
+    - Given approval_prompt=force, when the user already consented, then the approval screen is shown again
+  CLI-UC03:
+    priority: P2
+    story: Trusted peer requests tokens audienced to another client
+    rules:
+    - CLI-R04
+    - CLI-R05
+    acceptance:
+    - Given client B lists client A in trustedPeers, when A requests scope audience:server:client_id:B, then the ID token audience includes B and azp is A
+    - Given B does not trust A, when A requests the same scope, then the request fails with invalid_scope
+  CLI-UC04:
+    priority: P2
+    story: Native or browserless public client authenticates
+    rules:
+    - CLI-R02
+    - CLI-R06
+    acceptance:
+    - Given a public client with no registered URIs, when it uses http://localhost:8080/callback or the oob URN, then the redirect is accepted
+    - Given PKCE enforced globally, when a request lacks code_challenge, then it is rejected with invalid_request
+  CLI-UC05:
+    priority: P3
+    story: Client enforces MFA during login
+    rules:
+    - CLI-R12
+    acceptance:
+    - Given a client with mfaChain [totp], when a user without a confirmed factor reaches dispatch, then the flow redirects to MFA enrollment or verification
+    - Given a client with no mfaChain and no server default, when login completes, then no MFA step runs
+edge_cases:
+- id_token_hint signed by dex but expired or for another client -> accepted for logout hint parsing, subject cross-checked against the live session -> CLI-R09 area (see sessions domain)
+- connector_id supplied for a connector the client may not use -> invalid_request redirect -> CLI-R08
+- prompt=none with no usable session -> login_required redirect instead of an HTML page -> CLI-R10

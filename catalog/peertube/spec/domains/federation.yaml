@@ -1,0 +1,91 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: federation
+prefix: FED
+summary: ActivityPub federation - actor identities, inbox signature verification, activity types, privacy-gated federation and muted-server filtering.
+patterns: [strategy, outbox, embedded-queue]
+pattern_details:
+  strategy:
+    roles:
+      context: processActivities
+      strategy: processActivity handler map
+      impls: [processCreateActivity, processUpdateActivity, processDeleteActivity, processFollowActivity, processAcceptActivity, processRejectActivity, processAnnounceActivity, processUndoActivity, processLikeActivity, processDislikeActivity, processFlagActivity, processViewActivity, processDownloadActivity]
+    evidence: ["server/core/lib/activitypub/process/process.ts", "server/core/lib/activitypub/process/"]
+    note: "incoming activities are dispatched to a per-ActivityType handler selected from a Map"
+  outbox:
+    roles:
+      source: ActorModel.outboxUrl
+      queue: addFetchOutboxJob
+      dispatcher: activitypub-http-broadcast job
+    evidence: ["server/core/lib/activitypub/outbox.ts", "server/core/lib/activitypub/send/", "server/core/lib/job-queue/handlers/activitypub-http-broadcast.ts"]
+    note: "remote actors expose ActivityPub outbox collections that are fetched via queued jobs; outgoing activities fan out through broadcast jobs"
+  embedded-queue:
+    roles:
+      queue: JobQueue
+      handlers: [activitypub-http-broadcast, activitypub-http-unicast, activitypub-http-fetcher, activitypub-refresher, activitypub-follow, federate-video]
+    evidence: ["server/core/lib/job-queue/job-queue.ts", "server/core/lib/job-queue/handlers/"]
+    note: "federation delivery, fetches and follow propagation run as in-process BullMQ jobs"
+entities:
+  Actor:
+  - url
+  - preferredUsername
+  - publicKey
+  - followerCount
+  - followingCount
+  ActorFollow:
+  - actorId
+  - targetActorId
+  - state
+  Activity:
+  - id
+  - type
+  - actor
+  - object
+  InboxActivity:
+  - activity
+  - signatureActorId
+states:
+  ActorFollow: "pending -> accepted | rejected -> cancelled"
+  InboxActivity: "received -> processed | failed"
+permissions:
+  remote-instance: [send_signed_activities, receive_outbox_activities, follow_local_actors]
+  member: [follow_remote_actors, see_federated_content]
+  moderator: [manage_server_blocklists, see_inbox_stats]
+  administrator: [manage_instance_federation]
+rules:
+  FED-R01: Every account, channel and the instance itself is an ActivityPub actor with a public HTTPS id, an inbox/outbox and a public key for signatures.
+  FED-R02: Incoming inbox requests must carry a valid HTTP signature from a known remote actor; activities whose actor URL does not match the signature actor are skipped.
+  FED-R03: A batch of activities larger than the configured maximum is truncated before processing; each activity is processed independently so one failure does not block the rest.
+  FED-R04: Supported activity types include Create, Update, Delete, Follow, Accept, Reject, Announce, Undo, Like, Dislike, Flag, View, Download and reply approvals.
+  FED-R05: Only Create, Announce and Like activities may arrive without a signature actor when fetched from a remote outbox; other types require the inbox signature.
+  FED-R06: Activities from hosts muted by a server or account blocklist are dropped before processing, except types explicitly allowed from muted servers.
+  FED-R07: Videos are federated only when their privacy is federation-visible (public, plus unlisted when enabled) and their state is published, waiting-for-live or live-ended.
+  FED-R08: A blacklisted video with unfederated=true is never announced to followers even if it is public.
+  FED-R09: Remote objects are stored locally as remote entities; updates arrive as Update activities and removals as Delete or Undo activities.
+  FED-R10: Following a remote actor sends a Follow activity and creates a pending follow until the remote Accept or Reject arrives.
+  FED-R11: Likes, dislikes and views from remote actors update local counters only after signature and mute checks pass.
+  FED-R12: Outbox fan-out sends activities to followers' inboxes; channel and account follows determine the recipient set.
+  FED-R13: Remote comments and video rates are ingested, normalized and deduplicated by their ActivityPub URL.
+use_cases:
+  FED-UC01:
+    priority: P1
+    story: As a member I follow a channel on another instance and see its videos locally.
+    rules: [FED-R01, FED-R10, FED-R12]
+    acceptance:
+    - "Given I follow a remote channel, when it publishes a public video, then a Create activity is delivered to my instance inbox and the video appears locally."
+  FED-UC02:
+    priority: P1
+    story: As the instance I process a signed inbox batch and reject forged activities.
+    rules: [FED-R02, FED-R03, FED-R05]
+    acceptance:
+    - "Given an inbox request with activities from a mismatched actor, when processed, then the mismatched activities are skipped and valid ones are handled."
+  FED-UC03:
+    priority: P2
+    story: As a moderator I mute a hostile server so its activities are ignored.
+    rules: [FED-R06, FED-R07]
+    acceptance:
+    - "Given a server is blocklisted, when it sends a Create activity, then the activity is dropped before processing and its videos never appear."
+edge_cases:
+- "A remote video that becomes private on the origin sends an Update that changes local privacy and stops further announcements (FED-R07, FED-R09)."
+- "Undo Follow cancels a pending or accepted follow and decrements follower counts on both sides (FED-R10)."
+- "Activities fetched from a remote outbox have no HTTP signature, so only Create, Announce and Like types are trusted (FED-R05)."

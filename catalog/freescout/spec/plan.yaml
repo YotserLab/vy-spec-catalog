@@ -1,0 +1,88 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  web: "Laravel 5.5 PHP application (dist branch) served by Apache or Nginx with PHP, Blade templates and jQuery assets"
+  orm: "Eloquent ORM over MySQL/MariaDB with schema migrations and nwidart Laravel modules for extensions"
+  jobs: "Laravel queue jobs (database, redis or SQS driver optional) plus cron schedule:run driving mailbox fetching and folder counters"
+  mail: "Laravel Mail/Symfony Mailer over SMTP for outbound delivery; IMAP/POP3 polling per mailbox for inbound"
+  security: "Laravel encryption for stored mailbox credentials and mews/purifier HTML sanitization before rendering"
+decisions:
+  D01:
+    decision: "Model conversations, threads and folders as flat Eloquent models with a ConversationFolder pivot and denormalized folder counters"
+    because: "CON and MBX rules keep folder counts and lifecycle state consistent inside the same relational transactions; NF05 bounds deletion work"
+    rejected: "event-sourced conversation store or separate counter service"
+    accepted_loss: "denormalized counters can drift and must be recomputed after bulk changes"
+    revisit_when: "folder counts prove unreliable under concurrent agent load"
+  D02:
+    decision: "Fetch inbound mail by polling each mailbox over IMAP/POP3 from a scheduled command instead of webhooks"
+    because: "AUT rules describe pull-based retrieval with a day window and unseen filter; customer mail servers offer no push channel"
+    rejected: "webhook or real-time push ingestion"
+    accepted_loss: "new mail is only imported on the cron interval, adding latency"
+    revisit_when: "mailbox providers offer authenticated push notifications"
+  D03:
+    decision: "Encrypt mailbox incoming/outgoing passwords at rest and decrypt lazily on use"
+    because: "NF01 requires ciphertext never to leak and decryption failures to yield empty credentials"
+    rejected: "storing credentials plaintext or in an external vault"
+    accepted_loss: "lost or rotated APP_KEY makes stored mailbox passwords unreadable"
+    revisit_when: "deployments need centralized secret management beyond APP_KEY"
+  D04:
+    decision: "Route every outbound path (replies, notes, auto-replies, alerts) through queued jobs that record a SendLog row"
+    because: "NF04 requires per-recipient send status and a 120-second timeout for auto-replies; THR rules require undo windows before events fire"
+    rejected: "synchronous SMTP sends inside the request"
+    accepted_loss: "send failures surface asynchronously and need SendLog inspection"
+    revisit_when: "SMTP latency makes the queue a bottleneck"
+data_model:
+  User: {fields: [id, role, type, status, first_name, last_name, email, permissions, timezone, created_at, updated_at], relations: [{to: MailboxUser, kind: one-to-many, via: user_id}]}
+  MailboxUser: {fields: [mailbox_id, user_id, after_send, hide, mute, access], relations: [{to: Mailbox, kind: many-to-one, via: mailbox_id}, {to: User, kind: many-to-one, via: user_id}]}
+  Mailbox: {fields: [id, name, email, aliases, aliases_reply, auto_bcc, from_name, from_name_custom, ticket_status, ticket_assignee, before_reply, signature, out_method, out_server, out_username, out_password, out_port, out_encryption, in_server, in_port, in_username, in_password, in_protocol, in_encryption, in_validate_cert, auto_reply_enabled, auto_reply_subject, auto_reply_message, meta, created_at, updated_at], relations: [{to: Folder, kind: one-to-many, via: mailbox_id}]}
+  Folder: {fields: [id, mailbox_id, user_id, type, active_count, total_count], relations: [{to: Mailbox, kind: many-to-one, via: mailbox_id}, {to: User, kind: many-to-one, via: user_id}]}
+  Conversation: {fields: [id, number, type, mailbox_id, folder_id, user_id, customer_id, customer_email, subject, preview, status, state, priority, first, threads_count, has_attachments, cc, bcc, source_via, source_type, created_by_user_id, created_by_customer_id, last_reply_at, last_reply_from, user_updated_at, closed_at, closed_by_user_id, read_by_user, imported, channel, channel_id, meta, created_at, updated_at], relations: [{to: Mailbox, kind: many-to-one, via: mailbox_id}, {to: Folder, kind: many-to-one, via: folder_id}, {to: User, kind: many-to-one, via: user_id}, {to: Customer, kind: many-to-one, via: customer_id}, {to: Thread, kind: one-to-many, via: conversation_id}, {to: LineItem, kind: one-to-many, via: conversation_id}]}
+  ConversationFolder: {fields: [conversation_id, folder_id], relations: [{to: Conversation, kind: many-to-one, via: conversation_id}, {to: Folder, kind: many-to-one, via: folder_id}]}
+  Thread: {fields: [id, conversation_id, user_id, type, subtype, status, state, action_type, action_data, source_via, source_type, message_id, headers, from, to, cc, bcc, body, body_original, first, has_attachments, customer_id, created_by_user_id, created_by_customer_id, edited_by_user_id, edited_at, opened_at, send_status, imported, meta, created_at, updated_at], relations: [{to: Conversation, kind: many-to-one, via: conversation_id}, {to: User, kind: many-to-one, via: user_id}, {to: Customer, kind: many-to-one, via: customer_id}, {to: Attachment, kind: one-to-many, via: thread_id}, {to: SendLog, kind: one-to-many, via: thread_id}]}
+  Attachment: {fields: [id, thread_id, file_name, mime_type, embedded, file_dir], relations: [{to: Thread, kind: many-to-one, via: thread_id}]}
+  LineItem: {fields: [id, conversation_id, action_type, action_data, status, state], relations: [{to: Conversation, kind: many-to-one, via: conversation_id}]}
+  Customer: {fields: [id, first_name, last_name, status], relations: [{to: Conversation, kind: one-to-many, via: customer_id}]}
+  Priority: {fields: [key, name, color]}
+  AccessDecision: {fields: [allowed, reason]}
+  FetchCommand: {fields: [days, unseen, debug, identifier, mailboxes]}
+  IncomingMessage: {fields: [message_id, mailbox_id, seen, imported], relations: [{to: Mailbox, kind: many-to-one, via: mailbox_id}]}
+  Message: {fields: [message_id, in_reply_to, references, from, reply_to, to, cc, bcc, subject, body, attachments, headers, date]}
+  AutoReply: {fields: [conversation_id, customer_id, queued, status], relations: [{to: Conversation, kind: many-to-one, via: conversation_id}, {to: Customer, kind: many-to-one, via: customer_id}]}
+  AutoReplyJob: {fields: [conversation, thread, mailbox, customer], relations: [{to: Conversation, kind: many-to-one, via: conversation}, {to: Thread, kind: many-to-one, via: thread}, {to: Mailbox, kind: many-to-one, via: mailbox}, {to: Customer, kind: many-to-one, via: customer}]}
+  SendLog: {fields: [id, thread_id, message_id, email, mail_type, status, customer_id, user_id, status_message, created_at], relations: [{to: Thread, kind: many-to-one, via: thread_id}, {to: Customer, kind: many-to-one, via: customer_id}, {to: User, kind: many-to-one, via: user_id}]}
+contracts:
+  conversation_screen:
+    kind: screen
+    producer: conversations
+    consumers: [access, threads]
+    rules: [CON-R01, CON-R05, CON-R08, CON-R19, THR-R01, THR-R15]
+  mailbox_admin:
+    kind: screen
+    producer: mailboxes
+    consumers: [access, automation]
+    rules: [MBX-R01, MBX-R10, MBX-R11, MBX-R13, MBX-R14, MBX-R15]
+  inbound_mail_fetch:
+    kind: job
+    producer: automation
+    consumers: [mailboxes, conversations, threads]
+    on_failure: "fetch errors are logged per mailbox and the message stays unseen for the next run; a failed first-thread save deletes the prepared conversation before retry"
+    rules: [AUT-R01, AUT-R03, AUT-R04, AUT-R07, AUT-R08, AUT-R09, AUT-R11, AUT-R14]
+  outbound_send_queue:
+    kind: queue
+    producer: threads
+    consumers: [automation, mailboxes]
+    on_failure: "unexpected send exceptions are rethrown after logging; SendLog keeps per-recipient status and failed sends are retried by the queue worker"
+    rules: [THR-R12, AUT-R15, AUT-R16, AUT-R17]
+  authorization_checks:
+    kind: http
+    producer: access
+    consumers: [mailboxes, conversations, threads]
+    rules: [ACC-R01, ACC-R02, ACC-R03, ACC-R04, ACC-R06, ACC-R08, ACC-R10]
+external:
+  - "SMTP servers configured per mailbox"
+  - "IMAP/POP3 inbound mail servers"
+  - "customer email clients"
+structure:
+  - "app/: Laravel application (Models, Jobs, Http controllers, Console commands)"
+  - "Modules/: nwidart modules reserved for paid extensions"
+  - "resources/views/: Blade templates; public/: built assets"
+  - "database/migrations/: schema; config/: app, queue, database, mail settings"

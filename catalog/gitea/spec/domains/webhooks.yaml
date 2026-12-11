@@ -1,0 +1,126 @@
+domain: webhooks
+prefix: WEB
+summary: Outbound webhooks scoped to repositories, owners or the whole system, event subscriptions, signed deliveries and delivery history.
+patterns: [strategy, outbox, embedded-queue]
+pattern_details:
+  strategy:
+    roles:
+      strategy: payloadConvertor
+      impls: [slackConvertor, discordConvertor, dingtalkConvertor, feishuConvertor, matrixConvertor, msteamsConvertor, packagistConvertor, telegramConvertor, wechatworkConvertor]
+    evidence: ["services/webhook/payloader.go", "services/webhook/slack.go", "services/webhook/discord.go", "services/webhook/dingtalk.go", "services/webhook/matrix.go", "services/webhook/msteams.go", "services/webhook/packagist.go", "services/webhook/telegram.go", "services/webhook/wechatwork.go", "services/webhook/feishu.go"]
+    note: "each hook type converts the same api.Payloader event into its own payload schema"
+  outbox:
+    roles:
+      outbox_row: HookTask
+      writer: CreateHookTask
+      dispatcher: enqueueHookTask
+    evidence: ["models/webhook/hooktask.go", "services/webhook/webhook.go"]
+    note: "payload and signature are persisted on hook_task before the task id is queued for delivery"
+  embedded-queue:
+    roles:
+      queue: hookQueue
+      worker: handler
+    evidence: ["services/webhook/webhook.go", "modules/queue/manager.go"]
+    note: "hookQueue is a WorkerPoolQueue[int64] draining persisted HookTask ids"
+entities:
+  Webhook:
+  - id
+  - repo_id
+  - owner_id
+  - is_system_webhook
+  - url
+  - name
+  - http_method
+  - content_type
+  - secret
+  - events
+  - is_active
+  - type
+  - meta
+  - last_status
+  - header_authorization_encrypted
+  HookTask:
+  - id
+  - hook_id
+  - uuid
+  - payload_content
+  - payload_version
+  - event_type
+  - is_delivered
+  - delivered
+  - is_succeed
+  - request_content
+  - response_content
+states:
+  HookTask: waiting -> delivered | in_progress
+permissions:
+  repo_admin:
+  - manage_repo_webhooks
+  - test_webhook
+  - redeliver
+  org_owner:
+  - manage_org_webhooks
+  site_admin:
+  - manage_system_webhooks
+  - manage_default_webhooks
+rules:
+  WEB-R01: A webhook is scoped to a repository, to an owner or organization, or to the whole system; system webhooks fire for every repository and default webhooks are copied to newly created repositories.
+  WEB-R02: The hook type selects the target format among the gitea-compatible JSON hooks and the chat or registry integrations such as Slack, Discord, DingTalk, Telegram, Teams, Feishu, WeChat Work, Packagist and Matrix.
+  WEB-R03: Each webhook subscribes to a chosen subset of events such as push, issues, issue comments, pull requests, pull request reviews, releases, wiki, repository, package, status and workflow events; only subscribed events produce deliveries.
+  WEB-R04: When a secret is set, the delivery body is signed with HMAC SHA-256 in the X-Gitea-Signature header plus GitHub-compatible X-Hub-Signature SHA-1 and X-Hub-Signature-256 headers.
+  WEB-R05: Every delivery is recorded as a task with a UUID, the payload, the event type, delivery and success flags, and the captured request and response for inspection and redelivery.
+  WEB-R06: An inactive webhook receives no deliveries until reactivated; each delivery stores the latest status back onto the webhook.
+  WEB-R07: The optional HTTP authorization header is stored encrypted and sent on every delivery without being readable back through the API.
+  WEB-R08: A failed delivery can be redelivered manually, creating a new task with the same payload.
+  WEB-R09: Payload version 2 stores the original event and renders the body at delivery time so upgrades keep old queued tasks sendable.
+  WEB-R10: A task older than the configured delivery timeout without a recorded response counts as no longer in progress.
+use_cases:
+  WEB-UC01:
+    priority: P1
+    story: Repo admin registers a push webhook
+    rules:
+    - WEB-R01
+    - WEB-R02
+    - WEB-R03
+    acceptance:
+    - Given a webhook subscribed to push only, when an issue event fires, then no delivery is created
+    - Given a push event, when the webhook is active, then a task with a unique uuid and the push payload is created
+  WEB-UC02:
+    priority: P1
+    story: Signed deliveries let the receiver verify authenticity
+    rules:
+    - WEB-R04
+    acceptance:
+    - Given a webhook with a secret, when the payload is delivered, then X-Gitea-Signature carries the HMAC SHA-256 and the GitHub-compatible headers are sent too
+    - Given no secret configured, when the payload is delivered, then no signature headers are sent
+  WEB-UC03:
+    priority: P1
+    story: Delivery history shows what was sent and received
+    rules:
+    - WEB-R05
+    - WEB-R06
+    - WEB-R08
+    acceptance:
+    - Given a delivered task, when the history is read, then request and response contents are shown
+    - Given a failed delivery, when the admin redelivers it, then a new task is queued with the same payload
+    - Given an inactive webhook, when an event fires, then no delivery is attempted
+  WEB-UC04:
+    priority: P2
+    story: System and default webhooks propagate to repositories
+    rules:
+    - WEB-R01
+    acceptance:
+    - Given a default webhook, when a new repository is created, then a copy is attached to it
+    - Given a system webhook, when any repository pushes, then the system webhook receives the delivery
+  WEB-UC05:
+    priority: P2
+    story: Secret credentials for deliveries stay protected
+    rules:
+    - WEB-R07
+    acceptance:
+    - Given an authorization header configured, when the webhook is read through the API, then the header value is not returned in plain text
+edge_cases:
+- A queued payload survives a payload format upgrade -> WEB-R09
+- A task whose delivery request timed out shows as finished rather than stuck -> WEB-R10
+- An event fires while the webhook is inactive -> WEB-R06
+- A default webhook added after repositories exist applies only to new ones -> WEB-R01

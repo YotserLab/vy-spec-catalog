@@ -1,0 +1,189 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: Go (single module github.com/argoproj/argo-cd/v3)
+  api: argocd-server REST plus gRPC/CLI with Dex OIDC/SSO and Casbin RBAC (NF04)
+  controllers: application-controller, applicationset-controller, notification-controller as separate binaries
+  supporting: "repo-server (manifest generation: Helm/Kustomize/diff), commit-server, cmp-server, dex"
+  storage: Kubernetes CRDs for Application/AppProject/ApplicationSet; Secrets for repo credentials (NF03)
+  cache: optional Redis for HA api-server caching (constraints.infra_allowed)
+  notifications: ConfigMap-driven triggers/templates delivered to external services
+decisions:
+  D01:
+    decision: "Kubernetes-native deployment: Argo CD itself runs on the target cluster model and manages state through CRDs and Secrets (constraints.infra_allowed)."
+    because: "The product's purpose is converging cluster state; CRDs give it native lifecycle, RBAC and watch semantics (NF01)."
+    rejected: "A standalone agent per cluster or a non-Kubernetes control plane."
+    accepted_loss: "Requires a Kubernetes cluster to run Argo CD itself; cannot manage bare hosts."
+    revisit_when: "A supported non-Kubernetes target becomes a product requirement."
+  D02:
+    decision: "Desired state is declared in git and resolved to a commit via targetRevision (APP-R02)."
+    because: "Git is the auditable source of truth; every sync is reproducible from a revision."
+    rejected: "Storing manifests in Argo CD's own database as primary state."
+    accepted_loss: "Git becomes a hard runtime dependency for manifest rendering."
+    revisit_when: "Artifact-registry-only sources (no git) become dominant."
+  D03:
+    decision: "Health and sync status are derived live from the target cluster by kind-specific checkers, not cached declarations (HLT-R01, HLT-R10)."
+    because: "Cluster truth changes outside git; only live evaluation detects drift and degraded resources."
+    rejected: "Trusting last-applied status stored in the Application CR."
+    accepted_loss: "Continuous watch/reconcile load on the API server and target clusters."
+    revisit_when: "Cluster count makes per-resource watching too expensive."
+  D04:
+    decision: "Repository credentials live in Kubernetes Secrets resolved at manifest-fetch time, never inline in logs (NF03)."
+    because: "Secrets are the native Kubernetes credential store with RBAC and rotation support."
+    rejected: "A separate credential vault inside Argo CD."
+    accepted_loss: "Credential rotation requires cache invalidation steps (REP-R08)."
+    revisit_when: "External secret managers need first-class integration."
+data_model:
+  Application:
+    fields: [name, namespace, project, source, sources, destination, sync_policy, sync_windows, ignore_differences, revision_history_limit]
+    relations:
+      - {to: AppProject, kind: many-to-one, via: project}
+      - {to: ApplicationSource, kind: one-to-many, via: sources}
+      - {to: ApplicationDestination, kind: one-to-one, via: destination}
+      - {to: SyncOperation, kind: one-to-many, via: operation}
+      - {to: HealthStatus, kind: one-to-one, via: status}
+      - {to: ApplicationSet, kind: many-to-one, via: template}
+  ApplicationSource:
+    fields: [repo_url, path, target_revision, helm, kustomize, directory]
+    relations:
+      - {to: Application, kind: many-to-one, via: sources}
+      - {to: RepoSecret, kind: many-to-one, via: repo_url}
+  ApplicationDestination:
+    fields: [server, namespace]
+    relations:
+      - {to: Application, kind: one-to-one, via: destination}
+      - {to: AppProject, kind: many-to-one, via: server}
+  SyncOperation:
+    fields: [sync_result, operation_phase, started_at, finished_at, initiated_by, automated, retry_count]
+    relations:
+      - {to: Application, kind: many-to-one, via: initiated_by}
+      - {to: ResourceResult, kind: one-to-many, via: sync_result}
+  ResourceResult:
+    fields: [group, kind, namespace, name, status, message, hook_phase, sync_phase]
+    relations:
+      - {to: SyncOperation, kind: many-to-one, via: sync_phase}
+      - {to: ResourceNode, kind: one-to-one, via: name}
+  HealthStatus:
+    fields: [status, message, last_transition_time]
+    relations:
+      - {to: ResourceNode, kind: one-to-many, via: status}
+  ResourceNode:
+    fields: [group, kind, namespace, name, health, sync_status, children]
+    relations:
+      - {to: ResourceNode, kind: many-to-many, via: children}
+      - {to: HealthStatus, kind: many-to-one, via: health}
+  ResourceTree:
+    fields: [nodes, nodes_count]
+    relations:
+      - {to: ResourceNode, kind: one-to-many, via: nodes}
+  AppProject:
+    fields: [name, description, source_repos, destinations, cluster_resource_whitelist, cluster_resource_blacklist, namespace_resource_whitelist, namespace_resource_blacklist, roles, sync_windows]
+    relations:
+      - {to: Application, kind: one-to-many, via: project}
+      - {to: ProjectRole, kind: one-to-many, via: roles}
+  ProjectRole:
+    fields: [name, description, policies, groups, jwt_tokens]
+    relations:
+      - {to: AppProject, kind: many-to-one, via: policies}
+  ApplicationSet:
+    fields: [name, namespace, go_template, generators, template, template_patch, strategy, sync_policy, preserved_fields]
+    relations:
+      - {to: Application, kind: one-to-many, via: template}
+      - {to: ApplicationSetGenerator, kind: one-to-many, via: generators}
+      - {to: RollingSyncStrategy, kind: one-to-one, via: strategy}
+  ApplicationSetGenerator:
+    fields: [list, git, cluster, scm_provider, pull_request, matrix, merge]
+    relations:
+      - {to: ApplicationSet, kind: many-to-one, via: generators}
+  RollingSyncStrategy:
+    fields: [steps, max_wave, deletion_order]
+    relations:
+      - {to: ApplicationSet, kind: one-to-one, via: strategy}
+  RepoSecret:
+    fields: [url, type, username, password, ssh_private_key, tls_client_cert_data, tls_client_cert_key, github_app_id, github_app_installation_id, github_app_private_key, azure_devops, labels]
+    relations:
+      - {to: ApplicationSource, kind: one-to-many, via: url}
+  RepoServer:
+    fields: [server, type, username, password, tls_client_cert_data, enable_oci]
+    relations:
+      - {to: RepoSecret, kind: one-to-one, via: server}
+  NotificationService:
+    fields: [name, type, recipients, secret]
+    relations:
+      - {to: NotificationPolicy, kind: one-to-many, via: name}
+      - {to: NotificationTemplate, kind: one-to-many, via: name}
+  NotificationTrigger:
+    fields: [name, condition, template, enabled]
+    relations:
+      - {to: NotificationPolicy, kind: one-to-many, via: name}
+      - {to: NotificationTemplate, kind: one-to-one, via: template}
+  NotificationTemplate:
+    fields: [name, body, subject, go_template]
+    relations:
+      - {to: NotificationTrigger, kind: many-to-one, via: template}
+  NotificationPolicy:
+    fields: [trigger, service, when, subscriptions]
+    relations:
+      - {to: NotificationTrigger, kind: many-to-one, via: trigger}
+      - {to: NotificationService, kind: many-to-one, via: service}
+contracts:
+  git_sync:
+    kind: job
+    producer: applications
+    consumers: ["target Kubernetes clusters (managed workloads)"]
+    idempotency: "Sync compares desired manifests against live state; dry-run previews before applying; retry uses bounded backoff (APP-R07, SYN-R11)."
+    on_failure: "Failed syncs record per-resource results and mark the operation Failed; SyncFail hooks run; retry_count increments per APP-R07 (SYN-R05, SYN-R12)."
+    rules: [APP-R04, APP-R05, APP-R07, APP-R12, SYN-R01, SYN-R05, SYN-R09, SYN-R11, SYN-R12]
+  manifest_render:
+    kind: job
+    producer: repositories
+    consumers: [applications]
+    idempotency: "Repo credentials resolve once at fetch time and are cached; identical revisions render identically (REP-R08)."
+    on_failure: "Unresolvable targetRevision fails the sync before any cluster mutation (APP-R02); credential errors surface in repo connection test (REP-R07)."
+    rules: [APP-R01, APP-R02, REP-R02, REP-R07, REP-R08, REP-R10]
+  health_evaluation:
+    kind: event
+    producer: health-status
+    consumers: [applications, notifications]
+    idempotency: "Health is recomputed on reconciliation and watch events; the app health is the worst resource health (HLT-R03, HLT-R10)."
+    on_failure: "Resources that cannot be evaluated fall back to Healthy-by-default unless a custom health check says otherwise (HLT-R07)."
+    rules: [HLT-R01, HLT-R02, HLT-R03, HLT-R04, HLT-R05, HLT-R08, HLT-R10]
+  project_rbac:
+    kind: http
+    producer: app-projects
+    consumers: [applications]
+    idempotency: "Project source/destination whitelists reject out-of-scope Applications; project cannot be deleted while members exist (PRJ-R02, PRJ-R03, PRJ-R11)."
+    rules: [PRJ-R01, PRJ-R02, PRJ-R03, PRJ-R04, PRJ-R05, PRJ-R06, PRJ-R08, PRJ-R11]
+  applicationset_generation:
+    kind: event
+    producer: applicationsets
+    consumers: [applications]
+    idempotency: "Generated Applications are owned by owner references; parameter changes update Applications in place preserving fields (ASET-R04, ASET-R08, ASET-R11)."
+    on_failure: "Deleting the ApplicationSet cascades to generated Applications unless syncPolicy preserves resources (ASET-R04, ASET-R10)."
+    rules: [ASET-R01, ASET-R02, ASET-R04, ASET-R05, ASET-R07, ASET-R10, ASET-R11]
+  notification_delivery:
+    kind: event
+    producer: notifications
+    consumers: ["notification channels (Slack, email, webhook, PagerDuty, Opsgenie)"]
+    idempotency: "Triggers fire on condition match; enabled flags suppress noisy events; templates render per subscription (NOT-R02, NOT-R05, NOT-R09)."
+    on_failure: "Failed deliveries retry with backoff and are logged; there is intentionally no dead-letter queue (NOT-R07)."
+    rules: [NOT-R01, NOT-R02, NOT-R03, NOT-R04, NOT-R05, NOT-R07, NOT-R10]
+  repo_credential:
+    kind: http
+    producer: repositories
+    consumers: [applications]
+    idempotency: "Credentials are stored in Kubernetes Secrets and resolved per fetch; rotation requires cache invalidation (REP-R01, REP-R08)."
+    rules: [REP-R01, REP-R02, REP-R04, REP-R06, REP-R08, REP-R09]
+external:
+  - "target Kubernetes clusters (managed workloads)"
+  - "git repositories (GitHub, GitLab, Bitbucket, Azure DevOps, generic git)"
+  - "Helm chart and Kustomize manifest sources in git"
+  - "Dex OIDC/SSO identity providers"
+  - "notification channels (Slack, email, webhook, PagerDuty, Opsgenie)"
+  - "Redis optional HA cache for api-server"
+structure:
+  cmd/: "one binary per component (argocd-server, controllers, repo-server, commit-server, dex)"
+  controller/: "application-controller reconciliation and sync engine"
+  applicationset/: "ApplicationSet generators, progressive sync and webhook"
+  notification_controller/: "trigger evaluation and service delivery"
+  util/: "shared Kubernetes, git and health libraries"
+  manifests/: "install manifests and CRD definitions"

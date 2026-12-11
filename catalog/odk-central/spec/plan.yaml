@@ -1,0 +1,108 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "Node.js + Express REST API (server/lib/http) serving REST v1, OpenRosa and OData endpoints (NF04)"
+  data: "PostgreSQL accessed through Slonik SQL with knex migrations; append-only version tables for defs (NF02)"
+  authz: "verb-based RBAC: roles carry verb arrays, assignments bind actors to roles on actees, public links mint anonymous actors (NF01)"
+  blobs: "S3-compatible object store (MinIO in dev) for submission XML, attachments and export files"
+  tasks: "server-side task runners (purge, process-backlog, session reaping) for retention and async work"
+  sidecars: "Enketo server for web forms and pyxform-http for XLSForm-to-XML conversion, both external to the backend"
+decisions:
+  D01:
+    decision: "Model forms, submissions and entities as append-only version rows (FormDef, SubmissionDef, EntityDef) with a current flag rather than mutable documents"
+    because: "NF02 requires edits to create new versions while history stays intact, which the deprecatedId/edit flow depends on"
+    rejected: "single mutable row per submission or form updated in place"
+    accepted_loss: "every read must join or filter on the current flag and storage grows with versions"
+    revisit_when: "version row volume makes current-row lookups a performance problem"
+  D02:
+    decision: "Authorize every action by resolving verbs from role assignments on the target actee, with public links minting anonymous actors"
+    because: "NF01 and ACC rules require per-actee verb checks and anonymous access limited to link-granted verbs"
+    rejected: "coarse project-level roles checked once per request"
+    accepted_loss: "each request performs assignment/role resolution against the actee hierarchy"
+    revisit_when: "verb resolution latency shows up on hot submission paths"
+  D03:
+    decision: "Use optimistic concurrency (baseVersion/trunkVersion) with computed soft/hard conflicts for entity updates"
+    because: "ENT-R08/R09/R10 require offline-capable devices to sync without silent overwrites"
+    rejected: "last-write-wins updates"
+    accepted_loss: "clients must handle conflict states and retry with merged data"
+    revisit_when: "conflict rates make manual resolution impractical"
+  D04:
+    decision: "Soft-delete all domain rows via deletedAt and expose explicit restore verbs"
+    because: "NF03 requires deleted data to stay recoverable while hidden from normal queries"
+    rejected: "hard deletes with database-level cascades"
+    accepted_loss: "every query must filter deletedAt and restore logic adds surface area"
+    revisit_when: "retention requirements force physical deletion"
+data_model:
+  Project: {fields: [id, name, description, archived, acteeId, keyId, createdAt, updatedAt, deletedAt], relations: [{to: ProjectKey, kind: many-to-one, via: keyId}, {to: Actee, kind: one-to-one, via: acteeId}]}
+  ProjectKey: {fields: [id, projectId, publicKey, passphraseProtected, hint], relations: [{to: Project, kind: many-to-one, via: projectId}]}
+  Form: {fields: [id, xmlFormId, state, projectId, currentDefId, draftDefId, enketoId, enketoOnceId, acteeId, webformsEnabled, autosaveEnabled, createdAt, updatedAt, deletedAt], relations: [{to: Project, kind: many-to-one, via: projectId}, {to: Actee, kind: one-to-one, via: acteeId}, {to: FormDef, kind: many-to-one, via: currentDefId}, {to: FormDef, kind: many-to-one, via: draftDefId}]}
+  FormDef: {fields: [id, formId, keyId, version, hash, sha, sha256, draftToken, enketoId, createdAt, publishedAt, xlsBlobId, name, schemaId], relations: [{to: Form, kind: many-to-one, via: formId}, {to: ProjectKey, kind: many-to-one, via: keyId}]}
+  FormField: {fields: [id, formId, schemaId, path, name, type, binary, order, selectMultiple], relations: [{to: Form, kind: many-to-one, via: formId}]}
+  FormAttachment: {fields: [id, formDefId, name, blobId, datasetId, type], relations: [{to: FormDef, kind: many-to-one, via: formDefId}, {to: Dataset, kind: many-to-one, via: datasetId}]}
+  Submission: {fields: [id, formId, instanceId, submitterId, deviceId, draft, reviewState, userAgent, createdAt, updatedAt, deletedAt], relations: [{to: Form, kind: many-to-one, via: formId}, {to: Actor, kind: many-to-one, via: submitterId}]}
+  SubmissionDef: {fields: [id, submissionId, formDefId, instanceId, instanceName, submitterId, localKey, encDataAttachmentName, signature, createdAt, root, current, xml, deviceId, userAgent], relations: [{to: Submission, kind: many-to-one, via: submissionId}, {to: FormDef, kind: many-to-one, via: formDefId}]}
+  SubmissionAttachment: {fields: [id, submissionDefId, name, blobId, index, isClientAudit], relations: [{to: SubmissionDef, kind: many-to-one, via: submissionDefId}]}
+  Dataset: {fields: [id, name, projectId, acteeId, approvalRequired, publishedAt, createdAt, updatedAt, deletedAt], relations: [{to: Project, kind: many-to-one, via: projectId}, {to: Actee, kind: one-to-one, via: acteeId}, {to: DatasetProperty, kind: one-to-many, via: datasetId}, {to: Entity, kind: one-to-many, via: datasetId}]}
+  DatasetProperty: {fields: [id, datasetId, name, propertyType, required, allowedValues], relations: [{to: Dataset, kind: many-to-one, via: datasetId}]}
+  Entity: {fields: [id, uuid, datasetId, creatorId, conflict, createdAt, updatedAt, deletedAt], relations: [{to: Dataset, kind: many-to-one, via: datasetId}, {to: Actor, kind: many-to-one, via: creatorId}, {to: EntityDef, kind: one-to-many, via: entityId}]}
+  EntityDef: {fields: [id, entityId, data, label, version, baseVersion, trunkVersion, branchId, branchBaseVersion, conflictingProperties, sourceId, current], relations: [{to: Entity, kind: many-to-one, via: entityId}, {to: Submission, kind: many-to-one, via: sourceId}]}
+  Actor: {fields: [id, type, displayName, deletedAt], relations: [{to: Assignment, kind: one-to-many, via: actorId}, {to: PublicLink, kind: one-to-many, via: actorId}]}
+  Role: {fields: [id, name, system, verbs], relations: [{to: Assignment, kind: one-to-many, via: roleId}]}
+  Assignment: {fields: [id, actorId, roleId, acteeId], relations: [{to: Actor, kind: many-to-one, via: actorId}, {to: Role, kind: many-to-one, via: roleId}, {to: Actee, kind: many-to-one, via: acteeId}]}
+  Actee: {fields: [id, species]}
+  PublicLink: {fields: [id, actorId, formId, once, createdBy], relations: [{to: Actor, kind: many-to-one, via: actorId}, {to: Form, kind: many-to-one, via: formId}]}
+  Comment: {fields: [id, submissionId, body, createdBy, createdAt], relations: [{to: Submission, kind: many-to-one, via: submissionId}]}
+contracts:
+  rest_v1:
+    kind: http
+    producer: "ODK API clients"
+    consumers: [projects, forms, submissions, entities, access-control]
+    idempotency: "mutations are keyed by natural ids (xmlFormId, instanceId, entity uuid); retries on already-applied operations are rejected or treated as upserts per SUB-R02"
+    on_failure: "errors return Problem objects with status-coded codes and field-level details (NF05); auth failures return authenticationFailed or insufficientRights"
+    rules: [PRJ-R02, FRM-R09, SUB-R07, SUB-R08, ENT-R12, ACC-R01, ACC-R10, NF04, NF05]
+  openrosa:
+    kind: http
+    producer: "ODK Collect clients"
+    consumers: [forms, submissions]
+    idempotency: "re-uploading identical XML for an existing instanceId is an attachment upsert, not a duplicate (SUB-R02)"
+    on_failure: "auth failures are translated into a generic OpenRosa failure; closed forms reject new submissions"
+    rules: [FRM-R02, FRM-R08, SUB-R01, SUB-R02, SUB-R05, SUB-R10, SUB-R13]
+  odata:
+    kind: http
+    producer: "OData clients"
+    consumers: [entities, submissions]
+    rules: [NF04, ENT-R13, SUB-R14]
+  submission_review_sync:
+    kind: event
+    producer: submissions
+    consumers: [entities]
+    idempotency: "entity sync is driven by the submission review state; re-processing an approved submission updates the same entity versions rather than duplicating"
+    on_failure: "a sync failure leaves the submission review state unchanged so the event can be retried; approval-required datasets skip non-approved states"
+    rules: [ENT-R09, ENT-R11, SUB-R08]
+  blob_store:
+    kind: http
+    producer: submissions
+    consumers: ["S3-compatible blob store"]
+    idempotency: "blobs are content-addressed by blobId; re-uploading the same attachment reuses the existing blob"
+    on_failure: "a failed blob write rejects the submission or attachment operation before metadata is committed"
+    rules: [SUB-R11, FRM-R11, FRM-R12]
+  export_job:
+    kind: job
+    producer: submissions
+    consumers: ["ODK export clients"]
+    idempotency: "each export run produces a new file keyed by dataset/submission filters; reruns generate a fresh artifact rather than mutating prior ones"
+    on_failure: "a failed export is logged and can be retried by the requester; no partial state is exposed as complete"
+    rules: [SUB-R14]
+external:
+  - "ODK API clients"
+  - "ODK Collect clients"
+  - "OData clients"
+  - "ODK export clients"
+  - "Enketo webform server"
+  - "pyxform-http XLSForm converter"
+  - "S3-compatible blob store"
+  - "SMTP email server"
+  - "OIDC identity provider"
+structure:
+  - "server/: Node.js + Express backend (lib/http, lib/data, lib/model, lib/task)"
+  - "server/config/: environment and service configuration"
+  - "docker-compose.yml: postgres, minio, enketo and sidecar services"

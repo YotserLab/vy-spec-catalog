@@ -1,0 +1,116 @@
+domain: ingestion
+prefix: ING
+summary: Distributor-facing write path that accepts remote write, OTLP and Influx payloads, validates them against per-tenant limits, deduplicates HA replicas and shards accepted series to ingesters or ingest-storage partitions.
+patterns: [decorator]
+pattern_details:
+  decorator:
+    roles:
+      decorator: PushWrapper
+      wrapped: PushFunc
+    evidence: ["pkg/distributor/push.go", "pkg/distributor/otel.go", "pkg/distributor/influx.go", "pkg/distributor/distributor.go"]
+    note: "each write protocol wraps the shared push pipeline with validation, limits and HA dedupe decorators"
+entities:
+  WriteRequest:
+  - protocol
+  - tenant_id
+  - timeseries
+  - metadata
+  - exemplars
+  Series:
+  - labels
+  - samples
+  - native_histograms
+  - exemplars
+  ValidationResult:
+  - rejected_samples
+  - first_error
+  - discarded_reasons
+  TenantLimit:
+  - ingestion_rate
+  - ingestion_burst_size
+  - max_global_series_per_user
+  - out_of_order_window
+  - creation_grace_period
+  HAReplica:
+  - cluster
+  - replica
+  - accepted
+  - last_seen
+states:
+  WriteRequest: received -> relabeled -> validated -> rate_limited -> deduplicated -> sharded -> acked | rejected
+  Series: pending -> accepted | discarded
+  HAReplica: candidate -> accepted -> stale -> failed_over
+permissions:
+  tenant_writer:
+  - push_metrics
+  - push_otlp
+  - push_influx
+  operator:
+  - configure_limits
+  - view_discarded_samples
+rules:
+  ING-R01: A write request is attributed to a tenant by the scope organization header, and requests without a resolvable tenant are rejected before validation.
+  ING-R02: The distributor accepts Prometheus remote write protobuf, OTLP metrics and Influx line protocol payloads on separate endpoints and normalizes them into one internal write request.
+  ING-R03: A sample whose timestamp is in the future beyond the creation grace period is rejected, and one older than now minus out-of-order window minus past grace period is rejected.
+  ING-R04: A series carrying more label names than the per-series limit, or a label name or value longer than the configured maximum, is discarded and counted by reason.
+  ING-R05: Every rejected or duplicate sample is counted in discarded-samples metrics grouped by tenant, reason and optional group label, and the first validation error is returned to the client.
+  ING-R06: A tenant's ingestion rate is limited to a configurable samples-per-second with a burst allowance; exceeding it rejects the request with a rate-limited response.
+  ING-R07: When the tenant's global in-memory series count across the cluster exceeds its configured maximum, additional new series are rejected while existing series keep accepting samples.
+  ING-R08: Samples tagged with the configured HA cluster and replica labels are deduplicated so that only the currently accepted replica's samples are stored, and failover occurs after the configured timeout without samples from the accepted replica.
+  ING-R09: Each accepted series is hashed by its label set and written to a configurable replication factor of distinct ingester instances, spread across availability zones when zone awareness is enabled.
+  ING-R10: With ingest storage enabled, accepted writes are appended to a durable per-partition write-ahead log before being consumed by ingesters, instead of being sent directly.
+  ING-R11: When merge-duplicate-timeseries is enabled, series sharing the same label set and created timestamp inside one request are merged so duplicate timestamps are deduplicated instead of silently dropped downstream.
+  ING-R12: Native histogram samples are validated against bucket-count limits and, when over the limit, are either rejected or reduced depending on the tenant configuration.
+  ING-R13: Exemplars are validated for timestamp bounds and a maximum per-series-per-request count, with exceeding exemplars dropped without failing the containing series.
+  ING-R14: Metric metadata is validated so every metadata entry names a metric, with over-long HELP text truncated and UNIT dropped when exceeding the metadata length limit.
+  ING-R15: A write request exceeding configured body or in-flight byte limits is rejected before parsing or sharding completes.
+use_cases:
+  ING-UC01:
+    priority: P1
+    story: Tenant pushes metrics through remote write and gets per-series validation feedback
+    rules:
+    - ING-R01
+    - ING-R02
+    - ING-R04
+    - ING-R05
+    acceptance:
+    - Given a valid tenant header and well-formed series, when the push arrives, then samples are sharded to ingesters and an OK response is returned
+    - Given a series with a label value over the limit, when pushed, then the series is discarded, counted under its reason and the first error is returned
+    - Given a request without a tenant header, when pushed, then it is rejected before any sample is processed
+  ING-UC02:
+    priority: P1
+    story: High-availability Prometheus pair pushes the same series
+    rules:
+    - ING-R08
+    acceptance:
+    - Given two replicas tagged with the same cluster label and different replica labels, when both push, then only the accepted replica's samples are stored
+    - Given the accepted replica stops sending for longer than the failover timeout, when the other replica pushes, then it becomes accepted and its samples are stored
+  ING-UC03:
+    priority: P1
+    story: Tenant bursts beyond its ingestion rate limit
+    rules:
+    - ING-R06
+    - ING-R07
+    acceptance:
+    - Given a tenant rate of 10000 samples per second, when a request pushes more than the burst allowance, then the request is rejected as rate limited
+    - Given the tenant already tracks its series maximum, when a request introduces new series, then only the new series are rejected
+  ING-UC04:
+    priority: P2
+    story: Operator enables ingest storage for durability
+    rules:
+    - ING-R10
+    acceptance:
+    - Given ingest storage enabled, when a push arrives, then the write is appended to the partition log and ingesters consume it asynchronously
+  ING-UC05:
+    priority: P3
+    story: Tenant sends duplicate series inside one request
+    rules:
+    - ING-R11
+    acceptance:
+    - Given two series with identical labels and created timestamp in one request, when merge is enabled, then their samples are merged and duplicates counted as discarded
+edge_cases:
+- Sample timestamped beyond creation grace period -> ING-R03
+- More than 30 label names on one series -> ING-R04
+- Influx payload with a line that fails to parse -> ING-R05
+- HA failover while both replicas keep pushing -> ING-R08
+- Request body larger than the configured limit -> ING-R15

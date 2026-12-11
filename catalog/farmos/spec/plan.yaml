@@ -1,0 +1,178 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP on Drupal 11 as the farmOS distribution"
+  database: "MariaDB/MySQL through the Drupal database API"
+  frontend: "Drupal twig templates plus React components for record forms"
+  api: "JSON:API with OAuth2 scopes mapped to farm roles"
+  jobs: "Drupal cron and queue workers for imports and data streams"
+decisions:
+  D01:
+    decision: "farmOS implemented as a Drupal distribution reusing core entity, field and permission APIs"
+    because: "the module ecosystem, update hooks and entity system provide assets, logs and plans without bespoke persistence"
+    rejected: "standalone PHP application"
+    accepted_loss: "tied to Drupal release cadence and APIs"
+    revisit_when: "a Drupal major version forces a platform migration"
+  D02:
+    decision: "Every save creates a revision recording author and timestamp"
+    because: "NF01 gives a complete audit trail for farm-controlled entities"
+    rejected: "mutable records without history"
+    accepted_loss: "storage grows with every edit"
+    revisit_when: "revision retention needs configurable pruning"
+  D03:
+    decision: "Inventory totals computed on read with exact fraction arithmetic"
+    because: "NF02 avoids floating-point drift in material quantities"
+    rejected: "stored float totals updated on each adjustment"
+    accepted_loss: "read-time computation cost grows with log volume"
+    revisit_when: "quantity history outgrows read-time aggregation"
+  D04:
+    decision: "Farm-scoped validation rejects cross-organization references"
+    because: "NF03 keeps each farm's assets, logs, plans and quantities isolated"
+    rejected: "global entity references across farms"
+    accepted_loss: "every reference must resolve within the same farm"
+    revisit_when: "inter-farm sharing becomes a requirement"
+data_model:
+  Farm:
+    fields: ["id: uuid", "name: string", "archived: bool", "location_id: uuid"]
+    relations:
+      - {to: Asset, kind: one-to-many, via: farm_id}
+      - {to: Log, kind: one-to-many, via: farm_id}
+      - {to: Plan, kind: one-to-many, via: farm_id}
+      - {to: FarmMember, kind: one-to-many, via: farm_id}
+  FarmRole:
+    fields: ["id: uuid", "name: string", "config_access: json", "entity_access: json"]
+    relations:
+      - {to: FarmMember, kind: one-to-many, via: role_id}
+  FarmMember:
+    fields: ["user_id: uuid", "role_id: uuid FK FarmRole", "status: enum"]
+    relations:
+      - {to: FarmRole, kind: many-to-one, via: role_id}
+      - {to: Farm, kind: many-to-one, via: farm_id}
+  Asset:
+    fields: ["id: uuid", "name: string", "asset_type: string", "archived: bool", "last_archived: datetime", "parent_id: uuid FK Asset", "location_id: uuid", "farm_id: uuid FK Farm", "owner_id: uuid"]
+    relations:
+      - {to: Farm, kind: many-to-one, via: farm_id}
+      - {to: Asset, kind: many-to-one, via: parent_id}
+      - {to: AssetType, kind: many-to-one, via: asset_type}
+      - {to: AssetLocation, kind: one-to-many, via: asset_id}
+      - {to: Log, kind: one-to-many, via: asset_id}
+      - {to: PlanRecord, kind: one-to-many, via: asset_id}
+      - {to: Quantity, kind: one-to-many, via: asset_id}
+  AssetType:
+    fields: ["id: uuid", "label: string", "bundle: string"]
+    relations:
+      - {to: Asset, kind: one-to-many, via: asset_type}
+  AssetLocation:
+    fields: ["id: uuid", "asset_id: uuid FK Asset", "geometry: json"]
+    relations:
+      - {to: Asset, kind: many-to-one, via: asset_id}
+  Log:
+    fields: ["id: uuid", "log_type: string FK LogType", "timestamp: datetime", "status: enum", "asset_id: uuid FK Asset", "farm_id: uuid FK Farm", "owner_id: uuid", "notes: text"]
+    relations:
+      - {to: Farm, kind: many-to-one, via: farm_id}
+      - {to: Asset, kind: many-to-one, via: asset_id}
+      - {to: LogType, kind: many-to-one, via: log_type}
+      - {to: LogAsset, kind: one-to-many, via: log_id}
+      - {to: Quantity, kind: one-to-many, via: log_id}
+      - {to: InventoryAdjustment, kind: one-to-many, via: log_id}
+  LogType:
+    fields: ["id: uuid", "label: string", "bundle: string", "workflow: json"]
+    relations:
+      - {to: Log, kind: one-to-many, via: log_type}
+  LogAsset:
+    fields: ["log_id: uuid FK Log", "asset_id: uuid FK Asset"]
+    relations:
+      - {to: Log, kind: many-to-one, via: log_id}
+      - {to: Asset, kind: many-to-one, via: asset_id}
+  Plan:
+    fields: ["id: uuid", "name: string", "status: enum", "archived: bool", "owner_id: uuid", "farm_id: uuid FK Farm"]
+    relations:
+      - {to: Farm, kind: many-to-one, via: farm_id}
+      - {to: PlanRecord, kind: one-to-many, via: plan_id}
+  PlanType:
+    fields: ["id: uuid", "label: string", "bundle: string"]
+    relations:
+      - {to: Plan, kind: one-to-many, via: bundle}
+  PlanRecord:
+    fields: ["id: uuid", "plan_id: uuid FK Plan", "asset_id: uuid FK Asset"]
+    relations:
+      - {to: Plan, kind: many-to-one, via: plan_id}
+      - {to: Asset, kind: many-to-one, via: asset_id}
+  Quantity:
+    fields: ["id: uuid", "measure: string", "value_numerator: int", "value_denominator: int", "units_id: uuid", "label: string", "asset_id: uuid FK Asset", "log_id: uuid FK Log"]
+    relations:
+      - {to: Asset, kind: many-to-one, via: asset_id}
+      - {to: Log, kind: many-to-one, via: log_id}
+      - {to: QuantityType, kind: many-to-one, via: units_id}
+      - {to: InventoryAdjustment, kind: one-to-many, via: quantity_id}
+  QuantityType:
+    fields: ["id: uuid", "label: string", "bundle: string"]
+    relations:
+      - {to: Quantity, kind: one-to-many, via: units_id}
+  InventoryAdjustment:
+    fields: ["quantity_id: uuid FK Quantity", "log_id: uuid FK Log", "type: enum"]
+    relations:
+      - {to: Quantity, kind: many-to-one, via: quantity_id}
+      - {to: Log, kind: many-to-one, via: log_id}
+  DataStream:
+    fields: ["id: uuid", "type: string", "conditions: json", "deliveries: json"]
+    relations: []
+  Comment:
+    fields: ["id: uuid", "entity_type: string", "entity_id: uuid", "author_id: uuid", "body: text"]
+    relations: []
+  CsvImport:
+    fields: ["id: uuid", "entity_type: string", "file: string", "status: enum"]
+    relations: []
+contracts:
+  asset_jsonapi:
+    kind: http
+    producer: assets
+    consumers: ["farmOS web client", "JSON:API client"]
+    idempotency: "JSON:API writes create revisions (NF01); repeated PATCH converges to the same field values"
+    rules: [AST-R01, AST-R02, AST-R03, AST-R04, AST-R05]
+  log_jsonapi:
+    kind: http
+    producer: logs
+    consumers: ["farmOS web client", "JSON:API client"]
+    idempotency: "log transitions follow the workflow states; revising a done log creates a new revision"
+    rules: [LOG-R01, LOG-R02, LOG-R03, LOG-R04, LOG-R05]
+  quantity_jsonapi:
+    kind: http
+    producer: quantities
+    consumers: ["farmOS web client", "JSON:API client"]
+    idempotency: "quantity writes are validated fractions; totals are recomputed on read (NF02)"
+    rules: [QTY-R01, QTY-R02, QTY-R03, QTY-R04, QTY-R05]
+  plan_jsonapi:
+    kind: http
+    producer: plans
+    consumers: ["farmOS web client", "JSON:API client"]
+    idempotency: "plan records link assets within the same farm only (NF03)"
+    rules: [PLN-R01, PLN-R02, PLN-R03, PLN-R04]
+  oauth_scope_api:
+    kind: http
+    producer: organization
+    consumers: ["External API client"]
+    idempotency: "OAuth tokens map to farm roles; scope checks deny out-of-role entity access"
+    rules: [ORG-R01, ORG-R02, ORG-R03, ORG-R04, ORG-R05]
+  csv_import_job:
+    kind: job
+    producer: exchange
+    consumers: [assets, logs, quantities]
+    idempotency: "each import row is applied once; re-running the same file is rejected by file hash"
+    on_failure: "failed imports are marked failed and rolled back; no partial records persist"
+    rules: [EXC-R01, EXC-R02, EXC-R03, EXC-R04, EXC-R05]
+  data_stream_delivery_job:
+    kind: job
+    producer: exchange
+    consumers: ["External API client"]
+    idempotency: "each delivery carries the entity revision id so receivers can deduplicate"
+    on_failure: "failed deliveries retry with backoff; the entity change is already committed"
+    rules: [EXC-R06]
+external:
+  - "farmOS web client"
+  - "JSON:API client"
+  - "External API client"
+  - "OAuth provider"
+  - "MariaDB/MySQL"
+structure:
+  - "modules/ farm, asset, log, plan, quantity, flag modules"
+  - "spec/domains/ per bounded context"

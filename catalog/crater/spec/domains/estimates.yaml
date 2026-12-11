@@ -1,0 +1,145 @@
+domain: estimates
+prefix: EST
+summary: Estimate lifecycle from draft to viewed with expiration and customer decisions, plus conversion of an
+  estimate into a draft invoice driven by a company setting.
+patterns: [state-machine, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      states: [STATUS_DRAFT, STATUS_SENT, STATUS_VIEWED, STATUS_EXPIRED, STATUS_ACCEPTED, STATUS_REJECTED]
+      entity: Estimate
+    evidence: ["app/Models/Estimate.php"]
+    note: "named status constants guard the draft -> sent -> viewed -> accepted|rejected lifecycle; check:estimates:status cron expires sent estimates"
+  embedded-queue:
+    roles:
+      jobs: [GenerateEstimatePdfJob]
+      triggers: [EstimatesController.store, EstimatesController.update]
+    evidence: ["app/Jobs/GenerateEstimatePdfJob.php", "app/Http/Controllers/V1/Admin/Estimate/EstimatesController.php"]
+    note: "PDF generation is dispatched as a queued job on estimate create and update"
+entities:
+  Estimate:
+  - id
+  - company_id
+  - customer_id
+  - creator_id
+  - estimate_date
+  - expiry_date
+  - estimate_number
+  - status
+  - template_name
+  - discount
+  - discount_type
+  - discount_val
+  - sub_total
+  - tax
+  - total
+  - currency_id
+  - exchange_rate
+  - base_sub_total
+  - base_discount_val
+  - base_tax
+  - base_total
+  - unique_hash
+  EstimateItem:
+  - id
+  - estimate_id
+  - item_id
+  - name
+  - description
+  - quantity
+  - price
+  - discount_type
+  - discount_val
+  - total
+  - tax
+  EstimateTax:
+  - id
+  - estimate_id
+  - estimate_item_id
+  - tax_type_id
+  - percent
+  - amount
+states:
+  Estimate: DRAFT -> SENT | SENT -> VIEWED | VIEWED -> ACCEPTED | VIEWED -> REJECTED | DRAFT -> EXPIRED | SENT ->
+    EXPIRED | VIEWED -> EXPIRED
+permissions:
+  admin:
+  - create_estimate
+  - update_estimate
+  - delete_estimate
+  - send_estimate
+  - convert_estimate
+  member:
+  - view_estimate
+  - create_estimate
+  - update_estimate
+  customer:
+  - view_own_estimates
+  - respond_to_estimates
+  api_client:
+  - use_token_abilities
+rules:
+  EST-R01: Creating an estimate requires estimate_date, customer_id, a non-empty items array and an estimate_number
+    unique within the company; expiry_date is nullable and templates apply default expiry days.
+  EST-R02: Totals are trusted as sent (sub_total, tax, discount_val, total in integer cents); the server only derives
+    base_* equivalents by multiplying each total by the exchange rate.
+  EST-R03: When the customer currency differs from the company currency the request must carry exchange_rate; when
+    both match, exchange_rate is forced to 1 regardless of the submitted value.
+  EST-R04: Estimate status follows DRAFT -> SENT -> VIEWED and then ACCEPTED or REJECTED; the change-status endpoint
+    writes the submitted status directly on the record.
+  EST-R05: A daily job marks estimates whose expiry_date has passed as EXPIRED unless they are already ACCEPTED,
+    REJECTED or EXPIRED.
+  EST-R06: The default expiry comes from the estimate_expiry_date_days setting (seeded 7 days after the estimate
+    date).
+  EST-R07: Converting an estimate creates a DRAFT invoice copying customer, dates, items, taxes, discounts, totals
+    and exchange rate, and allocates a new invoice number from the invoice template.
+  EST-R08: The converted invoice template renames estimate* templates to invoice* and falls back to invoice1 when no
+    matching template exists.
+  EST-R09: 'After conversion, the estimate_convert_action setting decides what happens to the source estimate:
+    delete_estimate removes it, mark_estimate_as_accepted sets status ACCEPTED and no_action leaves it untouched.'
+  EST-R10: Each estimate carries a unique_hash powering the public PDF route /estimates/pdf/{hash}; the
+    automatically_expire_public_links and link_expiry_days settings control link expiry.
+  EST-R11: In the customer portal an estimate owner can submit ACCEPTED or REJECTED, which is stored directly as the
+    estimate status.
+use_cases:
+  EST-UC01:
+    priority: P1
+    story: Estimate expires through the daily check
+    rules:
+    - EST-R04
+    - EST-R05
+    - EST-R06
+    acceptance:
+    - Given a SENT estimate whose expiry_date is in the past, when the daily check runs, then its status becomes
+      EXPIRED
+    - Given an ACCEPTED estimate past its expiry_date, when the daily check runs, then its status is unchanged
+  EST-UC02:
+    priority: P1
+    story: Accepted estimate becomes a draft invoice
+    rules:
+    - EST-R07
+    - EST-R08
+    - EST-R09
+    acceptance:
+    - Given an estimate with items, taxes and a foreign exchange rate, when it is converted, then a DRAFT invoice is
+      created copying all lines, totals and the exchange rate with a fresh invoice number
+    - Given estimate_convert_action set to mark_estimate_as_accepted, when conversion finishes, then the source
+      estimate status becomes ACCEPTED
+    - Given estimate_convert_action set to delete_estimate, when conversion finishes, then the source estimate is
+      removed
+  EST-UC03:
+    priority: P2
+    story: Multi-currency estimate keeps base equivalents
+    rules:
+    - EST-R02
+    - EST-R03
+    acceptance:
+    - Given a customer whose currency differs from the company currency, when an estimate is saved without
+      exchange_rate, then validation fails
+    - Given a customer in the company currency, when an estimate submits exchange_rate 3, then the stored rate is 1
+      and base totals equal the totals
+edge_cases:
+- Estimate is answered and expires at the same time -> EST-R04, EST-R05
+- Conversion with a template name that has no invoice equivalent -> EST-R08
+- Conversion requested with estimate_convert_action unset -> EST-R09
+- Request omits exchange_rate for a foreign-currency customer -> EST-R03

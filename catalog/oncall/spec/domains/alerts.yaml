@@ -1,0 +1,104 @@
+domain: alerts
+prefix: ALT
+summary: Alert receive channels that ingest external alerts, route them through channel filters and group them into alert groups with an acknowledge/resolve/silence lifecycle.
+patterns: [state-machine, chain-of-responsibility, observer, plugin-architecture, soft-delete]
+pattern_details:
+  state-machine:
+    roles:
+      context: AlertGroup
+      states: [acknowledge, resolve, silence, unsilence transitions]
+    evidence: ["engine/apps/alerts/models/alert_group.py"]
+    note: "alert group lifecycle driven by acknowledge/resolve/silence methods and derived booleans"
+  chain-of-responsibility:
+    roles:
+      handler: ChannelFilter.is_satisfying
+      chain: [regex, jinja2, labels filters ordered by order]
+    evidence: ["engine/apps/alerts/models/channel_filter.py", "engine/apps/alerts/paging.py"]
+    note: "ordered channel filters evaluated first-match-wins; default filter is the fallback"
+  observer:
+    roles:
+      subject: AlertGroup
+      listeners: [AlertGroupSlackRepresentative, Telegram representatives]
+    evidence: ["engine/apps/alerts/signals.py"]
+    note: "Django signals re-render group state in Slack/Telegram on every action"
+  plugin-architecture:
+    roles:
+      registry: IntegrationOptionsMixin
+      plugins: [config_integrations modules per integration slug]
+    evidence: ["engine/apps/alerts/integration_options_mixin.py", "engine/config_integrations/"]
+    note: "each alert source is a config module loaded via INSTALLED_ONCALL_INTEGRATIONS"
+  soft-delete:
+    roles:
+      entity: AlertReceiveChannel
+      flag: deleted_at
+    evidence: ["engine/apps/alerts/models/alert_receive_channel.py"]
+    note: "channels carry deleted_at and are excluded from queries when set"
+entities:
+  AlertReceiveChannel: [id, publicPrimaryKey, organizationId, teamId, authorId, serviceAccountId, integration, token, allowSourceBasedResolving, verbalName, deletedAt, groupingIdTemplate, resolveConditionTemplate, acknowledgeConditionTemplate, rateLimitedInSlackAt]
+  ChannelFilter: [id, publicPrimaryKey, alertReceiveChannelId, escalationChainId, order, filteringTerm, filteringTermType, filteringLabels, isDefault, notifyInSlack, notifyInTelegram, slackChannelId]
+  AlertGroup: [id, publicPrimaryKey, channelId, channelFilterId, distinction, isOpenForGrouping, resolved, resolvedAt, resolvedBy, acknowledged, acknowledgedAt, acknowledgedBy, silenced, silencedAt, silencedUntil, silencedByUser, rawEscalationSnapshot, maintenanceUuid, rootAlertGroupId, responseTime]
+  Alert: [id, publicPrimaryKey, alertGroupId, title, message, startsAt, endsAt, status, wipedAt]
+  AlertGroupLogRecord: [id, type, reason, authorId, actionSource, createdAt]
+states:
+  AlertGroup: "new -> acknowledged -> resolved ; new|acknowledged -> silenced ; silenced -> previous state when silencedUntil passes"
+permissions:
+  org_admin: [create_channel, update_channel, delete_channel, create_filter, update_filter, delete_filter, acknowledge, resolve, silence, wipe, manage_maintenance]
+  team_admin: [create_channel, update_channel, delete_channel, create_filter, update_filter, delete_filter, acknowledge, resolve, silence, wipe]
+  member: [acknowledge, resolve, silence]
+  service_account: [create_channel]
+  external_caller: [ingest_alert]
+rules:
+  ALT-R01: Every alert receive channel has a unique token used by external callers to POST alerts.
+  ALT-R02: Channels are soft-deleted via deletedAt; at most one active direct-paging integration exists per organization and team.
+  ALT-R03: Incoming alerts are routed by evaluating channel filters in stored order and the first satisfying filter wins; the default filter matches any alert and acts as fallback.
+  ALT-R04: A filter matches by regex against the raw alert payload, by a Jinja2 expression evaluating to truthy, or by requiring every configured label pair to be present with equal values.
+  ALT-R05: A filter that fails to compile (invalid regex or Jinja2) or whose labels are missing never matches; the error is logged and matching continues.
+  ALT-R06: Alerts are grouped into an alert group keyed by channel, channel filter and grouping distinction; the database enforces at most one open group per combination.
+  ALT-R07: A custom grouping id template can override the default distinction so alerts from different sources merge or split as configured.
+  ALT-R08: An alert carrying a resolve signal auto-resolves the latest open group of the same distinction when the channel allows source-based resolving.
+  ALT-R09: Acknowledging or resolving records the actor, timestamp and source (user, backsync or alert source) in the group's log records.
+  ALT-R10: Silencing an already resolved or acknowledged group first un-resolves and un-acknowledges it, then applies the silence; silence therefore takes precedence in derived status.
+  ALT-R11: Silence with a positive delay sets silencedUntil and schedules an unsilence task plus a delayed escalation step; silence without delay silences forever.
+  ALT-R12: Derived status precedence is resolved, then acknowledged, then silenced, then new.
+  ALT-R13: An alert group flagged as a maintenance incident stops being treated as a regular incident until maintenance is disabled.
+  ALT-R14: Wiping a group resolves it with reason wiped, clears its distinction and title, and wipes all its alerts.
+  ALT-R15: When an integration is rate-limited in Slack, the channel records rateLimitedInSlackAt and a rate-limit message task.
+use_cases:
+  ALT-UC01:
+    priority: P1
+    story: External alerting system sends an alert to a channel token
+    rules: [ALT-R01, ALT-R03, ALT-R04, ALT-R06]
+    acceptance:
+      - "Given a channel with filters, when an alert matches the first filter, then it is routed to that filter's escalation chain"
+      - "Given no filter matches, when the alert arrives, then the default filter handles it"
+      - "Given an identical open group exists, when a new alert arrives, then it is added to that group instead of creating a duplicate"
+  ALT-UC02:
+    priority: P1
+    story: Responder acknowledges and resolves an alert group
+    rules: [ALT-R09, ALT-R12]
+    acceptance:
+      - "Given a new alert group, when a user acknowledges it, then status becomes acknowledged and a log record is written"
+      - "Given an acknowledged group, when it is resolved, then status becomes resolved"
+  ALT-UC03:
+    priority: P1
+    story: Responder silences a noisy group for a period
+    rules: [ALT-R10, ALT-R11, ALT-R12]
+    acceptance:
+      - "Given an acknowledged group, when it is silenced for 2 hours, then it becomes unacknowledged and silenced until that time"
+      - "Given a silenced group with silencedUntil in the future, when time passes the deadline, then it returns to its previous state"
+  ALT-UC04:
+    priority: P2
+    story: Monitoring system resolves incidents automatically
+    rules: [ALT-R08]
+    acceptance:
+      - "Given a channel allowing source-based resolving, when an OK signal arrives for an open group, then the group is resolved automatically"
+  ALT-UC05:
+    priority: P2
+    story: Admin wipes a group created by mistake
+    rules: [ALT-R14]
+    acceptance:
+      - "Given an open alert group, when an admin wipes it, then it is resolved as wiped, loses its title and distinction, and its alerts are wiped"
+edge_cases:
+  - "Silence applied to an already resolved group -> ALT-R10"
+  - "Filter regex that fails to compile -> ALT-R05"
+  - "Two concurrent alerts creating the same open group -> ALT-R06"

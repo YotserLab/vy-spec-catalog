@@ -1,0 +1,91 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: admission
+prefix: ADM
+summary: API server admission chain - ordering of mutating and validating plugins, webhook reinvocation semantics and built-in admission controls for namespaces, quotas, limits, pod security and service accounts.
+patterns: [chain-of-responsibility, plugin-architecture]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      handler: chainAdmissionHandler
+      chain: [MutatingAdmissionInterface, ValidatingAdmissionInterface]
+    evidence: ["staging/src/k8s.io/apiserver/pkg/admission/chain.go"]
+    note: "Admit/Validate iterate handlers in order and return on first error; mutating pass precedes validating pass"
+  plugin-architecture:
+    roles:
+      extension-point: admission.Interface
+      impls: [plugin/webhook, plugin/namespace, plugin/resourcequota, plugin/policy, plugin/cel, plugin/authorizer]
+    evidence: ["staging/src/k8s.io/apiserver/pkg/admission/interfaces.go", "staging/src/k8s.io/apiserver/pkg/admission/plugin/"]
+entities:
+  MutatingWebhookConfiguration:
+  - name
+  - rules
+  - failure_policy
+  - reinvocation_policy
+  - timeout_seconds
+  - client_config
+  ValidatingWebhookConfiguration:
+  - name
+  - rules
+  - failure_policy
+  - timeout_seconds
+  AdmissionPlugin:
+  - name
+  - order
+  - applies_to_resource
+states: "na: admission is evaluated per request; there is no persisted admission object lifecycle"
+permissions:
+  cluster_admin: [configure_webhooks, configure_plugins, bypass_none_by_default]
+  workload_owner: [create_objects_subject_to_admission, not_configure_webhooks]
+  pod: [subject_to_pod_security_and_quota_plugins]
+rules:
+  ADM-R01: Every mutating admission plugin runs before every validating plugin on a create or update; a rejection by any validating plugin aborts the request.
+  ADM-R02: Mutating webhooks run in lexical order of their configuration name and may be reinvoked if a later webhook changed the object; each webhook is reinvoked at most once per admission chain.
+  ADM-R03: A webhook with failurePolicy Fail rejects the request when the webhook endpoint is unreachable or times out; failurePolicy Ignore lets the request proceed.
+  ADM-R04: Webhook reinvocationPolicy IfNeeded makes a mutating webhook eligible for a second call only when an earlier mutation changed the object; Never means exactly one call.
+  ADM-R05: The namespace lifecycle plugin rejects creation of new objects inside a namespace whose phase is Terminating, preventing writes to a namespace being deleted.
+  ADM-R06: ResourceQuota admission rejects creates that would push namespace usage (pods, CPU, memory, counts) over any configured hard limit; quota checks apply to creates and to updates that increase usage.
+  ADM-R07: LimitRange admission injects default requests/limits and default resource values into pods that omit them, and rejects containers exceeding configured max constraints.
+  ADM-R08: The Pod Security admission plugin evaluates pods against a Pod Security Standard level (privileged, baseline, restricted); a violation returns a forbidden error unless the namespace or pod audit/warn annotations relax it.
+  ADM-R09: The ServiceAccount admission plugin automatically mounts the pod's service account token and injects environment variables unless automountServiceAccountToken is disabled.
+  ADM-R10: DefaultTolerationSeconds admission injects tolerations for node taints such as not-ready and unreachable into pods that do not declare them, using configured default durations.
+  ADM-R11: TaintNodesByCondition and NoExecute-style built-in behavior is complemented by the PodTolerationRestriction plugin which can forbid pods from tolerating arbitrary taints without explicit policy.
+  ADM-R12: Admission webhooks receive the full object plus oldObject on updates, operation type and namespace in AdmissionReview; a webhook response may patch the object or return allowed=false with a status message.
+  ADM-R13: "The AlwaysAdmit/AlwaysDeny-style internal gates and the ordering guarantee mean a mutating webhook cannot observe validation failures of the same request; ordering is fixed: mutation chain completes before validation chain starts."
+  ADM-R14: A validating admission webhook cannot modify the object; only mutating webhooks and mutating plugins may alter it, and all mutations are visible to subsequent validators.
+  ADM-R15: CEL-based admission (ValidatingAdmissionPolicy) evaluates declarative rules over object fields at request time and returns violations as forbidden errors without external calls.
+use_cases:
+  ADM-UC01:
+    priority: P1
+    story: Cluster admin registers mutating and validating webhooks that run in deterministic order
+    rules: [ADM-R01, ADM-R02, ADM-R03, ADM-R04]
+    acceptance:
+    - "Given a mutating webhook that adds a label and a validating webhook that requires it, when a pod is created, then the label is present when validation runs"
+    - "Given webhook endpoint down with failurePolicy Fail, when a pod is created, then the API returns an error naming the webhook"
+  ADM-UC02:
+    priority: P1
+    story: Namespace-scoped resource quota and limit ranges shape pod creation
+    rules: [ADM-R06, ADM-R07]
+    acceptance:
+    - "Given a namespace quota of 10 pods and 10 already running, when an 11th pod is created, then admission rejects it with a quota exceeded error"
+    - "Given a LimitRange default of 100m CPU, when a pod omits resources, then the pod spec is mutated with the defaults"
+  ADM-UC03:
+    priority: P1
+    story: Pod Security admission enforces the namespace Pod Security Standard
+    rules: [ADM-R08]
+    acceptance:
+    - "Given a namespace labeled pod-security.kubernetes.io/enforce=restricted, when a privileged pod is created, then admission rejects it"
+    - "Given the same namespace with audit-only enforcement, when the privileged pod is created, then it is admitted and an audit event is recorded"
+  ADM-UC04:
+    priority: P2
+    story: ServiceAccount and toleration defaults are injected into pods automatically
+    rules: [ADM-R09, ADM-R10, ADM-R11]
+    acceptance:
+    - "Given a pod without automountServiceAccountToken=false, when created, then the service account token volume is mounted"
+    - "Given a pod without tolerations, when created, then default tolerations for not-ready and unreachable are injected"
+edge_cases:
+- Mutating webhook times out during create -> ADM-R03
+- Namespace enters Terminating between quota check and write -> ADM-R05
+- Pod exceeds LimitRange max after LimitRange defaults applied -> ADM-R07
+- PodSecurity violation in enforce mode -> ADM-R08
+- Reinvocation loop guarded to at most once per webhook -> ADM-R02

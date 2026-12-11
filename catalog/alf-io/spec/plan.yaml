@@ -1,0 +1,185 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:                      # layer: choice (only what is decided)
+  language: "Java with Spring Boot"
+  backend: "Spring MVC monolith with manager classes, JPA/Hibernate and Flyway migrations"
+  database: "PostgreSQL"
+  payments: "provider abstraction over Stripe, PayPal, Mollie, Saferpay, bank transfer and offline confirmation"
+  tenancy: "organization ownership re-checked on every event-scoped action (NF02)"
+  money: "integer cents (srcPriceCts, finalPriceCts, vatCts, discountCts) plus explicit currency (NF01)"
+  jobs: "scheduled tasks for reservation expiry, waiting-queue distribution and admin reservation requests"
+decisions:                  # D01: "decision (why)" string, or dict (spec_version 2):
+  D01:
+    decision: "Bounded categories generate a fixed pool of max_tickets Ticket rows up front"
+    because: "EVN-R04 makes availability a count of free tickets, enabling atomic claims without overselling"
+    rejected: "counter-based capacity without materialized ticket rows"
+    accepted_loss: "large categories create many rows and bounded events need capacity planning"
+    revisit_when: "categories with very large max_tickets make row creation too slow"
+  D02:
+    decision: "Store all money as integer cents with an explicit currency code per event and category"
+    because: "NF01 avoids floating-point drift across prices, VAT, discounts and gateway fees"
+    rejected: "decimal or floating-point amounts"
+    accepted_loss: "every display and gateway call must convert cents to major units"
+    revisit_when: "a currency with non-two-decimal precision breaks the cents assumption"
+  D03:
+    decision: "Re-check organization ownership on every event-scoped management action"
+    because: "NF02 scopes all event data to owning organizations; ownership is verified at call time, not cached"
+    rejected: "trusting a role or session flag granted earlier"
+    accepted_loss: "an ownership lookup on each management call"
+    revisit_when: "ownership checks become a measurable hot path"
+  D04:
+    decision: "Route all online payments through a provider abstraction supporting multiple gateways plus offline confirmation"
+    because: "PAY rules require provider states, fees in cents and exact-amount offline confirmation regardless of gateway"
+    rejected: "a single hard-coded gateway"
+    accepted_loss: "per-provider adapters, webhook handling and fee accounting"
+    revisit_when: "a provider-specific feature cannot be expressed through the abstraction"
+  D05:
+    decision: "Reservations carry a validity deadline and a periodic job cancels expired ones"
+    because: "RSV-R02/R03 free tickets after a payment timeout without holding inventory forever"
+    rejected: "indefinite pending reservations"
+    accepted_loss: "inventory is tied up until the sweeper runs"
+    revisit_when: "sweep latency causes visible sold-out windows on hot events"
+data_model:                 # Entity (from domains): {fields: [...], relations: [{to, kind, via}]}
+  Event:
+    fields: [id, short_name, display_name, status, organization_id, begin, end, timezone, currency, vat, vat_status, vat_included, locales]
+    relations:
+    - {to: Organization, kind: many-to-one, via: organization_id}
+    - {to: TicketCategory, kind: one-to-many, via: event_id}
+    - {to: TicketReservation, kind: one-to-many, via: event_id}
+    - {to: BillingDocument, kind: one-to-many, via: event_id}
+    - {to: TicketCheckIn, kind: one-to-many, via: event_id}
+    - {to: CheckInLogEntry, kind: one-to-many, via: event_id}
+  TicketCategory:
+    fields: [id, event_id, name, code, status, bounded, max_tickets, src_price_cts, currency_code, inception, expiration, access_restricted, ticket_access_type, ticket_check_in_strategy, valid_check_in_from, valid_check_in_to]
+    relations:
+    - {to: Event, kind: many-to-one, via: event_id}
+    - {to: Ticket, kind: one-to-many, via: ticket_category_id}
+    - {to: SpecialPrice, kind: one-to-many, via: ticket_category_id}
+    - {to: WaitingQueueSubscription, kind: one-to-many, via: selected_category_id}
+    - {to: PromoCodeDiscount, kind: many-to-one, via: hidden_category_id}
+    - {to: PromoCodeDiscount, kind: many-to-many, via: categories}
+  Ticket:
+    fields: [id, uuid, ticket_category_id, tickets_reservation_id, status, src_price_cts, final_price_cts, vat_cts, discount_cts, currency_code, vat_status, user_language, email, full_name, first_name, last_name, special_price_id, checked_in, creation_ts]
+    relations:
+    - {to: TicketCategory, kind: many-to-one, via: ticket_category_id}
+    - {to: TicketReservation, kind: many-to-one, via: tickets_reservation_id}
+    - {to: SpecialPrice, kind: many-to-one, via: special_price_id}
+    - {to: TicketCheckIn, kind: one-to-many, via: ticket_id}
+    - {to: CheckInLogEntry, kind: one-to-many, via: ticket_id}
+  SpecialPrice:
+    fields: [id, code, ticket_category_id, status, assignee, email, sent_ts, ticket_id, event_id]
+    relations:
+    - {to: TicketCategory, kind: many-to-one, via: ticket_category_id}
+    - {to: Event, kind: many-to-one, via: event_id}
+    - {to: Ticket, kind: many-to-one, via: ticket_id}
+    - {to: TicketReservation, kind: one-to-many, via: special_price_id}
+  PromoCodeDiscount:
+    fields: [id, promo_code, code_type, discount_type, discount_amount, max_usage, utc_start, utc_end, categories, hidden_category_id]
+    relations:
+    - {to: TicketCategory, kind: many-to-one, via: hidden_category_id}
+    - {to: TicketCategory, kind: many-to-many, via: categories}
+    - {to: TicketReservation, kind: one-to-many, via: promo_code_discount_id}
+  TicketReservation:
+    fields: [id, event_id, status, validity, creation_timestamp, confirmation_timestamp, full_name, first_name, last_name, email, billing_address, payment_method, promo_code_discount_id, user_language, customer_reference, src_price_cts, final_price_cts, vat_cts, discount_cts, currency_code, invoice_number, invoice_requested]
+    relations:
+    - {to: Event, kind: many-to-one, via: event_id}
+    - {to: PromoCodeDiscount, kind: many-to-one, via: promo_code_discount_id}
+    - {to: Ticket, kind: one-to-many, via: tickets_reservation_id}
+    - {to: Transaction, kind: one-to-many, via: reservation_id}
+    - {to: BillingDocument, kind: one-to-many, via: reservation_id}
+    - {to: WaitingQueueSubscription, kind: one-to-many, via: reservation_id}
+    - {to: AdminReservationRequest, kind: one-to-many, via: reservation_id}
+  WaitingQueueSubscription:
+    fields: [id, event_id, email, full_name, subscription_type, selected_category_id, status, reservation_id]
+    relations:
+    - {to: Event, kind: many-to-one, via: event_id}
+    - {to: TicketCategory, kind: many-to-one, via: selected_category_id}
+    - {to: TicketReservation, kind: many-to-one, via: reservation_id}
+  AdminReservationRequest:
+    fields: [id, event_id, status, reservation_id, expires]
+    relations:
+    - {to: Event, kind: many-to-one, via: event_id}
+    - {to: TicketReservation, kind: many-to-one, via: reservation_id}
+  Transaction:
+    fields: [id, transaction_id, payment_id, reservation_id, timestamp, price_in_cents, currency, description, payment_proxy, platform_fee, gateway_fee, status, metadata]
+    relations:
+    - {to: TicketReservation, kind: many-to-one, via: reservation_id}
+  BillingDocument:
+    fields: [id, event_id, number, reservation_id, type, model, generation_timestamp, status]
+    relations:
+    - {to: Event, kind: many-to-one, via: event_id}
+    - {to: TicketReservation, kind: many-to-one, via: reservation_id}
+  InvoiceSequence:
+    fields: [organization_id, sequence]
+    relations:
+    - {to: Organization, kind: many-to-one, via: organization_id}
+  TicketCheckIn:
+    fields: [ticket_id, event_id, result, timestamp, actor]
+    relations:
+    - {to: Ticket, kind: many-to-one, via: ticket_id}
+    - {to: Event, kind: many-to-one, via: event_id}
+  CheckInLogEntry:
+    fields: [event_id, ticket_id, type, timestamp, actor]
+    relations:
+    - {to: Event, kind: many-to-one, via: event_id}
+    - {to: Ticket, kind: many-to-one, via: ticket_id}
+  User:
+    fields: [id, username, first_name, last_name, email, enabled, language, timezone]
+    relations:
+    - {to: UserOrganization, kind: one-to-many, via: user_id}
+  UserOrganization:
+    fields: [user_id, organization_id, role]
+    relations:
+    - {to: User, kind: many-to-one, via: user_id}
+    - {to: Organization, kind: many-to-one, via: organization_id}
+    - {to: Role, kind: many-to-one, via: role}
+  Role:
+    fields: [name, role_name]
+  Organization:
+    fields: [id, name, email, slug]
+    relations:
+    - {to: UserOrganization, kind: one-to-many, via: organization_id}
+    - {to: Event, kind: one-to-many, via: organization_id}
+    - {to: InvoiceSequence, kind: one-to-many, via: organization_id}
+contracts:                  # "name": "text -> RULE" or dict {kind, producer, consumers, ...}
+  gateway_payment_callback:
+    kind: http
+    producer: payment_gateways
+    consumers: [payments]
+    idempotency: "each provider payment_id maps to one Transaction; repeated callbacks for the same payment are deduplicated"
+    rules: [PAY-R01, PAY-R03, PAY-R07, PAY-R08, PAY-R09]
+  reservation_expiry_sweep:
+    kind: job
+    producer: reservations
+    consumers: [tickets, payments]
+    idempotency: "cancelling an expired reservation is idempotent; already-cancelled reservations are skipped"
+    on_failure: "a failed sweep leaves reservations pending until the next run; tickets stay reserved but no double-cancel occurs"
+    rules: [RSV-R03, RSV-R04, TKT-R10, PAY-R06]
+  waiting_queue_distribution:
+    kind: job
+    producer: reservations
+    consumers: [tickets]
+    idempotency: "each freed seat is pre-reserved to the next subscriber once; subscribers keep their queue position"
+    on_failure: "if distribution fails, freed seats remain unassigned and the next run retries in subscriber order"
+    rules: [RSV-R08, RSV-R09, TKT-R02, TKT-R04]
+  admin_reservation_processing:
+    kind: job
+    producer: reservations
+    consumers: [tickets]
+    idempotency: "each admin request is processed once into a reservation or a rejection"
+    on_failure: "a failed request stays pending and expires per its expires timestamp; the organizer can retry"
+    rules: [RSV-R10, RSV-R11, RSV-R01]
+  checkin_scan:
+    kind: http
+    producer: checkin
+    consumers: [tickets, payments]
+    idempotency: "a ticket code checks in once; repeat scans return the existing result instead of duplicating entries"
+    rules: [CHK-R01, CHK-R02, CHK-R03, CHK-R05, CHK-R06, PAY-R03]
+external:
+- "payment_gateways"
+- "postgresql"
+- "smtp_outbound"
+- "attendee_browser"
+structure:                   # main folders/files (optional)
+- "src/main/java/alfio: models, managers, controllers (event, ticket, reservation, payment, check-in)"
+- "src/main/resources/alfio/db/PGSQL: Flyway migrations"
+- "frontend: attendee-facing Angular app; admin UI separate (external systems: payment gateways Stripe/PayPal/Mollie/Saferpay, PostgreSQL, SMTP outbound, attendee browser)"

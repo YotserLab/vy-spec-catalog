@@ -1,0 +1,92 @@
+domain: interactions
+prefix: INT
+summary: Votes, threaded comments, emoji reactions and post subscriptions that notify participants of activity.
+patterns: [soft-delete, embedded-queue, observer]
+pattern_details:
+  soft-delete:
+    roles:
+      entity: Comment
+      flag: [deleted_at, deleted_by_id]
+      scope: "comments.deleted_at IS NULL"
+    evidence: ["app/services/sqlstore/postgres/comment.go", "app/services/sqlstore/postgres/moderation.go"]
+    note: "comments are flagged deleted with actor and timestamp, never removed"
+  embedded-queue:
+    roles:
+      worker: BackgroundWorker
+      jobs: [tasks.NotifyAboutNewComment, tasks.NotifyAboutUpdatedPost, tasks.NotifyAboutNewPost]
+    evidence: ["app/pkg/worker/worker.go", "app/tasks/new_comment.go", "app/tasks/new_post.go", "app/handlers/apiv1/post.go"]
+    note: "notification fan-out for votes, comments and subscriptions runs on the in-process worker"
+  observer:
+    roles:
+      subjects: [cmd.SendMail, cmd.AddNewNotification, cmd.AddMentionNotification]
+      listeners: [smtp.sendMail, mailgun.sendMail, awsses.sendMail]
+    evidence: ["app/pkg/bus/bus.go", "app/services/email/smtp/smtp.go", "app/services/email/mailgun/service.go", "app/services/email/awsses/awsses.go"]
+    note: "bus.Publish fans notification and mail messages out to registered listeners"
+entities:
+  Vote: [id, post_id, user_id, created_at, tenant_id]
+  Comment: [id, post_id, parent_id, content, user_id, created_at, edited_at, edited_by_id, deleted_at, deleted_by_id, is_approved, tenant_id]
+  Reaction: [comment_id, user_id, emoji]
+  Subscription: [post_id, user_id, tenant_id]
+states:
+  Comment: "visible -> edited (edited_at set) -> deleted (soft, deleted_at set)"
+permissions:
+  anonymous: [read]
+  visitor: [read, vote, comment, react, subscribe]
+  collaborator: [read, vote, comment, react, subscribe, moderate]
+  administrator: [read, vote, comment, react, subscribe, moderate, delete_any]
+rules:
+  INT-R01: A user has at most one vote per post; adding an existing vote is a no-op and removing a missing vote is a no-op.
+  INT-R02: Vote add and remove are silently ignored when the post status does not allow voting.
+  INT-R03: Toggle vote flips the current state, adding the vote when absent and removing it when present.
+  INT-R04: Comment content is required and limited to 4000 characters; a comment accepts up to 2 image attachments of at most 5 MB each.
+  INT-R05: A reply parent must be an approved, top-level comment on the same post; replies to replies or unapproved comments are rejected.
+  INT-R06: Comment authors can edit their own comment at any time and collaborators can edit any comment; edits set edited_at and edited_by.
+  INT-R07: Comment authors and collaborators can delete comments; deletion is soft and sets deleted_at and deleted_by, hiding it from listings.
+  INT-R08: When tenant moderation is enabled, comments by untrusted visitors are created unapproved and visible only to their author and staff.
+  INT-R09: Reactions are limited to a fixed allowlist of 8 emojis; toggling adds the reaction when absent and removes it when present, with per-emoji counts.
+  INT-R10: The post author is automatically subscribed to their own post at creation without receiving the subscription notification.
+  INT-R11: Users can subscribe and unsubscribe from a post; subscribers receive notifications for new comments, mentions and status changes according to their preferences.
+  INT-R12: "@-mentions in comments generate mention notifications to the mentioned users."
+use_cases:
+  INT-UC01:
+    priority: P1
+    story: Visitor votes on a post
+    rules: [INT-R01, INT-R02, INT-R03]
+    acceptance:
+      - "Given an open post the visitor has not voted on, when toggling vote, then a vote row is created and hasVoted becomes true"
+      - "Given the visitor already voted, when toggling vote again, then the vote is removed"
+      - "Given a completed post, when adding a vote, then nothing changes"
+  INT-UC02:
+    priority: P1
+    story: Visitor comments on a post
+    rules: [INT-R04, INT-R05, INT-R08]
+    acceptance:
+      - "Given an approved top-level comment on the post, when replying with valid content, then the reply is created with parent_id set"
+      - "Given a reply target that is itself a reply, when commenting, then validation fails on parentId"
+      - "Given an untrusted visitor on a moderated site, when commenting, then the comment is created unapproved"
+  INT-UC03:
+    priority: P2
+    story: Author edits own comment
+    rules: [INT-R06]
+    acceptance:
+      - "Given a comment authored by the user, when editing content, then edited_at and edited_by are recorded"
+      - "Given a comment authored by someone else and the user is a visitor, when editing, then it is forbidden"
+  INT-UC04:
+    priority: P2
+    story: Visitor reacts to a comment
+    rules: [INT-R09]
+    acceptance:
+      - "Given an allowed emoji, when toggling reaction, then the reaction is added with count incremented"
+      - "Given an emoji outside the allowlist, when reacting, then validation fails"
+  INT-UC05:
+    priority: P3
+    story: Visitor subscribes to post updates
+    rules: [INT-R10, INT-R11]
+    acceptance:
+      - "Given a newly created post, when listing subscriptions, then the author is subscribed"
+      - "Given a subscribed user, when unsubscribing, then future comment notifications stop"
+edge_cases:
+  - "Comment content of exactly 4000 characters is accepted; 4001 is rejected -> INT-R04"
+  - "Replying to a comment on a different post is rejected because the parent lookup is scoped to the post -> INT-R05"
+  - "A comment on a deleted post is excluded from moderation queues and listings -> INT-R08"
+  - "Deleting a comment does not delete its replies; they remain attached to the soft-deleted parent -> INT-R07"

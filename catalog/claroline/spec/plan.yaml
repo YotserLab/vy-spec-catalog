@@ -1,0 +1,148 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP >=8.2 Symfony application (src/ bundles covering core, cursus and privacy)"
+  orm: "Doctrine ORM 3 with migrations; mapped superclasses per NF04"
+  datastore: "MySQL/MariaDB 8.0 or higher"
+  api: "REST API exposing uuid identifiers alongside sequential ids (NF01)"
+  frontend: "webpack-built JS assets over server-rendered pages (out of scope)"
+  mail: "templated transactional mailer for registration and invitations (NF03)"
+decisions:
+  D01:
+    decision: "Build on PHP >=8.2 with Symfony and Doctrine ORM"
+    because: "Upstream composer.json requires php >=8.2, doctrine/orm ^3.3 and doctrine-bundle ^2.13; docs require MySQL/MariaDB 8"
+    rejected: "A different backend stack or CMS plugin architecture"
+    accepted_loss: "Deployment requires a PHP runtime and database provisioning"
+    revisit_when: "Upstream changes its runtime or ORM requirements"
+  D02:
+    decision: "Expose uuid identifiers next to sequential ids on API-facing entities"
+    because: "NF01: all entities carry uuid identifiers in addition to sequential ids for API exposure"
+    rejected: "Sequential ids only or uuid-only identifiers"
+    accepted_loss: "Two identifiers must be kept consistent per entity"
+    revisit_when: "Upstream drops one of the identifier schemes"
+  D03:
+    decision: "Authorize through global roles and groups plus workspace-scoped roles"
+    because: "Permissions domain models Role, Group and WorkspaceRole entities; workspaces carry default/manager/collaborator roles"
+    rejected: "Per-resource ACL lists without role/group indirection"
+    accepted_loss: "Permission evaluation must resolve roles, groups and workspace scope per request"
+    revisit_when: "Upstream replaces the role/group permission model"
+  D04:
+    decision: "Route workspace self-registration through an approval queue"
+    because: "WorkspaceRegistrationQueue stores pending user/role/workspace triples and workspaces expose selfRegistration and registrationValidation flags"
+    rejected: "Instant self-registration into any workspace"
+    accepted_loss: "Workspace growth depends on managers reviewing the queue"
+    revisit_when: "Upstream changes the registrationValidation semantics"
+data_model:
+  Course:
+    fields: [id, slug, description, certification, objectives, sessions, organizations, hideSessions]
+  Session:
+    fields: [id, course, startDate, endDate, maxUsers, location, eventRegistrationType, canceled, cancelReason, defaultSession]
+    relations:
+      - {to: Course, kind: many-to-one, via: course}
+  Event:
+    fields: [id, session, startDate, endDate, maxUsers, registrationType, canceled]
+    relations:
+      - {to: Session, kind: many-to-one, via: session}
+  Registration:
+    fields: [id, user, type, confirmed, validated, date, course, session, event]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+      - {to: Course, kind: many-to-one, via: course}
+      - {to: Session, kind: many-to-one, via: session}
+      - {to: Event, kind: many-to-one, via: event}
+  EventPresence:
+    fields: [event, user, status]
+    relations:
+      - {to: Event, kind: many-to-one, via: event}
+      - {to: User, kind: many-to-one, via: user}
+  Role:
+    fields: [id, name, type, translationKey, users, groups]
+    relations:
+      - {to: Group, kind: many-to-many, via: groups}
+  Group:
+    fields: [id, name, everyone, roles, organization, users]
+    relations:
+      - {to: Role, kind: many-to-many, via: roles}
+      - {to: User, kind: many-to-many, via: users}
+  WorkspaceRole:
+    fields: [name, type, workspaceUuid]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceUuid}
+  VoterDecision:
+    fields: [user, subject, attribute, decision]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+  PrivacyParameters:
+    fields: [tosEnabled, tosContent, privacyContent, locales]
+  TermsAcceptance:
+    fields: [userId, accepted]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  DeletionRequest:
+    fields: [userId, emailSent]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  User:
+    fields: [id, uuid, username, email, firstName, lastName, status, roles, groups, personalWorkspace, expirationDate, lastActivity, technical]
+    relations:
+      - {to: Role, kind: many-to-many, via: roles}
+      - {to: Group, kind: many-to-many, via: groups}
+      - {to: Workspace, kind: one-to-one, via: personalWorkspace}
+  UserPreferences:
+    fields: [userId, locale, viewPreferences]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  ResetPasswordHash:
+    fields: [userId, hash]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  Workspace:
+    fields: [id, uuid, slug, name, model, personal, selfRegistration, registrationValidation, selfUnregistration, maxTeams, defaultRole, managerRole, collaboratorRole, organizations, estimatedDuration, scoreTotal]
+  WorkspaceRegistrationQueue:
+    fields: [user, role, workspace]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+      - {to: Workspace, kind: many-to-one, via: workspace}
+  WorkspaceOptions:
+    fields: [workspaceId, options]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+  WorkspaceView:
+    fields: [workspaceId, userId]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+      - {to: User, kind: many-to-one, via: userId}
+contracts:
+  claroline-api:
+    kind: http
+    producer: workspaces
+    consumers: ["API clients"]
+    idempotency: "API writes are validated per entity; uuid identifiers make retries addressable (NF01)"
+    rules: [WRK-R01, WRK-R02, WRK-R03, WRK-R04, WRK-R05]
+  registration-approval:
+    kind: job
+    producer: workspaces
+    consumers: [users, "SMTP mail server"]
+    idempotency: "Queue entries are unique per user/workspace; confirmation mail sends once per approval"
+    on_failure: "Failed approval notifications retry on the next queue processing run"
+    rules: [WRK-R06, WRK-R07, WRK-R08, USR-R01, USR-R02]
+  course-registration:
+    kind: http
+    producer: courses
+    consumers: [users, "SMTP mail server"]
+    idempotency: "Registrations carry confirmed/validated flags (NF04); duplicate submissions do not create a second row"
+    rules: [CRS-R01, CRS-R02, CRS-R03, CRS-R04, CRS-R05]
+  account-deletion:
+    kind: job
+    producer: privacy
+    consumers: ["SMTP mail server"]
+    idempotency: "DeletionRequest is recorded once per user; the confirmation mail is sent once (NF03)"
+    on_failure: "Deletion request stays pending and the mail is retried; personal data is not removed before confirmation"
+    rules: [PRV-R01, PRV-R02, PRV-R03, PRV-R04]
+external:
+  - "API clients"
+  - "SMTP mail server"
+structure:
+  - "src/ Symfony bundles (core, cursus, privacy, plugin)"
+  - "config/ doctrine and framework configuration"
+  - "files/ uploaded resources (out of scope)"
+  - "webpack/ frontend asset build (out of scope)"

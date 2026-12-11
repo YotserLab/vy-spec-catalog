@@ -1,0 +1,85 @@
+domain: alerts
+prefix: ALT
+summary: Alert ingestion, fingerprinting, deduplication rules, enrichment, statuses and maintenance windows.
+patterns: [state-machine, observer, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      entity: Alert
+      states: [FIRING, RESOLVED, ACKNOWLEDGED, SUPPRESSED, PENDING, MAINTENANCE]
+    evidence: ["keep/api/models/alert.py", "keep/api/bl/enrichments_bl.py"]
+    note: "AlertStatus enum drives lifecycle; enrichment and dismissal rules set status transitions"
+  observer:
+    roles:
+      subject: EventSubscriber
+      listeners: [consumer_providers, process_event_task]
+    evidence: ["keep/event_subscriber/event_subscriber.py", "keep/api/tasks/process_event_task.py"]
+    note: "the singleton EventSubscriber starts a consumer thread per installed consumer provider"
+  embedded-queue:
+    roles:
+      queue: arq
+      worker: [process_event_task, arq_worker_gunicorn]
+    evidence: ["keep/api/tasks/process_event_task.py", "keep/api/arq_worker_gunicorn.py", "keep/api/redis_settings.py"]
+    note: "incoming alert events are processed by the app's own arq worker with Retry support"
+entities:
+  Alert: [id, tenantId, timestamp, providerType, providerId, event, fingerprint, alertHash, status, lastReceived]
+  LastAlert: [tenantId, fingerprint, alertId, alertHash, timestamp, firstTimestamp]
+  AlertEnrichment: [id, tenantId, alertFingerprint, enrichments, timestamp]
+  AlertDeduplicationRule: [id, tenantId, name, providerType, providerId, fingerprintFields, ignoreFields, fullDeduplication, enabled]
+  AlertAudit: [tenantId, fingerprint, userId, action, description, timestamp]
+states:
+  Alert: "firing -> acknowledged | resolved | suppressed | maintenance | pending"
+permissions:
+  ingest-key: [ingest, acknowledge]
+  noc: [read, acknowledge, enrich, delete]
+  admin: [ingest, acknowledge, enrich, dismiss, delete, manage_rules]
+rules:
+  ALT-R01: Every ingested alert belongs to a tenant and records provider type, provider id, the raw event payload and a receive timestamp.
+  ALT-R02: The alert fingerprint groups occurrences of the same problem; without fingerprint fields the alert name is the fingerprint.
+  ALT-R03: With fingerprint fields configured, the fingerprint is the SHA-256 hex digest of the configured field values; unmatched fields are skipped.
+  ALT-R04: If none of the configured fingerprint fields exist on the alert, all alerts of that provider share the same fingerprint and a warning is logged.
+  ALT-R05: The alert hash is a SHA-256 of the alert JSON after removing the rule's ignore fields; the default rule ignores only lastReceived.
+  ALT-R06: An alert is a full duplicate when its hash equals the last alert hash stored for its fingerprint, flagging isFullDuplicate.
+  ALT-R07: An alert is a partial duplicate when the fingerprint was seen before but the hash differs, flagging isPartialDuplicate.
+  ALT-R08: A custom deduplication rule is matched by provider id and provider type; providers without one fall back to the default full-deduplication rule.
+  ALT-R09: Rules are evaluated in order and stop at the first rule that marks the alert as a duplicate; each evaluation logs a deduplication event of type full, partial or none.
+  ALT-R10: Alert status is one of firing, resolved, acknowledged, suppressed, pending and maintenance; resolved alerts drive incident resolution.
+  ALT-R11: The LastAlert table stores the most recent alert per tenant and fingerprint together with its hash, used for dedup comparison and last-received enrichment.
+  ALT-R12: Enrichments are stored per alert fingerprint as arbitrary key-values and are disposed once consumed or when a new alert for the fingerprint arrives.
+  ALT-R13: A maintenance window whose CEL matches an alert marks it maintenance or suppressed depending on the rule, or ignores it when the status is in ignore_statuses.
+  ALT-R14: Acknowledging, dismissing or enriching an alert writes an audit record with actor, action and description.
+  ALT-R15: Alert timestamps are truncated to milliseconds and raw payloads are only persisted when raw-alert storage is enabled.
+use_cases:
+  ALT-UC01:
+    priority: P1
+    story: External system pushes a firing alert via the events API
+    rules: [ALT-R01, ALT-R02, ALT-R10, ALT-R11]
+    acceptance:
+      - "Given a valid API key, when an alert event is posted, then it is persisted with tenant, provider and firing status"
+      - "Given the same alert name posted twice, when both arrive, then both share one fingerprint"
+  ALT-UC02:
+    priority: P1
+    story: Repeated identical alert is detected as duplicate
+    rules: [ALT-R05, ALT-R06, ALT-R08, ALT-R09]
+    acceptance:
+      - "Given an alert already stored, when an identical alert arrives, then it is flagged isFullDuplicate and a dedup event is recorded"
+      - "Given a changed alert with the same fingerprint, when it arrives, then it is flagged isPartialDuplicate"
+  ALT-UC03:
+    priority: P1
+    story: Alert inside a maintenance window is suppressed
+    rules: [ALT-R13, ALT-R10]
+    acceptance:
+      - "Given a maintenance rule matching the alert, when the alert is processed, then its status becomes suppressed or maintenance"
+      - "Given the alert status is in the rule ignore_statuses, when processed, then maintenance windows do not apply"
+  ALT-UC04:
+    priority: P2
+    story: Analyst acknowledges and enriches an alert
+    rules: [ALT-R12, ALT-R14]
+    acceptance:
+      - "Given a firing alert, when an analyst acknowledges it, then status becomes acknowledged and an audit record is written"
+      - "Given an enrichment on a fingerprint, when a new alert with that fingerprint arrives, then the enrichment is disposed"
+edge_cases:
+  - "Fingerprint fields missing from the payload -> ALT-R04"
+  - "Two alerts same fingerprint different payload -> ALT-R07"
+  - "No custom rule for provider -> ALT-R08"
+  - "Duplicate arrives while maintenance window active -> ALT-R13"

@@ -1,0 +1,140 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: tasks
+prefix: TSK
+summary: "Task instance lifecycle: states, retries with delay, pool slots, dependencies and trigger rules, sensors in reschedule or defer mode, clearing and heartbeats."
+patterns: [state-machine, template-method, command, plugin-architecture]
+pattern_details:
+  state-machine:
+    roles:
+      subject: TaskInstance
+      states: [TaskInstanceState, TerminalTIState, IntermediateTIState]
+      transitions: "TaskInstance.set_state"
+      terminal_set: TerminalTIState
+    evidence: ["airflow-core/src/airflow/utils/state.py", "airflow-core/src/airflow/models/taskinstance.py"]
+    note: "state enums partition terminal and intermediate states; set_state guards transitions"
+  template-method:
+    roles:
+      skeleton: [BaseOperator, BaseSensorOperator]
+      steps: [execute, poke, pre_execute, post_execute]
+      impls: "operator and sensor subclasses from providers"
+    evidence: ["task-sdk/src/airflow/sdk/bases/operator.py", "task-sdk/src/airflow/sdk/bases/sensor.py"]
+    note: "execute is the extension point; sensors fix execute as a poke loop with reschedule/defer"
+  command:
+    roles:
+      command: "TaskInstance (extends BaseWorkload)"
+      serialized_as: [TaskInstanceDTO, ExecuteTask]
+      invoker: BaseExecutor
+    evidence: ["airflow-core/src/airflow/models/taskinstance.py", "airflow-core/src/airflow/executors/workloads/task.py"]
+    note: "task instances are serialized into ExecuteTask workloads handed to executors"
+  plugin-architecture:
+    roles:
+      hooks: [operator_extra_links, operator_extra_link_lookup]
+      registry: plugins_manager.get_operator_extra_links
+      plugin_base: AirflowPlugin
+    evidence: ["airflow-core/src/airflow/plugins_manager.py"]
+    note: "operator extra links resolve through plugin-registered link classes"
+entities:
+  TaskInstance:
+  - dag_id
+  - task_id
+  - run_id
+  - map_index
+  - try_number
+  - state
+  - pool
+  - queue
+  - priority_weight
+  - max_tries
+  - retry_delay
+  - start_date
+  - end_date
+  - hostname
+  - next_method
+  - next_kwargs
+  Pool:
+  - name
+  - slots
+  - include_deferred
+  - description
+  XCom:
+  - dag_id
+  - task_id
+  - run_id
+  - key
+  - value
+states:
+  TaskInstance: none -> scheduled -> queued -> running -> success | failed | skipped | upstream_failed | removed | up_for_retry -> running
+permissions:
+  operator:
+  - clear_task
+  - mark_success
+  - mark_failed
+  - read_logs
+  dag_author:
+  - define_task
+  viewer:
+  - read_task
+rules:
+  TSK-R01: A task instance is created with no state and only becomes schedulable after the scheduler evaluates its dependencies and pool capacity.
+  TSK-R02: A task fails into up_for_retry while try_number stays below retries plus one; when retries are exhausted it is marked failed.
+  TSK-R03: A retry waits retry_delay seconds, defaulting to 300, and a global max_task_retry_delay of 86400 seconds bounds the computed delay.
+  TSK-R04: Retry policies can switch between failing immediately, rescheduling like a sensor or retrying with exponential backoff; reschedule leaves try count untouched.
+  TSK-R05: A running task instance occupies one slot of its pool, and a pool with N slots admits at most N concurrent task instances.
+  TSK-R06: A task instance whose pool has no free slot remains scheduled and does not reach the executor until a slot frees.
+  TSK-R07: Pools are named resources with a configurable slot count; the default pool holds all tasks that do not name another pool.
+  TSK-R08: Clearing a task instance resets it to no state and marks its downstream task instances for clearing when they depend on its outcome.
+  TSK-R09: An operator can manually mark a task instance success or failed, and a running instance requested to restart transitions to restarting before requeueing.
+  TSK-R10: A task instance does not run until its upstream dependencies satisfy its trigger rule, which defaults to all_success.
+  TSK-R11: Trigger rules all_done, one_success, none_failed, all_skipped and variants decide which upstream terminal states allow a downstream task to run.
+  TSK-R12: A skipped upstream task causes the downstream task to skip under all_success instead of failing.
+  TSK-R13: A sensor task in reschedule mode sleeps between pokes and returns to up_for_reschedule; in defer mode it becomes deferred and waits on a trigger.
+  TSK-R14: A deferred task instance resumes when its trigger fires or when the triggerer reports a terminal event for it.
+  TSK-R15: A running task instance heartbeats periodically; if the heartbeat exceeds the configured timeout, default 300 seconds, the scheduler marks it failed and reschedules it.
+use_cases:
+  TSK-UC01:
+    priority: P1
+    story: A task runs, fails and retries after the configured delay
+    rules:
+    - TSK-R02
+    - TSK-R03
+    acceptance:
+    - Given a task with retries 2 and retry_delay 60, when it fails once, then it becomes up_for_retry and runs again after about 60 seconds
+    - Given retries exhausted, when the task fails again, then it is marked failed and downstream tasks evaluate their trigger rules
+  TSK-UC02:
+    priority: P1
+    story: A pool limits concurrent heavy tasks
+    rules:
+    - TSK-R05
+    - TSK-R06
+    - TSK-R07
+    acceptance:
+    - Given a pool with 2 slots and 4 queued tasks, when two start running, then the other two stay scheduled until slots free
+  TSK-UC03:
+    priority: P1
+    story: Operator clears a failed task instance to re-run it and its dependents
+    rules:
+    - TSK-R08
+    - TSK-R10
+    acceptance:
+    - Given a failed task and a downstream task marked upstream_failed, when the operator clears both, then the upstream re-runs and the downstream re-evaluates its dependencies
+  TSK-UC04:
+    priority: P2
+    story: A sensor waits for an external condition without occupying a worker
+    rules:
+    - TSK-R13
+    - TSK-R14
+    acceptance:
+    - Given a sensor in defer mode, when the task starts, then it becomes deferred and the triggerer resumes it when the condition fires
+  TSK-UC05:
+    priority: P2
+    story: Scheduler recovers a task whose worker died
+    rules:
+    - TSK-R15
+    acceptance:
+    - Given a running task instance with no heartbeat beyond the timeout, when the scheduler detects it, then the instance is marked failed and rescheduled
+edge_cases:
+- A pool slot is held by a deferred task when include_deferred is set -> TSK-R05
+- Clearing a task while its Dag run is already finished -> TSK-R08
+- A task marked success manually while still running -> TSK-R09
+- Upstream skipped under all_success -> TSK-R12

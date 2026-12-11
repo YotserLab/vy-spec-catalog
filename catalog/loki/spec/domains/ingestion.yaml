@@ -1,0 +1,99 @@
+domain: ingestion
+prefix: ING
+summary: Push API validation, per-tenant ingestion limits, stream identity and distributor sharding to ingesters with replication.
+patterns: [proxy, state-machine]
+pattern_details:
+  proxy:
+    roles:
+      proxy: Distributor
+      real: IngesterRing clients
+    evidence: ["pkg/distributor/distributor.go", "pkg/distributor/distributor_ring.go", "pkg/distributor/shard_tracker.go"]
+    note: "distributor stands between push API and ingesters, shards streams by consistent hash over the ring"
+  state-machine:
+    roles:
+      context: Distributor circuit breaker
+      states: [closed, open, half_open]
+    evidence: ["pkg/distributor/circuit_breaker.go"]
+    note: "per-ingester circuit breaker trips on failures to shed load"
+entities:
+  PushRequest:
+  - tenant_id
+  - streams
+  - payload_encoding
+  Stream:
+  - labels
+  - fingerprint
+  - entries
+  - structured_metadata
+  LogEntry:
+  - timestamp_ns
+  - line
+  - structured_metadata
+  DistributorRing:
+  - ingesters
+  - replication_factor
+  - healthy_count
+  TenantLimiter:
+  - ingestion_rate_mb
+  - per_stream_rate_limit
+  - max_streams
+states:
+  Stream: new -> active -> flushed | expired
+  PushRequest: received -> validated -> sharded -> acknowledged | rejected
+permissions:
+  log_producer:
+  - push_logs
+  operator:
+  - configure_limits
+  - view_ingestion_metrics
+rules:
+  ING-R01: The push endpoint accepts snappy-compressed protobuf PushRequests carrying per-tenant streams of timestamped entries.
+  ING-R02: A stream label set must be non-empty, contain at most max_label_names_per_series pairs (default 15) and use valid label names.
+  ING-R03: Label values longer than max_label_value_length (default 2048) are rejected, and the same bound applies to metric names.
+  ING-R04: Log lines exceeding max_line_size are rejected, or truncated with a configured suffix when max_line_size_truncate is enabled.
+  ING-R05: Entries older than reject_old_samples_max_age (default 7d) are rejected when reject_old_samples is enabled.
+  ING-R06: Each tenant is limited to ingestion_rate_mb (default 4 MB/s) including structured metadata size, with a burst allowance.
+  ING-R07: per_stream_rate_limit and per_stream_rate_limit_burst cap the byte rate of each individual stream and reject streams that exceed them.
+  ING-R08: max_global_streams_per_user (default 5000) caps active streams per tenant; each ingester receives a dynamic local share scaled by replication factor and healthy ingester count.
+  ING-R09: The distributor hashes each stream by tenant plus sorted labels onto a consistent-hash ring and writes to replication_factor ingesters (default 3).
+  ING-R10: A push is acknowledged only when a quorum of the stream's replicas accepts it; partial failures are returned as per-stream errors.
+  ING-R11: Validation failures return HTTP 400, 413 or 429 with per-stream detail so senders can retry or drop only the offending entries.
+  ING-R12: Structured metadata key-value pairs on entries are validated like labels and counted toward the tenant's ingestion rate.
+use_cases:
+  ING-UC01:
+    priority: P1
+    story: Log producer pushes a batch of streams and the distributor validates, rate-limits and shards them to ingesters
+    rules:
+    - ING-R01
+    - ING-R02
+    - ING-R06
+    - ING-R09
+    - ING-R10
+    acceptance:
+    - Given a valid push for tenant A, when the distributor validates it, then each stream is hashed to its replica set and written with quorum
+    - Given a stream exceeding the per-tenant rate limit, when the push arrives, then the request is rejected with a rate-limit error
+  ING-UC02:
+    priority: P1
+    story: Oversized or malformed entries are rejected without dropping the rest of the batch
+    rules:
+    - ING-R03
+    - ING-R04
+    - ING-R05
+    - ING-R11
+    acceptance:
+    - Given one line longer than max_line_size, when truncation is disabled, then that entry is rejected and the response reports the stream error
+    - Given an entry older than reject_old_samples_max_age, when reject_old_samples is on, then the entry is rejected while newer entries in the same push are accepted
+  ING-UC03:
+    priority: P2
+    story: A noisy single stream cannot exhaust a tenant's ingestion budget
+    rules:
+    - ING-R07
+    - ING-R08
+    - ING-R12
+    acceptance:
+    - Given per-stream rate limiting configured, when one stream exceeds its burst, then that stream is throttled independently of other streams
+    - Given max_global_streams_per_user reached, when a new stream fingerprint appears, then the push is rejected until streams expire
+edge_cases:
+  - "Stream with zero labels: rejected by ING-R02 because the label set must be non-empty."
+  - "One ingester replica unavailable during push: the write still succeeds when the remaining replicas reach quorum (ING-R10)."
+  - "Duplicate label names inside one stream: the stream is rejected rather than merged (ING-R02)."

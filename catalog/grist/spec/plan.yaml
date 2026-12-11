@@ -1,0 +1,152 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Node.js/TypeScript monorepo: app/server document engine, app/common, app/gen-server home database"
+  database: "SQLite files per document plus a TypeORM home database (SQLite default, PostgreSQL/MySQL optional)"
+  formula_engine: "Python sandbox process evaluating user formulas"
+  realtime: "websocket doc actions broadcast to connected clients"
+  api: "Express REST API plus action-bundle endpoints"
+  caching: "optional Redis for caching and pub/sub"
+decisions:
+  D01:
+    decision: "Store each document as a self-contained SQLite file (.grist)"
+    because: "documents stay portable, forkable and downloadable as single files, and per-document storage isolates collaborative edits"
+    rejected: "one shared relational store for all document data"
+    accepted_loss: "cross-document queries are not possible and large docs stress single-file storage"
+    revisit_when: "when deployments need document sharding or cross-doc relational queries"
+  D02:
+    decision: "Evaluate formulas in a sandboxed Python engine instead of the Node server"
+    because: "FRM-R02 requires user formulas to run without arbitrary host operations; the Python sandbox provides the function library and isolation"
+    rejected: "evaluating formulas inside the Node/TypeScript server"
+    accepted_loss: "an extra process per sandboxed evaluation and Python dependency in the image"
+    revisit_when: "na: sandbox isolation is the shipped security boundary"
+  D03:
+    decision: "Serialize user actions per document through a mutex so action bundles never interleave"
+    because: "NF01 guarantees deterministic doc state under concurrent edits; REC-R12 then broadcasts resulting doc actions to clients"
+    rejected: "applying concurrent bundles without ordering"
+    accepted_loss: "throughput per document is bounded by serialized application"
+    revisit_when: "when a document workload needs finer-grained concurrency than per-document serialization"
+  D04:
+    decision: "Keep structural metadata in hidden _grist_ tables inside each document"
+    because: "TBL-R09 and ACL-R01 colocate schema and ACL metadata with the data they govern, keeping documents self-describing"
+    rejected: "storing table/column metadata only in the home database"
+    accepted_loss: "metadata tables consume document space and need protection rules"
+    revisit_when: "na: metadata colocation is core to the document format"
+data_model:
+  Document:
+    fields: [id, workspace_id, url_id, access, removed_at, disabled_at, grace_period_start, trunk_id, options, usage]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspace_id}
+      - {to: Share, kind: one-to-many, via: doc_id}
+  Workspace:
+    fields: [id, org_id, removed_at]
+    relations:
+      - {to: Organization, kind: many-to-one, via: org_id}
+  Organization:
+    fields: [id, owner_id, name, host, permissions]
+  Share:
+    fields: [id, key, link_id, doc_id, options]
+    relations:
+      - {to: Document, kind: many-to-one, via: doc_id}
+  Table:
+    fields: [id, table_id, locked, on_demand]
+    relations:
+      - {to: Record, kind: one-to-many, via: table_id}
+      - {to: ViewSection, kind: one-to-many, via: table_ref}
+      - {to: Trigger, kind: one-to-many, via: table_ref}
+      - {to: Validation, kind: one-to-many, via: table_ref}
+      - {to: ACLResource, kind: one-to-many, via: table_id}
+  Column:
+    fields: [id, col_id, type, is_formula, formula, recalc_deps]
+  View:
+    fields: [id, name, type, layout_spec]
+  ViewSection:
+    fields: [id, table_ref, title, filter_spec, share_options]
+    relations:
+      - {to: Table, kind: many-to-one, via: table_ref}
+  Record:
+    fields: [id, table_id, column_values]
+    relations:
+      - {to: Table, kind: many-to-one, via: table_id}
+  Attachment:
+    fields: [id, file_ident, file_name, file_size, time_deleted, time_uploaded]
+  Trigger:
+    fields: [id, table_ref, event_types, is_ready_col_ref, actions, condition, enabled]
+    relations:
+      - {to: Table, kind: many-to-one, via: table_ref}
+  Validation:
+    fields: [id, formula, name, table_ref]
+    relations:
+      - {to: Table, kind: many-to-one, via: table_ref}
+  ACLResource:
+    fields: [id, table_id, col_ids]
+    relations:
+      - {to: Table, kind: many-to-one, via: table_id}
+      - {to: Column, kind: many-to-many, via: col_ids}
+      - {to: ACLRule, kind: one-to-many, via: resource}
+  ACLRule:
+    fields: [id, resource, permissions, principals, acl_formula, acl_column, rule_pos, memo]
+    relations:
+      - {to: ACLResource, kind: many-to-one, via: resource}
+      - {to: ACLPrincipal, kind: many-to-many, via: principals}
+  ACLPrincipal:
+    fields: [id, type, user_email, user_name, group_name]
+    relations:
+      - {to: ACLMembership, kind: one-to-many, via: parent}
+  ACLMembership:
+    fields: [id, parent, child]
+    relations:
+      - {to: ACLPrincipal, kind: many-to-one, via: parent}
+      - {to: ACLPrincipal, kind: many-to-one, via: child}
+contracts:
+  document_api:
+    kind: http
+    producer: documents
+    consumers: [REST API client]
+    idempotency: "record writes support upsert matched by id; structured errors carry HTTP status and detail codes"
+    rules: [DOC-R15, REC-R01, REC-R05, REC-R15]
+  doc_action_broadcast:
+    kind: event
+    producer: records
+    consumers: [connected Grist clients]
+    idempotency: "actions are persisted in the document, so replaying them reproduces the same state"
+    on_failure: "a disconnected client reloads document state on reconnect instead of receiving missed actions"
+    rules: [REC-R12, NF01]
+  formula_evaluation:
+    kind: job
+    producer: formulas
+    consumers: [records]
+    idempotency: "recalculation is dependency-driven; clearing or changing a formula rebuilds dependencies before recomputing"
+    on_failure: "evaluation errors are stored as cell-level error results and circular dependencies are reported, never looped"
+    rules: [FRM-R01, FRM-R03, FRM-R04, FRM-R05, NF03, NF04]
+  formula_request:
+    kind: http
+    producer: formulas
+    consumers: [external HTTP endpoint]
+    idempotency: "REQUEST results are cached until the formula inputs change"
+    rules: [FRM-R06]
+  acl_evaluation:
+    kind: job
+    producer: acl
+    consumers: [records, documents]
+    idempotency: "rules evaluate deterministically per user and row; the last matching default rule wins"
+    on_failure: "denied access returns a reason or remedy memo identifying the blocking rule"
+    rules: [ACL-R02, ACL-R03, ACL-R07, ACL-R11]
+  attachment_storage:
+    kind: http
+    producer: records
+    consumers: [external attachment store]
+    idempotency: "uploads return row ids of created attachment rows; purge removes unused files tracked by metadata timestamps"
+    rules: [REC-R10, REC-R13, REC-R14]
+external:
+  - REST API client
+  - connected Grist clients
+  - external HTTP endpoint
+  - external attachment store
+  - Redis
+  - PostgreSQL
+structure:
+  - "app/server/ (document engine, DocApi, DocStorage)"
+  - "app/common/ (shared types, marshal)"
+  - "app/gen-server/ (home database, TypeORM entities)"
+  - "sandbox/grist/ (Python formula sandbox)"
+  - "app/client/ (web frontend)"

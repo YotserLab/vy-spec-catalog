@@ -1,0 +1,76 @@
+domain: transactions
+prefix: TRX
+summary: Transaction CRUD via batched diffs, split parents/children, mirrored transfers between accounts, ordering and merge.
+patterns: [composite, soft-delete]
+pattern_details:
+  composite:
+    roles:
+      parent: "Transaction.is_parent"
+      children: "Transaction.is_child rows keyed by parent_id"
+      view: v_transactions
+    evidence: ["packages/loot-core/src/server/transactions/index.ts",
+      "packages/loot-core/src/server/db/index.ts"]
+    note: "split transactions form a parent/children tree the v_transactions view flattens uniformly"
+  soft-delete:
+    roles:
+      flag: tombstone
+      entities: [transactions, payees]
+      filter: "tombstone = 0"
+    evidence: ["packages/loot-core/src/server/transactions/index.ts",
+      "packages/loot-core/src/server/transactions/transaction-rules.ts"]
+    note: "deletes set tombstone so removals propagate over CRDT sync; queries filter live rows"
+entities:
+  Transaction: [id, account, payee, category, amount, date, notes, cleared, reconciled, imported_id, imported_payee, is_parent, is_child, parent_id, transfer_id, sort_order, schedule, raw_synced_data, starting_balance_flag]
+  Payee: [id, name, transfer_acct]
+states:
+  Transaction: "live -> tombstoned(deleted); parent <-> child via parent_id"
+permissions:
+  owner: [create, update, delete, move, merge, import, export]
+  shared_user: [create, update, delete, move]
+  api_client: [create, update, delete, read]
+rules:
+  TRX-R01: "All transaction mutations accept added, updated and deleted diffs in one batch that is applied inside a single message group."
+  TRX-R02: "Off-budget account transactions and parent split transactions always have their category cleared on insert or update."
+  TRX-R03: "Deleting a transaction expands the deletion to include all its split children."
+  TRX-R04: "A transaction whose payee maps to another account's transfer payee spawns a mirrored transfer transaction in that account with negated amount, same date, cleared false and reciprocal transfer_id."
+  TRX-R05: "Transfer counterparts are updated in place when the source changes account, payee, notes, amount or schedule, and deleted when the source is deleted; a counterpart that is itself a split child is unlinked instead of deleted."
+  TRX-R06: "Transfers between two on-budget or two off-budget accounts clear the category on both sides; mixed on/off-budget transfers keep the category."
+  TRX-R07: "Parent split transactions never create transfers; transfers for splits are handled through the child transactions."
+  TRX-R08: "Moving a transaction validates that the supplied account matches the transaction's real account, then reorders it among its parent's siblings or top-level rows."
+  TRX-R09: "Merging two transactions produces a parent holding the combined amount with the kept transaction's fields and children derived from both sides; the merged parent carries no category."
+  TRX-R10: "Amounts are stored as integer cents; API-facing decimal amounts are converted on input and back on output."
+  TRX-R11: "When a payee update orphans previously used payees, the client is notified with the orphaned and updated payee ids so merges can be suggested."
+  TRX-R12: "Rules applied during batch update may attach _ruleErrors to returned transactions without blocking the write."
+  TRX-R13: "Imported transactions added by reconciliation receive descending sort_order values spaced by a fixed increment so newest-first ordering is preserved."
+use_cases:
+  TRX-UC01:
+    priority: P1
+    story: Owner records an expense transaction
+    rules: [TRX-R01, TRX-R10]
+    acceptance:
+      - "Given account, payee, category and amount, when transaction-add runs, then the transaction is inserted with integer-cents amount"
+  TRX-UC02:
+    priority: P1
+    story: Owner moves money between two accounts via transfer payee
+    rules: [TRX-R04, TRX-R05, TRX-R06]
+    acceptance:
+      - "Given a transaction with the target account's transfer payee, when it is added, then a mirrored negated transaction appears in the target account"
+      - "Given the source is updated, when batch update runs, then the counterpart account, amount and notes are synced"
+      - "Given both accounts are on-budget, when the transfer runs, then category is cleared on both sides"
+  TRX-UC03:
+    priority: P1
+    story: Owner splits a transaction across categories
+    rules: [TRX-R02, TRX-R03, TRX-R07]
+    acceptance:
+      - "Given a parent with children, when the parent is inserted, then its category is null and no transfer is created for it"
+      - "Given the parent is deleted, when batch update runs, then all children are deleted too"
+  TRX-UC04:
+    priority: P2
+    story: Owner merges two duplicate transactions
+    rules: [TRX-R09]
+    acceptance:
+      - "Given keep and drop transactions, when merge runs, then a parent transaction holds the combined amount and both originals' children are preserved under it"
+edge_cases:
+  - "Update moving transaction to off-budget account -> TRX-R02 category cleared"
+  - "Deleting both sides of a transfer simultaneously -> TRX-R05 counterpart not found is tolerated"
+  - "Move with wrong account id -> TRX-R08 rejected"

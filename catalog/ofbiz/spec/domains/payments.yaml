@@ -1,0 +1,166 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: payments
+prefix: PMT
+summary: Payments between parties with methods, gateway responses, applications to invoices, financial account transactions and a validated status lifecycle.
+patterns: [state-machine, repository, plugin-architecture]
+pattern_details:
+  state-machine:
+    roles:
+      context: Payment
+      states: [PaymentApplication, OrderPaymentPreference]
+    evidence: ["applications/accounting/src/main/groovy/org/apache/ofbiz/accounting/payment/PaymentServices.groovy", "framework/common/src/main/java/org/apache/ofbiz/common/status/StatusWorker.java"]
+    note: "status transitions validated against StatusValidChange entity rows"
+  repository:
+    roles:
+      repository: Delegator
+      queries: [EntityQuery]
+    evidence: ["framework/entity/src/main/java/org/apache/ofbiz/entity/Delegator.java", "framework/entity/src/main/java/org/apache/ofbiz/entity/GenericDelegator.java"]
+    note: "entity engine exposes collection-like persistence over the datamodel"
+  plugin-architecture:
+    roles:
+      dispatcher: PaymentGatewayServices
+      plugins: [PayPalServices, CyberSourceServices, WorldPayPaymentServices]
+    evidence: ["applications/accounting/src/main/java/org/apache/ofbiz/accounting/payment/PaymentGatewayServices.java", "applications/accounting/src/main/java/org/apache/ofbiz/accounting/thirdparty/"]
+    note: "gateway processor resolved by serviceName from payment method settings and invoked via the service engine"
+entities:
+  Payment:
+  - paymentId
+  - paymentTypeId
+  - paymentMethodTypeId
+  - paymentMethodId
+  - paymentGatewayResponseId
+  - partyIdFrom
+  - partyIdTo
+  - roleTypeIdTo
+  - statusId
+  - effectiveDate
+  - paymentRefNum
+  - amount
+  - currencyUomId
+  - actualCurrencyAmount
+  PaymentApplication:
+  - paymentApplicationId
+  - paymentId
+  - invoiceId
+  - invoiceItemSeqId
+  - billingAccountId
+  - toPaymentId
+  - amountApplied
+  PaymentMethod:
+  - paymentMethodId
+  - paymentMethodTypeId
+  - partyId
+  - glAccountId
+  - finAccountId
+  - fromDate
+  - thruDate
+  PaymentMethodType:
+  - paymentMethodTypeId
+  - description
+  - defaultGlAccountId
+  FinAccount:
+  - finAccountId
+  - finAccountTypeId
+  - statusId
+  - ownerPartyId
+  - currencyUomId
+  - actualBalance
+  - availableBalance
+  FinAccountTrans:
+  - finAccountTransId
+  - finAccountId
+  - partyId
+  - amount
+  - paymentId
+  - statusId
+states:
+  Payment: PMNT_NOT_PAID -> PMNT_RECEIVED | PMNT_SENT -> PMNT_CONFIRMED -> PMNT_VOID | PMNT_CANCELLED
+  FinAccountTrans: FINACT_TRNS_CREATED -> FINACT_TRNS_APPROVED -> FINACT_TRNS_CANCELED
+permissions:
+  accountant:
+  - create
+  - update
+  - void
+  - apply
+  - confirm
+  order_manager:
+  - view
+  store_customer:
+  - view_own
+  system:
+  - create
+  - update
+  - void
+  - apply
+rules:
+  PMT-R01: Creating a payment requires paymentTypeId, partyIdFrom, partyIdTo, amount and currencyUomId; paymentTypeId distinguishes CUSTOMER_PAYMENT receipts from VENDOR_PAYMENT disbursements.
+  PMT-R02: When paymentMethodId is supplied, the payment method type is taken from the PaymentMethod record and overrides any passed value.
+  PMT-R03: A payment starts in status PMNT_NOT_PAID unless a status is explicitly provided.
+  PMT-R04: Status changes are validated against StatusValidChange and recorded with old and new status.
+  PMT-R05: Moving a payment to PMNT_RECEIVED or PMNT_SENT requires a paymentMethodId.
+  PMT-R06: Moving a payment to PMNT_CONFIRMED requires the payment to be fully applied to invoices or other targets.
+  PMT-R07: Cancelling a payment removes all its PaymentApplications and flips the linked order payment preference to PAYMENT_CANCELLED.
+  PMT-R08: Voiding a payment sets PMNT_VOID, removes all PaymentApplications, reverts INVOICE_PAID invoices to INVOICE_READY and copies accounting entries reversed.
+  PMT-R09: Removing a payment application can revert a fully paid invoice back to INVOICE_READY.
+  PMT-R10: Payment applications distribute amountApplied across invoices, invoice items, billing accounts, tax authorities or another payment via toPaymentId.
+  PMT-R11: Payment method types include CREDIT_CARD, GIFT_CARD, EFT_ACCOUNT, COMPANY_CHECK, PERSONAL_CHECK, CERTIFIED_CHECK, BILLING_ACCOUNT and external offline types; each links to GL or financial accounts.
+  PMT-R12: A stored PaymentMethod may only be used by its owning party; ids that are not stored methods pass the ownership check for backward compatibility.
+  PMT-R13: Financial accounts track actualBalance and availableBalance in a currency and post FinAccountTrans rows linked to payments with their own status lifecycle.
+  PMT-R14: A payment and its full application can be created atomically through createPaymentAndApplication.
+  PMT-R15: Creating a payment is allowed for holders of ACCOUNTING_CREATE or PAY_INFO_CREATE permissions, or for the payment's own from/to parties.
+use_cases:
+  PMT-UC01:
+    priority: P1
+    story: Accountant records a customer receipt and applies it to an invoice
+    rules:
+    - PMT-R01
+    - PMT-R03
+    - PMT-R10
+    - INV-R08
+    acceptance:
+    - Given an unpaid invoice, when a CUSTOMER_PAYMENT receipt is created and applied for the full amount, then the invoice becomes INVOICE_PAID
+    - Given a receipt larger than the invoice, when applications are created, then only the invoice amount is applied and the remainder stays unapplied
+  PMT-UC02:
+    priority: P1
+    story: Accountant voids a mistaken payment
+    rules:
+    - PMT-R07
+    - PMT-R08
+    - PMT-R09
+    acceptance:
+    - Given a confirmed payment applied to a paid invoice, when it is voided, then its applications are removed, the invoice returns to INVOICE_READY and accounting entries are reversed
+    - Given the payment is linked to an order preference, when it is cancelled, then that preference becomes PAYMENT_CANCELLED
+  PMT-UC03:
+    priority: P1
+    story: System confirms a fully applied payment
+    rules:
+    - PMT-R04
+    - PMT-R06
+    acceptance:
+    - Given a payment with applications covering its full amount, when status moves to PMNT_CONFIRMED, then the transition succeeds
+    - Given a payment with unapplied remainder, when PMNT_CONFIRMED is requested, then it is rejected
+  PMT-UC04:
+    priority: P2
+    story: Vendor payment disburses funds to a supplier invoice
+    rules:
+    - PMT-R01
+    - PMT-R05
+    - INV-R08
+    acceptance:
+    - Given an approved purchase invoice, when a VENDOR_PAYMENT is sent with a payment method, then it can be applied and the invoice marked paid
+  PMT-UC05:
+    priority: P2
+    story: Party uses its stored payment method for a new payment
+    rules:
+    - PMT-R02
+    - PMT-R12
+    acceptance:
+    - Given a party-owned credit card payment method, when a payment references it, then the method type is taken from the stored method
+    - Given a payment method owned by another party, when it is used, then the ownership check fails
+edge_cases:
+- Payment reaches PMNT_RECEIVED without a payment method -> PMT-R05
+- Payment confirmed while partially unapplied -> PMT-R06
+- Payment method id belongs to a different party -> PMT-R12
+- Void payment already applied to a paid invoice -> PMT-R08
+- Invalid status transition requested -> PMT-R04

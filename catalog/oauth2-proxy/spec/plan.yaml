@@ -1,0 +1,90 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  proxy: "Go reverse proxy (oauth2-proxy) terminating auth and forwarding to upstreams"
+  providers: "provider abstraction covering OAuth2/OIDC, htpasswd basic auth and JWT bearer token-to-session conversion"
+  session_store: "client-side AES-GCM encrypted msgpack cookie by default, or Redis ticket store holding encrypted session payloads (NF01)"
+  refresh: "per-session distributed lock serializing token refresh across replicas (NF03)"
+  upstreams: "http/https/unix/file/static upstream proxying with path-prefix routing, rewrite rules and optional HMAC signing"
+  config: "static YAML/flags configuration plus runtime-watched htpasswd and authenticated-emails files"
+decisions:
+  D01:
+    decision: "Default to a client-side encrypted cookie session store and offer a Redis ticket store for larger sessions"
+    because: "SES-R02/R03 require a ~4000-byte signed cookie while SES-R04 supports server-side storage when claims are too big"
+    rejected: "a database-backed session store as the only option"
+    accepted_loss: "cookie mode duplicates session data on every request and minimal mode still carries identity fields"
+    revisit_when: "session payloads routinely exceed cookie limits even in minimal mode"
+  D02:
+    decision: "Serialize session refresh with a per-session lock (5s obtain timeout, 2s lock duration, 10ms retry)"
+    because: "NF03 and SES-R07 require token rotation to be race-free when multiple requests hit an aged session concurrently"
+    rejected: "unlocked refresh on every request"
+    accepted_loss: "refresh adds a lock round-trip on the request path for aged sessions"
+    revisit_when: "refresh latency becomes visible on hot paths"
+  D03:
+    decision: "Strip every header targeted for injection from the inbound request before proxying, unless explicitly preserved"
+    because: "HDR-R04 prevents clients from spoofing identity headers that the upstream trusts"
+    rejected: "trusting upstreams to ignore client-sent identity headers"
+    accepted_loss: "a client legitimately sending the same header loses it unless preserve-request-value is set"
+    revisit_when: "a deployment needs pass-through of client identity headers alongside injected ones"
+  D04:
+    decision: "Re-check email allowlists and provider groups on every authenticated request rather than only at login"
+    because: "AUT-R06 requires revocation of access when the allowlist or group membership changes mid-session"
+    rejected: "authorize once at login and trust the session"
+    accepted_loss: "every request pays an email/group evaluation"
+    revisit_when: "request volume makes per-request authorization the bottleneck"
+data_model:
+  LoginTransaction: {fields: [oauth_state_nonce, oidc_nonce, code_verifier, app_redirect, csrf_cookie_name, expires_at], relations: [{to: SessionState, kind: one-to-one, via: csrf_cookie_name}]}
+  SessionState: {fields: [access_token, id_token, refresh_token, nonce, email, user, groups, preferred_username, additional_claims, created_at, expires_on], relations: [{to: SessionTicket, kind: one-to-one, via: store_key}]}
+  SessionTicket: {fields: [ticket_id, ticket_secret, store_key, expires_at], relations: [{to: SessionState, kind: one-to-one, via: store_key}]}
+  EmailAllowlist: {fields: [allowed_domains, allowed_emails_file, allow_all]}
+  TrustedProxySet: {fields: [networks, real_ip_parser]}
+  AllowedRoute: {fields: [method, path_regex, negate]}
+  HeaderRule: {fields: [name, claim_source, secret_source, prefix, preserve_request_value, insecure_skip_header_normalization]}
+  Provider: {fields: [type, login_url, redeem_url, profile_url, client_id, scope, allowed_groups, code_challenge_methods], relations: [{to: OidcVerifier, kind: one-to-one, via: issuer}]}
+  OidcVerifier: {fields: [issuer, jwks_url, audiences, signing_algs]}
+  Upstream: {fields: [id, path, uri, scheme, rewrite_target, static_response, pass_host_header, insecure_skip_tls_verify, timeout], relations: [{to: HeaderRule, kind: one-to-many, via: name}]}
+contracts:
+  login_flow:
+    kind: http
+    producer: "end users"
+    consumers: [flows, providers]
+    idempotency: "state, nonce and CSRF cookie binding reject replayed or mismatched callbacks, so a duplicated callback cannot mint two sessions"
+    on_failure: "provider errors, missing CSRF cookies or state mismatches return 403 and no session is stored"
+    rules: [FLW-R01, FLW-R02, FLW-R03, FLW-R04, FLW-R05, FLW-R10]
+  authorize_request:
+    kind: http
+    producer: "end users"
+    consumers: [authorization, headers, upstreams]
+    idempotency: "authorization is a pure per-request check; retries are safe because session state is only cleared on failure"
+    on_failure: "failed email/group re-validation clears the session and returns 403; unauthenticated API requests get 401 JSON"
+    rules: [AUT-R01, AUT-R02, AUT-R03, AUT-R04, AUT-R05, AUT-R06, AUT-R07, AUT-R08, AUT-R11, HDR-R04, HDR-R06]
+  provider_api:
+    kind: http
+    producer: providers
+    consumers: ["identity providers"]
+    idempotency: "code redemption and token refresh are keyed by the authorization code or refresh token; provider-side replay protection applies"
+    on_failure: "unreachable or erroring providers abort login or keep the session for validation depending on the error class (PRV-R06, SES-R09)"
+    rules: [PRV-R02, PRV-R03, PRV-R04, PRV-R05, PRV-R06, PRV-R07, PRV-R08]
+  session_lifecycle:
+    kind: http
+    producer: sessions
+    consumers: [sessions, providers]
+    idempotency: "load/save/clear are idempotent on the session cookie; refresh is serialized by the per-session lock"
+    on_failure: "bad signature, decode failure or missing store entry clears the cookie instead of failing the request; fatal refresh errors force re-authentication"
+    rules: [SES-R02, SES-R04, SES-R06, SES-R07, SES-R08, SES-R09, SES-R10, SES-R11, SES-R12]
+  machine_auth:
+    kind: http
+    producer: "api clients"
+    consumers: [authorization, flows]
+    idempotency: "basic credentials and bearer JWTs are verified per request; no session state is mutated"
+    on_failure: "invalid JWTs get 403 unless bearer-token-login-fallback is enabled; bad htpasswd entries fail file load"
+    rules: [AUT-R09, AUT-R10, FLW-R12, PRV-R09]
+external:
+  - "end users"
+  - "identity providers"
+  - "upstream applications"
+  - "api clients"
+  - "Redis session store"
+structure:
+  - "Go binary serving the proxy, auth endpoints and upstream forwarding"
+  - "alpha options YAML config alongside legacy flags"
+  - "htpasswd and authenticated-emails files watched for runtime updates"

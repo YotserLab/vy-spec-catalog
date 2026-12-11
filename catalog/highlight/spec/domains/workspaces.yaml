@@ -1,0 +1,89 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+domain: workspaces
+prefix: WSK
+summary: Workspaces group projects, admins, billing plan, retention periods and usage limits; organizations sit above workspaces for multi-tenant billing.
+patterns: [rbac-matrix, repository, cache]
+pattern_details:
+  rbac-matrix:
+    roles:
+      matrix: WorkspaceAdmin
+      scope: projectIds
+      actions: [role]
+    evidence: ["backend/model/model.go", "backend/store/workspaces.go", "backend/private-graph/graph/"]
+    note: "workspace admins carry a role plus an explicit project-id scope limiting which projects they can access"
+  repository:
+    roles:
+      repository: Store
+      aggregates: [Workspace, WorkspaceAdmin, WorkspaceInviteLink, WorkspaceAccessRequest, AllWorkspaceSettings, Organization]
+    evidence: ["backend/store/workspaces.go", "backend/store/workspace_settings.go", "backend/store/store.go"]
+    note: "workspace, admin and settings persistence go through the GORM-backed Store"
+  cache:
+    roles:
+      cache: redis.CachedEval
+      key: "workspace-id-{id}"
+      source: Store.GetWorkspace
+    evidence: ["backend/store/workspaces.go"]
+    note: "workspace lookups and admin counts are memoized in Redis"
+entities:
+  Organization: [id, name, billingEmail, admins, trialEndDate, planTier, monthlySessionLimit]
+  Workspace: [id, name, admins, projects, planTier, retentionPeriod, errorsRetentionPeriod, logsRetentionPeriod, tracesRetentionPeriod, metricsRetentionPeriod, monthlyLimits, maxCostCents, trialEndDate, allowMeterOverage, stripeCustomerId, enableBillingLimits]
+  WorkspaceAdmin: [adminId, workspaceId, role, projectIds]
+  WorkspaceInviteLink: [id, workspaceId, inviteeEmail, inviteeRole, expirationDate, secret, projectIds]
+  WorkspaceAccessRequest: [id, adminId, lastRequestedWorkspace]
+  AllWorkspaceSettings: [id, workspaceId, aiApplication, aiInsights, aiQueryBuilder, errorEmbeddingsGroup, enableBillingLimits]
+states:
+  WorkspaceInviteLink: "created -> accepted | expired"
+permissions:
+  admin: [create_workspace, invite_members, change_roles, update_settings, manage_billing, delete]
+  member: [view_projects, request_access]
+rules:
+  WSK-R01: A workspace contains projects and workspace admins; an admin role can be scoped to a subset of project ids.
+  WSK-R02: Workspace admin roles are ADMIN or MEMBER; only ADMINs receive billing notification emails.
+  WSK-R03: Members can be invited by email through invite links that carry a role, optional project scope, secret and expiration date.
+  WSK-R04: Expired or consumed invite links cannot be used to join the workspace.
+  WSK-R05: An admin not belonging to a workspace can request access; the request records the last requested workspace.
+  WSK-R06: Workspaces on the free plan tier have zero paid quota for metered products.
+  WSK-R07: During an active trial period all products are allowed regardless of metered usage.
+  WSK-R08: If the Stripe customer billing is invalid, metered products are blocked as if the quota were zero.
+  WSK-R09: When usage exceeds included amounts, overage cost is computed per product with a retention multiplier and compared against the workspace max cost.
+  WSK-R10: Workspaces can disable billing limits enforcement via settings, restoring access even when over quota.
+  WSK-R11: Retention periods are configured per product (sessions default 7 days, errors 7 days, logs/traces/metrics 30 days; grandfathered workspaces keep 6 months).
+  WSK-R12: Monthly limits per product (sessions, errors, logs, traces, metrics) and member count can be set per workspace with overage pricing via Stripe.
+  WSK-R13: Workspace settings control AI features and embedding-based error grouping and tagging.
+  WSK-R14: Billing notification emails are deduplicated per workspace and email type, and skip admins who opted out of billing emails.
+use_cases:
+  WSK-UC01:
+    priority: P1
+    story: Admin creates a workspace and invites teammates
+    rules: [WSK-R01, WSK-R03, WSK-R04]
+    acceptance:
+      - "Given a workspace admin, when an invite link is created with ADMIN role and expiry, then the invitee can join until the link expires"
+  WSK-UC02:
+    priority: P1
+    story: Workspace on free plan hits usage limits
+    rules: [WSK-R06, WSK-R09, WSK-R10]
+    acceptance:
+      - "Given a free workspace that exhausted included sessions, when new telemetry arrives, then ingestion is blocked unless billing limits are disabled"
+  WSK-UC03:
+    priority: P2
+    story: Admin scopes a member to specific projects
+    rules: [WSK-R01, WSK-R02]
+    acceptance:
+      - "Given a MEMBER admin with projectIds set, when listing projects, then only the scoped projects are visible"
+  WSK-UC04:
+    priority: P2
+    story: Workspace admin manages retention per product
+    rules: [WSK-R11]
+    acceptance:
+      - "Given a workspace, when logs retention is set to 90 days, then logs older than that are purged while sessions keep their own retention"
+  WSK-UC05:
+    priority: P3
+    story: Admin outside workspace requests access
+    rules: [WSK-R05]
+    acceptance:
+      - "Given an admin without workspace membership, when they request access, then the request is recorded for the target workspace"
+edge_cases:
+  - "expired invite link -> WSK-R04"
+  - "stripe billing marked invalid -> WSK-R08"
+  - "workspace disables billing limits while over quota -> WSK-R10"
+  - "admin opted out of billing emails -> WSK-R14"

@@ -1,0 +1,67 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "Go REST API v2 on labstack/echo with OpenAPI-generated clients for web and mobile"
+  orm: "xorm + xormigrate schema migrations over SQLite, MySQL or PostgreSQL"
+  events: "watermill gochannel in-process pub/sub for domain events (task/project changes)"
+  jobs: "pkg/cron scheduled tasks for trash purge and reminder handling"
+  frontend: "Vue 3 + TypeScript SPA consuming the generated API client"
+decisions:
+  D01:
+    decision: "Expose a versioned REST API (/api/v2) described by OpenAPI, with /api/v1 frozen"
+    because: "upstream ships a single typed contract that web, mobile and third-party clients share; generated clients keep frontend types in sync"
+    rejected: "GraphQL or per-feature ad-hoc endpoints"
+    accepted_loss: "clients must track API versions instead of negotiating a flexible query language"
+    revisit_when: "a second first-class client protocol is required"
+  D02:
+    decision: "Persist all models through xorm with xormigrate migrations supporting SQLite, MySQL and PostgreSQL"
+    because: "self-hosted installs must run on a single binary with any of the three supported databases"
+    rejected: "database-specific SQL or a single required engine"
+    accepted_loss: "queries stay portable, which rules out engine-specific features"
+    revisit_when: "a supported database is dropped or a new engine is added"
+  D03:
+    decision: "Publish domain events through watermill's in-process gochannel pub/sub"
+    because: "task and project mutations must notify subscribers (mail, webhooks, caches) without coupling them to the CRUD transaction"
+    rejected: "an external broker such as Kafka or Redis Streams as a hard dependency"
+    accepted_loss: "events are not durable across restarts and cannot fan out to other processes"
+    revisit_when: "multi-instance deployments need cross-process event delivery"
+  D04:
+    decision: "Soft-delete tasks and projects into a 30-day trash purged by a scheduled cron job"
+    because: "NF01 requires restorable deletion with a bounded retention window"
+    rejected: "immediate hard delete or indefinite retention"
+    accepted_loss: "deleted rows accumulate for up to 30 days"
+    revisit_when: "retention policy becomes configurable per deployment"
+data_model:
+  Task: {fields: [id, title, description, project_id, done, done_at, due_date, start_date, end_date, repeat_after, repeat_mode, priority, percent_done, index, identifier, hex_color, bucket_id, cover_image_attachment_id, position, created, updated, deleted_at], relations: [{to: Project, kind: many-to-one, via: project_id}, {to: TaskReminder, kind: one-to-many, via: reminders}, {to: TaskAssignee, kind: one-to-many, via: assignees}]}
+  TaskReminder: {fields: [id, task_id, reminder, relative_period, relative_to], relations: [{to: Task, kind: many-to-one, via: task_id}]}
+  Project: {fields: [id, title, description, identifier, hex_color, owner_id, parent_project_id, is_archived, position, created, updated, deleted_at, deleted_by_id], relations: [{to: Project, kind: many-to-one, via: parent_project_id}, {to: Task, kind: one-to-many, via: tasks}, {to: ProjectUser, kind: one-to-many, via: user_shares}, {to: ProjectTeam, kind: one-to-many, via: team_shares}, {to: LinkShare, kind: one-to-many, via: link_shares}]}
+  TaskAssignee: {fields: [id, task_id, user_id, created], relations: [{to: Task, kind: many-to-one, via: task_id}]}
+  ProjectUser: {fields: [id, project_id, user_id, permission, created, updated], relations: [{to: Project, kind: many-to-one, via: project_id}]}
+  ProjectTeam: {fields: [id, project_id, team_id, permission, created, updated], relations: [{to: Project, kind: many-to-one, via: project_id}]}
+  LinkShare: {fields: [id, hash, project_id, permission, name, created, updated], relations: [{to: Project, kind: many-to-one, via: project_id}]}
+contracts:
+  rest_api_v2:
+    kind: http
+    producer: [tasks, projects, delegation]
+    consumers: ["web and mobile clients (REST)"]
+    idempotency: "PUT replaces full resource state (e.g. assignee set); PATCH updates are field-scoped and safe to retry"
+    rules: [TSK-R01, TSK-R02, TSK-R03, TSK-R05, TSK-R06, TSK-R07, TSK-R08, TSK-R09, TSK-R10, TSK-R11, PRJ-R01, PRJ-R02, PRJ-R03, PRJ-R04, PRJ-R06, DEL-R01, DEL-R02, DEL-R04, DEL-R06]
+  task_project_events:
+    kind: event
+    producer: [tasks, projects]
+    consumers: ["internal event subscribers (watermill)"]
+    idempotency: "each mutation publishes one event per committed change; subscribers must tolerate duplicates"
+    on_failure: "publish failure is logged and does not roll back the committed task or project change"
+    rules: [TSK-R03, PRJ-R04, DEL-R05]
+  trash_purge_job:
+    kind: job
+    producer: tasks
+    consumers: [projects]
+    idempotency: "purge selects rows whose deleted_at is older than 30 days, so reruns are naturally idempotent"
+    on_failure: "a failed purge run is retried on the next cron tick; rows remain until successfully deleted"
+    rules: [TSK-R09, PRJ-R04]
+external:
+  - "web and mobile clients (REST)"
+  - "internal event subscribers (watermill)"
+  - "SMTP server (mail notifications, out of extraction scope)"
+  - "OpenID identity provider (authentication, out of extraction scope)"
+structure: "pkg/ Go backend (models, routes/api/v2, events, cron), frontend/ Vue 3 SPA, rest/ OpenAPI spec"

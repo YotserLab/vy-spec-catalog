@@ -1,0 +1,191 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Java 17 server (clearflask-server) with clearflask-api module and Netty HTTP client"
+  frontend: "clearflask-frontend web application"
+  storage: "MySQL for relational state; DynamoDB and Elasticsearch for scale stores (upstream)"
+  search: "Elasticsearch"
+  orchestration: "Kubernetes via the upstream clearflask-helm chart (constraints.infra_allowed)"
+decisions:
+  D01:
+    decision: "Project-scoped sessions bound to a single projectId"
+    because: "MEM-R01/MEM-R11 and NF03 isolate every request to one project; rejected global cross-project sessions; accepted_loss: no cross-project SSO; revisit_when: multi-project identity is requested"
+    rejected: "global sessions shared across projects"
+    accepted_loss: "users hold one session per project"
+    revisit_when: "multi-project SSO becomes a requirement"
+  D02:
+    decision: "Deterministic content-derived identifiers for ideas and comments"
+    because: "IDE-R04 and NF04 make IDs stable for deduplication and idempotent GitHub/GitLab imports; rejected random UUIDs; accepted_loss: retitling an idea changes derived identity handling; revisit_when: import sources change"
+    rejected: "random UUID identifiers"
+    accepted_loss: "title edits interact with derived IDs"
+    revisit_when: "import sources or ID scheme change"
+  D03:
+    decision: "Deploy on Kubernetes through the upstream Helm chart"
+    because: "constraints.infra_allowed lists kubernetes and the repo ships clearflask-helm; rejected bare-metal-only deployment; accepted_loss: cluster operational overhead; revisit_when: self-host demand shifts to simpler packaging"
+    rejected: "bare-metal or VM-only deployment"
+    accepted_loss: "operators must run a cluster"
+    revisit_when: "simpler self-host packaging is prioritized"
+  D04:
+    decision: "Two-phase credit funding: debit user balance before crediting the idea"
+    because: "VOT-R07 ordering guarantees balances never go negative; rejected single-phase transfer; accepted_loss: partial failure needs compensation; revisit_when: funding model changes"
+    rejected: "single-phase balance transfer"
+    accepted_loss: "mid-flight failures need rollback handling"
+    revisit_when: "the credit ledger model changes"
+data_model:
+  Account:
+    fields: ["account_id: uuid", "email: string", "status: enum", "project_ids: uuid[]", "plan: string", "created: timestamp"]
+    relations:
+      - {to: Project, kind: one-to-many, via: project_ids}
+  Plan:
+    fields: ["base_plan_id: string", "title: string", "period: enum", "pricing: map", "perks: string[]", "features: map"]
+  Subscription:
+    fields: ["status: enum", "period_end: timestamp", "provider: string"]
+  Comment:
+    fields: ["comment_id: string", "project_id: uuid", "idea_id: uuid", "parent_comment_ids: uuid[]", "parent_comment_id_count: int", "author_user_id: uuid", "author_name: string", "content: string", "created: timestamp", "edited: timestamp", "vote_value: int", "upvotes: int", "downvotes: int", "merged_post_id: uuid"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: Idea, kind: many-to-one, via: idea_id}
+      - {to: User, kind: many-to-one, via: author_user_id}
+      - {to: Comment, kind: one-to-many, via: parent_comment_ids}
+  Balance:
+    fields: ["project_id: uuid", "user_id: uuid", "balance: decimal"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  Transaction:
+    fields: ["transaction_id: uuid", "project_id: uuid", "user_id: uuid", "created: timestamp", "amount: decimal", "transaction_type: enum", "target_id: uuid", "summary: string"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Idea, kind: many-to-one, via: target_id}
+  Fund:
+    fields: ["project_id: uuid", "user_id: uuid", "target_id: uuid", "fund_amount: decimal"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Idea, kind: many-to-one, via: target_id}
+  Notification:
+    fields: ["notification_id: uuid", "project_id: uuid", "user_id: uuid", "related_idea_id: uuid", "related_comment_id: uuid", "created: timestamp", "description: string"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Idea, kind: many-to-one, via: related_idea_id}
+      - {to: Comment, kind: many-to-one, via: related_comment_id}
+  SubscriptionListener:
+    fields: ["listener_url: string", "event_type: enum", "project_id: uuid"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+  WebhookEvent:
+    fields: ["event_type: enum", "payload: map", "dedup_key: string"]
+  Idea:
+    fields: ["idea_id: string", "project_id: uuid", "author_user_id: uuid", "title: string", "description: string", "category_id: uuid", "status_id: uuid", "tag_ids: uuid[]", "response: string", "response_author_user_id: uuid", "response_edited: timestamp", "vote_value: int", "expressions_value: int", "funded: decimal", "fund_goal: decimal", "order: int", "cover_img: string", "visibility: enum", "admin_notes: string", "merged_to_post_id: uuid", "merged_post_ids: uuid[]", "created: timestamp"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: User, kind: many-to-one, via: author_user_id}
+      - {to: Category, kind: many-to-one, via: category_id}
+      - {to: IdeaStatus, kind: many-to-one, via: status_id}
+      - {to: Tag, kind: many-to-many, via: tag_ids}
+      - {to: Idea, kind: many-to-one, via: merged_to_post_id}
+  IdeaDraft:
+    fields: ["draft_id: uuid", "project_id: uuid", "title: string", "description: string", "category_id: uuid", "tag_ids: uuid[]", "last_saved: timestamp"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: Category, kind: many-to-one, via: category_id}
+  User:
+    fields: ["user_id: uuid", "project_id: uuid", "name: string", "email: string", "is_mod: bool", "balance: decimal", "pic: string", "created: timestamp", "email_verified: bool", "notification_prefs: map", "category_subscriptions: uuid[]"]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: Category, kind: many-to-many, via: category_subscriptions}
+  UserSession:
+    fields: ["user_id: uuid", "project_id: uuid", "token: string", "expires: timestamp"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Project, kind: many-to-one, via: project_id}
+  Project:
+    fields: ["project_id: uuid", "account_id: uuid", "slug: string", "versioned_config: map", "search_engine: string", "created: timestamp"]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+  Category:
+    fields: ["category_id: uuid", "name: string", "color: string", "user_creatable: bool", "user_mergeable_category_ids: uuid[]", "workflow: map", "support: map", "tagging: map", "visibility: enum"]
+    relations:
+      - {to: Category, kind: many-to-many, via: user_mergeable_category_ids}
+  IdeaStatus:
+    fields: ["status_id: uuid", "name: string", "color: string", "next_status_ids: uuid[]", "disable_funding: bool", "disable_voting: bool", "disable_expressions: bool", "disable_idea_edits: bool", "disable_comments: bool", "disable_public_display: bool"]
+    relations:
+      - {to: IdeaStatus, kind: many-to-many, via: next_status_ids}
+  Tag:
+    fields: ["tag_id: uuid", "name: string", "color: string"]
+  TagGroup:
+    fields: ["tag_group_id: uuid", "name: string", "min_required: int", "max_required: int", "user_settable: bool", "tag_ids: uuid[]"]
+    relations:
+      - {to: Tag, kind: many-to-many, via: tag_ids}
+  Board:
+    fields: ["title: string", "panels: map[]"]
+  Vote:
+    fields: ["project_id: uuid", "user_id: uuid", "target_id: uuid", "value: int", "tenant_scope: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Project, kind: many-to-one, via: project_id}
+  Expression:
+    fields: ["project_id: uuid", "user_id: uuid", "target_id: uuid", "expression: string", "weight: int"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Project, kind: many-to-one, via: project_id}
+contracts:
+  idea-content-api:
+    kind: http
+    producer: ideas
+    consumers: [members, clearflask-frontend]
+    idempotency: "deterministic idea identifiers (IDE-R04)"
+    rules: "IDE-R01, IDE-R02, IDE-R05, IDE-R11, IDE-R14"
+  comment-api:
+    kind: http
+    producer: comments
+    consumers: [ideas, members]
+    idempotency: "deterministic comment identifiers from content (CMT-R03)"
+    rules: "CMT-R01, CMT-R05, CMT-R09, CMT-R10"
+  voting-api:
+    kind: http
+    producer: voting
+    consumers: [ideas, comments, members]
+    idempotency: "one vote per user per target (VOT-R01)"
+    rules: "VOT-R01, VOT-R02, VOT-R03, VOT-R05, VOT-R10"
+  credit-funding-api:
+    kind: http
+    producer: credits
+    consumers: [voting, members]
+    idempotency: "per-target funding records cannot go below zero (CRD-R07)"
+    rules: "CRD-R01, CRD-R06, CRD-R07, VOT-R04, VOT-R07"
+  webhook-delivery:
+    kind: event
+    producer: engagement
+    consumers: [webhook-listeners]
+    idempotency: "deliveries deduplicated by dedup_key (ENG-R06)"
+    on_failure: "failed deliveries retried per listener configuration; events also emitted to integrations"
+    rules: "ENG-R05, ENG-R06, ENG-R07"
+  notifications:
+    kind: job
+    producer: engagement
+    consumers: [email-provider, push-providers]
+    idempotency: "notifications are per-user records cleared individually or in bulk (ENG-R02)"
+    on_failure: "channel delivery failures do not block content writes; notifications remain listed"
+    rules: "ENG-R01, ENG-R03, ENG-R04, ENG-R10"
+  billing-stripe:
+    kind: http
+    producer: billing
+    consumers: [stripe]
+    idempotency: "webhook-driven subscription state; invoices retrievable from provider (BIL-R10)"
+    rules: "BIL-R04, BIL-R09, BIL-R10"
+  integration-propagation:
+    kind: http
+    producer: engagement
+    consumers: [github, gitlab, jira, slack]
+    idempotency: "deterministic import IDs deduplicate propagated content (IDE-R04)"
+    rules: "ENG-R08, PRJ-R10"
+  connect-api:
+    kind: http
+    producer: engagement
+    consumers: [connect-clients]
+    idempotency: "shared connect token authentication (ENG-R09)"
+    rules: "ENG-R09"
+external: ["clearflask-frontend", "webhook-listeners", "email-provider", "push-providers", "stripe", "github", "gitlab", "jira", "slack", "connect-clients"]
+structure:
+  - "catalog/clearflask/spec/"

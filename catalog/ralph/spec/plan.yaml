@@ -1,0 +1,241 @@
+# Technical plan for the Ralph (allegro/ralph ng) extraction: Django asset management/DCIM/CMDB.
+stack:
+  framework: "Django 4.2 (ralphng) with Django admin, Django REST Framework API and django-import-export"
+  database: "MySQL by default; DATABASE_ENGINE allows PostgreSQL or SQLite"
+  async: "django-rq over Redis for background transition jobs"
+  auth: "Django auth plus optional django-auth-ldap; custom field-level and row-level permission predicates"
+  frontend: "Django templates with js-asset pipeline; dc_view app for rack visualization"
+  integrations: "external issue tracker via ticket_id, S3/boto3 storage, optional LDAP/AD"
+decisions:
+  D01:
+    decision: "Drive every asset-kind lifecycle through one configurable Transition engine keyed by (model, status field)."
+    because: "LCY-R01 and LCY-R09 make statuses data (choice rows) so NF05's single engine serves back-office, data-center, licence and domain lifecycles."
+    rejected: "Per-model hardcoded state machines"
+    accepted_loss: "Every status change pays a transition-definition lookup; complex flows need data, not code."
+    revisit_when: "If a lifecycle needs branching logic the declarative engine cannot express."
+  D02:
+    decision: "Enforce authorization twice: Django model permissions gate the transition, composable predicates and field permissions gate rows and fields."
+    because: "ACC-R02 through ACC-R05 with NF02/NF03 require server-side queryset and field enforcement, never UI-only hiding."
+    rejected: "Hiding actions and fields only in templates"
+    accepted_loss: "Every queryset must compose permission predicates, adding per-request query cost."
+    revisit_when: "If predicate composition becomes a measured bottleneck."
+  D03:
+    decision: "Run heavy multi-asset transitions asynchronously through django-rq Job records polled by the client."
+    because: "LCY-R07 and NF04 require background execution with per-object progress for bulk operations."
+    rejected: "Synchronous-only multi-object transitions"
+    accepted_loss: "Operators must poll job status for large batches."
+    revisit_when: "If job latency becomes user-visible in common flows."
+  D04:
+    decision: "Resolve import foreign keys by human-readable names or unique identifiers (sn, barcode, hostname) via declarative widgets."
+    because: "IMP-R02 and IMP-R03 let re-imports update existing records instead of duplicating them."
+    rejected: "Raw database-id-only CSV columns"
+    accepted_loss: "Ambiguous names surface as per-row import errors."
+    revisit_when: "If imports move to a typed REST API."
+data_model:
+  RalphUser:
+    fields: [id, username, email, is_active, is_superuser, region_id, team_id]
+    relations:
+      - {to: Region, kind: many-to-one, via: region_id}
+      - {to: Team, kind: many-to-one, via: team_id}
+  Region:
+    fields: [id, name]
+  Team:
+    fields: [id, name]
+  FieldPermission:
+    fields: [id, content_type, codename]
+  VisibilityPredicate:
+    fields: [id, model, rules]
+  Asset:
+    fields: [id, model_id, hostname, sn, barcode, niw, required_support, order_no, invoice_no, invoice_date, provider, depreciation_rate, force_depreciation, depreciation_end_date, buyout_date, property_of_id, budget_info_id, start_usage]
+    relations:
+      - {to: AssetModel, kind: many-to-one, via: model_id}
+      - {to: AssetHolder, kind: many-to-one, via: property_of_id}
+      - {to: BudgetInfo, kind: many-to-one, via: budget_info_id}
+  AssetModel:
+    fields: [id, name, category_id, manufacturer_id, type]
+    relations:
+      - {to: Category, kind: many-to-one, via: category_id}
+      - {to: Manufacturer, kind: many-to-one, via: manufacturer_id}
+      - {to: Asset, kind: one-to-many, via: model_id}
+      - {to: BackOfficeAsset, kind: one-to-many, via: model_id}
+      - {to: DataCenterAsset, kind: one-to-many, via: model_id}
+      - {to: VirtualServer, kind: one-to-many, via: model_id}
+  Category:
+    fields: [id, name, show_price, show_warranty_date, show_buyout_date, show_depreciation]
+  Manufacturer:
+    fields: [id, name, kind_id]
+  Service:
+    fields: [id, name]
+  ServiceEnvironment:
+    fields: [id, name, service_id, profit_center_id, business_segment_id, region_id]
+    relations:
+      - {to: Service, kind: many-to-one, via: service_id}
+      - {to: Region, kind: many-to-one, via: region_id}
+  AssetHolder:
+    fields: [id, name]
+  BudgetInfo:
+    fields: [id, name]
+  BackOfficeAsset:
+    fields: [id, model_id, hostname, sn, barcode, niw, status, user_id, owner_id, warehouse_id, office_infrastructure_id, loan_end_date, purchase_order, last_status_change, remarks]
+    relations:
+      - {to: AssetModel, kind: many-to-one, via: model_id}
+      - {to: Warehouse, kind: many-to-one, via: warehouse_id}
+      - {to: OfficeInfrastructure, kind: many-to-one, via: office_infrastructure_id}
+      - {to: RalphUser, kind: many-to-one, via: user_id}
+      - {to: AssetHolder, kind: many-to-one, via: owner_id}
+  Warehouse:
+    fields: [id, name, stocktaking_enabled, stocktaking_tag_suffix, external_depot_id]
+  OfficeInfrastructure:
+    fields: [id, name]
+  DataCenter:
+    fields: [id, name, dc_type_id, address, description]
+    relations:
+      - {to: ServerRoom, kind: one-to-many, via: data_center_id}
+      - {to: RackModule, kind: one-to-many, via: data_center_id}
+  ServerRoom:
+    fields: [id, name, data_center_id, description]
+    relations:
+      - {to: DataCenter, kind: many-to-one, via: data_center_id}
+      - {to: Rack, kind: one-to-many, via: server_room_id}
+  Rack:
+    fields: [id, name, server_room_id, rack_module_id, u_height, orientation, description]
+    relations:
+      - {to: ServerRoom, kind: many-to-one, via: server_room_id}
+      - {to: RackModule, kind: many-to-one, via: rack_module_id}
+      - {to: DataCenterAsset, kind: one-to-many, via: rack_id}
+  RackModule:
+    fields: [id, name, data_center_id, description]
+    relations:
+      - {to: DataCenter, kind: many-to-one, via: data_center_id}
+  DataCenterAsset:
+    fields: [id, model_id, hostname, sn, barcode, status, rack_id, position, orientation, slot_no, parent_id, firmware_version, bios_version, delivery_date, production_year, source, vendor_contract_number, leasing_rate]
+    relations:
+      - {to: AssetModel, kind: many-to-one, via: model_id}
+      - {to: Rack, kind: many-to-one, via: rack_id}
+      - {to: DataCenterAsset, kind: many-to-one, via: parent_id}
+  VirtualServer:
+    fields: [id, hostname, model_id, status]
+    relations:
+      - {to: AssetModel, kind: many-to-one, via: model_id}
+  Cluster:
+    fields: [id, name, members]
+    relations:
+      - {to: DataCenterAsset, kind: many-to-many, via: members}
+  Licence:
+    fields: [id, name, licence_type_id, software_id, number_of_licences, expiry_date, owner_id, provider, remarks, price, price_currency]
+    relations:
+      - {to: LicenceType, kind: many-to-one, via: licence_type_id}
+      - {to: Software, kind: many-to-one, via: software_id}
+      - {to: AssetHolder, kind: many-to-one, via: owner_id}
+      - {to: LicenceUser, kind: one-to-many, via: licence_id}
+  LicenceUser:
+    fields: [id, licence_id, user_id]
+    relations:
+      - {to: Licence, kind: many-to-one, via: licence_id}
+      - {to: RalphUser, kind: many-to-one, via: user_id}
+  Software:
+    fields: [id, name]
+  LicenceType:
+    fields: [id, name]
+  Support:
+    fields: [id, name, support_type_id, provider, number, expiry_date, price, price_currency]
+    relations:
+      - {to: SupportType, kind: many-to-one, via: support_type_id}
+  SupportType:
+    fields: [id, name]
+  Domain:
+    fields: [id, name, domain_type_id, domain_category_id, status, expiry_date, registrant_id, dns_provider_id]
+    relations:
+      - {to: DomainContract, kind: one-to-many, via: domain_id}
+  DomainContract:
+    fields: [id, domain_id, provider, expiry_date]
+    relations:
+      - {to: Domain, kind: many-to-one, via: domain_id}
+  TradeMark:
+    fields: [id, name, number, expiry_date]
+  SSLCertificate:
+    fields: [id, name, expiry_date, provider]
+  ImportResource:
+    fields: [id, model, fields, widgets]
+  ImportBatch:
+    fields: [id, resource, status, results]
+    relations:
+      - {to: ImportResource, kind: many-to-one, via: resource}
+  Transition:
+    fields: [id, name, model_content_type, model_field_name, source, target, is_active, is_async, order]
+    relations:
+      - {to: TransitionAction, kind: one-to-many, via: transition_id}
+      - {to: TransitionCondition, kind: one-to-many, via: transition_id}
+  TransitionAction:
+    fields: [id, transition_id, action_type, form_fields]
+    relations:
+      - {to: Transition, kind: many-to-one, via: transition_id}
+  TransitionCondition:
+    fields: [id, transition_id, model_field, expected_value]
+    relations:
+      - {to: Transition, kind: many-to-one, via: transition_id}
+  TransitionsHistory:
+    fields: [id, transition_name, content_type, object_id, logged_user_id, source, target, actions, kwargs, date]
+    relations:
+      - {to: RalphUser, kind: many-to-one, via: logged_user_id}
+  Job:
+    fields: [id, name, status, requester_id, content_type, object_ids]
+    relations:
+      - {to: RalphUser, kind: many-to-one, via: requester_id}
+  Operation:
+    fields: [id, type_id, title, description, status_id, assignee_id, reporter_id, ticket_id, created_date, update_date, resolved_date, tags]
+    relations:
+      - {to: OperationType, kind: many-to-one, via: type_id}
+      - {to: OperationStatus, kind: many-to-one, via: status_id}
+      - {to: RalphUser, kind: many-to-one, via: assignee_id}
+      - {to: RalphUser, kind: many-to-one, via: reporter_id}
+      - {to: OperationObject, kind: one-to-many, via: operation_id}
+  OperationType:
+    fields: [id, name, parent_id]
+    relations:
+      - {to: OperationType, kind: many-to-one, via: parent_id}
+  OperationStatus:
+    fields: [id, name]
+  OperationObject:
+    fields: [id, operation_id, content_type, object_id]
+    relations:
+      - {to: Operation, kind: many-to-one, via: operation_id}
+contracts:
+  transition-execution:
+    kind: http
+    producer: lifecycle
+    consumers: [assets, back-office, data-center, entitlements]
+    idempotency: "Each execution writes one TransitionsHistory row inside a transaction (LCY-R05, LCY-R11)"
+    rules: [LCY-R01, LCY-R02, LCY-R03, LCY-R05, LCY-R08, LCY-R09, LCY-R11]
+  async-transition-jobs:
+    kind: job
+    producer: lifecycle
+    consumers: ["RQ worker"]
+    idempotency: "Job records track per-object progress; reruns skip completed objects (LCY-R07)"
+    on_failure: "django-rq retries failed jobs; the Job row keeps the final per-object status for polling (LCY-R07)"
+    rules: [LCY-R07]
+  bulk-import:
+    kind: http
+    producer: imports
+    consumers: [assets, back-office, data-center, entitlements, operations, access]
+    idempotency: "Rows resolving to existing records update them; per-row errors are collected, not fatal (IMP-R03, IMP-R07)"
+    rules: [IMP-R01, IMP-R02, IMP-R03, IMP-R04, IMP-R07, IMP-R09]
+  operations-ticket-link:
+    kind: http
+    producer: operations
+    consumers: ["Issue tracker"]
+    idempotency: "ticket_id is unique; the composed ticket URL is derived, not stored state (OPS-R02, OPS-R08)"
+    rules: [OPS-R02, OPS-R08]
+  rest-api:
+    kind: http
+    producer: access
+    consumers: ["API clients"]
+    idempotency: "API calls re-check model permissions per request; superuser bypass is explicit (ACC-R02, ACC-R06)"
+    rules: [ACC-R02, ACC-R06, ACC-R09]
+external:
+  - "RQ worker"
+  - "Issue tracker"
+  - "API clients"
+  - "LDAP server"
+  - "S3-compatible backup storage"
+structure: "na: upstream Django app layout (src/ralph/<domain>/) already mirrors the domain split"

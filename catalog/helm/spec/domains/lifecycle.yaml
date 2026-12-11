@@ -1,0 +1,86 @@
+domain: lifecycle
+prefix: LIC
+summary: Install, upgrade, rollback and uninstall operations, hook execution, waiting, dry-run and failure handling.
+patterns: [command, observer, strategy]
+pattern_details:
+  command:
+    roles:
+      commands: [Install, Upgrade, Rollback, Uninstall]
+      invoker: Configuration
+    evidence: ["pkg/action/install.go", "pkg/action/upgrade.go", "pkg/action/rollback.go", "pkg/action/uninstall.go", "pkg/action/action.go"]
+    note: "each operation is an action struct whose Run method executes against a shared Configuration"
+  observer:
+    roles:
+      events: [pre-install, post-install, pre-upgrade, post-upgrade, pre-rollback, post-rollback, pre-delete, post-delete, test]
+      dispatcher: execHook
+      ordering: hookByWeight
+    evidence: ["pkg/release/v1/hook.go", "pkg/action/hooks.go"]
+    note: "hook-annotated manifests fire at lifecycle events, sorted by weight then kind, with delete policies"
+  strategy:
+    roles:
+      context: renderResources
+      strategy: PostRenderer
+      impls: [postRendererPlugin]
+    evidence: ["pkg/postrenderer/postrenderer.go", "pkg/action/install.go"]
+    note: "--post-renderer plugins rewrite rendered manifests before they are applied"
+entities:
+  Operation:
+  - type
+  - release
+  - chart
+  - values
+  - dry_run
+  - timeout
+  - wait
+  HookExecution:
+  - hook
+  - event
+  - phase
+  - started_at
+  - completed_at
+states:
+  Operation: planned -> rendering -> applying -> waiting -> hooks -> done | failed
+permissions:
+  operator: [install, upgrade, rollback, uninstall, test]
+rules:
+  LIC-R01: Install renders templates, runs pre-install hooks, applies resources to the cluster, optionally waits, then runs post-install hooks.
+  LIC-R02: Upgrade requires an existing release; it creates a new revision with pre-upgrade hooks before applying and post-upgrade hooks after.
+  LIC-R03: Rollback renders a previous revision's stored manifest as a new revision with pre/post-rollback hooks; it does not edit history in place.
+  LIC-R04: Uninstall runs pre-delete hooks, deletes owned resources respecting the cascade policy (background default, foreground, orphan), then post-delete hooks.
+  LIC-R05: "Hooks are manifests annotated 'helm.sh/hook' for events pre-install, post-install, pre-upgrade, post-upgrade, pre-rollback, post-rollback, pre-delete, post-delete and test."
+  LIC-R06: Hooks of the same event run ordered by 'helm.sh/hook-weight' then by resource kind install order.
+  LIC-R07: "Hook delete policies are 'hook-succeeded', 'hook-failed' and 'before-hook-creation' (the default)."
+  LIC-R08: A failed hook aborts the operation and marks the release failed; --no-hooks skips hook execution entirely for that operation.
+  LIC-R09: "--rollback-on-failure uninstalls the release automatically on failure; --cleanup-on-fail also deletes resources created by the failed operation."
+  LIC-R10: "--wait blocks until resources report ready; --wait-for-jobs additionally waits for Jobs; the per-operation timeout defaults to 300 seconds."
+  LIC-R11: Dry-run renders and validates without persisting the release record or mutating the cluster (client or server strategy).
+  LIC-R12: Resources lacking Helm ownership annotations cause install/upgrade to fail unless --take-ownership is set.
+  LIC-R13: CRDs under crds/ install before chart templates and are skipped with --skip-crds; Helm does not upgrade existing CRDs.
+  LIC-R14: "--reuse-values merges the previous release's values with new overrides; --reset-values discards them; --reset-then-reuse-values applies both in order."
+  LIC-R15: "--replace reuses a release name only when the previous release was deleted but remains in history; it is documented as unsafe."
+use_cases:
+  LIC-UC01:
+    priority: P1
+    story: Operator installs a chart end to end
+    rules: [LIC-R01, LIC-R05, LIC-R10]
+    acceptance:
+    - "Given a chart with a pre-install hook Job, when install runs, then the hook completes before resources are applied"
+    - "Given --wait, when all resources are ready, then the release is marked deployed; otherwise it fails on timeout"
+  LIC-UC02:
+    priority: P1
+    story: Failed install rolls back automatically
+    rules: [LIC-R08, LIC-R09]
+    acceptance:
+    - "Given --rollback-on-failure and a failing hook, when install fails, then the release is uninstalled and marked failed"
+    - "Given no rollback flag and a failing hook, when install fails, then the release stays failed with resources in place"
+  LIC-UC03:
+    priority: P2
+    story: Operator upgrades preserving previous values
+    rules: [LIC-R02, LIC-R14]
+    acceptance:
+    - "Given a deployed release, when upgrade runs with --reuse-values and --set image.tag=v2, then old values merge with the new override"
+    - "Given --reset-values, when upgrade runs, then only chart defaults plus new flags apply"
+edge_cases:
+  - "Upgrade of a release in pending-install state -> LIC-R02 (rejected; only deployed or failed releases upgrade)"
+  - "Hook resource fails to become ready -> LIC-R08 (hook phase failed, operation aborts)"
+  - "Dry-run with --hide-secret -> LIC-R11 (Secrets are redacted in the rendered output)"

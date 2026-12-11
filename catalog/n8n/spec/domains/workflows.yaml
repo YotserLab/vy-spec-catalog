@@ -1,0 +1,198 @@
+domain: workflows
+prefix: WKF
+summary: Authoring, validation, versioning, publication lifecycle, archiving and deletion
+  of workflow graphs.
+patterns: [outbox, state-machine, repository]
+pattern_details:
+  outbox:
+    roles:
+      outbox: WorkflowPublicationOutbox
+      producer: publication write path
+      consumer: WorkflowPublicationOutboxConsumer
+      workers: WorkflowPublicationOutboxWorkerPool
+    evidence: ["packages/cli/src/workflows/publication/workflow-publication-outbox-consumer.ts", "packages/cli/src/workflows/publication/workflow-publication-outbox-worker-pool.ts", "packages/@n8n/db/src/repositories/workflow-publication-outbox.repository.ts"]
+    note: "publication effects are recorded in an outbox table and drained asynchronously by a worker pool"
+  state-machine:
+    roles:
+      context: WorkflowPublicationStatusService
+      states: [in_progress, published, partial, failed]
+      transitions: [workflow-publication-lifecycle-lock, workflow-publication-reconciler]
+    evidence: ["packages/cli/src/workflows/publication/workflow-publication-status.service.ts", "packages/cli/src/workflows/publication/workflow-publication-reconciler.service.ts", "packages/cli/src/workflows/publication/workflow-publication-lifecycle-lock.ts"]
+    note: "publication status is tracked per version with a lifecycle lock and reconciler for stalled publications"
+  repository:
+    roles:
+      repository: [WorkflowHistoryRepository, WorkflowPublicationTriggerStatusRepository, WorkflowPublicationOutboxRepository]
+      domain: [Workflow, WorkflowHistory, TriggerStatus]
+    evidence: ["packages/@n8n/db/src/repositories/workflow-history.repository.ts", "packages/@n8n/db/src/repositories/workflow-publication-trigger-status.repository.ts", "packages/@n8n/db/src/repositories/workflow-publication-outbox.repository.ts"]
+    note: "workflow history, trigger status and publication outbox persist through named-use-case repositories"
+entities:
+  Workflow:
+  - id
+  - name
+  - description
+  - nodes
+  - connections
+  - settings
+  - staticData
+  - pinData
+  - versionId
+  - activeVersionId
+  - versionCounter
+  - triggerCount
+  - isArchived
+  - parentFolderId
+  - createdAt
+  - updatedAt
+  WorkflowVersion:
+  - workflowId
+  - versionId
+  - nodes
+  - connections
+  - settings
+  - authors
+  - autosaved
+  - createdAt
+  Project:
+  - id
+  - type
+  - name
+  SharedWorkflow:
+  - workflowId
+  - projectId
+  - role
+states:
+  Workflow: draft -> published -> unpublished | archived -> deleted | restored
+  WorkflowVersion: draft_version -> published_version -> superseded | unpublished
+permissions:
+  project_admin:
+  - create
+  - read
+  - update
+  - publish
+  - unpublish
+  - archive
+  - delete
+  - execute
+  - transfer
+  project_editor:
+  - create
+  - read
+  - update
+  - publish
+  - unpublish
+  - archive
+  - delete
+  - execute
+  project_viewer:
+  - read
+  - export
+  - execute_chat
+  api_client:
+  - create
+  - read
+  - update
+  - publish
+  - unpublish
+  - archive
+  - delete
+  system:
+  - publish_correction
+  - unpublish
+  - auto_deactivate
+rules:
+  WKF-R01: A workflow name is required, has 1 to 128 characters and is unique across
+    the instance; the name helper appends the next numeric suffix when suggesting
+    an unused name.
+  WKF-R02: A newly created workflow is always inactive, receives a fresh versionId,
+    and is owned through a workflow:owner sharing row in the selected project.
+  WKF-R03: A caller-supplied workflow id must be a safe object key, and creating with
+    an id that already exists is rejected.
+  WKF-R04: On save, missing node ids and missing webhook ids are generated, and credential
+    references are rejected when sharing is licensed and the acting user cannot access
+    them.
+  WKF-R05: Pinned data alone may not exceed 12 MB, and serialized workflow plus pinned
+    data may not exceed 16 MB minus a 2048-byte request allowance.
+  WKF-R06: An update carrying expectedChecksum is rejected with a conflict when the
+    current workflow checksum differs, unless the caller explicitly uses force save.
+  WKF-R07: An archived workflow cannot be updated or activated; unarchiving creates
+    a new version while leaving it unpublished.
+  WKF-R08: Archiving a published workflow first unpublishes it, clears activeVersionId,
+    marks the legacy active flag false and saves a history version.
+  WKF-R09: A workflow must be archived before deletion; in publication-service mode
+    a still-published workflow or one with pending unpublished trigger teardown cannot
+    be deleted.
+  WKF-R10: Deleting a workflow first removes executions in batches, then deprovisions
+    its scheduled jobs, removes caller allowlist entries and deletes the workflow
+    row in one transaction.
+  WKF-R11: A changed error-workflow reference must point to an accessible published
+    workflow with an active Error Trigger, compatible engine version and caller policy
+    admitting the workflow.
+  WKF-R12: Workflow reads and writes are scoped through project membership or direct
+    sharing; users without the required scope receive not-found style errors rather
+    than resource details.
+use_cases:
+  WKF-UC01:
+    priority: P1
+    story: Project editor creates a workflow draft in a project
+    rules:
+    - WKF-R01
+    - WKF-R02
+    - WKF-R03
+    - WKF-R04
+    acceptance:
+    - Given a unique valid name and accessible credentials, when the editor creates
+      the workflow, then it is inactive, versioned and owned by the project
+    - Given an existing workflow id, when creation uses the same id, then the request
+      is rejected
+  WKF-UC02:
+    priority: P1
+    story: Editor updates a workflow without overwriting another editor's changes
+    rules:
+    - WKF-R06
+    - WKF-R12
+    acceptance:
+    - Given a stale expected checksum, when the editor saves, then a conflict error
+      is returned and no update is written
+    - Given force save enabled, when the editor saves with a stale checksum, then
+      the update proceeds
+  WKF-UC03:
+    priority: P1
+    story: Owner archives then deletes an obsolete workflow
+    rules:
+    - WKF-R07
+    - WKF-R08
+    - WKF-R09
+    - WKF-R10
+    acceptance:
+    - Given a published workflow, when the owner archives it, then it is unpublished
+      and marked archived
+    - Given an unarchived workflow, when the owner deletes without force, then deletion
+      is rejected
+    - Given an archived workflow, when deletion completes, then executions, schedules
+      and the workflow row are removed
+  WKF-UC04:
+    priority: P2
+    story: Editor pins test data for manual workflow design
+    rules:
+    - WKF-R05
+    acceptance:
+    - Given pinned data larger than 12 MB, when the workflow is saved, then validation
+      rejects it
+    - Given workflow plus pinned data over the combined limit, when the workflow is
+      saved, then validation rejects it
+  WKF-UC05:
+    priority: P2
+    story: Editor configures an error workflow for production failures
+    rules:
+    - WKF-R11
+    acceptance:
+    - Given an unpublished error handler workflow, when the editor saves the reference,
+      then it is rejected
+    - Given a published error workflow with an active Error Trigger and caller permission,
+      when saved, then the reference is accepted
+edge_cases:
+- Two editors save the same workflow and the stale writer loses with a conflict ->
+  WKF-R06
+- Archived workflow receives a direct API patch -> WKF-R07
+- Published workflow deletion attempted without unpublishing -> WKF-R09
+- Pinned data exactly at 12 MB but combined payload over the total limit -> WKF-R05

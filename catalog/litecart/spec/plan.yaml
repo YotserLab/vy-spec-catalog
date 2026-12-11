@@ -1,0 +1,241 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "PHP storefront and admin panel (OpenCart-derived litecart), server-rendered pages under public_html"
+  db: "MySQL/MariaDB (docker-compose ships mysql:8.0); entity save() methods maintain derived values and caches (NF01)"
+  modules: "pluggable shipping, payment, order-total, customer, order and job modules with JSON settings and priorities (FUL-R01)"
+  assets: "filesystem storage under public_html for images, cache, logs and vmod XML files"
+  jobs: "admin-configured scheduled jobs (cleaner, error reporter, MySQL optimizer) run by a jobs runner (ADM-R08)"
+decisions:
+  D01:
+    decision: "Orders and catalog writes go through entity save() methods that recalculate derived totals and clear caches in one place"
+    because: "NF01 requires derived values (subtotal, tax_total, payment_due, weight_total per ORD-R04) to stay consistent whether the write comes from storefront checkout or admin edits (ADM-R09)"
+    rejected: "scattered recalculation in controllers or DB triggers (rejected: NF01 centralizes the rule; controllers would drift)"
+    accepted_loss: "save() does heavy work per write; bulk imports pay per-row cost"
+    revisit_when: "catalog import or bulk order operations need a batch path"
+  D02:
+    decision: "Guest orders are protected by a random 128-bit public_key and store denormalized snapshots of addresses, options, currency and items"
+    because: "NF02 forbids email-based guest order access; ORD-R01/R03 snapshots keep orders interpretable after catalog, address or currency changes (REG-R13)"
+    rejected: "session-bound guest orders or live references to catalog rows (rejected: sessions expire; catalog edits would rewrite order history)"
+    accepted_loss: "order rows duplicate catalog/customer data; snapshots cannot reflect later corrections"
+    revisit_when: "order volume makes snapshot storage or snapshot-vs-live divergence a problem"
+  D03:
+    decision: "Checkout shipping/payment/tax are resolved through the module system and geo-zone/tax-rate tables at request time, not precomputed"
+    because: "FUL-R02/R03 and REG-R01..R05 require options filtered by address geo zone, customer type and selected currency on every checkout"
+    rejected: "cached shipping/tax quotes per cart (rejected: address and currency changes mid-checkout must re-resolve; no NF sanctions staleness)"
+    accepted_loss: "checkout recomputes rates per request; heavy tax rule sets cost CPU per order"
+    revisit_when: "checkout latency or tax-rule count grows enough to need caching with invalidation"
+  D04:
+    decision: "Payment modules own the gateway handshake: pre_check, redirect/POST/HTML transfer and verify hooks set paid status and transaction data"
+    because: "FUL-R08 and ORD-R10 require each gateway's flow (redirect, POST, embedded HTML) behind one module contract; only cash-on-delivery ships by default"
+    rejected: "hard-coded per-gateway code in the order controller (rejected: module contract keeps gateways pluggable and out of core)"
+    accepted_loss: "module authors must implement the full contract correctly; buggy modules can corrupt order payment state"
+    revisit_when: "a payments API or webhook standard (e.g. PSP webhooks) needs first-class support beyond the verify hook"
+data_model:
+  User:
+    fields: [id, username, email, password_hash, status, apps, widgets, date_valid_from, date_valid_to, date_expire_sessions]
+    relations: []
+  Setting:
+    fields: [key, value]
+    relations: []
+  Page:
+    fields: [id, title, content, status]
+    relations: []
+  Slide:
+    fields: [id, title, image, link, status, priority]
+    relations: []
+  Vmod:
+    fields: [id, name, file, status, modifications]
+    relations: []
+  Translation:
+    fields: [code, text_en, translations]
+    relations: []
+  Job:
+    fields: [id, type, settings, frequency, status]
+    relations: []
+  Cart:
+    fields: [uid, customer_id, items]
+    relations:
+      - {to: Customer, kind: many-to-one, via: customer_id}
+      - {to: CartItem, kind: one-to-many, via: items}
+  CartItem:
+    fields: [key, product_id, options, quantity, price, tax, extras, quantity_min, quantity_max, quantity_step, error]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+  OrderSession:
+    fields: [order, shipping, payment, customer]
+    relations:
+      - {to: Order, kind: many-to-one, via: order}
+      - {to: Customer, kind: many-to-one, via: customer}
+  Category:
+    fields: [id, parent_id, code, status, priority, keywords, name, description]
+    relations:
+      - {to: Category, kind: many-to-one, via: parent_id}
+  Product:
+    fields: [id, sku, status, quantity, quantity_min, quantity_max, quantity_step, tax_class_id, sold_out_status_id, delivery_status_id, default_category_id, date_valid_from, date_valid_to, prices, campaigns, options, options_stock, reserved]
+    relations:
+      - {to: Category, kind: many-to-one, via: default_category_id}
+      - {to: TaxClass, kind: many-to-one, via: tax_class_id}
+      - {to: SoldOutStatus, kind: many-to-one, via: sold_out_status_id}
+      - {to: DeliveryStatus, kind: many-to-one, via: delivery_status_id}
+      - {to: Image, kind: one-to-many, via: product_id}
+      - {to: OrderItem, kind: one-to-many, via: product_id}
+  Manufacturer:
+    fields: [id, name, image]
+    relations: []
+  Supplier:
+    fields: [id, name, details]
+    relations: []
+  AttributeGroup:
+    fields: [id, name, values]
+    relations:
+      - {to: AttributeValue, kind: one-to-many, via: group_id}
+  AttributeValue:
+    fields: [id, group_id, name, price_adjust]
+    relations:
+      - {to: AttributeGroup, kind: many-to-one, via: group_id}
+  Image:
+    fields: [id, product_id, category_id, checksum, priority]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: Category, kind: many-to-one, via: category_id}
+  SoldOutStatus:
+    fields: [id, orderable, hidden, name]
+    relations: []
+  DeliveryStatus:
+    fields: [id, name, orderable]
+    relations: []
+  QuantityUnit:
+    fields: [id, name, decimals, separate]
+    relations: []
+  Customer:
+    fields: [id, code, status, email, password_hash, tax_id, company, firstname, lastname, address1, address2, postcode, city, country_code, zone_code, phone, different_shipping_address, shipping_address, notes, newsletter, password_reset_token, date_expire_sessions, last_ip, last_host, last_agent]
+    relations:
+      - {to: Cart, kind: one-to-many, via: customer_id}
+      - {to: Order, kind: one-to-many, via: customer}
+  NewsletterRecipient:
+    fields: [id, email, firstname, lastname, client_ip, hostname, user_agent, date_created]
+    relations: []
+  Module:
+    fields: [id, type, name, settings, priority, status]
+    relations:
+      - {to: ShippingOption, kind: one-to-many, via: module_id}
+      - {to: PaymentOption, kind: one-to-many, via: module_id}
+      - {to: OrderTotalRow, kind: one-to-many, via: module_id}
+  ShippingOption:
+    fields: [module_id, option_id, name, cost, tax_class_id, error, exclude_cheapest]
+    relations:
+      - {to: Module, kind: many-to-one, via: module_id}
+      - {to: TaxClass, kind: many-to-one, via: tax_class_id}
+      - {to: GeoZone, kind: many-to-many, via: geo_zones}
+  PaymentOption:
+    fields: [module_id, option_id, name, cost, tax_class_id, fee, order_status_id, geo_zones]
+    relations:
+      - {to: Module, kind: many-to-one, via: module_id}
+      - {to: TaxClass, kind: many-to-one, via: tax_class_id}
+      - {to: OrderStatus, kind: many-to-one, via: order_status_id}
+      - {to: GeoZone, kind: many-to-many, via: geo_zones}
+  OrderTotalModule:
+    fields: [id, title, value, tax, calculate]
+    relations: []
+  Order:
+    fields: [id, uid, public_key, order_status_id, customer, shipping_address, payment_option, shipping_option, items, order_total, comments, subtotal, payment_due, tax_total, weight_total, currency_code, currency_value, language_code, date_paid, date_dispatched, date_created, date_updated, unread, starred, client_ip, user_agent]
+    relations:
+      - {to: OrderStatus, kind: many-to-one, via: order_status_id}
+      - {to: Customer, kind: many-to-one, via: customer}
+      - {to: ShippingOption, kind: many-to-one, via: shipping_option}
+      - {to: PaymentOption, kind: many-to-one, via: payment_option}
+      - {to: OrderItem, kind: one-to-many, via: items}
+      - {to: OrderTotalRow, kind: one-to-many, via: order_total}
+      - {to: OrderComment, kind: one-to-many, via: comments}
+  OrderItem:
+    fields: [id, product_id, name, sku, gtin, taric, options, option_stock_combination, quantity, price, tax, weight, dim_x, dim_y, dim_z]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+  OrderTotalRow:
+    fields: [id, module_id, title, value, tax, calculate, priority]
+    relations:
+      - {to: Module, kind: many-to-one, via: module_id}
+  OrderComment:
+    fields: [id, author, author_id, text, hidden, notify, date_created]
+    relations:
+      - {to: User, kind: many-to-one, via: author_id}
+  OrderStatus:
+    fields: [id, state, icon, color, is_sale, is_archived, is_trackable, stock_action, notify, priority]
+    relations: []
+  Country:
+    fields: [id, iso_code_1, iso_code_2, iso_code_3, name, domestic_name, status, tax_id_format, address_format, postcode_format, language_code, currency_code, phone_code, zones]
+    relations:
+      - {to: Language, kind: many-to-one, via: language_code}
+      - {to: Currency, kind: many-to-one, via: currency_code}
+      - {to: Zone, kind: one-to-many, via: zones}
+  Zone:
+    fields: [id, country_code, code, name]
+    relations:
+      - {to: Country, kind: many-to-one, via: country_code}
+  GeoZone:
+    fields: [id, code, name, zones]
+    relations:
+      - {to: GeoZoneEntry, kind: one-to-many, via: zones}
+  GeoZoneEntry:
+    fields: [country_code, zone_code, city]
+    relations:
+      - {to: Country, kind: many-to-one, via: country_code}
+      - {to: Zone, kind: many-to-one, via: zone_code}
+  Currency:
+    fields: [id, status, code, name, value, decimals, prefix, suffix, priority]
+    relations: []
+  Language:
+    fields: [id, code, status, name, currency_code, formats]
+    relations:
+      - {to: Currency, kind: many-to-one, via: currency_code}
+  TaxClass:
+    fields: [id, name]
+    relations:
+      - {to: TaxRate, kind: one-to-many, via: tax_class_id}
+      - {to: Product, kind: one-to-many, via: tax_class_id}
+  TaxRate:
+    fields: [id, tax_class_id, geo_zone_id, rate, type, address_type, rule flags]
+    relations:
+      - {to: TaxClass, kind: many-to-one, via: tax_class_id}
+      - {to: GeoZone, kind: many-to-one, via: geo_zone_id}
+contracts:
+  checkout_flow:
+    kind: screen
+    producer: cart
+    consumers: [shopper, customer]
+    idempotency: "cart lines merge by product+options key; placing an order clears the cart and creates one order (CRT-R03, CRT-R14)"
+    rules: [CRT-R01, CRT-R02, CRT-R04, CRT-R10, CRT-R13, CRT-R14, ORD-R01, ORD-R02]
+  payment_gateway:
+    kind: http
+    producer: fulfillment
+    consumers: ["payment gateway providers"]
+    idempotency: "payment verify sets paid status, transaction id, receipt url and terms once per order (ORD-R10)"
+    rules: [FUL-R08, ORD-R10, FUL-R06, FUL-R07]
+  order_notifications:
+    kind: job
+    producer: orders
+    consumers: ["SMTP relay", customer]
+    idempotency: "status-change and comment emails are sent once per transition/comment with notify enabled (ORD-R06, ORD-R12)"
+    on_failure: "failed sends do not roll back the order; admin can resend via order emails (ORD-R14)"
+    rules: [ORD-R06, ORD-R12, ORD-R14, ADM-R12, ADM-R13]
+  scheduled_maintenance:
+    kind: job
+    producer: admin
+    consumers: ["scheduled job runner"]
+    idempotency: "each Job runs on its configured frequency; cleaner removes cart rows older than 3 months (CRT-R09, ADM-R08)"
+    on_failure: "job failures are captured by the error reporter job and visible to admins (ADM-R08)"
+    rules: [ADM-R08, CRT-R09, ADM-R11]
+  admin_panel:
+    kind: screen
+    producer: admin
+    consumers: ["store administrator"]
+    idempotency: "admin saves reuse entity save() so derived values stay consistent (ADM-R09)"
+    rules: [ADM-R01, ADM-R02, ADM-R03, ADM-R09, ADM-R15]
+  public_catalog:
+    kind: http
+    producer: catalog
+    consumers: [shopper, "search engine crawlers"]
+    idempotency: "catalog reads are side-effect free; price changes open new history rows without altering orders (CAT-R05)"
+    rules: [CAT-R01, CAT-R02, CAT-R04, CAT-R06, CAT-R07, CAT-R11]
+external: ["payment gateway providers", "SMTP relay", "customer", "shopper", "search engine crawlers", "store administrator", "scheduled job runner"]
+structure: "na: cataloged spec, not a source tree; upstream is a PHP app (public_html storefront, admin apps, ext modules)"

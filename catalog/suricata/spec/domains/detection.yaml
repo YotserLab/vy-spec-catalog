@@ -1,0 +1,119 @@
+domain: detection
+prefix: DET
+summary: 'Detection pipeline: packet decode, bidirectional flow tracking, stream reassembly, application-layer protocol identification, keyword evaluation, thresholding and IPS enforcement.'
+patterns: [state-machine, strategy]
+pattern_details:
+  state-machine:
+    roles:
+      context: TcpSession
+      states: [TCP_NONE, TCP_SYN_SENT, TCP_SYN_RECV, TCP_ESTABLISHED, TCP_FIN_WAIT1, TCP_CLOSE_WAIT, TCP_CLOSED]
+    evidence: ["src/stream-tcp-private.h", "src/stream-tcp.c"]
+    note: "bidirectional TCP stream tracking driven by an explicit per-direction TCP state machine"
+  strategy:
+    roles:
+      context: DetectEngineState
+      strategy: SigTableElmt
+      impls: [DetectContentMatch, DetectPcreMatch, DetectFlowbitsMatch]
+    evidence: ["src/detect.h", "src/detect-parse.c", "src/detect-content.c"]
+    note: "signature keywords registered in a dispatch table, each keyword implements setup/match callbacks"
+entities:
+  Packet:
+  - timestamp
+  - src_ip
+  - dst_ip
+  - protocol
+  - payload
+  - vlan
+  Flow:
+  - id
+  - src_ip
+  - dst_ip
+  - src_port
+  - dst_port
+  - protocol
+  - state
+  - tx_count
+  - packet_count
+  - tenant
+  AppTransaction:
+  - proto
+  - tx_id
+  - buffers
+states:
+  Flow: new -> established -> closed | bypassed
+permissions:
+  operator:
+  - configure_exceptions
+  - tune_thresholds
+  - select_capture_mode
+  analyst:
+  - read_detection_events
+rules:
+  DET-R01: Every packet is decoded layer by layer; decode failures produce anomaly events instead of aborting the flow.
+  DET-R02: Packets are grouped into bidirectional flows keyed by the 5-tuple plus VLAN when present, and each flow is pinned to one detection worker.
+  DET-R03: TCP segments are reassembled into ordered per-direction streams bounded by reassembly depth and memcap; gaps trigger midstream pickup or an exception policy.
+  DET-R04: Application-layer protocol is identified per flow by probing registered parsers; once identified, the parser produces transactions that signatures inspect.
+  DET-R05: Signatures match payload, reassembled stream and protocol buffers (http uri, header and body, file.data, tls fields, dns fields) with keywords evaluated in rule order.
+  DET-R06: Directional keywords such as toserver, toclient, from_server and from_client scope matching to one flow direction; bidirectional rules check both.
+  DET-R07: Stateful keywords mutate flow state; flowbits, flowints, xbits and hostbits set, unset or toggle flags consumed by later rules in the same flow or host.
+  DET-R08: Threshold types control alert frequency; threshold alerts on the Nth match, limit caps matches per period, both combines them and backoff grows intervals exponentially, while detection_filter suppresses the first N matches.
+  DET-R09: When a match is suppressed by thresholding, state-changing keywords still run but match-only side effects such as tag are skipped.
+  DET-R10: Pass rules, the bypass keyword and dataset lookups exempt flows or hosts from further inspection.
+  DET-R11: In IPS inline mode drop and reject actions are enforced on the wire through capture verdicts or packet rewrite; in passive mode they only generate events.
+  DET-R12: IPS mode inspects TCP data in a sliding window before ACK and rewrites overlapping segments to the first-seen data; IDS mode waits for the ACK.
+  DET-R13: Reaching a memcap or a parse exception triggers the configured exception policy, which defaults to drop-block in IPS mode and ignore in IDS mode.
+  DET-R14: Protocol anomalies such as malformed PDUs or midstream gaps are logged as anomaly events carrying the protocol and failure detail.
+  DET-R15: Stream and reassembly depth settings bound buffered traffic; exceeding them truncates inspection and later bytes are not matched.
+use_cases:
+  DET-UC01:
+    priority: P1
+    story: Engine inspects live traffic and alerts on signature matches
+    rules:
+    - DET-R02
+    - DET-R04
+    - DET-R05
+    - DET-R11
+    acceptance:
+    - Given enabled rules and live capture, when a packet matches a signature, then an alert event is generated and logged
+    - Given a flow mid-stream, when its protocol is identified, then subsequent transactions are inspected by app-layer rules
+  DET-UC02:
+    priority: P1
+    story: IPS mode drops malicious traffic inline
+    rules:
+    - DET-R11
+    - DET-R12
+    - DET-R13
+    acceptance:
+    - Given inline capture with a drop rule, when matching traffic arrives, then the packets are dropped and the action logged
+    - Given an IPS exception state such as a memcap hit, when the exception policy is drop, then affected traffic is blocked rather than silently inspected
+  DET-UC03:
+    priority: P2
+    story: Operator rate-limits noisy rules with thresholding
+    rules:
+    - DET-R08
+    - DET-R09
+    acceptance:
+    - Given a rule with threshold type limit tracking by_src, when matches exceed the count within the period, then further alerts are suppressed but state keywords still apply
+    - Given detection_filter count 5, when the rule matches fewer than 5 times, then no alert is generated
+  DET-UC04:
+    priority: P2
+    story: Stateful rules correlate across a single flow
+    rules:
+    - DET-R07
+    - DET-R06
+    acceptance:
+    - Given rule A sets a flowbit and rule B requires it toserver, when matching traffic flows in order within one flow, then both alerts fire only for that flow
+  DET-UC05:
+    priority: P3
+    story: Operator exempts trusted hosts from inspection
+    rules:
+    - DET-R10
+    - DET-R02
+    acceptance:
+    - Given an address in a dataset or matched by a pass rule, when its traffic would trigger signatures, then the flow bypasses detection
+edge_cases:
+- TCP midstream pickup reconstructs a flow already in progress and may inspect only from the pickup point -> DET-R03
+- Overlapping TCP segments carrying different payloads keep the first-seen data and the wire is rewritten to match in IPS mode -> DET-R12
+- A suppressed threshold match still applies flowbits, flowints and bypass keywords -> DET-R09
+- Flows whose protocol parser fails produce anomaly events rather than silent drops -> DET-R14
+- Stream depth limits truncate inspection so signatures cannot match bytes beyond the configured depth -> DET-R15

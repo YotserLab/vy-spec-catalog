@@ -1,0 +1,89 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: search
+prefix: SRCH
+summary: "Search execution: query DSL composition, distributed query-then-fetch execution, bounded pagination with search_after and point-in-time, sorting, source filtering and aggregations."
+patterns: [strategy]
+pattern_details:
+  strategy:
+    roles:
+      context: SearchService / TransportSearchAction
+      strategy: SearchType
+      impls: [QUERY_THEN_FETCH, DFS_QUERY_THEN_FETCH]
+    evidence: ["server/src/main/java/org/opensearch/action/search/SearchType.java", "server/src/main/java/org/opensearch/search/query/QueryPhase.java", "server/src/main/java/org/opensearch/search/query/ConcurrentQueryPhaseSearcher.java"]
+    note: "search type selects distributed execution strategy across phases"
+entities:
+  SearchRequest:
+    - index
+    - query
+    - from
+    - size
+    - sort
+    - _source
+    - track_total_hits
+  Query:
+    - type
+    - clauses
+  PIT:
+    - id
+    - keep_alive
+  SearchAfter:
+    - sort_values
+  Aggregation:
+    - name
+    - type
+    - field
+states:
+  SearchRequest: parsed -> routed_to_shards -> fetched -> reduced -> responded
+  PIT: created -> kept_alive -> expired_or_deleted
+permissions:
+  operator:
+    - search_index
+    - create_pit
+    - delete_pit
+    - run_aggregation
+rules:
+  SRCH-R01: A search request routes the query to every shard copy of the target indices, executes the query phase on each shard, then fetches and scores documents only on the shards that produced top hits.
+  SRCH-R02: search.type defaults to query_then_fetch; dfs_query_then_fetch adds a distributed term-frequency collection phase for more accurate scoring at higher cost.
+  SRCH-R03: from + size pagination is bounded by index.max_result_window (default 10000); requests beyond the window are rejected.
+  SRCH-R04: track_total_hits accepts true, false or an integer threshold; by default totals are counted accurately only up to the configured threshold and reported as a lower bound beyond it.
+  SRCH-R05: search_after continues pagination from the last sort values of the previous page and requires an explicit sort; it avoids the deep-offset cost of large from values.
+  SRCH-R06: A point-in-time (PIT) is created with a mandatory keep_alive, pins the index view for consistent pagination, and expires when keep_alive elapses unless the PIT is deleted explicitly.
+  SRCH-R07: Queries compose via bool must/should/filter/must_not clauses; leaf queries include match, term, range, exists, wildcard, regexp, fuzzy and geo variants, plus script queries.
+  SRCH-R08: Sorting requires the sort field to be indexed with doc values or fielddata; unmapped_type lets a sort on a missing field be treated as a declared type instead of failing.
+  SRCH-R09: The _source parameter filters which stored fields are returned per hit, including wildcard includes/excludes, to reduce payload size without affecting matching.
+  SRCH-R10: Aggregations run per shard and are merged on the coordinating node; common types include terms, range, date_histogram, avg/sum/min/max and nested variants.
+  SRCH-R11: Filtering context clauses (bool.filter, post_filter) exclude documents without contributing to the score, while must clauses affect both matching and scoring.
+  SRCH-R12: Search hits return _id, _index, _score and the filtered _source by default; explain, version and seq_no/primary_term can be requested per hit for diagnostics and concurrency.
+  SRCH-R13: terminate_after bounds how many documents each shard collects per query phase, letting callers trade completeness for speed on large result sets.
+  SRCH-R14: A search against a closed index or an index covered by a read or metadata block is rejected with index_request_blocked or index_closed_exception.
+use_cases:
+  SRCH-UC01:
+    priority: P1
+    story: Client runs a paginated keyword search across an index
+    rules: [SRCH-R01, SRCH-R02, SRCH-R03, SRCH-R04]
+    acceptance:
+      - "Given an index with documents, when a match query is issued with from 0 and size 10, then each shard returns its top hits and the coordinator merges them by score"
+      - "Given from+size exceeding max_result_window, when the search is issued, then the request is rejected"
+  SRCH-UC02:
+    priority: P1
+    story: Client deep-paginates with point-in-time and search_after
+    rules: [SRCH-R05, SRCH-R06]
+    acceptance:
+      - "Given a PIT created with keep_alive 5m and an explicit sort, when search_after carries the last sort values, then the next page is consistent with the pinned view"
+      - "Given keep_alive elapsed, when the PIT id is used again, then the request fails with search_context_missing_exception"
+  SRCH-UC03:
+    priority: P2
+    story: Client aggregates facet counts over filtered results
+    rules: [SRCH-R10, SRCH-R11]
+    acceptance:
+      - "Given a terms aggregation on a filterable field, when the search runs, then per-shard counts are merged into global counts without affecting hit scoring"
+  SRCH-UC04:
+    priority: P2
+    story: Client trims response payload with source filtering
+    rules: [SRCH-R09, SRCH-R12]
+    acceptance:
+      - "Given a query with _source includes for two fields, when hits are returned, then each hit contains only the requested stored fields plus metadata"
+edge_cases:
+  - "search_after without an explicit sort is rejected because sort values are required to resume -> SRCH-R05"
+  - "A PIT on an index that is later closed still serves reads until keep_alive expires or the PIT is deleted -> SRCH-R06"

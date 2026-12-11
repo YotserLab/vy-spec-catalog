@@ -1,0 +1,95 @@
+domain: kv
+prefix: KVS
+summary: KV v2 secrets engine with per-key versioning, check-and-set writes, soft
+  delete, destroy, undelete and configurable retention limits.
+patterns: [soft-delete]
+pattern_details:
+  soft-delete:
+    roles:
+      deleter: deleteVersionAfter
+      entities: [Version, KeyMetadata]
+    evidence: ["internal/builtin/logical/kv/delete_version_after.go", "internal/builtin/logical/kv/path_delete.go", "internal/builtin/logical/kv/path_destroy.go", "internal/builtin/logical/kv/types.pb.go"]
+    note: "deleted versions linger for delete_version_after before destroy purges them; every write is a new Version"
+entities:
+  SecretKey:
+  - path
+  - currentVersion
+  - maxVersions
+  - casRequired
+  - metadataCasRequired
+  - deleteVersionAfter
+  - customMetadata
+  SecretVersion:
+  - version
+  - data
+  - createdTime
+  - deletionTime
+  - destroyed
+  MountConfig:
+  - maxVersions
+  - casRequired
+  - deleteVersionAfter
+states:
+  SecretVersion: active -> deleted -> destroyed
+  SecretKey: active -> deleted
+permissions:
+  admin: [create, read, update, delete, list, patch, sudo]
+  reader: [read, list]
+  machine_client: [create, read, update, delete, list]
+  system: [maintain]
+  operator: [maintain]
+rules:
+  KVS-R01: Every write to a key creates a new version numbered from the key metadata's
+    current version plus one; reads without a version parameter return the latest.
+  KVS-R02: Reading a specific version returns its data; versions marked deleted or destroyed
+    answer not found while metadata still reports their state.
+  KVS-R03: A write carrying cas must match the key's current version or it fails; cas is
+    mandatory when the mount config cas_required or the key's cas_required is set.
+  KVS-R04: max_versions on the mount or per-key metadata permanently deletes the oldest
+    versions once the count is exceeded, evaluated on each write.
+  KVS-R05: delete marks the current version with a deletion time (soft delete); undelete
+    clears it while the version remains within the delete_version_after window.
+  KVS-R06: destroy permanently removes one or more versions' data; destroyed versions can
+    never be read, undeleted or written again.
+  KVS-R07: delete_version_after on the mount or key automatically destroys versions older
+    than the configured duration; a key-level value cannot exceed the mount's.
+  KVS-R08: metadata_cas_required forces a cas token match when writing key metadata such as
+    max_versions, custom_metadata or delete_version_after.
+  KVS-R09: custom_metadata accepts an arbitrary string map stored on the key metadata and
+    returned on metadata reads.
+  KVS-R10: Listing supports subkeys so clients can enumerate the tree under a path.
+use_cases:
+  KVS-UC01:
+    priority: P1
+    story: Client rotates a secret with optimistic concurrency
+    rules: [KVS-R01, KVS-R03, KVS-R05]
+    acceptance:
+    - Given key api at version 3, when a write supplies cas 3, then version 4 is created
+    - Given the key moved to version 4 meanwhile, when the same write arrives, then it
+      fails the cas check
+    - Given a deleted current version, when undelete is called inside the window, then it
+      becomes readable again
+  KVS-UC02:
+    priority: P1
+    story: Operator bounds storage with retention limits
+    rules: [KVS-R04, KVS-R06, KVS-R07, KVS-R08]
+    acceptance:
+    - Given max_versions 5, when a sixth version is written, then the oldest version is
+      permanently deleted
+    - Given delete_version_after set, when a version ages past it, then it is destroyed and
+      unreadable
+    - Given metadata_cas_required, when metadata is patched without the current cas, then it
+      fails
+  KVS-UC03:
+    priority: P2
+    story: Client inspects version history and metadata
+    rules: [KVS-R02, KVS-R09, KVS-R10]
+    acceptance:
+    - Given versions 1 to 4, when version 2 is requested, then its stored data is returned
+    - Given a destroyed version, when it is read, then not found is returned
+    - Given custom metadata saved, when metadata is read, then the map is returned
+edge_cases:
+- Write without cas on cas_required mount -> KVS-R03
+- Undelete after delete_version_after elapsed -> KVS-R05
+- Destroy already-destroyed version -> KVS-R06
+- Oldest version cleanup failure deferred to next write -> KVS-R04

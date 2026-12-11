@@ -1,0 +1,90 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: transactions
+prefix: TXN
+summary: Double-entry transaction posting - explicit postings or Numscript execution, balance-checked volumes, references, metadata, bulk and revert.
+patterns: [command, event-sourcing]
+pattern_details:
+  command:
+    roles:
+      invoker: RequestProcessor.ProcessOrders
+      command: raftcmdpb.Order / Proposal
+      receiver: FSM apply Scope
+    evidence: ["internal/domain/processing/processor.go", "internal/application/admission/admission.go"]
+    note: "orders are immutable commands admitted, hashed and applied deterministically through Raft"
+  event-sourcing:
+    roles:
+      log: committed Log entries and audit chain
+      projection: volumes and account metadata
+    evidence: ["internal/domain/processing/processor.go", "internal/application/auditindexer/indexer.go", "internal/domain/audit_order_type.go"]
+    note: "business truth is the append-only committed log; balances are derived projections"
+entities:                   # Entity: [fields]
+  Transaction: [id, ledger, postings, metadata, timestamp, reference, reverted, reverted_by_transaction, reverts_transaction, post_commit_volumes]
+  Posting: [source, destination, asset, amount, color]
+  TransactionReference: [ledger, reference, transaction_id]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Transaction: "committed -> reverted (by a new compensating transaction)"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  api_client: [create, read, revert, execute_numscript, update_metadata]
+  anonymous: [read]
+rules:
+  TXN-R01: "Creating a transaction requires at least one explicit posting or a Numscript (inline or saved reference) that produces postings; combining postings with a script is rejected and an empty result is rejected."
+  TXN-R02: "Every posting must carry an amount (a present zero is valid); assets use base/precision form such as USD/2 and colors are uppercase-only with the empty string as the uncolored bucket."
+  TXN-R03: "For every committed transaction, per asset and color, the sum of posting amounts equals the sum of source outputs and equals the sum of destination inputs; value is conserved exactly."
+  TXN-R04: "Before each posting applies, the source account must hold sufficient balance in the same asset and color bucket, checked after each posting in order, unless the order sets force."
+  TXN-R05: "The special account named world is exempt from the balance check and acts as the mint/burn counterpart for external funds."
+  TXN-R06: "Force skips the insufficient-funds check but never skips uint256 overflow checks on either volume side; overflow rejects the whole order."
+  TXN-R07: "Volumes are tracked per (account, asset, color) tuple as non-negative input and output big integers; the balance is input minus output."
+  TXN-R08: "A transaction reference is optional, at most 4096 characters and unique per ledger; a conflicting reference is rejected and maps to its owning transaction id."
+  TXN-R09: "Reverting a transaction creates a new transaction that swaps source and destination of every original posting while preserving amount, asset and color, then marks the original reverted with the compensating transaction id."
+  TXN-R10: "A transaction can be reverted at most once; reverting an already-reverted or nonexistent transaction is rejected, and revert accepts force and effective-date options."
+  TXN-R11: "Numscript execution accepts inline source or a saved script resolved to latest or an exact semver; a metadata-only result updates account metadata without creating a transaction."
+  TXN-R12: "Bulk apply commits a batch of ordered operations atomically; per-element skippable reasons allow continuing past selected failures while a hard failure discards the batch effects."
+  TXN-R13: "Requests carrying an Idempotency-Key replay the frozen original outcome and sequence instead of re-executing, including across response-mode changes."
+  TXN-R14: "Transaction creation requires the ledger:write scope and Numscript execution requires ledger:ExecuteNumscript; when signing enforcement is on, requests must carry a valid Ed25519 signature."
+  TXN-R15: "Transaction metadata accepts typed key-value pairs on an existing transaction and supports per-key deletion under the same cluster-policy size ceilings as other entity metadata."
+use_cases:
+  TXN-UC01:
+    priority: P1
+    story: Client posts a balanced transfer between two accounts
+    rules: [TXN-R01, TXN-R02, TXN-R03, TXN-R04, TXN-R07]
+    acceptance:
+      - "Given bank with balance 100 USD/2 and world, when posting bank->world 40 USD/2 commits, then bank output and world input increase by 40 and conservation holds"
+      - "Given bank balance 10 USD/2, when posting bank->wallet 40 USD/2, then the order fails with insufficient funds and no volumes change"
+      - "Given postings combined with an inline script, when the order is admitted, then it is rejected as a conflict"
+  TXN-UC02:
+    priority: P1
+    story: Client executes a Numscript that produces postings
+    rules: [TXN-R01, TXN-R11]
+    acceptance:
+      - "Given a saved script name with version latest, when execute runs, then postings are produced and a transaction is created"
+      - "Given a script that only updates account metadata, when execute runs, then no transaction is created and the response is 204"
+  TXN-UC03:
+    priority: P1
+    story: Client reverts a mistaken transaction
+    rules: [TXN-R09, TXN-R10]
+    acceptance:
+      - "Given committed transaction T, when revert runs, then a new transaction with swapped postings is created and T is marked reverted"
+      - "Given T already reverted, when revert runs again, then it is rejected"
+  TXN-UC04:
+    priority: P2
+    story: Client posts with a unique reference and force
+    rules: [TXN-R04, TXN-R06, TXN-R08]
+    acceptance:
+      - "Given reference already used, when a new transaction claims it, then creation conflicts"
+      - "Given insufficient funds and force true, when posting commits, then the source bucket balance becomes negative"
+      - "Given force and an amount causing uint256 overflow, when posting applies, then the order is rejected"
+  TXN-UC05:
+    priority: P2
+    story: Client submits an atomic bulk batch and annotates a transaction
+    rules: [TXN-R12, TXN-R13, TXN-R15]
+    acceptance:
+      - "Given a batch where one element fails non-skippably, when apply runs, then no element's business effect commits"
+      - "Given the same Idempotency-Key retried, when the batch replays, then the original outcomes and sequences return"
+      - "Given an existing transaction, when metadata is saved and a key deleted, then the transaction reflects the merged typed values"
+edge_cases:
+  - "Posting with missing amount -> TXN-R02"
+  - "Self-posting or zero-amount edge under conservation -> TXN-R03"
+  - "Revert of transaction created earlier in the same batch -> TXN-R10"
+  - "World source with any amount -> TXN-R05"
+  - "Color with lowercase letters -> TXN-R02"

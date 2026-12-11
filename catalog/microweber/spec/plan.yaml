@@ -1,0 +1,157 @@
+# Technical plan for Microweber (spec_version 2). Business rules stay in domains/.
+stack:
+  backend: "PHP Laravel modular CMS (MicroweberPackages modules on Laravel)"
+  database: "MySQL/MariaDB via Laravel Eloquent"
+  frontend: "Blade/Livewire admin and storefront templates"
+  shop: "Session-scoped cart rows on shared content/cart tables"
+  integrations: "Pluggable payment, shipping and tax providers resolved through managers"
+decisions:
+  D01:
+    decision: "Products, pages and orders share the generic content/cart tables instead of dedicated shop tables"
+    because: "SHP-R01 stores price, stock and SKU as content data fields so the CMS page builder and shop reuse one record model."
+    rejected: "Dedicated product/order schemas would duplicate the content hierarchy and field system."
+    accepted_loss: "Sellable attributes live in key-value content data rows, not typed columns."
+    revisit_when: "Catalog size or query complexity demands a normalized shop schema."
+  D02:
+    decision: "Payment confirmation is asynchronous and token-verified via payment_verify_token plus an encrypted _vkey_url"
+    because: "ORD-R08 and ORD-R09 require gateway return URLs and IPN callbacks to prove order ownership before marking paid."
+    rejected: "Trusting the gateway redirect alone allows forged payment confirmations."
+    accepted_loss: "Order payment state is eventually consistent with gateway callbacks."
+    revisit_when: "A synchronous payment API replaces redirect/IPN flows."
+  D03:
+    decision: "Stock deduction happens only when an order is marked paid, flooring at zero"
+    because: "ORD-R13 ties inventory changes to payment confirmation, not order placement."
+    rejected: "Deducting at checkout would leak stock for unpaid orders."
+    accepted_loss: "Concurrent checkouts can oversell until payment confirms."
+    revisit_when: "Merchants require reservation-style stock holds."
+  D04: "Login abuse is throttled by counting login_failed log entries per IP with escalating windows (USR-R03 to USR-R05)"
+data_model:
+  Content:
+    fields: ["id: int pk", "title: string", "url: string", "content: text", "content_body: text", "content_type: string", "subtype: string", "subtype_value: string", "parent: int fk nullable", "position: int", "is_home: boolean", "is_shop: boolean", "is_active: boolean", "is_deleted: boolean", "require_login: boolean", "layout_file: string", "active_site_template: string", "created_by: int fk", "content_meta_title: string", "content_meta_keywords: string", "description: text"]
+    relations:
+      - {to: Content, kind: many-to-one, via: parent}
+      - {to: ContentData, kind: one-to-many, via: content_id}
+      - {to: Product, kind: one-to-one, via: id}
+      - {to: User, kind: many-to-one, via: created_by}
+  ContentData:
+    fields: ["id: int pk", "content_id: int fk", "field_name: string", "field_value: text", "field_type: string"]
+    relations:
+      - {to: Content, kind: many-to-one, via: content_id}
+  Menu:
+    fields: ["id: int pk", "title: string", "location: string"]
+  Module:
+    fields: ["id: int pk", "name: string", "module: string path", "type: string", "as_element: boolean", "installed: boolean", "is_system: boolean", "ui: string", "ui_admin: string", "categories: json", "settings: json", "parent_id: int fk nullable", "icon: string", "description: text"]
+    relations:
+      - {to: Module, kind: many-to-one, via: parent_id}
+      - {to: ModuleTemplate, kind: one-to-many, via: module_id}
+      - {to: Option, kind: one-to-many, via: option_group}
+  ModuleTemplate:
+    fields: ["id: int pk", "title: string", "content: json"]
+  Option:
+    fields: ["id: int pk", "option_key: string", "option_value: text", "option_group: string"]
+  Order:
+    fields: ["id: int pk", "email: string", "first_name: string", "last_name: string", "country: string", "city: string", "state: string", "zip: string", "address: string", "address2: string", "phone: string", "amount: decimal", "payment_amount: decimal", "payment_shipping: decimal", "shipping: decimal", "taxes_amount: decimal", "discount_type: string", "discount_value: decimal", "currency: string", "payment_currency: string", "transaction_id: string", "payment_gw: string", "shipping_service: string", "order_status: enum new|completed|pending", "order_completed: boolean", "is_paid: boolean", "is_completed: boolean", "payment_verify_token: string", "user_ip: string", "created_by: int fk"]
+    relations:
+      - {to: Shipping, kind: one-to-many, via: order_id}
+      - {to: CartItem, kind: one-to-many, via: order_id}
+      - {to: User, kind: many-to-one, via: created_by}
+  Shipping:
+    fields: ["id: int pk", "order_id: int fk", "shipping_method: string", "cost: decimal"]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  Product:
+    fields: ["id: int pk (content id)", "title: string", "content_type: string", "subtype: string", "is_active: boolean", "is_deleted: boolean", "parent: int fk", "price: decimal", "special_price: decimal", "qty: int|string nolimit", "sell_oos: boolean", "max_qty_per_order: int", "sku: string"]
+    relations:
+      - {to: Content, kind: one-to-one, via: id}
+      - {to: ProductVariant, kind: one-to-many, via: parent}
+      - {to: CartItem, kind: one-to-many, via: rel_id}
+      - {to: CouponLog, kind: one-to-many, via: coupon_code}
+  ProductVariant:
+    fields: ["id: int pk", "parent: int fk", "title: string", "options: json"]
+    relations:
+      - {to: Product, kind: many-to-one, via: parent}
+  CartItem:
+    fields: ["id: int pk", "session_id: string", "order_id: int fk nullable", "order_completed: boolean", "for_checkout: boolean", "rel_type: string", "rel_id: int", "qty: int", "price: decimal"]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Product, kind: many-to-one, via: rel_id}
+  Coupon:
+    fields: ["id: int pk", "coupon_code: string", "discount_type: enum percentage|fixed", "discount_value: decimal", "total_amount: decimal", "uses_per_coupon: int", "uses_per_customer: int", "is_active: boolean"]
+    relations:
+      - {to: CouponLog, kind: one-to-many, via: coupon_code}
+  CouponLog:
+    fields: ["id: int pk", "coupon_code: string", "customer_email: string", "customer_ip: string", "uses_count: int"]
+    relations:
+      - {to: Coupon, kind: many-to-one, via: coupon_code}
+  User:
+    fields: ["id: int pk", "username: string", "email: string", "password: string hashed", "is_active: boolean", "is_admin: boolean", "role: int fk", "first_name: string", "last_name: string", "last_login_at: timestamp", "api_key: string"]
+    relations:
+      - {to: Role, kind: many-to-one, via: role}
+      - {to: Customer, kind: one-to-many, via: user_id}
+      - {to: Order, kind: one-to-many, via: created_by}
+      - {to: Content, kind: one-to-many, via: created_by}
+  Customer:
+    fields: ["id: int pk", "user_id: int fk", "first_name: string", "last_name: string", "email: string", "phone: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Address, kind: one-to-many, via: customer_id}
+  Address:
+    fields: ["id: int pk", "customer_id: int fk", "address: string", "city: string", "state: string", "zip: string", "country: string"]
+    relations:
+      - {to: Customer, kind: many-to-one, via: customer_id}
+  Role:
+    fields: ["id: int pk", "name: string", "description: string"]
+    relations:
+      - {to: User, kind: one-to-many, via: role}
+contracts:
+  checkout_submit:
+    kind: http
+    producer: shop
+    consumers: [orders, users]
+    idempotency: "Order creation and cart relinking run in one transaction assigning every incomplete session cart row to the new order id"
+    rules: [ORD-R01, ORD-R02, ORD-R03, SHP-R05, SHP-R07, USR-R12]
+  order_payment_confirmation:
+    kind: http
+    producer: payment-gateway
+    consumers: [orders]
+    idempotency: "Return URLs carry payment_verify_token plus encrypted _vkey_url; the IPN endpoint matches order by token and transaction id before marking paid"
+    rules: [ORD-R08, ORD-R09, ORD-R10, ORD-R05]
+  payment_gateway_return:
+    kind: http
+    producer: orders
+    consumers: [payment-gateway]
+    idempotency: "Gateway selection is validated per order; a non-activated gateway is rejected"
+    rules: [ORD-R06, ORD-R07, ORD-R15]
+  coupon_validation:
+    kind: http
+    producer: shop
+    consumers: [orders]
+    idempotency: "Coupons apply only when enabled, the code exists, the cart is non-empty, the minimum total is met and both use limits allow it"
+    rules: [SHP-R08, SHP-R09]
+  stock_deduction:
+    kind: job
+    producer: orders
+    consumers: [shop]
+    idempotency: "Paid orders decrement product qty content fields once, flooring at zero; admin users are notified on out-of-stock"
+    on_failure: "na: deduction runs inline on payment confirmation; failures leave the order paid flag unchanged"
+    rules: [ORD-R05, ORD-R13, SHP-R02, SHP-R03]
+  admin_notification:
+    kind: event
+    producer: orders
+    consumers: [users, notification-channels]
+    idempotency: "Order events publish on completion and deletion; notifications are best-effort side effects"
+    on_failure: "Notification delivery failures do not roll back the order write"
+    rules: [ORD-R04, ORD-R11, ORD-R12, ORD-R13]
+  module_install:
+    kind: job
+    producer: modules
+    consumers: [modules]
+    idempotency: "Install/uninstall toggles the installed flag and runs config hooks; system modules cannot be uninstalled"
+    on_failure: "Failed hooks leave the module record in its previous installed state"
+    rules: [MOD-R02, MOD-R03, MOD-R04, MOD-R11, MOD-R12]
+external:
+  - payment-gateway
+  - shipping-provider
+  - tax-provider
+  - notification-channels
+structure: "na: spec mirrors the upstream Laravel app and userfiles/modules layout; no new target layout is prescribed"

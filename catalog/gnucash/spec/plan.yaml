@@ -1,0 +1,72 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  app: "C++ desktop application (GTK front-end over a separable engine library)"
+  storage: "single local ledger file: XML (gnucash format) or SQLite3 backend chosen per file"
+  scripting: "Guile Scheme embedded runtime for reports, registers automation and CLI tools"
+  math: "exact rational arithmetic with GCD reduction for all monetary amounts (NF01)"
+decisions:
+  D01:
+    decision: "Persist the whole ledger in one local file with interchangeable XML and SQLite3 backends"
+    because: "NF04 defines a single-user, single-file model; XML gives diffable portability while SQLite3 gives queryable storage, and constraints.infra_allowed forbids server deployment"
+    rejected: "a client-server database or per-user cloud storage as the primary store"
+    accepted_loss: "no concurrent multi-user access and file-level locking limits sharing workflows"
+    revisit_when: "a supported multi-user or hosted mode is ever required"
+  D02:
+    decision: "Compute all amounts with exact rational arithmetic instead of binary floating point"
+    because: "NF01 forbids float drift in balances; rational math keeps splits exactly balanced (TXN rules)"
+    rejected: "IEEE-754 doubles with rounding at display time"
+    accepted_loss: "slower arithmetic and more complex display-rounding rules for users"
+    revisit_when: "performance profiling shows rational math is a bottleneck on large ledgers"
+  D03:
+    decision: "Identify every persisted object by a GUID rather than sequential ids"
+    because: "NF02 requires stable identifiers across saves, merges and partial file edits"
+    rejected: "auto-increment row ids scoped to a table"
+    accepted_loss: "verbose 128-bit identifiers inside ledger files and scheme APIs"
+    revisit_when: "never expected; GUIDs are load-bearing for merge and reference stability"
+  D04:
+    decision: "Route mutations through an edit/commit cycle that runs scrub routines before persistence"
+    because: "NF03 centralizes data fixing (auto-scrubbing of imbalances, referential repair) in one commit path shared by UI and Scheme"
+    rejected: "write-through persistence on every field change"
+    accepted_loss: "callers must remember to commit; aborted edits leave in-memory dirty state"
+    revisit_when: "a second mutation path bypasses the commit cycle"
+data_model:
+  Account: {fields: [guid, name, type, parent, commodity, placeholder, hidden, reconcile_info], relations: [{to: Account, kind: many-to-one, via: parent}, {to: Commodity, kind: many-to-one, via: commodity}]}
+  Transaction: {fields: [guid, date_posted, date_entered, num, description, currency, splits], relations: [{to: Commodity, kind: many-to-one, via: currency}, {to: Split, kind: one-to-many, via: splits}]}
+  Split: {fields: [guid, account, amount, value, reconcile_flag, memo, action, payee], relations: [{to: Account, kind: many-to-one, via: account}]}
+  Commodity: {fields: [guid, symbol, name, fraction, quote_flag, smallest_fraction]}
+  Price: {fields: [guid, commodity, currency, value, date], relations: [{to: Commodity, kind: many-to-one, via: commodity}, {to: Commodity, kind: many-to-one, via: currency}]}
+  Lot: {fields: [guid, account, splits, price, date], relations: [{to: Account, kind: many-to-one, via: account}, {to: Price, kind: many-to-one, via: price}]}
+  ScheduledTransaction: {fields: [guid, name, enabled, template, recurrence, start_date, end_date, num_occurrences, auto_create, auto_create_notify, advance_creation_days, advance_reminder_days, instance_count], relations: [{to: Transaction, kind: one-to-many, via: template}]}
+  Budget: {fields: [guid, name, description, recurrence, num_periods], relations: [{to: BudgetCell, kind: one-to-many, via: guid}]}
+  BudgetCell: {fields: [account_guid, period_number, amount, note], relations: [{to: Account, kind: many-to-one, via: account_guid}]}
+contracts:
+  ledger_file_load:
+    kind: job
+    producer: "ledger file (XML or SQLite3 backend)"
+    consumers: [accounts, transactions, pricing, scheduling, budgets]
+    idempotency: "loading the same file with the same options yields the same in-memory objects; GUIDs make reloads stable (NF02, NF04)"
+    on_failure: "a corrupt or unreadable file aborts the load before any object is committed; the previous ledger state is untouched"
+    rules: [ACC-R01, TXN-R01, PRC-R01, SCH-R01, BUD-R01]
+  scheduled_transaction_generation:
+    kind: job
+    producer: scheduling
+    consumers: [transactions]
+    idempotency: "instance_count plus the occurrence bound make reruns generate each occurrence at most once (SCH-R05, SCH-R09)"
+    on_failure: "a failed occurrence aborts that generation run; the template and already-created instances remain committed"
+    rules: [SCH-R03, SCH-R05, SCH-R06, SCH-R08, SCH-R09]
+  scheme_automation_bridge:
+    kind: job
+    producer: "guile scheme runtime"
+    consumers: [accounts, transactions, pricing, scheduling, budgets]
+    idempotency: "scripts run inside the edit/commit cycle, so a rerun after commit sees committed state only (NF03)"
+    on_failure: "a script error rolls back the open edit; no partial commit reaches the ledger file"
+    rules: [ACC-R09, TXN-R09, SCH-R04]
+external:
+  - "ledger file (XML or SQLite3 backend)"
+  - "guile scheme runtime"
+  - "import/export file formats (QIF, OFX, CSV)"
+structure:
+  - "libgnucash/engine: account, transaction, commodity, price, lot, sched, budget objects and the edit/commit cycle"
+  - "libgnucash/backend: XML and SQLite3 persistence backends"
+  - "gnucash/ + gnucash-bin: GTK desktop application and CLI entry points"
+  - "scheme/ + bindings: Guile automation and report modules"

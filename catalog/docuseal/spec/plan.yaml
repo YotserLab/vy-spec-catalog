@@ -1,0 +1,163 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Ruby on Rails monolith (app/) with service objects; PostgreSQL via ActiveRecord"
+  database: "PostgreSQL"
+  jobs: "Sidekiq + Redis for async completion, PDF merge and webhook delivery (NF02)"
+  pdf: "Server-side PDF composition: result PDFs, combined documents and audit trail attachment"
+  frontend: "Rails views plus bundled JS for the signing portal (out of spec scope)"
+decisions:
+  D01:
+    decision: "Rails monolith with Sidekiq background jobs for completion and webhook work"
+    because: "Form completion must never block on PDF rendering; jobs give retries and backoff for free (NF02)"
+    rejected: "Synchronous PDF generation inside the signing request"
+    accepted_loss: "Completed submissions briefly lack final artifacts until jobs finish"
+    revisit_when: "Job latency becomes user-visible in the signing portal"
+  D02:
+    decision: "Snapshot template fields, schema, submitters and variables onto the submission at creation"
+    because: "Templates can change after send; signers must see the exact document they were invited to (SUB rules)"
+    rejected: "Live join to template tables at signing time"
+    accepted_loss: "Template fixes after send require resending or manual repair"
+    revisit_when: "Amend-in-place flows become a product requirement"
+  D03:
+    decision: "Outgoing webhooks signed with HMAC-SHA256 over timestamp.body, retried up to 12 times with exponential backoff"
+    because: "External consumers need replay-safe, verifiable delivery; backoff rides out receiver outages (NF01, NF03)"
+    rejected: "At-least-once fire-and-forget POSTs without signatures or dedup"
+    accepted_loss: "Receivers must dedupe on event uuid and tolerate out-of-order delivery"
+    revisit_when: "A queue-backed delivery guarantee (e.g. ordered per-account) is required"
+  D04:
+    decision: "Submitters authenticate via single-use slug links; no accounts for signers"
+    because: "Signing parties are external; slugs keep onboarding frictionless while tokens still scope access"
+    rejected: "Mandatory signer accounts and passwords"
+    accepted_loss: "Link leakage equals access; mitigated by expiration and per-submitter scoping"
+    revisit_when: "Enterprise customers require SSO-bound signer identity"
+data_model:
+  Template:
+    fields: ["id", "account_id", "author_id", "folder_id", "name", "slug", "source", "external_id", "shared_link", "fields", "schema", "submitters", "preferences", "archived_at", "created_at", "updated_at"]
+    relations:
+      - {to: TemplateFolder, kind: many-to-one, via: folder_id}
+      - {to: Submission, kind: one-to-many, via: template_id}
+      - {to: TemplateDocument, kind: one-to-many, via: template_id}
+  TemplateField:
+    fields: ["uuid", "submitter_uuid", "name", "type", "required", "readonly", "default_value", "preferences", "conditions", "areas", "options", "validation"]
+    relations:
+      - {to: TemplateSubmitterRole, kind: many-to-one, via: submitter_uuid}
+  TemplateSubmitterRole:
+    fields: ["uuid", "name", "order", "is_requester", "is_viewer-implicit"]
+    relations:
+      - {to: TemplateField, kind: one-to-many, via: submitter_uuid}
+  TemplateFolder:
+    fields: ["id", "account_id", "name", "parent_folder_id", "archived_at"]
+    relations:
+      - {to: TemplateFolder, kind: many-to-one, via: parent_folder_id}
+      - {to: TemplateFolder, kind: one-to-many, via: parent_folder_id}
+      - {to: Template, kind: one-to-many, via: folder_id}
+  TemplateDocument:
+    fields: ["attachment_uuid", "filename", "preview_images"]
+    relations: []
+  Submission:
+    fields: ["id", "account_id", "template_id", "created_by_user_id", "slug", "source", "submitters_order", "expire_at", "archived_at", "completed_at", "template_fields", "template_schema", "template_submitters", "variables", "preferences", "created_at", "updated_at"]
+    relations:
+      - {to: Template, kind: many-to-one, via: template_id}
+      - {to: Submitter, kind: one-to-many, via: submission_id}
+      - {to: SubmissionEvent, kind: one-to-many, via: submission_id}
+      - {to: SubmissionSnapshot, kind: one-to-one, via: submission_id}
+  Submitter:
+    fields: ["id", "submission_id", "account_id", "uuid", "slug", "name", "email", "phone", "external_id", "values", "preferences", "sent_at", "opened_at", "completed_at", "declined_at", "is_viewer-implicit", "created_at", "updated_at"]
+    relations:
+      - {to: Submission, kind: many-to-one, via: submission_id}
+      - {to: SubmissionEvent, kind: one-to-many, via: submitter_id}
+      - {to: CompletedSubmitter, kind: one-to-one, via: submitter_id}
+      - {to: CompletedDocument, kind: one-to-one, via: submitter_id}
+      - {to: SubmitterValues, kind: one-to-one, via: values}
+      - {to: VerificationSession, kind: one-to-one, via: submitter_id}
+  SubmissionSnapshot:
+    fields: ["template_fields", "template_schema", "template_submitters", "variables_schema"]
+    relations:
+      - {to: Submission, kind: many-to-one, via: submission_id}
+  SubmitterValues:
+    fields: ["field_uuid -> value map stored on Submitter.values"]
+    relations: []
+  CompletionContext:
+    fields: ["submitter_id", "is_last", "ip", "user_agent", "timezone"]
+    relations: []
+  VerificationSession:
+    fields: ["method", "2fa_email/2fa_sms", "phone_verified", "email_verified"]
+    relations: []
+  FormulaField:
+    fields: ["field_uuid", "formula expression evaluated against sibling values"]
+    relations: []
+  SubmissionEvent:
+    fields: ["id", "submission_id", "submitter_id", "event_type", "data", "ip", "ua", "event_timestamp", "created_at"]
+    relations:
+      - {to: Submission, kind: many-to-one, via: submission_id}
+      - {to: Submitter, kind: many-to-one, via: submitter_id}
+  CompletedSubmitter:
+    fields: ["submitter_id", "submission_id", "is_first", "sms_count", "verification_method", "completed_at"]
+    relations:
+      - {to: Submission, kind: many-to-one, via: submission_id}
+      - {to: Submitter, kind: many-to-one, via: submitter_id}
+  CompletedDocument:
+    fields: ["submitter_id", "sha256", "file fingerprint"]
+    relations:
+      - {to: Submitter, kind: many-to-one, via: submitter_id}
+  AuditTrailPDF:
+    fields: ["combined signed document with event log attachment"]
+    relations: []
+  SearchEntry:
+    fields: ["record_type", "record_id", "account_id", "tsvector for fulltext search"]
+    relations: []
+  WebhookUrl:
+    fields: ["id", "account_id", "url", "secret", "hmac_secret", "sha1", "events", "created_at", "updated_at"]
+    relations:
+      - {to: WebhookEvent, kind: one-to-many, via: webhook_url_id}
+  WebhookEvent:
+    fields: ["id", "webhook_url_id", "uuid", "event_type", "status", "response_code", "response_body", "attempts", "created_at"]
+    relations:
+      - {to: WebhookUrl, kind: many-to-one, via: webhook_url_id}
+  WebhookPayload:
+    fields: ["event_type", "timestamp", "data per record serializer"]
+    relations: []
+contracts:
+  public_api:
+    kind: http
+    producer: submissions
+    consumers: [api clients]
+    idempotency: "API-created submissions carry external_id for client-side dedup; slug links are single-use"
+    on_failure: "na: synchronous request/response"
+    rules: [SUB-R01, SUB-R04, SUB-R10]
+  signing_portal:
+    kind: http
+    producer: signing
+    consumers: [signers]
+    idempotency: "field values upsert by field_uuid; completion is guarded so last submitter triggers once"
+    on_failure: "na: synchronous request/response"
+    rules: [SGN-R01, SGN-R05, SGN-R09, SGN-R12]
+  completion_pipeline:
+    kind: job
+    producer: signing
+    consumers: [audit, submissions]
+    idempotency: "result PDFs and audit trails regenerate deterministically from stored values; reruns overwrite artifacts"
+    on_failure: "job retries; submission.completed webhook fires only after artifacts exist"
+    rules: [SGN-R10, SGN-R13, AUD-R01, SUB-R14]
+  webhook_delivery:
+    kind: job
+    producer: webhooks
+    consumers: [webhook endpoints]
+    idempotency: "WebhookEvent dedupes on uuid; receivers verify HMAC over timestamp.body (NF03)"
+    on_failure: "up to 12 exponential-backoff attempts (2^attempt minutes) then marked failed (NF01)"
+    rules: [WHK-R01, WHK-R04, WHK-R07, WHK-R10]
+  audit_event_capture:
+    kind: event
+    producer: signing
+    consumers: [audit]
+    idempotency: "one SubmissionEvent row per domain event with ip/ua; feeds SearchEntry indexing"
+    on_failure: "event write is part of the domain transaction; failure aborts the action"
+    rules: [AUD-R01, AUD-R04, AUD-R08]
+external:
+  - api clients
+  - signers
+  - webhook endpoints
+  - email delivery
+  - sms gateway
+  - object storage
+structure: "Rails app/ (models, services, controllers), Sidekiq workers, React signing assets"

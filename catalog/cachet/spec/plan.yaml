@@ -1,0 +1,143 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP Laravel application (2.4 branch): controllers, managers, repositories, Eloquent models"
+  database: "relational DB via Laravel database config: MySQL (default), PostgreSQL or SQLite"
+  frontend: "Blade templates for the public status page and the dashboard UI"
+  queue: "Laravel queue for notifications and scheduled jobs (sync driver by default)"
+  mail: "Laravel mail notifications via SMTP (MAIL_DRIVER) to subscribers"
+  api: "REST API v1 under /api/v1 with public reads and X-Cachet-Token writes"
+decisions:
+  D01:
+    decision: "Overall system status is computed on read from enabled components and unresolved incidents, not stored"
+    because: "a single aggregate can never drift from component truth; thresholds like major_outage_rate stay configurable (CMP-R02, CMP-R03, CMP-R04)"
+    rejected: "persisted status flag updated by every component change"
+    accepted_loss: "each status-page read recomputes the aggregation over components"
+    revisit_when: "status pages with thousands of components need cached aggregates"
+  D02:
+    decision: "Incident updates sync their status onto the parent incident and incident creation may silently update a linked component"
+    because: "the incident always reflects its latest update (INC-R03) and component changes caused by incidents do not spam subscribers (INC-R04, CMP-R07)"
+    rejected: "independent incident and component status lifecycles"
+    accepted_loss: "component status can change as a side effect of incident writes"
+    revisit_when: "operators need component status decoupled from incident updates"
+  D03:
+    decision: "Subscribers are email-identified, verified via a code, and notified only when verified"
+    because: "prevents spam to arbitrary addresses and keeps a per-component or global subscription model (SUB-R01, SUB-R03, SUB-R09)"
+    rejected: "unverified one-click subscriptions"
+    accepted_loss: "delivery depends on the subscriber completing email verification"
+    revisit_when: "additional channels (SMS, Slack) become first-class verified contacts"
+  D04:
+    decision: "API v1 reads are public while writes require the X-Cachet-Token header mapped to a user api_token"
+    because: "status data is meant to be consumed publicly while mutations stay authenticated (USR-R02, USR-R03, CMP-R12)"
+    rejected: "token required for all API access"
+    accepted_loss: "write endpoints must resolve and check the token on every request"
+    revisit_when: "fine-grained per-token scopes are needed"
+data_model:
+  Component:
+    fields: [id, name, description, link, status, enabled, order, groupId, tags, createdAt, updatedAt]
+    relations:
+      - {to: ComponentGroup, kind: many-to-one, via: groupId}
+      - {to: Incident, kind: one-to-many, via: Incident.componentId}
+      - {to: ScheduleComponent, kind: one-to-many, via: ScheduleComponent.componentId}
+      - {to: Subscription, kind: one-to-many, via: Subscription.componentId}
+  ComponentGroup:
+    fields: [id, name, order, collapsed]
+    relations:
+      - {to: Component, kind: one-to-many, via: groupId}
+  Incident:
+    fields: [id, name, status, message, visible, stickied, notifications, componentId, occurredAt, userId, deletedAt, createdAt]
+    relations:
+      - {to: Component, kind: many-to-one, via: componentId}
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: IncidentUpdate, kind: one-to-many, via: IncidentUpdate.incidentId}
+  IncidentUpdate:
+    fields: [id, incidentId, status, message, userId, createdAt]
+    relations:
+      - {to: Incident, kind: many-to-one, via: incidentId}
+      - {to: User, kind: many-to-one, via: userId}
+  IncidentTemplate:
+    fields: [id, name, slug, template]
+  Metric:
+    fields: [id, name, description, suffix, calcType, visibility, defaultValue]
+    relations:
+      - {to: MetricPoint, kind: one-to-many, via: MetricPoint.metricId}
+  MetricPoint:
+    fields: [id, metricId, value, counter, createdAt]
+    relations:
+      - {to: Metric, kind: many-to-one, via: metricId}
+  Schedule:
+    fields: [id, name, message, status, scheduledAt, completedAt, createdAt]
+    relations:
+      - {to: ScheduleComponent, kind: one-to-many, via: scheduleId}
+      - {to: Component, kind: many-to-many, via: ScheduleComponent}
+  ScheduleComponent:
+    fields: [scheduleId, componentId]
+    relations:
+      - {to: Schedule, kind: many-to-one, via: scheduleId}
+      - {to: Component, kind: many-to-one, via: componentId}
+  Subscriber:
+    fields: [id, email, phoneNumber, slackWebhookUrl, verifyCode, verifiedAt, global, createdAt]
+    relations:
+      - {to: Subscription, kind: one-to-many, via: Subscription.subscriberId}
+      - {to: Component, kind: many-to-many, via: "Subscription.componentId"}
+  Subscription:
+    fields: [id, subscriberId, componentId]
+    relations:
+      - {to: Subscriber, kind: many-to-one, via: subscriberId}
+      - {to: Component, kind: many-to-one, via: componentId}
+  User:
+    fields: [id, username, email, password, apiToken, level, createdAt]
+    relations:
+      - {to: Incident, kind: one-to-many, via: Incident.userId}
+      - {to: IncidentUpdate, kind: one-to-many, via: IncidentUpdate.userId}
+      - {to: Invite, kind: one-to-many, via: "Invite.email"}
+  Invite:
+    fields: [id, email, code, claimedAt, createdAt]
+    relations:
+      - {to: User, kind: many-to-one, via: "claimed email"}
+contracts:
+  public_status_api:
+    kind: http
+    producer: components
+    consumers: [incidents, metrics, schedules, public_visitors]
+    idempotency: "reads are side-effect free; repeated reads return the same aggregated status"
+    rules: [CMP-R02, CMP-R03, CMP-R04, CMP-R10, CMP-R12, SCH-R06, MET-R04]
+  write_api:
+    kind: http
+    producer: users
+    consumers: [components, incidents, schedules, metrics, subscribers, external_api_clients]
+    idempotency: "mutations authenticated via X-Cachet-Token; creates use natural keys where defined"
+    rules: [USR-R02, USR-R03, USR-R06, CMP-R12]
+  incident_notifications:
+    kind: event
+    producer: incidents
+    consumers: [subscribers, components]
+    idempotency: "notification emails deduplicated per subscriber per event (SUB-R05)"
+    on_failure: "notification failure does not roll back the incident; mail is queued and failures surface in logs (INC-R10, INC-R11)"
+    rules: [INC-R07, INC-R10, INC-R11, SUB-R05, SUB-R09]
+  component_status_events:
+    kind: event
+    producer: components
+    consumers: [incidents, subscribers]
+    idempotency: "status-changed events suppressed when the update is flagged silent (CMP-R06, CMP-R07)"
+    on_failure: "a failed notification does not revert the component status change"
+    rules: [CMP-R06, CMP-R07, CMP-R11, SUB-R05]
+  maintenance_notifications:
+    kind: event
+    producer: schedules
+    consumers: [subscribers]
+    idempotency: "in-progress schedules suppress subscriber notifications when configured (SCH-R04)"
+    on_failure: "schedule writes still succeed if notification dispatch fails; audit event already stored (SCH-R05)"
+    rules: [SCH-R04, SCH-R05, SUB-R09]
+  subscriber_verification:
+    kind: http
+    producer: subscribers
+    consumers: [email_subscribers]
+    idempotency: "subscribing with an existing email returns the existing subscriber (SUB-R01)"
+    rules: [SUB-R01, SUB-R02, SUB-R03, SUB-R06, SUB-R09]
+external:
+  - relational_database
+  - smtp_mail_server
+  - public_visitors
+  - external_api_clients
+  - email_subscribers
+structure: "Laravel app/Http/Controllers (Api, Dashboard, StatusPage), app/Models, resources/views (Blade), config/database.php"

@@ -1,0 +1,71 @@
+domain: transactions
+prefix: TX
+summary: MULTI/EXEC command queueing with WATCH optimistic locking, plus server-side Lua scripts and Redis Functions executing atomically.
+entities:
+  Transaction:
+  - client
+  - queued_commands
+  - watched_keys
+  LuaScript:
+  - sha1
+  - body
+  - effects_replicated
+  Function:
+  - library_name
+  - engine
+  - code
+states:
+  Transaction: idle -> watching -> queued -> executing | discarded
+permissions:
+  client:
+  - run_transactions
+  - run_scripts
+  - manage_functions
+rules:
+  TX-R01: MULTI opens a transaction that queues subsequent commands; EXEC runs them sequentially and atomically with no interleaving from other clients.
+  TX-R02: A command that fails to queue (unknown command, arity or syntax error) marks the transaction dirty and EXEC returns EXECABORT without running anything.
+  TX-R03: Runtime errors inside EXEC produce per-command error replies while the remaining queued commands still execute.
+  TX-R04: DISCARD empties the queue and exits MULTI; EXEC or DISCARD outside MULTI returns an error.
+  TX-R05: WATCH marks keys; if any watched key is modified before EXEC the transaction aborts and EXEC returns nil; UNWATCH clears the watch list.
+  TX-R06: Watched-key dirty tracking covers writes, expiry and FLUSH operations; nested MULTI is rejected with an error.
+  TX-R07: WATCH is not allowed inside MULTI; it must be issued before MULTI to take effect.
+  TX-R08: EVAL and EVALSHA run a Lua script atomically on the server; the script sees and modifies data without interleaving.
+  TX-R09: EVALSHA runs a cached script by SHA1; a missing script returns a NOSCRIPT error and the client must fall back to EVAL or SCRIPT LOAD.
+  TX-R10: SCRIPT LOAD caches a script, SCRIPT EXISTS checks cache presence, SCRIPT FLUSH clears it, and SCRIPT KILL terminates a running script on request.
+  TX-R11: By default scripts and functions propagate verbatim to replicas and AOF; effects-replication mode instead ships only the deterministic writes they produced.
+  TX-R12: FUNCTION LOAD registers a library of functions callable via FCALL/FCALL_RO; FUNCTION LIST, FUNCTION DELETE and FUNCTION DUMP/RESTORE manage them.
+  TX-R13: Blocking commands inside MULTI return immediately without blocking, as if they timed out.
+  TX-R14: A client disconnect discards its open transaction state.
+use_cases:
+  TX-UC01:
+    priority: P1
+    story: Client batches related writes atomically
+    rules: [TX-R01, TX-R02, TX-R03]
+    acceptance:
+    - Given MULTI then SET a 1 SET b 2 EXEC, when run, then both sets apply and EXEC returns [OK, OK]
+    - Given a queued command with wrong arity, when EXEC runs, then it returns EXECABORT and no queued command executes
+  TX-UC02:
+    priority: P1
+    story: Client guards a read-modify-write with WATCH
+    rules: [TX-R05, TX-R06, TX-R07]
+    acceptance:
+    - Given WATCH balance, when another client INCRs balance before EXEC, then EXEC returns nil and the client retries
+    - Given WATCH balance then UNWATCH, when the key changes, then EXEC proceeds normally
+  TX-UC03:
+    priority: P2
+    story: Client runs reusable server-side logic
+    rules: [TX-R08, TX-R09, TX-R10]
+    acceptance:
+    - Given SCRIPT LOAD of a counter script, when EVALSHA runs with missing cache, then it returns NOSCRIPT error
+    - Given a long-running script, when SCRIPT KILL arrives from another client, then the script aborts at the next Lua hook check
+  TX-UC04:
+    priority: P2
+    story: Client registers named functions
+    rules: [TX-R12]
+    acceptance:
+    - Given FUNCTION LOAD with a library, when FCALL myfunc runs, then the function executes and FCALL_RO enforces read-only
+edge_cases:
+- EXEC with a runtime error (e.g., INCR on a string) returns an error element but subsequent commands still run -> TX-R03
+- DISCARD after WATCH also clears watched keys -> TX-R05
+- Scripts calling write commands inside a read-only replica context are rejected -> TX-R08
+- FCALL_RO fails if the function attempts writes -> TX-R12

@@ -1,0 +1,237 @@
+domain: documents
+prefix: DOC
+summary: Unified invoice and bill entity with items, per-line and global discounts, five tax types, totals, history,
+  statuses, numbering, sharing and recurring templates.
+patterns: [state-machine, observer, embedded-queue, polymorphic-relation, soft-delete]
+pattern_details:
+  state-machine:
+    roles:
+      subject: App\Models\Document\Document
+      states: [draft, sent, received, viewed, partial, paid, cancelled]
+      guards: [App\Models\Document\Document::NOT_ACCRUED_STATUSES]
+      transitions: [MarkDocumentSent, MarkDocumentReceived, MarkDocumentCancelled]
+    evidence: ["app/Models/Document/Document.php", "app/Listeners/Document/"]
+    note: "Mark* listeners apply status transitions; paid and partial are derived from transactions only"
+  observer:
+    roles:
+      subjects: [Document, Transaction]
+      events: [DocumentCreated, DocumentMarkedSent, DocumentReceived, DocumentCancelled, PaymentReceived, TransactionsCounted]
+      listeners: [CreateDocumentCreatedHistory, IncreaseNextDocumentNumber, CreateDocumentTransaction, SendDocumentPaymentNotification]
+      dispatcher: App\Providers\Event
+    evidence: ["app/Providers/Event.php", "app/Events/Document/", "app/Listeners/Document/"]
+    note: "document lifecycle is broadcast as events and mapped to listeners in the event provider"
+  embedded-queue:
+    roles:
+      jobs: [CreateDocument, UpdateDocument, CreateDocumentItemsAndTotals, CreateDocumentHistory, SendDocument, CancelDocument, RestoreDocument]
+      base: [App\Abstracts\Job, App\Abstracts\JobShouldQueue]
+    evidence: ["app/Jobs/Document/", "app/Abstracts/JobShouldQueue.php"]
+    note: "every document mutation runs as a dispatched Job; JobShouldQueue implements ShouldQueue"
+  polymorphic-relation:
+    roles:
+      owners: [Document, Transaction]
+      target: App\Models\Common\Recurring
+      discriminator: recurable
+    evidence: ["app/Models/Document/Document.php", "app/Models/Common/Recurring.php"]
+    note: "recurring schedules attach via morphOne(recurable)/morphTo so one Recurring serves documents and transactions"
+  soft-delete:
+    roles:
+      trait: Illuminate\Database\Eloquent\SoftDeletes
+      applied_by: App\Abstracts\Model
+      models: [Document, DocumentItem, DocumentItemTax, DocumentTotal, DocumentHistory]
+    evidence: ["app/Abstracts/Model.php", "app/Models/Document/Document.php"]
+    note: "all models inherit SoftDeletes from the abstract Model; unique checks filter whereNull(deleted_at)"
+entities:
+  Document:
+  - id
+  - company_id
+  - type
+  - document_number
+  - order_number
+  - status
+  - issued_at
+  - due_at
+  - amount
+  - currency_code
+  - currency_rate
+  - discount_type
+  - discount_rate
+  - category_id
+  - contact_id
+  - contact_name
+  - contact_email
+  - parent_id
+  DocumentItem:
+  - id
+  - document_id
+  - item_id
+  - name
+  - sku
+  - quantity
+  - price
+  - tax
+  - discount_type
+  - discount_rate
+  - total
+  DocumentItemTax:
+  - id
+  - document_id
+  - document_item_id
+  - tax_id
+  - name
+  - amount
+  DocumentTotal:
+  - id
+  - document_id
+  - code
+  - name
+  - amount
+  - sort_order
+  DocumentHistory:
+  - id
+  - document_id
+  - status
+  - notify
+  - description
+  Recurring:
+  - id
+  - recurable
+  - frequency
+  - interval
+  - started_at
+  - status
+  - limit_by
+  - limit_count
+  - limit_date
+  - auto_send
+states:
+  Document: draft -> sent -> viewed -> partial -> paid | draft -> received -> partial -> paid | cancelled -> draft |
+    any accrued -> cancelled
+  Recurring: active -> ended | active -> completed
+permissions:
+  admin:
+  - create
+  - update
+  - duplicate
+  - cancel
+  - restore
+  - delete
+  - mark_sent
+  - mark_received
+  - add_payment
+  - share
+  - send_email
+  manager:
+  - create
+  - update
+  - duplicate
+  - cancel
+  - restore
+  - delete
+  - mark_sent
+  - mark_received
+  - add_payment
+  - share
+  - send_email
+  accountant:
+  - view
+  api_client:
+  - create
+  - update
+  - delete
+  portal_customer:
+  - view
+  - pay
+rules:
+  DOC-R01: Invoice, invoice-recurring, bill and bill-recurring are the document types; invoices map to customers and
+    income and bills map to vendors and expenses, including the matching contact, category and transaction types.
+  DOC-R02: document_number is unique among live documents of the same company and type; a submitted number already in
+    use is replaced by the next free number instead of failing.
+  DOC-R03: The document amount is always recomputed from items, taxes and totals, never taken from the request.
+  DOC-R04: The next number is the per-company number prefix plus the next counter padded to the configured digits,
+    and consuming it increments the counter.
+  DOC-R05: issued_at and due_at are required datetimes with issued_at before or equal to due_at.
+  DOC-R06: A discount is percentage capped at 100 or fixed capped at the discounted amount; a document discount
+    submitted without a type is stored and applied as fixed.
+  DOC-R07: Line taxes apply in a fixed order, with inclusive taxes extracted from the discounted price, fixed taxes
+    adding rate times quantity, normal taxes on the discounted net, withholding taxes subtracting and compound taxes
+    on the running total.
+  DOC-R08: A document line without an item id creates a catalog item using the line price as both sale and purchase
+    price.
+  DOC-R09: Statuses paid and partial are only ever derived from recorded transactions; writes that set them directly
+    are rejected for API callers.
+  DOC-R10: Marking sent or received does not override partial or paid, a zero-amount document marked that way becomes
+    paid, and viewed applies only from sent.
+  DOC-R11: Cancelling a document deletes its transactions and recurring schedule and sets status cancelled; it is
+    forbidden while any of its transactions is reconciled.
+  DOC-R12: Restoring a cancelled document sets its status back to draft.
+  DOC-R13: A recurring document is a template whose schedule clones it into a draft child with the next number on each
+    due date until the count or date limit is met, then the schedule completes.
+  DOC-R14: A schedule requires a frequency of daily, weekly, monthly or yearly, a custom one needs an interval of at
+    least 1, and a limit is either a count or a date.
+  DOC-R15: Updating a document with items rebuilds lines, taxes and totals, and when a paid amount exists the status
+    becomes paid once the new total is at or below it, otherwise partial.
+use_cases:
+  DOC-UC01:
+    priority: P1
+    story: Staff creates an invoice with items, taxes and a discount and sends it
+    rules:
+    - DOC-R01
+    - DOC-R02
+    - DOC-R03
+    - DOC-R04
+    - DOC-R06
+    - DOC-R07
+    - DOC-R10
+    acceptance:
+    - Given a draft invoice with two taxed items, when it is stored, then its amount equals the computed lines plus
+      taxes minus discounts regardless of any amount sent
+    - Given the next invoice number is INV-00042, when the invoice is created, then it takes INV-00042 and the counter
+      moves on
+    - Given a draft invoice, when it is marked sent, then its status becomes sent
+  DOC-UC02:
+    priority: P1
+    story: Staff collects payment until the invoice is paid
+    rules:
+    - DOC-R09
+    - TRX-R03
+    - TRX-R04
+    acceptance:
+    - Given a sent invoice of 100, when a payment of 60 is added, then the invoice status becomes partial
+    - Given the partial invoice, when a payment of 40 is added, then the invoice status becomes paid
+    - Given an API request writing status paid directly, when it is validated, then it is rejected
+  DOC-UC03:
+    priority: P1
+    story: Staff cancels an unpaid invoice and restores it
+    rules:
+    - DOC-R11
+    - DOC-R12
+    acceptance:
+    - Given a sent invoice with payments but none reconciled, when it is cancelled, then its transactions are deleted
+      and its status is cancelled
+    - Given a cancelled invoice, when it is restored, then its status is draft
+    - Given a document with a reconciled transaction, when cancel is requested, then it is rejected
+  DOC-UC04:
+    priority: P2
+    story: Staff schedules a monthly recurring invoice for a customer
+    rules:
+    - DOC-R13
+    - DOC-R14
+    acceptance:
+    - Given an invoice-recurring template with frequency monthly and a limit of 12 runs, when the daily check reaches
+      a due date, then a draft invoice child is created with the next number
+    - Given the template already produced 12 children, when the check runs, then its status becomes completed and no
+      new child is created
+  DOC-UC05:
+    priority: P2
+    story: Staff edits a partially paid invoice to a lower total
+    rules:
+    - DOC-R15
+    acceptance:
+    - Given a partial invoice with 60 already paid, when its total is edited down to 50, then its status becomes paid
+    - Given the same invoice, when its total is edited to 80, then its status stays partial
+edge_cases:
+- Two invoices are created concurrently for the same number -> CMP-R08, NF03
+- A contact email has no mail server so the invoice is never notified -> RPT-R07
+- A percentage discount on lines with inclusive taxes needs the inclusive difference correction -> DOC-R07
+- A portal visitor opens a signed invoice link so the document flips to viewed only from sent -> DOC-R10
+- A paid invoice is edited above the paid amount -> DOC-R15

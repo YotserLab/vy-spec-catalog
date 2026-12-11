@@ -1,0 +1,100 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+domain: routing
+prefix: RTR
+summary: Route execution to endpoints - primary/secondary routes, HTTP/TCP/TLS/Kafka transports, path
+  transforms, auth forwarding, TLS keystore and mediator responses.
+patterns: [strategy, adapter]
+pattern_details:
+  strategy:
+    roles:
+      context: executeRoute
+      strategy: route transport
+      impls: [sendHttpRequest, sendKafkaRequest]
+    evidence: ["src/middleware/router.js"]
+    note: "requestDelegate picks sendKafkaRequest for route.type kafka, otherwise sendHttpRequest"
+  adapter:
+    roles:
+      adapter: [TcpAdapter, KafkaProducerManager]
+      adaptee: [tcp/tls sockets, kafkajs producer]
+      target: [HTTP-style route response]
+    evidence: ["src/tcpAdapter.js", "src/kafkaProducerManager.js", "src/middleware/router.js"]
+    note: "TCP/TLS listeners and Kafka producers adapt non-HTTP transports into the routed request flow"
+entities:
+  Route:
+  - id
+  - name
+  - type
+  - status
+  - secured
+  - host
+  - port
+  - path
+  - path_transform
+  - primary
+  - username
+  - password
+  - forward_auth_header
+  - wait_primary_response
+  - status_codes_check
+  - kafka_client_id
+  - kafka_topic
+  Keystore:
+  - id
+  - key
+  - cert
+  - ca
+states:
+  Route: "enabled -> disabled"
+permissions:
+  admin: [manage_routes, manage_keystore]
+  operator: [view_routes]
+rules:
+  RTR-R01: A channel may contain multiple routes but at most one enabled primary route; more than one
+    primary aborts the transaction with an error.
+  RTR-R02: The primary route's response is returned to the caller; non-primary routes are fire-and-store
+    and their responses are recorded on the transaction without affecting the client response.
+  RTR-R03: Routes flagged wait_primary_response execute only after the primary route completes and only
+    when the primary status matches the route's status_codes_check list (supports wildcard like 5xx).
+  RTR-R04: Route types are http (default), tcp, tls and kafka; kafka routes publish to a configured topic
+    via a kafka client id.
+  RTR-R05: A route path may be transformed by path_transform rules before forwarding; the query string is
+    always preserved.
+  RTR-R06: The incoming authorization header is stripped before forwarding unless the route sets
+    forward_auth_header; routes may carry their own basic-auth username/password.
+  RTR-R07: TLS client certificates and CA certificates come from the keystore; routes can reference a
+    specific CA cert for mutual TLS.
+  RTR-R08: A route may be marked secured requiring client certificate authentication.
+  RTR-R09: A downstream mediator may respond with content-type application/json+openhim containing a
+    response object, orchestrations and properties; the mediator-supplied status overrides the computed
+    transaction status.
+  RTR-R10: Internal server errors on the primary route set auto-retry eligibility and record the error
+    on the transaction; non-primary route errors are stored per-route without failing the client call.
+  RTR-R11: Set-Cookie headers from downstream responses are propagated to the client with cookie
+    attributes preserved; redirect Location headers are honored for 3xx statuses.
+  RTR-R12: The X-OpenHIM-TransactionID header is echoed back on responses when present on the request.
+use_cases:
+  RTR-UC01:
+    priority: P1
+    story: Request fans out to a primary service and audit secondary services
+    rules: [RTR-R02, RTR-R03]
+    acceptance:
+      - "Given a channel with one primary and secondary routes, when a request arrives, then the primary
+        response is returned to the client while secondary responses are stored on the transaction"
+  RTR-UC02:
+    priority: P2
+    story: Downstream mediator controls transaction status and orchestrations
+    rules: [RTR-R09]
+    acceptance:
+      - "Given a primary route returning application/json+openhim, when the mediator body includes a
+        status, then the transaction adopts that status and stores the orchestrations"
+  RTR-UC03:
+    priority: P3
+    story: Route forwards to a Kafka topic instead of HTTP
+    rules: [RTR-R04]
+    acceptance:
+      - "Given a kafka-type route, when executed, then the request is published to the configured topic
+        through the kafka producer manager"
+edge_cases:
+  - "Channel with two primary routes -> RTR-R01"
+  - "Authorization header forwarded unintentionally -> RTR-R06"
+  - "wait_primary_response route on non-matching status -> RTR-R03"

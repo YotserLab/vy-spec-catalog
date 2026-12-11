@@ -1,0 +1,118 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  runtime: "PHP (>=8.x) with the extensions declared in composer.json"
+  framework: "custom Grav core built on Symfony Cache, Yaml and HttpFoundation components"
+  storage: "file-based: pages as markdown files with YAML frontmatter in folders, YAML config, no database"
+  templating: "Twig for page templates and blueprint-driven forms"
+  package_manager: "GPM installs plugins and themes from validated zip archives"
+  cache: "compiled YAML config and page cache under cache/, rebuilt only when sources change"
+decisions:
+  D01:
+    decision: "Store pages as folders of markdown files with YAML frontmatter instead of database rows"
+    because: "content stays git-friendly and editable outside the CMS, and no database server is required to run"
+    rejected: "a relational database as the content store"
+    accepted_loss: "no relational queries over content; listings depend on the compiled cache"
+    revisit_when: "when a deployment needs content volumes beyond what the filesystem cache model handles"
+  D02:
+    decision: "Layer YAML configuration through blueprint-typed schemas and compile it into a cached object"
+    because: "defaults, system and site layers merge per dot-notation key while blueprints keep config keys typed and validated"
+    rejected: "hard-coded configuration constants or untyped config arrays"
+    accepted_loss: "raw file edits bypass blueprint validation"
+    revisit_when: "when config surface grows beyond what blueprint schemas can express"
+  D03:
+    decision: "Use blueprints to drive both validation and the admin form from a single schema"
+    because: "one field definition produces validation rules, defaults and the editing UI, including authorization hooks"
+    rejected: "separate validation and form definitions that can drift apart"
+    accepted_loss: "admin editing depends on the separate admin plugin implementing the blueprint form"
+    revisit_when: "na: core contract stable across releases"
+  D04:
+    decision: "Gate Twig inside frontmatter behind a security check"
+    because: "NF02 requires unsafe Twig in frontmatter to be explicitly enabled, limiting template injection from content authors"
+    rejected: "always allowing Twig in frontmatter"
+    accepted_loss: "some dynamic frontmatter use cases need the option enabled"
+    revisit_when: "na: security gate is the shipped behavior"
+data_model:
+  Page:
+    fields: [folder, file, title, slug, route, order, visible, published, publish_date, unpublish_date, date, template, language, taxonomy, media_order]
+    relations:
+      - {to: PageHeader, kind: one-to-one, via: file}
+      - {to: TaxonomyItem, kind: many-to-many, via: taxonomy}
+  PageHeader:
+    fields: [frontmatter, markdown]
+  Blueprint:
+    fields: [name, form, extends, import, scope, trusted]
+    relations:
+      - {to: Blueprint, kind: many-to-one, via: extends}
+      - {to: BlueprintField, kind: one-to-many, via: form}
+  BlueprintField:
+    fields: [type, label, default, validate, options, fields]
+    relations:
+      - {to: BlueprintField, kind: one-to-many, via: fields}
+  MediaFile:
+    fields: [filename, folder, type, size, order, metadata]
+    relations:
+      - {to: Page, kind: many-to-one, via: folder}
+      - {to: MediaMedium, kind: one-to-one, via: filename}
+  MediaMedium:
+    fields: [path, meta_file, width, height, variants]
+  TaxonomyType:
+    fields: [name, templates]
+    relations:
+      - {to: TaxonomyItem, kind: one-to-many, via: name}
+  TaxonomyItem:
+    fields: [taxonomy, key, label, page_count]
+    relations:
+      - {to: TaxonomyType, kind: many-to-one, via: taxonomy}
+  Package:
+    fields: [name, type, version, author, dependencies, grav_compatibility, enabled, path]
+    relations:
+      - {to: Package, kind: many-to-many, via: dependencies}
+  RemotePackage:
+    fields: [name, version, source, dependencies]
+  ConfigEntry:
+    fields: [key, value, source, type]
+  ConfigFile:
+    fields: [path, scope, checksum, timestamp]
+contracts:
+  gpm_package_install:
+    kind: job
+    producer: GPM package repository
+    consumers: [packages]
+    idempotency: "reinstalling the same version is a no-op; updates compare versions before upgrading in place"
+    on_failure: "unsafe archives, unmet dependencies or incompatible Grav versions are refused and leave no partial package directory"
+    rules: [PKG-R02, PKG-R03, PKG-R05, PKG-R08]
+  page_render:
+    kind: screen
+    producer: pages
+    consumers: [site visitor browser]
+    idempotency: "page output is derived from file contents and compiled cache; repeated requests render the same result"
+    rules: [PAG-R03, PAG-R08, PAG-R11]
+  media_variant_serving:
+    kind: http
+    producer: media
+    consumers: [site visitor browser]
+    idempotency: "variant generation never modifies originals; variants are cached and served with cache headers"
+    rules: [MED-R04, MED-R05, MED-R06]
+  taxonomy_index_rebuild:
+    kind: job
+    producer: taxonomy
+    consumers: [pages]
+    idempotency: "rebuilding the index from published pages yields the same term set for the same content"
+    on_failure: "a failed rebuild keeps the previous index until the next cache invalidation"
+    rules: [TAX-R02, TAX-R06]
+  config_compile:
+    kind: job
+    producer: config
+    consumers: [pages, blueprints, taxonomy]
+    idempotency: "merged config compiles to the same cached object while source checksums and timestamps are unchanged"
+    on_failure: "an unchanged checksum skips recompilation; a failed compile falls back to the last cached config"
+    rules: [CFG-R01, CFG-R03]
+external:
+  - GPM package repository
+  - site visitor browser
+  - admin panel plugin
+structure:
+  - "system/ (Grav core classes)"
+  - "system/src/Grav/ (namespaced core)"
+  - "user/ (pages, config, data, plugins, themes)"
+  - "cache/ and tmp/ (compiled cache)"

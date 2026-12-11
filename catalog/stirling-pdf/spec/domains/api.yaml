@@ -1,0 +1,70 @@
+domain: api
+prefix: API
+summary: HTTP surface for PDF tools — multipart upload, sync/async execution, file and zip responses, ProblemDetail errors, upload limits and temp file lifecycle.
+patterns: [embedded-queue, state-machine]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: JobQueue
+      worker: JobExecutorService
+      job: Job
+    evidence: ["app/common/src/main/java/stirling/software/common/service/JobQueue.java", "app/common/src/main/java/stirling/software/common/service/JobExecutorService.java"]
+    note: "async jobs queued and executed inside the Spring app with dynamic sizing based on system resources"
+  state-machine:
+    roles:
+      context: Job
+      states: [queued, running, completed, failed]
+    evidence: ["app/common/src/main/java/stirling/software/common/service/JobExecutorService.java"]
+    note: "async job lifecycle tracked with status transitions"
+entities:
+  Job: [id, tool, owner, status, progress, result, error, createdAt]
+  InputFile: [filename, size, contentType, storagePath]
+states:
+  Job: "queued -> running -> completed | failed"
+permissions:
+  user: [run_tool, poll_job, list_endpoints]
+  api_client: [run_tool, poll_job, run_pipeline]
+  admin: [configure, enable_disable_tools]
+rules:
+  API-R01: Tool endpoints accept multipart/form-data uploads carrying one or more files plus operation parameters as form fields; endpoints are grouped under /api/v1 by tool family.
+  API-R02: A request with ?async=true is handed to the job executor which may queue, retry with exponential back-off and enforce a timeout; without async the call runs synchronously.
+  API-R03: Async job progress is tracked in the task manager and polled via GET /api/v1/general/job/{id}.
+  API-R04: An operation producing a single output file responds with that file directly; multiple outputs are packaged into a zip archive.
+  API-R05: All errors are returned as RFC 7807 ProblemDetail JSON with type, localized title and HTTP status; each failure category maps to a fixed status.
+  API-R06: Wrong or missing password on a protected input maps to HTTP 400; compliance failures and unrepairable PDFs map to 422; missing external binaries map to 503.
+  API-R07: Upload size is bounded by one limit applied to both multipart max-file-size and max-request-size, default 2000MB, configured by settings.yml, SYSTEM_MAXFILESIZE/SYSTEMFILEUPLOADLIMIT or SPRING_SERVLET_MULTIPART_MAX_FILE_SIZE with the Spring property taking precedence.
+  API-R08: Inputs and intermediates are managed temp files tracked by a temp file manager, deleted once the response is built and periodically swept by age.
+  API-R09: Client-supplied filenames are sanitized (path components removed) before being used to name outputs.
+  API-R10: Every tool declares its arity (single/multi input and output) and accepted file extensions as metadata consumed by the UI, pipelines and OpenAPI docs.
+use_cases:
+  API-UC01:
+    priority: P1
+    story: User runs a PDF tool synchronously and downloads the result
+    rules: [API-R01, API-R04, API-R08]
+    acceptance:
+      - "Given a valid PDF upload to a merge endpoint, when the call succeeds, then the response body is the merged PDF file"
+      - "Given a tool producing three outputs, when the call succeeds, then the response is a zip containing the three files"
+  API-UC02:
+    priority: P1
+    story: Client submits a long-running tool as an async job and polls progress
+    rules: [API-R02, API-R03]
+    acceptance:
+      - "Given ?async=true on a heavy operation, when the job is accepted, then a job id is returned and progress is available at /api/v1/general/job/{id}"
+      - "Given an async job that fails, when polled, then the job reports a failed status with the error"
+  API-UC03:
+    priority: P1
+    story: Client sends an invalid or oversized upload and receives a structured error
+    rules: [API-R05, API-R06, API-R07]
+    acceptance:
+      - "Given a non-PDF file to a PDF-only endpoint, when processed, then a ProblemDetail error with a 4xx status is returned"
+      - "Given an upload above the configured limit, when the request arrives, then it is rejected with MaxUploadSizeExceeded mapped to a ProblemDetail response"
+  API-UC04:
+    priority: P2
+    story: Pipeline caller chains operations through the same endpoint surface
+    rules: [API-R01, API-R10]
+    acceptance:
+      - "Given a pipeline step naming an operation with invalid parameters, when validated, then the step is rejected as an invalid operation"
+edge_cases:
+  - "Upload exactly at the multipart limit boundary -> API-R07"
+  - "Async job times out mid-execution -> API-R02"
+  - "Password-protected input submitted without credentials -> API-R06"

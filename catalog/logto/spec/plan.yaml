@@ -1,0 +1,166 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "TypeScript Node.js pnpm monorepo; packages/core serves the OIDC/CIAM API, packages/schemas owns the data layer, packages/connectors abstracts IdPs"
+  database: "PostgreSQL reached through per-tenant database roles under row-level security (packages/schemas)"
+  frontend: "React admin console (packages/console) plus account and experience end-user apps"
+  protocols: "OIDC provider issuing tokens; SAML application support; connector framework for social and enterprise IdPs"
+  jobs: "packages/job-queue for scheduled work such as token cleanup and quota resets"
+decisions:
+  D01:
+    decision: "Tenant isolation is enforced by per-tenant database roles with row-level security"
+    because: "tenant-owned configuration and identity relations must be isolated at the database level, not only in API filters (NF01)"
+    rejected: "a single shared database role with application-level tenant filters"
+    accepted_loss: "queries are planned under RLS, which constrains index choices"
+    revisit_when: "tenant count makes per-role connection overhead the bottleneck"
+  D02:
+    decision: "Sign-in methods are modeled as pluggable connectors with validated configs and optional token storage"
+    because: "social, email, SMS and enterprise providers differ only in protocol details behind one lifecycle (CON-R01, NF03)"
+    rejected: "bespoke per-provider sign-in flows in the core"
+    accepted_loss: "connector configuration surface is large and must stay masked in responses"
+    revisit_when: "provider quirks exceed what connector config can express"
+  D03:
+    decision: "Authorization is modeled as role-scope-resource relations in relational tables"
+    because: "tenant roles, machine-client grants and organization roles compose through the same grant graph (NF02, RBAC-R04)"
+    rejected: "flat permission strings evaluated in application code"
+    accepted_loss: "authorization checks need several joins per request"
+    revisit_when: "authorization latency becomes a hot path"
+  D04:
+    decision: "Connector secrets and token-storage secrets stay server-side and are masked in API responses"
+    because: "connector configs carry credentials that must never round-trip to clients (NF03)"
+    rejected: "returning raw factory config to the admin console"
+    accepted_loss: "secret rotation requires connector reconfiguration flows"
+    revisit_when: "a secrets-manager integration is adopted"
+data_model:
+  Connector:
+    fields: [tenantId, id, connectorId, type, config, metadata, syncProfile, enableTokenStorage]
+    relations:
+    - {to: ConnectorFactory, kind: many-to-one, via: connectorId}
+    - {to: OrganizationJitSsoConnector, kind: one-to-many, via: id}
+  ConnectorFactory:
+    fields: [connectorId, type, isStandard, isDemo, configGuard]
+    relations:
+    - {to: Connector, kind: one-to-many, via: connectorId}
+  Organization:
+    fields: [tenantId, id, name, description, customData, isMfaRequired, isTrustedDeviceAllowed, branding]
+    relations:
+    - {to: OrganizationUserRelation, kind: one-to-many, via: organizationId}
+    - {to: OrganizationRoleUserRelation, kind: one-to-many, via: organizationId}
+    - {to: OrganizationJitEmailDomain, kind: one-to-many, via: organizationId}
+    - {to: OrganizationJitRole, kind: one-to-many, via: organizationId}
+    - {to: OrganizationJitSsoConnector, kind: one-to-many, via: organizationId}
+  OrganizationRole:
+    fields: [tenantId, id, name, type, description]
+    relations:
+    - {to: OrganizationRoleUserRelation, kind: one-to-many, via: organizationRoleId}
+    - {to: OrganizationJitRole, kind: one-to-many, via: organizationRoleId}
+  OrganizationScope:
+    fields: [tenantId, id, name, description]
+    relations: []
+  OrganizationUserRelation:
+    fields: [tenantId, organizationId, userId]
+    relations:
+    - {to: Organization, kind: many-to-one, via: organizationId}
+  OrganizationRoleUserRelation:
+    fields: [tenantId, organizationId, organizationRoleId, userId]
+    relations:
+    - {to: Organization, kind: many-to-one, via: organizationId}
+    - {to: OrganizationRole, kind: many-to-one, via: organizationRoleId}
+  OrganizationJitEmailDomain:
+    fields: [tenantId, organizationId, emailDomain]
+    relations:
+    - {to: Organization, kind: many-to-one, via: organizationId}
+  OrganizationJitRole:
+    fields: [tenantId, organizationId, organizationRoleId]
+    relations:
+    - {to: Organization, kind: many-to-one, via: organizationId}
+    - {to: OrganizationRole, kind: many-to-one, via: organizationRoleId}
+  OrganizationJitSsoConnector:
+    fields: [tenantId, organizationId, ssoConnectorId]
+    relations:
+    - {to: Organization, kind: many-to-one, via: organizationId}
+    - {to: Connector, kind: many-to-one, via: ssoConnectorId}
+  Role:
+    fields: [tenantId, id, name, type, isDefault, description]
+    relations:
+    - {to: UserRoleRelation, kind: one-to-many, via: roleId}
+    - {to: ApplicationRoleRelation, kind: one-to-many, via: roleId}
+    - {to: RoleScopeRelation, kind: one-to-many, via: roleId}
+  Resource:
+    fields: [tenantId, id, name, indicator]
+    relations:
+    - {to: Scope, kind: one-to-many, via: resourceId}
+  Scope:
+    fields: [tenantId, id, resourceId, name, description]
+    relations:
+    - {to: Resource, kind: many-to-one, via: resourceId}
+    - {to: RoleScopeRelation, kind: one-to-many, via: scopeId}
+  UserRoleRelation:
+    fields: [tenantId, userId, roleId]
+    relations:
+    - {to: Role, kind: many-to-one, via: roleId}
+  ApplicationRoleRelation:
+    fields: [tenantId, applicationId, roleId]
+    relations:
+    - {to: Role, kind: many-to-one, via: roleId}
+  RoleScopeRelation:
+    fields: [tenantId, roleId, scopeId]
+    relations:
+    - {to: Role, kind: many-to-one, via: roleId}
+    - {to: Scope, kind: many-to-one, via: scopeId}
+  SignInExperience:
+    fields: [tenantId, id, color, branding, languageInfo, signUp, signIn, socialSignIn, socialSignInConnectorTargets, signInMode, mfa, adaptiveMfa, sentinelPolicy, verificationCodePolicy, passwordExpiration, usernamePolicy]
+    relations:
+    - {to: SignUpConfig, kind: one-to-one, via: tenantId}
+    - {to: SignInMethod, kind: one-to-one, via: tenantId}
+    - {to: MfaConfig, kind: one-to-one, via: tenantId}
+    - {to: PasswordExpirationPolicy, kind: one-to-one, via: tenantId}
+  SignUpConfig:
+    fields: [identifiers, password, verify, secondaryIdentifiers]
+    relations:
+    - {to: SignInExperience, kind: one-to-one, via: tenantId}
+  SignInMethod:
+    fields: [identifier, password, verificationCode, isPasswordPrimary]
+    relations:
+    - {to: SignInExperience, kind: one-to-one, via: tenantId}
+  MfaConfig:
+    fields: [factors, policy, organizationRequiredMfaPolicy, verificationCodeEnrollment]
+    relations:
+    - {to: SignInExperience, kind: one-to-one, via: tenantId}
+  PasswordExpirationPolicy:
+    fields: [enabled, validPeriodDays, enabledAt]
+    relations:
+    - {to: SignInExperience, kind: one-to-one, via: tenantId}
+contracts:
+  oidc_token_issuance:
+    kind: http
+    producer: signin
+    consumers: [oidc_relying_party]
+    idempotency: "authorization-code and refresh-token exchanges are single-use; replayed codes are rejected (SIE-R01, SIE-R06)"
+    rules: [SIE-R01, SIE-R03, SIE-R05, SIE-R06, SIE-R13]
+  connector_token_exchange:
+    kind: http
+    producer: connectors
+    consumers: [social_idps, enterprise_idps]
+    idempotency: "connector callbacks carry state nonces so retried or replayed callbacks are rejected (CON-R04, CON-R07)"
+    rules: [CON-R01, CON-R04, CON-R07, CON-R10, CON-R12]
+  management_api:
+    kind: http
+    producer: rbac
+    consumers: [management_api_clients]
+    idempotency: "management calls are REST mutations scoped by API key permissions; retries apply the same validation (RBAC-R08, RBAC-R11)"
+    rules: [RBAC-R01, RBAC-R04, RBAC-R08, RBAC-R11, RBAC-R12]
+  organization_jit_provisioning:
+    kind: event
+    producer: organizations
+    consumers: [rbac]
+    idempotency: "JIT membership and role grants are keyed by organizationId+userId so repeat sign-ins do not duplicate relations (ORG-R05, ORG-R08)"
+    on_failure: "a failed JIT grant denies organization access for that session without partially creating membership (ORG-R06, ORG-R10)"
+    rules: [ORG-R02, ORG-R05, ORG-R06, ORG-R08, ORG-R10, ORG-R14]
+  mfa_challenges:
+    kind: http
+    producer: signin
+    consumers: [mfa_providers]
+    idempotency: "verification codes are single-use with expiry; resubmission of a consumed code fails (SIE-R09, SIE-R11)"
+    rules: [SIE-R08, SIE-R09, SIE-R10, SIE-R11, SIE-R15]
+external: [oidc_relying_party, social_idps, enterprise_idps, mfa_providers, management_api_clients]
+structure: "pnpm monorepo: packages/{core,schemas,connectors,console,account,experience,cli,job-queue,shared}; end-user-flows/ docs; Dockerfile + docker-compose"

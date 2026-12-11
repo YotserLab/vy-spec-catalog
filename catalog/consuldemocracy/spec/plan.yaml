@@ -1,0 +1,279 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Ruby on Rails 8 modular monolith"
+  database: "PostgreSQL (pg gem) with acts_as_paranoid soft deletes"
+  jobs: "delayed_job_active_record background jobs"
+  auth: "Devise + OmniAuth sign-in, CanCanCan ability authorization"
+  api: "REST controllers plus GraphQL endpoint"
+  frontend: "server-rendered Rails views with external JS modules"
+decisions:
+  D01:
+    decision: "Single Rails monolith with PostgreSQL shared across tenants"
+    because: "ORG-R01 scopes all tenant data inside one database; rejected a service per tenant; accepted_loss: vertical scaling ceiling; revisit_when: tenant count or traffic demands sharding"
+    rejected: "per-tenant service splits"
+    accepted_loss: "all tenants share one database and deploy"
+    revisit_when: "tenant scale outgrows vertical scaling"
+  D02:
+    decision: "Soft-delete moderated content via acts_as_paranoid hidden_at"
+    because: "NF01, PRP-R01 and MOD-R04 keep hidden records recoverable for moderation and audit; rejected hard deletes; accepted_loss: storage growth; revisit_when: retention policy demands purging"
+    rejected: "hard deletion of moderated content"
+    accepted_loss: "hidden rows accumulate until purged"
+    revisit_when: "data-retention rules require physical deletion"
+  D03:
+    decision: "Counter-cached vote scores recalculated synchronously before save"
+    because: "NF02, PRP-R08 and COM-R04 keep confidence_score, hot_score and comments_count consistent on write; rejected async-only recounts; accepted_loss: write-time computation cost; revisit_when: vote volume makes recounts expensive"
+    rejected: "asynchronous-only score recomputation"
+    accepted_loss: "every vote write recomputes aggregates"
+    revisit_when: "write volume makes synchronous scoring costly"
+  D04:
+    decision: "Three-level civic verification via census providers, SMS and letter codes"
+    because: "PAR-R04 through PAR-R09 gate participation on residence, phone and document checks; rejected social-login-only identity; accepted_loss: dependency on external census and messaging providers; revisit_when: verification regulation changes"
+    rejected: "social-login-only identity verification"
+    accepted_loss: "verification depends on external providers"
+    revisit_when: "civic verification rules change"
+data_model:
+  Budget:
+    fields: ["id: uuid", "name: translated", "description: translated", "published: bool", "phase: enum", "currency_symbol: string", "voting_style: enum", "slug: string", "related_type: string", "related_id: uuid"]
+    relations:
+      - {to: Phase, kind: one-to-many, via: budget_id}
+      - {to: Investment, kind: one-to-many, via: budget_id}
+      - {to: Group, kind: one-to-many, via: budget_id}
+      - {to: Ballot, kind: one-to-many, via: budget_id}
+      - {to: Poll, kind: one-to-many, via: budget_id}
+  Phase:
+    fields: ["budget_id: uuid", "kind: enum", "name: string", "description: string", "starts_at: timestamp", "ends_at: timestamp", "enabled: bool", "next_phase_id: uuid", "prev_phase_id: uuid"]
+    relations:
+      - {to: Budget, kind: many-to-one, via: budget_id}
+      - {to: Phase, kind: many-to-one, via: next_phase_id}
+      - {to: Phase, kind: many-to-one, via: prev_phase_id}
+  Investment:
+    fields: ["budget_id: uuid", "title: translated", "description: translated", "price: decimal", "feasibility: enum", "valuation_finished: bool", "selected: bool", "winner: bool", "comments_count: int"]
+    relations:
+      - {to: Budget, kind: many-to-one, via: budget_id}
+      - {to: BallotLine, kind: one-to-many, via: investment_id}
+      - {to: Comment, kind: one-to-many, via: commentable_id}
+  Group:
+    fields: ["budget_id: uuid", "name: string"]
+    relations:
+      - {to: Budget, kind: many-to-one, via: budget_id}
+      - {to: Heading, kind: one-to-many, via: group_id}
+  Heading:
+    fields: ["group_id: uuid", "name: string", "price: decimal"]
+    relations:
+      - {to: Group, kind: many-to-one, via: group_id}
+      - {to: BallotLine, kind: one-to-many, via: heading_id}
+      - {to: Ballot, kind: one-to-many, via: heading_id}
+  Ballot:
+    fields: ["budget_id: uuid", "user_id: uuid", "heading_id: uuid", "casted_offline: bool", "poll_ballot_id: uuid", "booth_assignment_id: uuid"]
+    relations:
+      - {to: Budget, kind: many-to-one, via: budget_id}
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Heading, kind: many-to-one, via: heading_id}
+      - {to: BoothAssignment, kind: many-to-one, via: booth_assignment_id}
+      - {to: BallotLine, kind: one-to-many, via: ballot_id}
+  BallotLine:
+    fields: ["ballot_id: uuid", "investment_id: uuid", "heading_id: uuid"]
+    relations:
+      - {to: Ballot, kind: many-to-one, via: ballot_id}
+      - {to: Investment, kind: many-to-one, via: investment_id}
+      - {to: Heading, kind: many-to-one, via: heading_id}
+  Comment:
+    fields: ["id: uuid", "commentable_type: string", "commentable_id: uuid", "user_id: uuid", "parent_id: uuid", "body: translated", "valuation: bool", "administrator_id: uuid", "moderator_id: uuid", "hidden_at: timestamp", "ignored_flag_at: timestamp", "confirmed_hide_at: timestamp", "flags_count: int", "cached_votes_up: int", "cached_votes_down: int", "confidence_score: decimal", "comments_count: int"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Comment, kind: many-to-one, via: parent_id}
+      - {to: Flag, kind: one-to-many, via: flaggable_id}
+      - {to: Proposal, kind: many-to-one, via: commentable_id}
+      - {to: Poll, kind: many-to-one, via: commentable_id}
+  Flag:
+    fields: ["id: uuid", "user_id: uuid", "flaggable_type: string", "flaggable_id: uuid"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: FlaggableResource, kind: many-to-one, via: flaggable_id}
+  FlaggableResource:
+    fields: ["flags_count: int", "hidden_at: timestamp", "ignored_flag_at: timestamp", "confirmed_hide_at: timestamp"]
+    relations:
+      - {to: Flag, kind: one-to-many, via: flaggable_id}
+  Activity:
+    fields: ["user_id: uuid", "action: enum", "subject_type: string", "subject_id: uuid"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Organization:
+    fields: ["id: uuid", "name: string", "verified_at: timestamp", "rejected_at: timestamp", "official_position_badge: string", "badge_color: string", "favicon: string"]
+    relations:
+      - {to: User, kind: one-to-many, via: organization_id}
+      - {to: Newsletter, kind: one-to-many, via: organization_id}
+  User:
+    fields: ["id: uuid", "email: string", "name: string", "username: string", "official_level: int", "official_position: string", "geozone_id: uuid", "organization_id: uuid", "confirmed_phone: string", "unconfirmed_phone: string", "residence_verified_at: timestamp", "level_two_verified_at: timestamp", "verified_at: timestamp", "erased_at: timestamp", "newsletter: bool", "email_digest: bool", "hidden_at: timestamp"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_id}
+      - {to: Geozone, kind: many-to-one, via: geozone_id}
+      - {to: Identity, kind: one-to-many, via: user_id}
+      - {to: VerifiedUser, kind: one-to-one, via: user_id}
+      - {to: FailedCensusCall, kind: one-to-many, via: user_id}
+      - {to: Comment, kind: one-to-many, via: user_id}
+      - {to: Ballot, kind: one-to-many, via: user_id}
+      - {to: Voter, kind: one-to-many, via: user_id}
+      - {to: WebVote, kind: one-to-many, via: user_id}
+      - {to: Flag, kind: one-to-many, via: user_id}
+      - {to: Activity, kind: one-to-many, via: user_id}
+  Setting:
+    fields: ["name: string", "value: string"]
+  Tenant:
+    fields: ["id: uuid"]
+    relations:
+      - {to: Organization, kind: one-to-one, via: id}
+  Newsletter:
+    fields: ["organization_id: uuid", "title: string", "body: string", "recipients: string[]"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_id}
+  Identity:
+    fields: ["user_id: uuid", "provider: string", "uid: string", "email: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  VerifiedUser:
+    fields: ["user_id: uuid", "document_number: string", "document_type: string"]
+    relations:
+      - {to: User, kind: one-to-one, via: user_id}
+  Geozone:
+    fields: ["id: uuid", "name: string", "geojson: map", "color: string"]
+    relations:
+      - {to: User, kind: one-to-many, via: geozone_id}
+      - {to: Proposal, kind: one-to-many, via: geozone_id}
+  FailedCensusCall:
+    fields: ["user_id: uuid", "code: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Poll:
+    fields: ["id: uuid", "name: translated", "summary: translated", "description: translated", "starts_at: timestamp", "ends_at: timestamp", "published: bool", "hidden_at: timestamp", "related_type: string", "related_id: uuid", "budget_id: uuid", "geozone_restricted: bool", "author_id: uuid"]
+    relations:
+      - {to: Budget, kind: many-to-one, via: budget_id}
+      - {to: User, kind: many-to-one, via: author_id}
+      - {to: Question, kind: one-to-many, via: poll_id}
+      - {to: BoothAssignment, kind: one-to-many, via: poll_id}
+      - {to: Voter, kind: one-to-many, via: poll_id}
+      - {to: WebVote, kind: one-to-many, via: poll_id}
+      - {to: Comment, kind: one-to-many, via: commentable_id}
+  Question:
+    fields: ["poll_id: uuid", "title: string", "question_type: enum"]
+    relations:
+      - {to: Poll, kind: many-to-one, via: poll_id}
+      - {to: Answer, kind: one-to-many, via: question_id}
+  Answer:
+    fields: ["question_id: uuid", "title: string", "answers_count: int"]
+    relations:
+      - {to: Question, kind: many-to-one, via: question_id}
+  Booth:
+    fields: ["name: string"]
+    relations:
+      - {to: BoothAssignment, kind: one-to-many, via: booth_id}
+  BoothAssignment:
+    fields: ["poll_id: uuid", "booth_id: uuid"]
+    relations:
+      - {to: Poll, kind: many-to-one, via: poll_id}
+      - {to: Booth, kind: many-to-one, via: booth_id}
+      - {to: OfficerAssignment, kind: one-to-many, via: booth_assignment_id}
+      - {to: Shift, kind: one-to-many, via: booth_assignment_id}
+      - {to: Ballot, kind: one-to-many, via: booth_assignment_id}
+      - {to: Recount, kind: one-to-many, via: booth_assignment_id}
+  Officer:
+    fields: ["name: string"]
+    relations:
+      - {to: OfficerAssignment, kind: one-to-many, via: officer_id}
+  OfficerAssignment:
+    fields: ["booth_assignment_id: uuid", "officer_id: uuid"]
+    relations:
+      - {to: BoothAssignment, kind: many-to-one, via: booth_assignment_id}
+      - {to: Officer, kind: many-to-one, via: officer_id}
+  Shift:
+    fields: ["booth_assignment_id: uuid", "starts_at: timestamp", "ends_at: timestamp"]
+    relations:
+      - {to: BoothAssignment, kind: many-to-one, via: booth_assignment_id}
+  Voter:
+    fields: ["poll_id: uuid", "user_id: uuid", "origin: enum"]
+    relations:
+      - {to: Poll, kind: many-to-one, via: poll_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  WebVote:
+    fields: ["poll_id: uuid", "user_id: uuid", "answers: map"]
+    relations:
+      - {to: Poll, kind: many-to-one, via: poll_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  Recount:
+    fields: ["booth_assignment_id: uuid", "confirmed_at: timestamp"]
+    relations:
+      - {to: BoothAssignment, kind: many-to-one, via: booth_assignment_id}
+  Proposal:
+    fields: ["id: uuid", "title: translated", "description: translated", "summary: translated", "author_id: uuid", "responsible_name: string", "geozone_id: uuid", "published_at: timestamp", "retired_at: timestamp", "retired_reason: enum", "retired_explanation: translated", "hidden_at: timestamp", "cached_votes_up: int", "cached_votes_down: int", "cached_votes_total: int", "confidence_score: decimal", "hot_score: decimal", "comments_count: int", "selected: bool", "code: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: author_id}
+      - {to: Geozone, kind: many-to-one, via: geozone_id}
+      - {to: Comment, kind: one-to-many, via: commentable_id}
+      - {to: Flag, kind: one-to-many, via: flaggable_id}
+contracts:
+  proposals-api:
+    kind: http
+    producer: proposals
+    consumers: [comments, moderation, consul-democracy-web, graphql-clients]
+    idempotency: "draft vs published derives from published_at (PRP-R02)"
+    rules: "PRP-R02, PRP-R06, PRP-R09, PRP-R10"
+  polls-api:
+    kind: http
+    producer: polls
+    consumers: [budgets, comments, moderation, consul-democracy-web]
+    idempotency: "one vote per user per poll; duplicate votes rejected (POL-R06)"
+    rules: "POL-R04, POL-R05, POL-R06, POL-R07, POL-R11"
+  budget-ballots:
+    kind: http
+    producer: budgets
+    consumers: [polls, consul-democracy-web]
+    idempotency: "one ballot per user per budget (BDG-R07)"
+    rules: "BDG-R07, BDG-R08, BDG-R09, BDG-R10, BDG-R11"
+  booth-results:
+    kind: job
+    producer: polls
+    consumers: [budgets]
+    idempotency: "partial results per booth assignment feed poll results (POL-R10)"
+    on_failure: "recounts opened after expiry and confirmed manually; offline ballots remain valid"
+    rules: "POL-R09, POL-R10, BDG-R13"
+  moderation-flags:
+    kind: http
+    producer: moderation
+    consumers: [comments, proposals, polls, budgets, organization]
+    idempotency: "one flag per user per resource (MOD-R01)"
+    rules: "MOD-R01, MOD-R03, MOD-R04, MOD-R05, MOD-R06, MOD-R10"
+  census-verification:
+    kind: http
+    producer: participants
+    consumers: [census-providers]
+    idempotency: "failed census calls recorded as FailedCensusCall (PAR-R06)"
+    rules: "PAR-R04, PAR-R06, PAR-R09"
+  sms-letter-verification:
+    kind: job
+    producer: participants
+    consumers: [sms-gateway, postal-service]
+    idempotency: "unconfirmed phone keeps code until confirmed (PAR-R07)"
+    on_failure: "failed sends leave unconfirmed state; letter code tracked until verified"
+    rules: "PAR-R07, PAR-R08"
+  notifications:
+    kind: job
+    producer: comments
+    consumers: [email-provider]
+    idempotency: "notifications go to commentable author and followers (COM-R11)"
+    on_failure: "delivery failure does not roll back the comment; users keep notification flags"
+    rules: "COM-R11, PRP-R15, PAR-R12"
+  tenancy-scoping:
+    kind: http
+    producer: organization
+    consumers: [proposals, polls, budgets, comments, participants, moderation]
+    idempotency: "all tenant data scoped per organization (ORG-R01)"
+    rules: "ORG-R01, ORG-R06, PAR-R02"
+  graphql-endpoint:
+    kind: http
+    producer: organization
+    consumers: [graphql-clients]
+    idempotency: "schema serves the same scoped models as REST (ORG-R01)"
+    rules: "ORG-R01, ORG-R05"
+external: ["consul-democracy-web", "graphql-clients", "census-providers", "sms-gateway", "postal-service", "email-provider", "oauth-providers"]
+structure:
+  - "catalog/consuldemocracy/spec/"

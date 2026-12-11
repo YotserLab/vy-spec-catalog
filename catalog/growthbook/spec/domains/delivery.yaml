@@ -1,0 +1,193 @@
+domain: delivery
+prefix: DLV
+summary: SDK connections and payload options, proxy mode, SDK webhooks, event webhooks with wildcard filters, notification events and the audit log.
+patterns: [observer, outbox, cache, embedded-queue]
+pattern_details:
+  observer:
+    roles:
+      subjects: [EventNotifier]
+      listeners: [webHooksEventHandler, slackEventHandler]
+      port: NotificationEventHandler
+    evidence: ["packages/back-end/src/events/notifiers/EventNotifier.ts", "packages/back-end/src/events/handlers/"]
+    note: "event handlers registered per delivery channel implement NotificationEventHandler"
+  outbox:
+    roles:
+      store: EventModel
+      dispatcher: EventNotifier
+    evidence: ["packages/back-end/src/models/EventModel.ts", "packages/back-end/src/events/notifiers/EventNotifier.ts"]
+    note: "notification events persisted first, then delivered asynchronously by an agenda job"
+  cache:
+    roles:
+      cache: services/cache.ts
+      source: FeatureModel
+      writer: updateSDKConnectionCache
+    evidence: ["packages/back-end/src/services/features.ts", "packages/back-end/src/services/cache.ts"]
+    note: "prebuilt SDK payloads cached per connection and refreshed on feature changes"
+  embedded-queue:
+    roles:
+      scheduler: init/queue.ts
+      jobs: [sdkWebhooks, webhooks, proxyUpdate]
+    evidence: ["packages/back-end/src/init/queue.ts", "packages/back-end/src/jobs/sdkWebhooks.ts", "packages/back-end/src/jobs/webhooks.ts"]
+    note: "Agenda jobs inside the backend dispatch SDK and event webhooks"
+entities:
+  SdkConnection:
+  - id
+  - organization
+  - name
+  - environment
+  - projects
+  - languages
+  - sdk_version
+  - key
+  - encrypt_payload
+  - encryption_key
+  - proxy_enabled
+  - proxy_host
+  - proxy_signing_key
+  - sse_enabled
+  - remote_eval_enabled
+  - hash_secure_attributes
+  - include_flags
+  - saved_group_format
+  - archived
+  SdkWebhook:
+  - id
+  - endpoint
+  - signing_key
+  - payload_format
+  - sdk_connection
+  - enabled
+  EventWebhook:
+  - id
+  - organization
+  - url
+  - events
+  - method
+  - payload_type
+  - headers
+  - enabled
+  - last_state
+  EventWebhookLog:
+  - id
+  - webhook
+  - result
+  - response_code
+  - payload
+  Event:
+  - id
+  - organization
+  - event
+  - data
+  - date_created
+  AuditEntry:
+  - organization
+  - entity
+  - event
+  - user
+  - details
+  - date_created
+states:
+  SdkConnection: active -> archived -> deleted
+  EventWebhook: none -> success | error
+permissions:
+  admin:
+  - manage_event_webhooks
+  - view_audit_log
+  engineer:
+  - manage_sdk_connections
+  - manage_sdk_webhooks
+  - view_payload
+  experimenter:
+  - manage_sdk_connections
+  project_admin:
+  - manage_sdk_connections
+  api_client:
+  - fetch_sdk_payload
+  - call_rest_api
+  viewer:
+  - view_connections
+rules:
+  DLV-R01: An SDK connection binds one environment, one or more projects and a list of languages; its payload is the published feature
+    definitions for that environment filtered to the connection's projects.
+  DLV-R02: An archived connection serves no payload, and a connection must be archived before it can be deleted.
+  DLV-R03: Payload shaping is per connection; draft experiments and draft experiment-ref rules are excluded by default unless the
+    connection opts in, and visual experiments, redirect experiments, experiment names and rule ids are independent includes.
+  DLV-R04: Saved groups serialize as inline, referencesV1 or referencesV2 per the connection's saved_group_format; referencesV2 steps down to
+    referencesV1 when the connected SDK version cannot handle it.
+  DLV-R05: encrypt_payload encrypts the payload with the connection's encryption key, and hash_secure_attributes protects sensitive
+    attributes in remote-eval mode.
+  DLV-R06: Proxy mode forwards payload fetches through an organization-controlled host whose requests are signed by a proxy signing key.
+  DLV-R07: sse_enabled advertises server-sent events so SDKs refresh definitions in near real time.
+  DLV-R08: Event webhooks subscribe to notification event names of the form resource dot action, the wildcard star meaning all events, or a
+    resource-dot-star pattern restricted to lowercase dotted segments.
+  DLV-R09: An event webhook delivers by POST, PUT or PATCH with a payload type of raw, json, slack, discord or datadog, and the datadog
+    payload type accepts only a restricted event set.
+  DLV-R10: Webhook subscription filters scope delivery by environments, projects and tags; notification events exist for feature,
+    experiment, holdout, sdk connection, saved group, constant, config, user login, api key expiry and webhook test.
+  DLV-R11: Every delivery attempt updates the webhook's last_state between none, success and error, and a delivery log records the result per
+    attempt.
+  DLV-R12: A publish that lands refreshes the SDK payload for every connection of the affected environments as part of the satellite step.
+  DLV-R13: Audit entries never store secrets; an SDK connection's encryption key and proxy signing key are stripped when the entry is
+    written and scrubbed again when it is read.
+  DLV-R14: The public REST API authenticates by organization API key bearer tokens at versioned paths, while the internal app API uses
+    session cookies; the two surfaces are distinct.
+  DLV-R15: Revision audit entries record who, what and when only; a revision's snapshot and contents never enter the audit log because audit
+    history is not read-gated by the entity.
+use_cases:
+  DLV-UC01:
+    priority: P1
+    story: Engineer creates an SDK connection and the app serves a scoped payload
+    rules:
+    - DLV-R01
+    - DLV-R02
+    - DLV-R03
+    acceptance:
+    - Given a connection for environment production and projects web, when the payload is served, then only published definitions for
+      production rules visible to web are included
+    - Given an archived connection, when an SDK fetches its payload, then nothing is served and deletion is only allowed afterwards
+    - Given a draft experiment linked by experiment-ref, when the connection does not opt into draft refs, then the rule is absent from the
+      payload
+  DLV-UC02:
+    priority: P1
+    story: Admin subscribes an event webhook to feature updates
+    rules:
+    - DLV-R08
+    - DLV-R09
+    - DLV-R10
+    - DLV-R11
+    acceptance:
+    - Given a webhook subscribed to feature.updated filtered to environment production, when a publish lands on production, then a delivery
+      is attempted and last_state becomes success
+    - Given a wildcard pattern that is not resource-dot-star shaped, when the webhook is saved, then validation rejects it
+    - Given a datadog webhook subscribed to an unsupported event, when it is saved, then validation rejects the event
+  DLV-UC03:
+    priority: P2
+    story: Engineer enables proxy mode for a connection
+    rules:
+    - DLV-R05
+    - DLV-R06
+    acceptance:
+    - Given proxy_enabled with a proxy host, when the SDK requests definitions through the host, then requests are signed by the proxy
+      signing key
+    - Given an encrypt_payload connection, when the payload is served, then it is encrypted with the connection's encryption key
+  DLV-UC04:
+    priority: P2
+    story: Auditor reads history without seeing secrets
+    rules:
+    - DLV-R13
+    - DLV-R15
+    acceptance:
+    - Given an audit entry for an sdk connection, when it is read, then neither the encryption key nor the proxy signing key appears
+    - Given an audit entry for a revision, when it is read, then the details hold status and version metadata but never the revision snapshot
+  DLV-UC05:
+    priority: P3
+    story: Engineer upgrades a connection to referencesV2 saved groups
+    rules:
+    - DLV-R04
+    acceptance:
+    - Given a connection set to referencesV2, when an SDK of an older version fetches the payload, then the payload steps down to
+      referencesV1
+edge_cases:
+- An API key and a session cookie authenticate different API surfaces and are not interchangeable -> DLV-R14
+- Draft experiment visibility is opt-in per connection and off by default -> DLV-R03
+- Audit scrubbing runs both at write time and at read time, covering entries stored before the scrubber existed -> DLV-R13

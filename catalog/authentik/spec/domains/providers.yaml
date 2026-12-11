@@ -1,0 +1,90 @@
+domain: providers
+prefix: PRV
+summary: Application/provider composition and OAuth2/OIDC plus SAML validation, token issuance and refresh-token rotation.
+patterns: [strategy, state-machine]
+pattern_details:
+  strategy:
+    roles:
+      context: Provider
+      strategies: provider protocol subclasses
+      impls: [OAuth2Provider, SAMLProvider, ProxyProvider, LDAPProvider, RadiusProvider, SCIMProvider, RACProvider]
+    evidence: ["authentik/core/models.py", "authentik/providers/"]
+    note: "base Provider declares launch_url/icon/component; each protocol subclass implements its own views and serializer"
+  state-machine:
+    roles:
+      subject: [RefreshToken, AccessToken]
+      states: [active, rotated, revoked, expired]
+      guards: [rotated_at, revoked, family, lock_family]
+    evidence: ["authentik/providers/oauth2/models.py", "authentik/providers/oauth2/views/token.py"]
+    note: "refresh rotation marks old token rotated within family lock; reuse of rotated token revokes whole family (RFC 9700 4.14.2)"
+entities:
+  Provider: [name, authenticationFlow, authorizationFlow, invalidationFlow, propertyMappings, backchannelApplication, isBackchannel]
+  Application: [name, slug, group, provider, metaLaunchUrl, metaHide, openInNewTab]
+  OAuth2Provider: [clientType, grantTypes, clientId, clientSecret, redirectUris, accessCodeValidity, accessTokenValidity, refreshTokenValidity, refreshTokenThreshold, issuerMode, signingKey, encryptionKey]
+  SAMLProvider: [acsUrl, spBinding, audience, issuerOverride, slsUrl, verificationKeypair, signingKeypair, encryptionKeypair, assertionValidNotBefore, assertionValidNotOnOrAfter]
+  RefreshToken: [tokenHash, user, provider, scope, expires, revoked, rotatedAt, family]
+  AccessToken: [token, user, provider, scope, expires, revoked, family]
+states:
+  RefreshToken: "active -> rotated | revoked | expired"
+  AccessToken: "active -> revoked | expired | deleted"
+permissions:
+  administrator: [create_provider, configure_application, rotate_keys, configure_redirects]
+  application_client: [authorize, redeem_code, refresh_token, revoke_token]
+  end_user: [authorize_application, consent_to_scopes]
+rules:
+  PRV-R01: Provider names, application slugs and OAuth2 client IDs are unique; application slugs authorize, token, device, userinfo, introspect and revoke are reserved.
+  PRV-R02: An application has at most one provider through a one-to-one relation, while a provider selects authentication, authorization and invalidation flows independently.
+  PRV-R03: Backchannel providers augment an application through backchannel_application, are marked is_backchannel and do not use the application slug in URLs.
+  PRV-R04: When a SAML provider has a verification keypair, incoming AuthnRequest signatures are verified in enveloped form for POST or detached form for redirect; without a verification keypair the unsigned request is parsed directly.
+  PRV-R05: OAuth redirect URI entries are typed as authorization or logout and matched either by strict string equality or full regular-expression match; missing, non-matching or forbidden-scheme redirect URIs are rejected.
+  PRV-R06: When no OAuth scope is requested, all scope mappings configured for the provider are used; unknown requested scopes are silently reduced to the intersection with configured scopes.
+  PRV-R07: Hybrid flows and implicit ID-token response types require the openid scope, and offline_access is removed when the response type cannot produce an authorization code.
+  PRV-R08: A nonce is required when an ID token is returned from the authorization endpoint for openid implicit or hybrid response types; PKCE challenge methods are limited to plain and S256.
+  PRV-R09: max_age must parse as a non-negative integer, request objects are rejected as request_not_supported, and unsupported response types or grant types not enabled on the provider are rejected.
+  PRV-R10: OAuth defaults are access-code validity of 1 minute, access-token validity of 1 hour, refresh-token validity of 30 days and refresh rotation threshold of 0 seconds.
+  PRV-R11: A refresh grant requires offline_access in the requested effective scopes and rejects scopes not present on the original refresh token as invalid_scope.
+  PRV-R12: With the default zero-second threshold every refresh rotates the token; otherwise rotation happens only when remaining refresh-token lifetime is below the configured threshold.
+  PRV-R13: Refresh rotation consumes the old token and issues successor tokens in one family-locked transaction, so concurrent requests presenting the same active token cannot both consume it.
+  PRV-R14: Reuse of the most recently rotated refresh token is allowed within the configured 30-second default grace period only when family revocation is enabled; repeated reuse does not extend that grace period.
+  PRV-R15: Rotated-token reuse outside grace raises invalid_grant, records a suspicious-request event and, with the default family-revocation setting, revokes all family refresh tokens and deletes family access tokens.
+use_cases:
+  PRV-UC01:
+    priority: P1
+    story: OAuth client completes a specification-compliant authorization request
+    rules: [PRV-R05, PRV-R06, PRV-R07, PRV-R08, PRV-R09]
+    acceptance:
+      - "Given a strict redirect URI exactly configured for authorization, when the client uses it, then redirect validation passes"
+      - "Given a hybrid response type without openid scope, when authorization starts, then invalid_scope is returned"
+      - "Given a PKCE method other than plain or S256, when authorization starts, then invalid_request is returned"
+  PRV-UC02:
+    priority: P1
+    story: Confidential client refreshes tokens without replaying them
+    rules: [PRV-R10, PRV-R11, PRV-R12, PRV-R13]
+    acceptance:
+      - "Given default rotation settings and a valid offline_access refresh token, when refresh succeeds, then the old token is revoked and a successor is issued"
+      - "Given two concurrent refresh requests for the same token, when both compete for rotation, then at most one consumes the active token"
+  PRV-UC03:
+    priority: P1
+    story: Stolen rotated refresh token revokes the token family
+    rules: [PRV-R14, PRV-R15]
+    acceptance:
+      - "Given reuse of the latest rotated token within 30 seconds, when family revocation is enabled, then the retry is allowed"
+      - "Given reuse outside the grace period, when detected, then the family refresh tokens are revoked and family access tokens are deleted"
+  PRV-UC04:
+    priority: P2
+    story: Administrator links an application to protocol configuration
+    rules: [PRV-R01, PRV-R02, PRV-R04]
+    acceptance:
+      - "Given a provider and application, when linked, then one application cannot point to a second provider without replacing the first relation"
+      - "Given a SAML verification keypair and an unsigned AuthnRequest, when the request is parsed, then signature verification fails rather than silently accepting it"
+  PRV-UC05:
+    priority: P2
+    story: Backchannel provider is attached without becoming a launchable application provider
+    rules: [PRV-R03]
+    acceptance:
+      - "Given an LDAP or SCIM backchannel provider, when attached to an application, then it is marked backchannel and accessed through that application relationship"
+edge_cases:
+  - "Unknown scopes mixed with known scopes -> PRV-R06"
+  - "offline_access requested for a pure implicit ID-token response -> PRV-R07"
+  - "Refresh token expires while waiting for the family lock -> PRV-R15"
+  - "Application slug uses a reserved OAuth endpoint name -> PRV-R01"

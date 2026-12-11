@@ -1,0 +1,118 @@
+domain: scraping
+prefix: SCR
+summary: Scrape job configuration, service discovery, target lifecycle, relabeling, label conflict resolution and per-scrape limits that produce time-series samples.
+patterns: [strategy]
+pattern_details:
+  strategy:
+    roles:
+      context: discovery Manager / scrape manager
+      strategy: discovery.Discoverer
+      impls: [file, dns, http, consul, kubernetes, gce, nomad, marathon, docker, puppetdb, uyuni, vultr, hetzner, linode, digitalocean, scaleway, ovhcloud, ionos, openstack, outscale, stackit, triton, zookeeper, eureka, azure, oci, xds]
+    evidence: ["discovery/discovery.go", "discovery/manager.go", "discovery/consul/", "discovery/kubernetes/", "discovery/file/", "scrape/manager.go"]
+    note: "each service-discovery provider implements Discoverer and streams TargetGroups to the scrape manager"
+entities:
+  ScrapeConfig:
+  - job_name
+  - scrape_interval
+  - scrape_timeout
+  - honor_labels
+  - honor_timestamps
+  - track_timestamps_staleness
+  - sample_limit
+  - target_limit
+  - label_limit
+  - body_size_limit
+  - relabel_configs
+  - metric_relabel_configs
+  - service_discovery_configs
+  - static_configs
+  Target:
+  - job
+  - instance
+  - discovered_labels
+  - labels
+  - health
+  - last_error
+  - last_scrape
+  - scrape_duration_seconds
+  - scrape_samples_scraped
+  ServiceDiscoveryProvider:
+  - provider_type
+  - refresh_interval
+  - target_groups
+states:
+  Target: discovered -> relabeled -> up | down | dropped
+  ScrapeConfig: active -> reloaded | rejected
+permissions:
+  operator:
+  - configure_jobs
+  - view_target_health
+  - reload_config
+rules:
+  SCR-R01: Every scrape job requires a non-empty job_name that is unique across all loaded configuration sources.
+  SCR-R02: A scrape timeout greater than the job scrape interval is rejected; a zero timeout defaults to the smaller of the global timeout and the interval.
+  SCR-R03: A zero-valued per-job sample_limit, target_limit, label_limit or body_size_limit inherits the corresponding global limit rather than meaning unlimited.
+  SCR-R04: A static target address containing a slash is rejected at config load because targets must be host and port pairs, not URLs.
+  SCR-R05: With honor_labels false, a target label wins over a colliding scraped label and the displaced scraped label is kept under an exported_ prefixed name.
+  SCR-R06: With honor_labels true, a scraped label wins on conflict and target labels are only added when the series does not already define them.
+  SCR-R07: With honor_timestamps false the server assigns the scrape timestamp to every sample, ignoring timestamps exposed by the target.
+  SCR-R08: relabel_configs decide whether a discovered target is dropped or kept before scraping; metric_relabel_configs decide whether an individual scraped sample is kept or dropped after the scrape.
+  SCR-R09: Exceeding target_limit makes the whole scrape pool fail with a target_limit exceeded error instead of scraping a subset of targets.
+  SCR-R10: Exceeding sample_limit fails that target's scrape with a sample limit error while earlier samples in the same append may already be committed.
+  SCR-R11: When a series present in the previous scrape is absent from the current scrape, a staleness marker sample is appended so queries stop returning it after the lookback delta.
+  SCR-R12: Service discovery providers deliver target groups asynchronously and Prometheus merges their output with static_configs for the same job.
+  SCR-R13: A target that disappears because its provider stopped reporting it is removed and marked down rather than left scraping forever.
+  SCR-R14: Exceeding label_limit or the label name or value length limits fails the scrape of that target with a limit error.
+use_cases:
+  SCR-UC01:
+    priority: P1
+    story: Operator defines a scrape job over static targets and the server scrapes them on interval
+    rules:
+    - SCR-R01
+    - SCR-R02
+    - SCR-R12
+    acceptance:
+    - Given a valid job with static targets, when the config loads, then each target enters the pool with job and instance labels
+    - Given a scrape timeout larger than the interval, when the config is validated, then loading fails with an error naming the job
+  SCR-UC02:
+    priority: P1
+    story: Server ingests scraped samples with label conflicts resolved per honor_labels
+    rules:
+    - SCR-R05
+    - SCR-R06
+    - SCR-R07
+    - SCR-R08
+    acceptance:
+    - Given honor_labels false and a scraped label colliding with instance, when the sample is stored, then the target value wins and the scraped value is preserved as exported_instance
+    - Given honor_timestamps false, when a target exposes its own timestamps, then stored samples carry the server scrape time
+  SCR-UC03:
+    priority: P2
+    story: Scrape limits protect the TSDB from oversized targets
+    rules:
+    - SCR-R03
+    - SCR-R09
+    - SCR-R10
+    - SCR-R14
+    acceptance:
+    - Given target_limit smaller than discovered targets, when the pool refreshes, then scraping stops with a target_limit exceeded error
+    - Given sample_limit exceeded after metric relabeling, when the scrape appends, then the scrape reports a sample limit error
+  SCR-UC04:
+    priority: P2
+    story: Series churn produces staleness markers instead of lingering values
+    rules:
+    - SCR-R11
+    - SCR-R13
+    acceptance:
+    - Given a series scraped last interval and absent now, when the scrape completes, then a stale NaN marker is appended for it
+    - Given a provider stops reporting a target, when discovery updates, then the target is marked down and removed
+  SCR-UC05:
+    priority: P3
+    story: Operator filters targets and samples with relabel rules
+    rules:
+    - SCR-R08
+    acceptance:
+    - Given a relabel rule dropping a target label value, when discovery produces the target group, then the target never enters the scrape pool
+edge_cases:
+- Sample limit error takes precedence over native histogram bucket limit error when both trip -> SCR-R10
+- A duplicate job_name across main config and an imported file fails config load -> SCR-R01
+- Series that reappear after being dropped get a fresh reference; stale tracking must follow moved references -> SCR-R11

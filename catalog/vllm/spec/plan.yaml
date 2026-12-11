@@ -1,0 +1,224 @@
+stack:
+  language: Python + CUDA kernels
+  api: FastAPI OpenAI-compatible server (chat/completions, responses, embeddings)
+  engine: PagedAttention KV cache + continuous batching scheduler (V1)
+  scheduler: per-step token budget across running/waiting queues
+  sampling: temperature/top-p/top-k/min-p, penalties, structured outputs
+  model loading: HF safetensors + optional GPU/CPU offload
+decisions:
+  D01:
+    decision: Paged KV cache with prefix-cache reuse
+    because: KVC rules require block-level allocation and prefix sharing to beat contiguous allocation
+    rejected: Contiguous KV allocation — internal fragmentation wastes GPU memory
+    accepted_loss: Block-table indirection overhead
+    revisit_when: Attention architectures change (e.g. MLA variants)
+  D02:
+    decision: Continuous batching with chunked prefill and preemption
+    because: SCH rules mix prefill/decode per step and preempt under KV pressure
+    rejected: Static batching — decode steps idle GPUs
+    accepted_loss: Scheduler complexity and preemption recompute cost
+    revisit_when: Hardware schedulers (e.g. NVIDIA) absorb this
+  D03:
+    decision: OpenAI-compatible API as the serving contract
+    because: SRV rules expose /v1/chat/completions etc.; ecosystem compatibility is the adoption driver
+    rejected: Custom API only — forces client rewrites
+    accepted_loss: API constrained to OpenAI semantics
+    revisit_when: Spec extensions needed beyond OpenAI surface
+data_model:
+  EngineCore:
+    fields:
+    - 'scheduler: string'
+    - 'input_processor: string'
+    - 'output_processor: string'
+    - 'executor: string'
+    relations: []
+  Request:
+    fields:
+    - 'request_id: uuid'
+    - 'prompt_token_ids: uuid[]'
+    - 'sampling_params: number'
+    - 'status: string'
+    - 'num_computed_tokens: number'
+    - 'num_output_tokens: number'
+    relations:
+    - to: EngineOutput
+      kind: one-to-many
+      via: request_id
+  EngineOutput:
+    fields:
+    - 'request_id: uuid'
+    - 'new_token_ids: uuid[]'
+    - 'finish_reason: string'
+    - 'detokenized: number'
+    relations:
+    - to: Request
+      kind: many-to-one
+      via: request_id
+  KVCacheBlock:
+    fields:
+    - 'block_id: uuid'
+    - 'hash: string'
+    - 'ref_count: number'
+    - 'group: string'
+    relations: []
+  KVCacheBlocks:
+    fields:
+    - 'block_ids: uuid[]'
+    - 'computed_tokens: number'
+    relations: []
+  KVCacheManager:
+    fields:
+    - 'block_pool: string'
+    - 'prefix_cache: string'
+    - 'usage: number'
+    relations: []
+  PrefixCacheStats:
+    fields:
+    - 'hits: string'
+    - 'misses: number'
+    - 'computed_tokens: number'
+    relations: []
+  SamplingParams:
+    fields:
+    - 'temperature: number'
+    - 'top_p: number'
+    - 'top_k: number'
+    - 'min_p: number'
+    - 'seed: number'
+    - 'max_tokens: number'
+    - 'min_tokens: number'
+    - 'stop: string'
+    - 'stop_token_ids: uuid[]'
+    - 'presence_penalty: number'
+    - 'frequency_penalty: number'
+    - 'repetition_penalty: number'
+    - 'logit_bias: string'
+    - 'structured_outputs: string'
+    - 'repetition_detection: string'
+    relations: []
+  LogprobResult:
+    fields:
+    - 'token_ids: uuid[]'
+    - 'logprobs: string'
+    - 'sampled_logprob: number'
+    relations: []
+  Scheduler:
+    fields:
+    - 'running_queue: string'
+    - 'waiting_queue: string'
+    - 'token_budget: number'
+    - 'input_budget: number'
+    - 'preemption_mode: number'
+    relations: []
+  SchedulerConfig:
+    fields:
+    - 'max_num_batched_tokens: number'
+    - 'max_num_seqs: number'
+    - 'enable_chunked_prefill: bool'
+    - 'long_prefill_token_threshold: number'
+    relations: []
+  ScheduledRequest:
+    fields:
+    - 'request: string'
+    - 'num_new_tokens: number'
+    - 'num_computed_tokens: number'
+    - 'blocks: string'
+    relations: []
+  ApiRequest:
+    fields:
+    - 'endpoint: string'
+    - 'payload: json'
+    - 'stream: bool'
+    - 'model: number'
+    relations: []
+  ApiResponse:
+    fields:
+    - 'id: uuid'
+    - 'object: string'
+    - 'choices: string'
+    - 'usage: number'
+    - 'model: number'
+    relations: []
+contracts:
+  openai_api:
+    kind: http
+    producer:
+    - serving
+    consumers:
+    - api-clients
+    - openai-sdk-users
+    idempotency: request ids; streaming SSE per SRV rules
+    rules:
+    - SRV-R01
+    - SRV-R03
+    - SRV-R05
+    - SRV-R08
+    - SRV-R11
+  generation_requests:
+    kind: event
+    producer:
+    - serving
+    consumers:
+    - engine
+    - scheduler
+    idempotency: request_id dedup in engine
+    on_failure: request failed/aborted; partial output returned per ENG rules
+    rules:
+    - ENG-R01
+    - ENG-R04
+    - ENG-R07
+    - SCH-R01
+    - SCH-R04
+  kvcache_allocation:
+    kind: event
+    producer:
+    - scheduler
+    consumers:
+    - kvcache
+    - engine
+    idempotency: block hashes dedup prefix blocks
+    on_failure: preemption releases blocks; allocation retried per KVC/SCH rules
+    rules:
+    - KVC-R01
+    - KVC-R05
+    - KVC-R09
+    - SCH-R06
+    - SCH-R09
+  model_loading:
+    kind: job
+    producer:
+    - model-hubs
+    - model-storage
+    consumers:
+    - engine
+    idempotency: weight manifest checksum
+    on_failure: load aborts engine start; falls back per ENG rules
+    rules:
+    - ENG-R02
+    - ENG-R10
+    - ENG-R12
+  sampling_validation:
+    kind: http
+    producer:
+    - serving
+    consumers:
+    - sampling
+    - engine
+    idempotency: params validated per request
+    rules:
+    - SMP-R01
+    - SMP-R04
+    - SMP-R07
+    - SMP-R10
+    - SMP-R13
+external:
+- api-clients
+- openai-sdk-users
+- model-hubs
+- model-storage
+structure:
+- vllm/ (engine, entrypoints)
+- vllm/v1/ (core engine)
+- vllm/entrypoints/openai/
+- csrc/ (CUDA kernels)
+- tests/

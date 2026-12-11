@@ -1,0 +1,142 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  cli: "ledger binary (C++) parsing argv options and journal file paths"
+  parser: "hand-written plain-text journal parser emitting Transaction, Posting and Directive records"
+  engine: "finalization pass enforcing balance groups, amount inference, lots, costs and automated/periodic expansion"
+  arithmetic: "GMP-backed exact rational arithmetic with per-commodity display formatting (NF01)"
+  reports: "report commands (balance, register, print, accounts, ...) rendering text or machine formats to stdout"
+decisions:
+  D01:
+    decision: "All monetary arithmetic uses exact rational numbers backed by GMP; binary floating point is never used"
+    because: "accounting output must be exact and reproducible; rounding happens only at display time per commodity precision (NF01, AMT-R01, AMT-R11)"
+    rejected: "IEEE-754 double arithmetic with tolerance checks"
+    accepted_loss: "GMP dependency and slower arithmetic than native floats"
+    revisit_when: "a hardware decimal type becomes portable enough"
+  D02:
+    decision: "The whole journal is parsed and finalized before any report runs; parse errors abort with an error count"
+    because: "reports depend on globally finalized state (inferred amounts, lots, balances) so partial results would be wrong (NF02, JNL-R13)"
+    rejected: "streaming parse-and-report per transaction"
+    accepted_loss: "large journals pay full parse cost before first output"
+    revisit_when: "incremental reporting on huge journals becomes necessary"
+  D03:
+    decision: "The plain-text journal is the single source of truth; the print command re-emits transactions in parseable journal syntax"
+    because: "users version journals in git and scripts must round-trip data losslessly (JNL-R01, RPT-R03, NF04)"
+    rejected: "a binary or database store as canonical format"
+    accepted_loss: "journal syntax must stay stable forever for compatibility"
+    revisit_when: "a versioned binary journal format is adopted alongside text"
+  D04:
+    decision: "Amounts are commodity-aware: each commodity carries precision and format, and different commodities are never merged without explicit valuation"
+    because: "multi-currency books must not silently sum unlike units (AMT-R10, AMT-R05, AMT-R06)"
+    rejected: "a single global currency assumption or implicit FX conversion"
+    accepted_loss: "reports are wider and valuation must be requested explicitly"
+    revisit_when: "a single-currency mode becomes the default"
+  D05:
+    decision: "Automated and periodic transactions are templates expanded only when the report requests generated postings"
+    because: "budget and forecast views need hypothetical postings without polluting the canonical journal (JNL-R07, JNL-R08, TXN-R13, RPT-R10)"
+    rejected: "materializing generated transactions into the journal"
+    accepted_loss: "generated postings exist only per report invocation"
+    revisit_when: "users demand persisted generated transactions"
+data_model:
+  Journal:
+    fields: [files, accounts, commodities, payees, tags, xacts, auto_xacts, period_xacts, errors]
+    relations:
+    - {to: Transaction, kind: one-to-many, via: xacts}
+    - {to: AutomatedTransaction, kind: one-to-many, via: auto_xacts}
+    - {to: PeriodicTransaction, kind: one-to-many, via: period_xacts}
+    - {to: Directive, kind: one-to-many, via: directives}
+  Transaction:
+    fields: [date, aux_date, payee, state, postings, note, tags]
+    relations:
+    - {to: Posting, kind: one-to-many, via: postings}
+    - {to: BalanceGroup, kind: one-to-many, via: balance_groups}
+  Posting:
+    fields: [account, amount, cost, balance_assertion, state, note, tags, virtual_kind, flags, lot_annotations]
+    relations:
+    - {to: Transaction, kind: many-to-one, via: transaction}
+    - {to: Amount, kind: many-to-one, via: amount}
+    - {to: Lot, kind: many-to-one, via: lot_annotations}
+  Directive:
+    fields: [keyword, argument, scope]
+    relations:
+    - {to: Commodity, kind: many-to-one, via: argument}
+  AutomatedTransaction:
+    fields: [predicate, template_postings, enabled]
+    relations:
+    - {to: Posting, kind: one-to-many, via: template_postings}
+    - {to: Transaction, kind: one-to-many, via: generated_xacts}
+  PeriodicTransaction:
+    fields: [period, template_postings]
+    relations:
+    - {to: Posting, kind: one-to-many, via: template_postings}
+  Lot:
+    fields: [commodity, quantity, date, price, note]
+    relations:
+    - {to: Commodity, kind: many-to-one, via: commodity}
+    - {to: Price, kind: many-to-one, via: price}
+  BalanceGroup:
+    fields: [kind, commodity_totals, null_posting]
+    relations:
+    - {to: Commodity, kind: many-to-many, via: commodity_totals}
+    - {to: Posting, kind: many-to-one, via: null_posting}
+  Amount:
+    fields: [value, commodity, precision, display_flags]
+    relations:
+    - {to: Commodity, kind: many-to-one, via: commodity}
+  Commodity:
+    fields: [symbol, format, note, aliases, nomarket, style]
+    relations:
+    - {to: Price, kind: one-to-many, via: commodity}
+    - {to: Amount, kind: one-to-many, via: commodity}
+    - {to: ConversionSet, kind: many-to-many, via: members}
+  Price:
+    fields: [date, commodity, price_commodity, amount]
+    relations:
+    - {to: Commodity, kind: many-to-one, via: commodity}
+    - {to: Commodity, kind: many-to-one, via: price_commodity}
+    - {to: Amount, kind: many-to-one, via: amount}
+  ConversionSet:
+    fields: [members, rate]
+    relations:
+    - {to: Commodity, kind: many-to-many, via: members}
+  Report:
+    fields: [command, options, query, format, output]
+    relations:
+    - {to: Journal, kind: many-to-one, via: journal}
+    - {to: JournalQuery, kind: many-to-one, via: query}
+    - {to: OutputFormat, kind: many-to-one, via: format}
+  JournalQuery:
+    fields: [period, accounts, payees, states, tags, limit]
+    relations: []
+  OutputFormat:
+    fields: [columns, width, format_string]
+    relations: []
+contracts:
+  journal_ingest:
+    kind: job
+    producer: journal_files
+    consumers: [journals]
+    idempotency: "re-parsing the same files with the same options yields an identical journal (NF04); include/import pull files in order (JNL-R06)"
+    on_failure: "parse errors are collected with file and line context; any error aborts the run with an error count, no partial reports (JNL-R13)"
+    rules: [JNL-R01, JNL-R04, JNL-R05, JNL-R06, JNL-R11, JNL-R13, RPT-R13]
+  report_output:
+    kind: job
+    producer: reports
+    consumers: [stdout_consumers]
+    idempotency: "reports are deterministic for a fixed journal, options and current date (NF04); print output re-parses as a valid journal (RPT-R03)"
+    on_failure: "na: report failures exit non-zero with diagnostics on stderr; nothing partial is written to stdout"
+    rules: [RPT-R01, RPT-R02, RPT-R03, RPT-R04, RPT-R05, RPT-R06, RPT-R07, RPT-R08, RPT-R09, RPT-R10, RPT-R14]
+  entry_writeback:
+    kind: job
+    producer: reports
+    consumers: [journal_files]
+    idempotency: "entry, xact and draft commands compose a transaction from arguments or stdin and append it to the journal input (RPT-R11)"
+    on_failure: "na: write failures surface as command errors; the journal file is the only state touched"
+    rules: [RPT-R11]
+  market_prices:
+    kind: http
+    producer: amounts
+    consumers: [market_data_feeds]
+    idempotency: "price entries record date, commodity and price commodity; the nomarket directive excludes a commodity from automatic fetches (AMT-R04)"
+    rules: [AMT-R04, AMT-R05]
+external: [journal_files, stdout_consumers, market_data_feeds]
+structure: "C++ source tree: src/ (session, textual parser, report, value/amount, commodity, price, times), doc/ledger3.texi, Python/Emacs bindings under contrib/"

@@ -1,0 +1,117 @@
+domain: conference
+prefix: CN
+summary: Conference lifecycle in the XMPP MUC layer - room creation on first join, occupant join/leave, display names, occupant caps, passwords, meeting termination, breakout rooms and join rate limiting.
+patterns: [observer, embedded-queue, state-machine]
+pattern_details:
+  observer:
+    roles:
+      subject: host_module
+      listeners: [mod_muc_breakout_rooms, mod_end_conference, mod_conference_duration]
+    evidence: ["resources/prosody-plugins/mod_muc_breakout_rooms.lua", "resources/prosody-plugins/mod_end_conference.lua", "resources/prosody-plugins/mod_conference_duration.lua"]
+    note: "modules hook MUC events (muc-occupant-joined, muc-room-pre-create, maybe-destroy-room, message/host) to react to conference lifecycle"
+  embedded-queue:
+    roles:
+      queue: mod_muc_rate_limit
+      worker: timer
+      jobs: [join_queue, leave_queue]
+    evidence: ["resources/prosody-plugins/mod_muc_rate_limit.lua"]
+    note: "per-room token-bucket throttle pushes excess join/leave presence onto bounded FIFO queues replayed by a 1-second timer"
+  state-machine:
+    roles:
+      context: Conference
+      states: [none, active, ended, destroyed]
+      transitions: [mod_end_conference, mod_muc_breakout_rooms]
+    evidence: ["resources/prosody-plugins/mod_end_conference.lua", "resources/prosody-plugins/mod_muc_breakout_rooms.lua"]
+    note: "room is created on first join, terminated by moderator message via room:destroy(), empty breakout rooms destroy themselves via maybe-destroy-room"
+entities:
+  Conference:
+  - room_jid
+  - name
+  - created_by
+  - max_occupants
+  - password_protected
+  - state
+  Occupant:
+  - nick
+  - real_jid
+  - role
+  - affiliation
+  - display_name
+  BreakoutRoom:
+  - name
+  - occupants
+  - main_room
+states:
+  Conference: none -> active -> ended | destroyed
+  Occupant: none -> joined -> left | kicked
+permissions:
+  participant:
+  - join_conference
+  - send_chat_messages
+  - leave_conference
+  moderator:
+  - end_meeting
+  - manage_breakout_rooms
+  - kick_participants
+  backend_service:
+  - end_meeting_via_api
+  - kick_participant_via_api
+  - query_room_info
+rules:
+  CN-R01: A conference is a MUC room addressed as name@conference.domain that exists while at least one occupant is present and is destroyed after the last occupant leaves plus a short TTL.
+  CN-R02: The first occupant to join creates the room configuration; later occupants join the existing room.
+  CN-R03: Occupants must provide a display name; joins without one are rejected when the display-name check is enabled.
+  CN-R04: Anonymous participants authenticate with randomly generated guest JIDs and can resume a previous session by its JID.
+  CN-R05: The number of occupants is capped by a per-room max_occupants value or the global default; excess joins are rejected as service-unavailable.
+  CN-R06: JIDs or domains on the configured whitelist bypass the occupant-count check.
+  CN-R07: When a room password is set, joining requires the correct passcode, and a dedicated endpoint lets trusted services validate a passcode for a room.
+  CN-R08: A moderator or trusted backend service can end the meeting for all occupants through an authenticated server-to-server endpoint.
+  CN-R09: Ending with silent-reconnect destroys the room with an alternate-venue JID so clients reconnect silently instead of showing a meeting-ended screen.
+  CN-R10: Breakout rooms are separate MUC rooms created and managed by moderators; occupants are moved between the main room and breakout rooms and room rosters are broadcast periodically.
+  CN-R11: A breakout room closes a few seconds after its last occupant leaves.
+  CN-R12: Join and leave presence is rate limited per room with token buckets (defaults about 3 joins and 5 leaves per second) and bounded FIFO queues to prevent presence storms.
+  CN-R13: A backend service can remove a participant by occupant id or by SIP phone number through an authenticated endpoint.
+  CN-R14: Healthcheck rooms and the focus component nick are exempt from lobby and occupant-limit checks.
+  CN-R15: Guest display names stored in chat history are annotated with their source so late joiners can distinguish token users from guests.
+use_cases:
+  CN-UC01:
+    priority: P1
+    story: First participant creates the conference and others join
+    rules: [CN-R01, CN-R02, CN-R03]
+    acceptance:
+    - "Given an empty deployment, when the first user joins a room name, then the MUC room is created and the user becomes an occupant"
+    - "Given display-name check enabled, when a user joins without a name, then the join is rejected"
+  CN-UC02:
+    priority: P1
+    story: Room reaches occupant cap
+    rules: [CN-R05, CN-R06]
+    acceptance:
+    - "Given a room at max occupants, when another user joins, then the join is rejected service-unavailable"
+    - "Given a whitelisted domain, when its user joins a full room, then the cap is bypassed"
+  CN-UC03:
+    priority: P1
+    story: Moderator ends the meeting for everyone
+    rules: [CN-R08, CN-R09]
+    acceptance:
+    - "Given a valid system token, when end-meeting is called, then the room is destroyed and clients show meeting ended or silently reconnect"
+    - "Given an invalid or missing token, when end-meeting is called, then it is rejected"
+  CN-UC04:
+    priority: P2
+    story: Moderator splits participants into breakout rooms
+    rules: [CN-R10, CN-R11]
+    acceptance:
+    - "Given a moderator, when they create a breakout room and move occupants, then occupants join the breakout MUC and the main room broadcasts updates"
+    - "Given the last occupant leaves a breakout room, when the TTL elapses, then the room is destroyed"
+  CN-UC05:
+    priority: P2
+    story: Join storm is throttled
+    rules: [CN-R12]
+    acceptance:
+    - "Given joins arriving faster than the bucket allows, when the queue fills, then excess joins are delayed in FIFO order rather than rejected"
+edge_cases:
+- "Join without display name -> CN-R03"
+- "Whitelisted user bypasses full room -> CN-R06"
+- "End-meeting called without valid credentials -> CN-R08"
+- "Breakout room emptied -> CN-R11"
+- "Presence storm with hundreds of joins -> CN-R12"
+- "Healthcheck room hitting lobby -> CN-R14"

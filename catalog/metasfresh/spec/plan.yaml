@@ -1,0 +1,291 @@
+# Technical plan for metasfresh (spec_version 2). Business rules stay in domains/.
+stack:
+  backend: "Java multi-module Maven build (de.metas.* modules) on a J2EE-style application server"
+  database: "PostgreSQL primary; Oracle supported through ADempiere heritage"
+  api: "REST API v1/v2 plus service-layer processes"
+  async: "RabbitMQ-backed async processors and scheduled jobs for candidates and schedules"
+  search: "Elasticsearch for full-text search"
+  frontend: "Swing/ZK web UI (out of spec scope)"
+decisions:
+  D01:
+    decision: "One document engine drives all transactional documents through shared DocStatus codes and per-type DocActions"
+    because: "DOC-R01 to DOC-R13 and NF02/NF05 require uniform status, locking and posting behavior across orders, invoices, payments and movements."
+    rejected: "Per-document bespoke state machines would duplicate locking, posting and reversal logic."
+    accepted_loss: "The engine must accommodate every document type's quirks through the DocumentHandler abstraction."
+    revisit_when: "A document type cannot be expressed through the DocumentHandler contract."
+  D02:
+    decision: "Sales and purchase orders share C_Order discriminated by the isSOTrx flag"
+    because: "ORD-R01 and PRC-R01 unify both directions so lines, totals and document actions behave identically."
+    rejected: "Separate SO and PO tables would fork the document engine behavior."
+    accepted_loss: "Every order query must filter on the direction flag."
+    revisit_when: "Reporting or compliance needs a cleaner directional separation."
+  D03:
+    decision: "Order completion enqueues async work (shipment schedules, invoice candidates) instead of invoicing synchronously"
+    because: "ORD-R05 and INV-R13 decouple completion from downstream documents; the invoice_rule field controls timing."
+    rejected: "Synchronous invoice creation on completion cannot express AfterDelivery or OrderCompletelyDelivered rules."
+    accepted_loss: "Invoices appear eventually, not atomically with order completion."
+    revisit_when: "A business flow requires guaranteed synchronous invoicing."
+  D04: "Every transactional row carries AD_Client_ID and AD_Org_ID for tenant and organization scoping (NF03)"
+data_model:
+  M_Product:
+    fields: ["m_product_id: int pk", "sku: string unique", "name: string", "description: text", "c_uom_id: int fk", "m_product_category_id: int fk", "product_type: enum item|service|charge", "is_purchased: boolean", "is_sold: boolean", "is_stocked: boolean"]
+    relations:
+      - {to: M_Product_Category, kind: many-to-one, via: m_product_category_id}
+      - {to: C_UOM, kind: many-to-one, via: c_uom_id}
+      - {to: M_ProductPrice, kind: one-to-many, via: product_id}
+      - {to: M_MovementLine, kind: one-to-many, via: m_product_id}
+      - {to: C_OrderLine, kind: one-to-many, via: m_product_id}
+      - {to: C_InvoiceLine, kind: one-to-many, via: m_product_id}
+      - {to: PMM_PurchaseCandidate, kind: one-to-many, via: m_product_id}
+  M_Product_Category:
+    fields: ["product_category_id: int pk", "name: string", "parent_id: int fk nullable"]
+    relations:
+      - {to: M_Product_Category, kind: many-to-one, via: parent_id}
+      - {to: M_Product, kind: one-to-many, via: m_product_category_id}
+  M_PriceList:
+    fields: ["m_pricelist_id: int pk", "name: string", "c_currency_id: int fk", "is_so_price_list: boolean", "is_pur_price_list: boolean"]
+    relations:
+      - {to: M_PriceList_Version, kind: one-to-many, via: m_pricelist_id}
+  M_PriceList_Version:
+    fields: ["m_pricelist_version_id: int pk", "m_pricelist_id: int fk", "valid_from: date", "valid_to: date nullable"]
+    relations:
+      - {to: M_PriceList, kind: many-to-one, via: m_pricelist_id}
+      - {to: M_ProductPrice, kind: one-to-many, via: m_pricelist_version_id}
+  M_ProductPrice:
+    fields: ["m_productprice_id: int pk", "m_pricelist_version_id: int fk", "product_id: int fk", "price: decimal"]
+    relations:
+      - {to: M_PriceList_Version, kind: many-to-one, via: m_pricelist_version_id}
+      - {to: M_Product, kind: many-to-one, via: product_id}
+  C_UOM:
+    fields: ["c_uom_id: int pk", "uom_type: string", "std_precision: int"]
+    relations:
+      - {to: M_Product, kind: one-to-many, via: c_uom_id}
+      - {to: C_UOM_Conversion, kind: one-to-many, via: c_uom_id}
+      - {to: C_UOM_Conversion, kind: one-to-many, via: c_uom_to_id}
+  C_UOM_Conversion:
+    fields: ["c_uom_id: int fk", "c_uom_to_id: int fk", "convert_rate: decimal"]
+    relations:
+      - {to: C_UOM, kind: many-to-one, via: c_uom_id}
+      - {to: C_UOM, kind: many-to-one, via: c_uom_to_id}
+  M_Attribute:
+    fields: ["m_attribute_id: int pk", "name: string"]
+    relations:
+      - {to: M_AttributeSetInstance, kind: one-to-many, via: m_attribute_set_id}
+  M_AttributeSetInstance:
+    fields: ["m_attributesetinstance_id: int pk", "m_attribute_set_id: int fk", "description: string", "lot: string"]
+    relations:
+      - {to: M_Attribute, kind: many-to-one, via: m_attribute_set_id}
+      - {to: M_MovementLine, kind: one-to-many, via: m_attributesetinstance_id}
+  IDocument:
+    fields: ["docStatus: enum", "docAction: enum", "processed: boolean", "posted: boolean", "documentNo: string"]
+  DocumentTableFields:
+    fields: ["tableName: string", "docStatusColumn: string", "docActionColumn: string"]
+  ILock:
+    fields: ["recordRef: string", "owner: string"]
+  M_Movement:
+    fields: ["m_movement_id: int pk", "m_warehouse_id: int fk", "m_locator_id: int fk", "m_locator_to_id: int fk", "m_inout_id: int fk", "movement_date: date", "doc_status: enum", "processed: boolean", "posted: boolean"]
+    relations:
+      - {to: M_Warehouse, kind: many-to-one, via: m_warehouse_id}
+      - {to: M_Locator, kind: many-to-one, via: m_locator_id}
+      - {to: M_Locator, kind: many-to-one, via: m_locator_to_id}
+      - {to: M_MovementLine, kind: one-to-many, via: m_movement_id}
+  M_MovementLine:
+    fields: ["m_movementline_id: int pk", "m_movement_id: int fk", "m_product_id: int fk", "m_attributesetinstance_id: int fk", "movement_qty: decimal", "c_uom_id: int fk"]
+    relations:
+      - {to: M_Movement, kind: many-to-one, via: m_movement_id}
+      - {to: M_Product, kind: many-to-one, via: m_product_id}
+      - {to: M_AttributeSetInstance, kind: many-to-one, via: m_attributesetinstance_id}
+      - {to: C_UOM, kind: many-to-one, via: c_uom_id}
+  M_Warehouse:
+    fields: ["m_warehouse_id: int pk", "name: string", "is_issue_warehouse: boolean", "is_picking_warehouse: boolean", "is_drop_ship_warehouse: boolean", "is_receive_as_source_hu: boolean"]
+    relations:
+      - {to: M_Movement, kind: one-to-many, via: m_warehouse_id}
+      - {to: M_Inventory, kind: one-to-many, via: m_warehouse_id}
+  M_Locator:
+    fields: ["m_locator_id: int pk", "name: string", "is_default: boolean"]
+    relations:
+      - {to: M_Movement, kind: one-to-many, via: m_locator_id}
+  M_Inventory:
+    fields: ["m_inventory_id: int pk", "m_warehouse_id: int fk", "date_last_inventory: date", "is_default: boolean", "doc_status: enum"]
+    relations:
+      - {to: M_Warehouse, kind: many-to-one, via: m_warehouse_id}
+      - {to: M_InventoryLine, kind: one-to-many, via: m_inventory_id}
+  M_InventoryLine:
+    fields: ["m_inventoryline_id: int pk", "m_inventory_id: int fk", "m_product_id: int fk", "qty_on_hand: decimal", "target_qty: decimal", "confirmed_qty: decimal"]
+    relations:
+      - {to: M_Inventory, kind: many-to-one, via: m_inventory_id}
+      - {to: M_Product, kind: many-to-one, via: m_product_id}
+  C_Invoice:
+    fields: ["c_invoice_id: int pk", "c_bpartner_id: int fk", "c_doc_type_id: int fk", "doc_status: enum", "is_so_trx: boolean", "date_invoiced: date", "date_acct: date", "grand_total: decimal", "total_lines: decimal", "is_paid: boolean", "is_partially_paid: boolean", "due_date: date", "c_payment_term_id: int fk", "payment_term_id: int fk", "date_promised: date", "c_order_id: int fk nullable", "c_charge_id: int fk"]
+    relations:
+      - {to: C_BPartner, kind: many-to-one, via: c_bpartner_id}
+      - {to: C_PaymentTerm, kind: many-to-one, via: payment_term_id}
+      - {to: C_Order, kind: many-to-one, via: c_order_id}
+      - {to: C_InvoiceLine, kind: one-to-many, via: c_invoice_id}
+      - {to: C_PaymentAllocate, kind: one-to-many, via: c_invoice_id}
+      - {to: M_MatchInv, kind: one-to-many, via: c_invoice_id}
+      - {to: C_Invoice_Verification, kind: one-to-many, via: c_invoice_id}
+  C_InvoiceLine:
+    fields: ["c_invoiceline_id: int pk", "c_invoice_id: int fk", "c_orderline_id: int fk", "m_product_id: int fk", "qty_entered: decimal", "qty_invoiced: decimal", "price_actual: decimal", "line_net_amt: decimal", "tax_amt: decimal", "line_total_amt: decimal", "invoicable_qty_based_on: string"]
+    relations:
+      - {to: C_Invoice, kind: many-to-one, via: c_invoice_id}
+      - {to: C_OrderLine, kind: many-to-one, via: c_orderline_id}
+      - {to: M_Product, kind: many-to-one, via: m_product_id}
+  M_MatchInv:
+    fields: ["m_matchinv_id: int pk", "c_invoice_id: int fk", "c_order_id: int fk", "match_inv_type: enum material|cost"]
+    relations:
+      - {to: C_Invoice, kind: many-to-one, via: c_invoice_id}
+      - {to: C_Order, kind: many-to-one, via: c_order_id}
+  C_Invoice_Verification:
+    fields: ["c_invoice_verification_id: int pk", "c_invoice_id: int fk", "verified: boolean"]
+    relations:
+      - {to: C_Invoice, kind: many-to-one, via: c_invoice_id}
+  C_Order:
+    fields: ["c_order_id: int pk", "c_bpartner_id: int fk", "c_doc_type_id: int fk", "doc_status: enum", "doc_sub_type: string", "is_so_trx: boolean", "date_ordered: date", "date_promised: date", "grand_total: decimal", "total_lines: decimal", "invoice_rule: enum", "payment_term_id: int fk", "delivery_rule: string", "c_payment_id: int fk nullable"]
+    relations:
+      - {to: C_BPartner, kind: many-to-one, via: c_bpartner_id}
+      - {to: C_PaymentTerm, kind: many-to-one, via: payment_term_id}
+      - {to: C_Payment, kind: many-to-one, via: c_payment_id}
+      - {to: C_OrderLine, kind: one-to-many, via: c_order_id}
+      - {to: C_OLCand, kind: one-to-many, via: c_bpartner_id}
+      - {to: C_Invoice, kind: one-to-many, via: c_order_id}
+      - {to: C_OrderSO, kind: one-to-many, via: c_order_id}
+  C_OrderLine:
+    fields: ["c_orderline_id: int pk", "c_order_id: int fk", "m_product_id: int fk", "qty_entered: decimal", "qty_delivered: decimal", "qty_invoiced: decimal", "price_actual: decimal", "discount: decimal", "line_net_amt: decimal", "qty_reserved: decimal", "is_invoicable: boolean"]
+    relations:
+      - {to: C_Order, kind: many-to-one, via: c_order_id}
+      - {to: M_Product, kind: many-to-one, via: m_product_id}
+      - {to: C_InvoiceLine, kind: one-to-many, via: c_orderline_id}
+  C_OLCand:
+    fields: ["c_olcand_id: int pk", "c_bpartner_id: int fk", "m_product_id: int fk", "qty: decimal", "date_ordered: date", "processed: boolean"]
+    relations:
+      - {to: C_BPartner, kind: many-to-one, via: c_bpartner_id}
+      - {to: M_Product, kind: many-to-one, via: m_product_id}
+  C_OrderSO:
+    fields: ["c_orderso_id: int pk", "c_order_id: int fk", "description: string"]
+    relations:
+      - {to: C_Order, kind: many-to-one, via: c_order_id}
+  C_CompensationGroup:
+    fields: ["c_compensation_group_id: int pk", "document_no: string", "grand_total: decimal"]
+  C_BPartner:
+    fields: ["c_bpartner_id: int pk", "name: string", "name2: string", "description: string", "is_customer: boolean", "is_vendor: boolean", "is_employee: boolean", "is_pay_to_user: boolean", "is_user: boolean", "c_credit_limit_id: int fk", "c_tax_id_id: int fk", "tax_id: string"]
+    relations:
+      - {to: C_BPartner_Location, kind: one-to-many, via: c_bpartner_id}
+      - {to: C_BP_User, kind: one-to-many, via: c_bpartner_id}
+      - {to: C_BPartner_Contact, kind: one-to-many, via: c_bpartner_id}
+      - {to: C_Order, kind: one-to-many, via: c_bpartner_id}
+      - {to: C_Invoice, kind: one-to-many, via: c_bpartner_id}
+      - {to: C_Payment, kind: one-to-many, via: c_bpartner_id}
+      - {to: PMM_PurchaseCandidate, kind: one-to-many, via: c_bpartner_id}
+  C_BPartner_Location:
+    fields: ["c_bpartner_location_id: int pk", "c_bpartner_id: int fk", "address1: string", "address2: string", "city: string", "postal: string", "country_id: int fk", "c_region_id: int fk", "c_country_id: int fk"]
+    relations:
+      - {to: C_BPartner, kind: many-to-one, via: c_bpartner_id}
+  C_BP_User:
+    fields: ["c_bp_user_id: int pk", "c_bpartner_id: int fk", "ad_user_id: int fk", "isvalidated: boolean"]
+    relations:
+      - {to: C_BPartner, kind: many-to-one, via: c_bpartner_id}
+  C_BPartner_Contact:
+    fields: ["c_bpartner_contact_id: int pk", "c_bpartner_id: int fk", "name: string", "email: string", "phone: string"]
+    relations:
+      - {to: C_BPartner, kind: many-to-one, via: c_bpartner_id}
+  C_PaymentTerm:
+    fields: ["c_paymentterm_id: int pk", "name: string", "num_days: int", "discount_days: int", "discount_percent: decimal"]
+    relations:
+      - {to: C_Order, kind: one-to-many, via: payment_term_id}
+      - {to: C_Invoice, kind: one-to-many, via: payment_term_id}
+  C_Payment:
+    fields: ["c_payment_id: int pk", "c_bpartner_id: int fk", "c_currency_id: int fk", "pay_amt: decimal", "is_receipt: boolean", "is_allocated: boolean", "is_reconciled: boolean", "is_prepayment: boolean", "is_online: boolean", "is_online_approved: boolean", "over_under_amt: decimal", "payment_reference: string", "date_trx: date", "date_acct: date", "c_bankstatementline_id: int fk nullable"]
+    relations:
+      - {to: C_BPartner, kind: many-to-one, via: c_bpartner_id}
+      - {to: C_BankStatementLine, kind: many-to-one, via: c_bankstatementline_id}
+      - {to: C_PaymentAllocate, kind: one-to-many, via: c_payment_id}
+      - {to: C_Order, kind: one-to-many, via: c_payment_id}
+  C_PaymentAllocate:
+    fields: ["c_paymentallocate_id: int pk", "c_payment_id: int fk", "c_invoice_id: int fk", "amount: decimal", "invoice_amt: decimal", "remaining_amt: decimal", "write_off_amt: decimal", "discount_amt: decimal", "over_under_amt: decimal"]
+    relations:
+      - {to: C_Payment, kind: many-to-one, via: c_payment_id}
+      - {to: C_Invoice, kind: many-to-one, via: c_invoice_id}
+  C_Payment_Reservation:
+    fields: ["c_payment_reservation_id: int pk", "payment_status: enum", "amount: decimal", "reservation_date: date"]
+  C_BankStatementLine:
+    fields: ["c_bankstatementline_id: int pk", "c_bankstatement_id: int fk", "stmtamt: decimal", "trxtype: string", "c_payment_id: int fk nullable"]
+    relations:
+      - {to: C_Payment, kind: many-to-one, via: c_payment_id}
+  PMM_PurchaseCandidate:
+    fields: ["purchase_candidate_id: int pk", "m_product_id: int fk", "c_bpartner_id: int fk", "qty: decimal"]
+    relations:
+      - {to: M_Product, kind: many-to-one, via: m_product_id}
+      - {to: C_BPartner, kind: many-to-one, via: c_bpartner_id}
+  C_RfQ:
+    fields: ["c_rfq_id: int pk", "c_bpartner_id: int fk", "date_rfq: date", "description: string"]
+    relations:
+      - {to: C_BPartner, kind: many-to-one, via: c_bpartner_id}
+      - {to: C_RfQLine, kind: one-to-many, via: c_rfq_id}
+      - {to: PMM_RfQResponse, kind: one-to-many, via: c_rfq_id}
+  C_RfQLine:
+    fields: ["c_rfqlined_id: int pk", "c_rfq_id: int fk", "m_product_id: int fk", "qty: decimal"]
+    relations:
+      - {to: C_RfQ, kind: many-to-one, via: c_rfq_id}
+      - {to: M_Product, kind: many-to-one, via: m_product_id}
+  PMM_RfQResponse:
+    fields: ["pmm_rfqresponse_id: int pk", "c_rfq_id: int fk", "price: decimal", "lead_time: int"]
+    relations:
+      - {to: C_RfQ, kind: many-to-one, via: c_rfq_id}
+  ProcurementContract:
+    fields: ["procurement_contract_id: int pk", "c_bpartner_id: int fk", "m_product_id: int fk", "valid_from: date", "valid_to: date", "price: decimal"]
+    relations:
+      - {to: C_BPartner, kind: many-to-one, via: c_bpartner_id}
+      - {to: M_Product, kind: many-to-one, via: m_product_id}
+contracts:
+  document_processing:
+    kind: http
+    producer: documents
+    consumers: [orders, invoices, payments, procurement, inventory]
+    idempotency: "Every processIt call acquires a record-level lock and fails when the document is already locked; repeated calls on a finalized document are rejected"
+    rules: [DOC-R01, DOC-R02, DOC-R03, DOC-R04, DOC-R05, DOC-R06, DOC-R11, DOC-R13]
+  order_completion_async:
+    kind: job
+    producer: orders
+    consumers: [invoices, inventory]
+    idempotency: "Order candidates and shipment schedules are created idempotently per order line; completed orders are not reprocessed"
+    on_failure: "Failed async batches are recorded by the async processor and retried per configuration; order completion itself is not rolled back"
+    rules: [ORD-R03, ORD-R04, ORD-R05, ORD-R15, INV-R13]
+  payment_allocation:
+    kind: http
+    producer: payments
+    consumers: [invoices]
+    idempotency: "Allocations are rows with amount, invoice amount, remaining, write-off, discount and over/under components; paid flags derive from coverage"
+    rules: [PMT-R03, PMT-R04, PMT-R10, PMT-R13, INV-R06]
+  online_payment_reservation:
+    kind: http
+    producer: payment-processors
+    consumers: [payments]
+    idempotency: "Reservations follow WAITING_PAYER_APPROVAL to APPROVED_BY_PAYER to COMPLETED or VOIDED; online approvals carry authorization codes"
+    rules: [PMT-R06, PMT-R07]
+  bank_statement_import:
+    kind: http
+    producer: bank-statements
+    consumers: [payments]
+    idempotency: "Imported statement lines are matched to payments for reconciliation; matched lines link via c_payment_id"
+    rules: [PMT-R08, PMT-R13]
+  purchase_demand_aggregation:
+    kind: event
+    producer: orders
+    consumers: [procurement]
+    idempotency: "Purchase candidates aggregate demand per product and vendor; re-aggregation updates planned quantities rather than duplicating orders"
+    on_failure: "Failed aggregation leaves candidates unprocessed until the next async run; no purchase order is created from partial demand"
+    rules: [PRC-R02, PRC-R03, PRC-R11]
+  movement_posting:
+    kind: job
+    producer: inventory
+    consumers: [catalog, orders]
+    idempotency: "Completing a movement posts quantities once; voiding reverses the effect without editing lines"
+    on_failure: "Posting errors are captured in PostingError_Issue_ID for corrective action; the movement stays unposted until fixed"
+    rules: [STK-R01, STK-R04, STK-R08, STK-R11, CAT-R12]
+external:
+  - payment-processors
+  - bank-statements
+  - edi-partners
+  - rest-api-clients
+structure: "na: spec mirrors the upstream Maven module layout (backend/de.metas.*); no new target layout is prescribed"

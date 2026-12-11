@@ -1,0 +1,73 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: jobs
+prefix: JOB
+summary: "Job lifecycle for worker tasks in Zeebe: activation with leases, retries with backoff, timeouts, error handling, incidents and job updates."
+patterns: [state-machine, command, repository]
+pattern_details:
+  state-machine:
+    roles:
+      context: JobIntent
+      states: [JobIntent]
+    evidence: ["zeebe/engine/src/main/java/io/camunda/zeebe/engine/processing/job/", "zeebe/protocol/src/main/java/io/camunda/zeebe/protocol/record/intent/JobIntent.java"]
+    note: "job intents drive activatable -> activated -> completed|failed -> activatable, with timeout and backoff re-activation processors"
+  command:
+    roles:
+      invoker: JobEventProcessors
+      command: [JobCompleteProcessor, JobFailProcessor, JobYieldProcessor, JobThrowErrorProcessor, JobUpdateProcessor, JobCancelProcessor]
+      receiver: JobUpdateBehaviour
+    evidence: ["zeebe/engine/src/main/java/io/camunda/zeebe/engine/processing/job/JobEventProcessors.java", "zeebe/engine/src/main/java/io/camunda/zeebe/engine/processing/job/behaviour/JobUpdateBehaviour.java"]
+    note: "each job command intent maps to a dedicated processor registered in JobEventProcessors"
+  repository:
+    roles:
+      job: DbJobState
+    evidence: ["zeebe/engine/src/main/java/io/camunda/zeebe/engine/state/instance/DbJobState.java"]
+    note: "jobs persisted per element instance in the engine state store"
+entities:                   # Entity: [fields]
+  Job: [job_key, type, task_type, element_instance_key, retries, timeout, backoff, recurring_time, worker_lease, tenant_id, variables, headers]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Job: "activatable -> activated -> completed | failed -> activatable | timed_out | canceled"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  job_worker: [activate, complete, fail, throw_error, update_retries, update_timeout, yield]
+  process_developer: [declare_job_retries, declare_timeout, declare_backoff, declare_task_type]
+  cluster_operator: [inspect_jobs, rebalance]
+rules:
+  JOB-R01: A BPMN element that needs external work (service task, business rule task, script) creates a job with a task type, retries, timeout and retry backoff evaluated from expressions.
+  JOB-R02: Workers activate jobs for task types they subscribe to; activation assigns a lease that fences the job to that worker.
+  JOB-R03: A worker completes a job with a result; completion advances the owning element instance.
+  JOB-R04: When a worker fails a job with retries remaining, the job is retried immediately if no backoff is set or scheduled at received time plus retry backoff.
+  JOB-R05: When a job fails with zero retries left, an incident of type JOB_NO_RETRIES is raised on the element instance and the job is not retried.
+  JOB-R06: A worker can throw an error event by job type or error code so the process can handle it through BPMN error boundaries.
+  JOB-R07: A job that is not completed before its timeout is marked TIMED_OUT and becomes available for retry or incident handling.
+  JOB-R08: Job retries, timeout and priority can be updated while the job is active through update commands.
+  JOB-R09: A job can yield, returning itself to the activatable pool so other jobs get a chance before it is activated again.
+  JOB-R10: Job commands are rejected when the job is in the wrong state, the lease does not match, or the tenant does not own the resource.
+  JOB-R11: Fail commands validate and merge their variables into the element instance's variable document before the job is failed.
+  JOB-R12: Job activation supports batch activation so a worker can fetch many jobs of subscribed types in one request.
+  JOB-R13: Job types are free-form strings shared between BPMN job worker properties and the worker subscription; there is no central registry validation at runtime.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  JOB-UC01:
+    priority: P1
+    story: Worker executes a service task job to completion
+    rules: [JOB-R01, JOB-R02, JOB-R03]
+    acceptance:
+      - "Given a process reaches a service task, when the element activates, then a job with the configured task type, retries and timeout is created"
+      - "Given a subscribed worker activates the job, when it completes with a result, then the element continues and variables are merged"
+  JOB-UC02:
+    priority: P1
+    story: Failed job retries with backoff then raises an incident
+    rules: [JOB-R04, JOB-R05, JOB-R07]
+    acceptance:
+      - "Given a job fails with retries left and backoff set, when the failure is processed, then the job recurs at received time plus backoff"
+      - "Given retries reach zero, when the job fails again, then a JOB_NO_RETRIES incident is raised and the instance waits for resolution"
+  JOB-UC03:
+    priority: P2
+    story: Worker signals a BPMN error through the job
+    rules: [JOB-R06]
+    acceptance:
+      - "Given a boundary error event on the element, when the worker throws an error with a matching code, then the process takes the error path instead of failing the job"
+edge_cases:               # "situation -> JOB-R01" (each one points to a rule)
+- "Worker lease expires before completion -> JOB-R02"
+- "Job times out while still running -> JOB-R07"
+- "Job fails with backoff zero -> JOB-R04"
+- "Command on wrong-state or wrong-lease job -> JOB-R10"

@@ -1,0 +1,88 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+domain: media
+prefix: MED
+summary: Media asset lifecycle from upload through type detection, state transitions and listing eligibility.
+patterns: [state-machine, cache, observer]
+pattern_details:
+  state-machine:
+    roles:
+      context: Media
+      states: [private, public, unlisted]
+      encoding: [pending, running, success, fail]
+      transitions: [Media.save, set_encoding_status]
+    evidence: ["files/models/media.py", "files/models/utils.py"]
+    note: "visibility state and encoding status gate listable eligibility"
+  cache:
+    roles:
+      store: django.core.cache
+      key: media_state_cache_key
+      invalidator: Media.save on state/user change
+    evidence: ["files/models/media.py", "files/helpers.py"]
+    note: "per-media state cached and invalidated on commit"
+  observer:
+    roles:
+      subject: Media
+      listeners: [post_save, pre_delete, post_delete, m2m_changed receivers]
+    evidence: ["files/models/media.py"]
+    note: "signals drive media_init transcoding kickoff and category count updates"
+entities:
+  Media: [uid, friendly_token, title, description, media_type, state, encoding_status, listable, is_reviewed, user, category, tags, channel, duration, views, likes, dislikes, reported_times, media_file, thumbnail, poster, sprites, hls_file, preview_file_path, allow_download, enable_comments, featured, user_featured, password, add_date, edit_date]
+states:
+  Media: "private -> public | unlisted -> private"
+permissions:
+  viewer: [view_public_media, view_unlisted_media]
+  uploader: [upload_media, edit_own_media]
+  editor: [set_any_state, review_media, feature_media]
+  admin: [delete_any_media, reset_reports, manage_bulk_actions]
+rules:
+  MED-R01: "On creation the media state defaults from the portal workflow setting: public workflow yields public, unlisted yields unlisted, private yields private, and private_verified yields unlisted only for advanced users."
+  MED-R02: listable is recomputed on every save and is true only when state is public, encoding_status is success and is_reviewed is true.
+  MED-R03: Image and PDF uploads get encoding_status success immediately; video and audio are probed for metadata, and files that fail probing get an empty media_type and encoding_status fail.
+  MED-R04: "An uploaded file whose detected type is not in the allowed upload types is deleted; if it was public it is demoted to unlisted."
+  MED-R05: A media gets a unique UUID uid and a unique 9-character friendly_token generated on first save; the token is the public identifier in URLs.
+  MED-R06: Title and description are HTML-stripped on save, title is truncated to 100 characters, and an empty title falls back to the uploaded filename.
+  MED-R07: Replacing the media file triggers async reprocessing and thumbnail regeneration; changing thumbnail_time regenerates the thumbnail; toggling whisper flags on video or audio creates transcription requests.
+  MED-R08: Upload requires an authenticated user passing the CAN_ADD_MEDIA policy (all, verified email or advancedUser) and an optional per-user upload cap.
+  MED-R09: "Non-editor users cannot set state to public unless the portal workflow is public, and under private or unlisted workflows their allowed targets are constrained by get_next_state."
+  MED-R10: Bulk state changes reject public for non-editors when the workflow is not public, and can optionally strip all sharing permissions and RBAC categories.
+  MED-R11: Media owner, editors and superusers may delete media; deletion cascades to encodings, comments, ratings, actions and shares.
+  MED-R12: Media text fields feed a Postgres full-text search vector built from title, description, author, tags, categories and subtitle text with stop words removed.
+  MED-R13: Per-media flags allow_download and enable_comments gate the download option and comment posting; featured and user_featured mark media for featured listings.
+  MED-R14: Media counters views, likes, dislikes and reported_times are only mutated through the recorded-action pipeline, never directly by clients.
+use_cases:
+  MED-UC01:
+    priority: P1
+    story: User uploads a video
+    rules: [MED-R05, MED-R08, MED-R03]
+    acceptance:
+      - "Given an authenticated user allowed to upload, when a video file is submitted, then a Media row is created with uid, friendly_token and default workflow state"
+      - "Given a disallowed file type, when upload completes, then the file is removed and a public media is demoted to unlisted"
+      - "Given an unprobeable file, when media_init runs, then media_type is cleared and encoding_status becomes fail"
+  MED-UC02:
+    priority: P1
+    story: Media becomes listable only when fully ready
+    rules: [MED-R02, MED-R03]
+    acceptance:
+      - "Given a public reviewed video still encoding, when saved, then listable stays false until encoding_status is success"
+      - "Given encoding finishes successfully, when post_encode_actions saves, then listable becomes true if state is public and reviewed"
+      - "Given an image upload, when probed, then encoding_status is immediately success"
+  MED-UC03:
+    priority: P1
+    story: Non-editor respects workflow limits on publishing
+    rules: [MED-R01, MED-R09, MED-R10]
+    acceptance:
+      - "Given PORTAL_WORKFLOW is unlisted, when a regular user tries to set a media public, then the transition is rejected or clamped"
+      - "Given an editor, when setting any of the three states, then the transition is always allowed"
+      - "Given bulk set_state with remove_sharing, when applied, then MediaPermission rows and RBAC categories are stripped"
+  MED-UC04:
+    priority: P2
+    story: Owner edits media metadata
+    rules: [MED-R06, MED-R07, MED-R11]
+    acceptance:
+      - "Given HTML in the title, when saved, then tags are stripped and the title capped at 100 characters"
+      - "Given a new media file on an existing media, when saved, then async reprocessing is scheduled"
+      - "Given the owner deletes their media, when the delete runs, then encodings, comments and shares are removed by cascade"
+edge_cases:
+  - "file passes extension check but fails ffprobe -> MED-R03"
+  - "upload while at per-user cap -> MED-R08"
+  - "state change while encoding running -> MED-R02"

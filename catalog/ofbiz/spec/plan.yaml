@@ -1,0 +1,1138 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: Java 17
+  framework: Apache OFBiz framework (Gradle build, entity engine, MiniLang services, Freemarker/JSP UI)
+  backend: 'component-based monolith: applications/* components over framework services invoked through the service
+    dispatcher'
+  database: relational database through the entity engine (PostgreSQL, MySQL, Oracle, HSQLDB) with XML entity models
+  web: servlet container (embedded Tomcat) exposing storefront and backend web apps plus webtools
+  jobs: Quartz-scheduled and service-event (ECA) handlers for async post-commit work
+decisions:
+  D01:
+    decision: Domain entities are declared as XML entity models and persisted by the entity engine onto relational
+      tables
+    because: NF03 date windows, flexible per-store attributes and multi-database support (constraints infra_allowed)
+      come from a single metadata-driven layer
+    rejected: JPA-annotated classes per entity
+    accepted_loss: runtime metadata indirection instead of compile-time typing
+    revisit_when: schema evolution tooling cannot keep up with entity model changes
+  D02:
+    decision: Business operations run as dispatcher services implemented in Java or MiniLang and invoked inside
+      DB transactions
+    because: NF04 requires transactional multi-step flows plus post-commit service event handlers (ecAs)
+    rejected: thin controllers calling repositories directly
+    accepted_loss: XML service definitions add configuration overhead
+    revisit_when: service indirection measurably slows checkout-critical paths
+  D03:
+    decision: Monetary amounts and quantities use BigDecimal with configurable invoice decimals and rounding mode
+    because: NF01 forbids floating-point drift across prices, taxes, payments and ledger entries
+    rejected: double/float or minor-unit integers
+    accepted_loss: every gateway and display boundary needs conversion
+    revisit_when: a currency with non-decimal precision breaks the rounding assumption
+  D04:
+    decision: Entity lifecycles are enforced by StatusValidChange transition tables validated on every status write
+    because: NF02 requires rejecting unknown transitions such as ORDER_CREATED -> ORDER_COMPLETED
+    rejected: free-form status strings checked ad hoc
+    accepted_loss: each new status needs transition rows and seed data
+    revisit_when: workflows outgrow a flat (status, statusId) transition table
+data_model:
+  OrderHeader:
+    fields:
+    - orderId
+    - orderTypeId
+    - orderName
+    - externalId
+    - orderDate
+    - statusId
+    - currencyUom
+    - productStoreId
+    - grandTotal
+    - remainingSubTotal
+    - needsInventoryIssuance
+    relations:
+    - to: OrderItem
+      kind: one-to-many
+      via: orderId
+    - to: OrderItemShipGroup
+      kind: one-to-many
+      via: orderId
+    - to: OrderRole
+      kind: one-to-many
+      via: orderId
+    - to: OrderPaymentPreference
+      kind: one-to-many
+      via: orderId
+    - to: OrderAdjustment
+      kind: one-to-many
+      via: orderId
+    - to: Shipment
+      kind: one-to-many
+      via: primaryOrderId
+    - to: ReturnItem
+      kind: one-to-many
+      via: orderId
+    - to: ReturnItemResponse
+      kind: one-to-many
+      via: replacementOrderId
+  OrderItem:
+    fields:
+    - orderId
+    - orderItemSeqId
+    - orderItemTypeId
+    - productId
+    - quantity
+    - cancelQuantity
+    - unitPrice
+    - unitListPrice
+    - discountRate
+    - statusId
+    relations:
+    - to: OrderHeader
+      kind: many-to-one
+      via: orderId
+    - to: Product
+      kind: many-to-one
+      via: productId
+  OrderItemShipGroup:
+    fields:
+    - orderId
+    - shipGroupSeqId
+    - shipmentMethodTypeId
+    - facilityId
+    - carrierPartyId
+    - shipAfterDate
+    - shipByDate
+    relations:
+    - to: OrderHeader
+      kind: many-to-one
+      via: orderId
+    - to: ShipmentMethodType
+      kind: many-to-one
+      via: shipmentMethodTypeId
+    - to: Party
+      kind: many-to-one
+      via: carrierPartyId
+  OrderRole:
+    fields:
+    - orderId
+    - partyId
+    - roleTypeId
+    relations:
+    - to: OrderHeader
+      kind: many-to-one
+      via: orderId
+    - to: Party
+      kind: many-to-one
+      via: partyId
+    - to: RoleType
+      kind: many-to-one
+      via: roleTypeId
+  OrderPaymentPreference:
+    fields:
+    - orderPaymentPreferenceId
+    - orderId
+    - paymentMethodTypeId
+    - paymentMethodId
+    - maxAmount
+    - statusId
+    - manualRefNum
+    - manualAuthCode
+    relations:
+    - to: OrderHeader
+      kind: many-to-one
+      via: orderId
+    - to: PaymentMethodType
+      kind: many-to-one
+      via: paymentMethodTypeId
+    - to: PaymentMethod
+      kind: many-to-one
+      via: paymentMethodId
+    - to: ReturnItemResponse
+      kind: one-to-many
+      via: orderPaymentPreferenceId
+  OrderAdjustment:
+    fields:
+    - orderAdjustmentId
+    - orderAdjustmentTypeId
+    - orderId
+    - orderItemSeqId
+    - amount
+    - recurringAmount
+    relations:
+    - to: OrderHeader
+      kind: many-to-one
+      via: orderId
+  Invoice:
+    fields:
+    - invoiceId
+    - invoiceTypeId
+    - partyIdFrom
+    - partyId
+    - roleTypeId
+    - statusId
+    - invoiceDate
+    - dueDate
+    - paidDate
+    - currencyUomId
+    - recurrenceInfoId
+    - billingAccountId
+    relations:
+    - to: Party
+      kind: many-to-one
+      via: partyIdFrom
+    - to: Party
+      kind: many-to-one
+      via: partyId
+    - to: RoleType
+      kind: many-to-one
+      via: roleTypeId
+    - to: InvoiceItem
+      kind: one-to-many
+      via: invoiceId
+    - to: InvoiceStatus
+      kind: one-to-many
+      via: invoiceId
+    - to: InvoiceRole
+      kind: one-to-many
+      via: invoiceId
+    - to: AcctgTrans
+      kind: one-to-many
+      via: invoiceId
+    - to: PaymentApplication
+      kind: one-to-many
+      via: invoiceId
+    - to: ReturnItemBilling
+      kind: one-to-many
+      via: invoiceId
+  InvoiceItem:
+    fields:
+    - invoiceId
+    - invoiceItemSeqId
+    - invoiceItemTypeId
+    - productId
+    - quantity
+    - amount
+    - taxableFlag
+    - uomId
+    relations:
+    - to: Invoice
+      kind: many-to-one
+      via: invoiceId
+    - to: Product
+      kind: many-to-one
+      via: productId
+  InvoiceStatus:
+    fields:
+    - statusId
+    - invoiceId
+    - statusDate
+    - changeByUserLoginId
+    relations:
+    - to: Invoice
+      kind: many-to-one
+      via: invoiceId
+  InvoiceRole:
+    fields:
+    - invoiceId
+    - partyId
+    - roleTypeId
+    - percentage
+    relations:
+    - to: Invoice
+      kind: many-to-one
+      via: invoiceId
+    - to: Party
+      kind: many-to-one
+      via: partyId
+    - to: RoleType
+      kind: many-to-one
+      via: roleTypeId
+  AcctgTrans:
+    fields:
+    - acctgTransId
+    - acctgTransTypeId
+    - description
+    - transactionDate
+    - isPosted
+    - postedDate
+    - invoiceId
+    - paymentId
+    relations:
+    - to: Invoice
+      kind: many-to-one
+      via: invoiceId
+    - to: Payment
+      kind: many-to-one
+      via: paymentId
+    - to: AcctgTransEntry
+      kind: one-to-many
+      via: acctgTransId
+  AcctgTransEntry:
+    fields:
+    - acctgTransId
+    - acctgTransEntrySeqId
+    - glAccountId
+    - amount
+    - debitCreditFlag
+    - currencyUomId
+    - reconcileStatusId
+    relations:
+    - to: AcctgTrans
+      kind: many-to-one
+      via: acctgTransId
+  Payment:
+    fields:
+    - paymentId
+    - paymentTypeId
+    - paymentMethodTypeId
+    - paymentMethodId
+    - paymentGatewayResponseId
+    - partyIdFrom
+    - partyIdTo
+    - roleTypeIdTo
+    - statusId
+    - effectiveDate
+    - paymentRefNum
+    - amount
+    - currencyUomId
+    - actualCurrencyAmount
+    relations:
+    - to: PaymentMethodType
+      kind: many-to-one
+      via: paymentMethodTypeId
+    - to: PaymentMethod
+      kind: many-to-one
+      via: paymentMethodId
+    - to: Party
+      kind: many-to-one
+      via: partyIdFrom
+    - to: Party
+      kind: many-to-one
+      via: partyIdTo
+    - to: AcctgTrans
+      kind: one-to-many
+      via: paymentId
+    - to: PaymentApplication
+      kind: one-to-many
+      via: paymentId
+    - to: PaymentApplication
+      kind: one-to-many
+      via: toPaymentId
+    - to: FinAccountTrans
+      kind: one-to-many
+      via: paymentId
+    - to: ReturnItemResponse
+      kind: one-to-many
+      via: paymentId
+  PaymentApplication:
+    fields:
+    - paymentApplicationId
+    - paymentId
+    - invoiceId
+    - invoiceItemSeqId
+    - billingAccountId
+    - toPaymentId
+    - amountApplied
+    relations:
+    - to: Payment
+      kind: many-to-one
+      via: paymentId
+    - to: Invoice
+      kind: many-to-one
+      via: invoiceId
+    - to: Payment
+      kind: many-to-one
+      via: toPaymentId
+  PaymentMethod:
+    fields:
+    - paymentMethodId
+    - paymentMethodTypeId
+    - partyId
+    - glAccountId
+    - finAccountId
+    - fromDate
+    - thruDate
+    relations:
+    - to: PaymentMethodType
+      kind: many-to-one
+      via: paymentMethodTypeId
+    - to: Party
+      kind: many-to-one
+      via: partyId
+    - to: FinAccount
+      kind: many-to-one
+      via: finAccountId
+    - to: OrderPaymentPreference
+      kind: one-to-many
+      via: paymentMethodId
+    - to: Payment
+      kind: one-to-many
+      via: paymentMethodId
+    - to: ReturnHeader
+      kind: one-to-many
+      via: paymentMethodId
+  PaymentMethodType:
+    fields:
+    - paymentMethodTypeId
+    - description
+    - defaultGlAccountId
+    relations:
+    - to: OrderPaymentPreference
+      kind: one-to-many
+      via: paymentMethodTypeId
+    - to: Payment
+      kind: one-to-many
+      via: paymentMethodTypeId
+    - to: PaymentMethod
+      kind: one-to-many
+      via: paymentMethodTypeId
+  FinAccount:
+    fields:
+    - finAccountId
+    - finAccountTypeId
+    - statusId
+    - ownerPartyId
+    - currencyUomId
+    - actualBalance
+    - availableBalance
+    relations:
+    - to: Party
+      kind: many-to-one
+      via: ownerPartyId
+    - to: PaymentMethod
+      kind: one-to-many
+      via: finAccountId
+    - to: FinAccountTrans
+      kind: one-to-many
+      via: finAccountId
+    - to: ReturnHeader
+      kind: one-to-many
+      via: finAccountId
+  FinAccountTrans:
+    fields:
+    - finAccountTransId
+    - finAccountId
+    - partyId
+    - amount
+    - paymentId
+    - statusId
+    relations:
+    - to: FinAccount
+      kind: many-to-one
+      via: finAccountId
+    - to: Party
+      kind: many-to-one
+      via: partyId
+    - to: Payment
+      kind: many-to-one
+      via: paymentId
+  Product:
+    fields:
+    - productId
+    - productTypeId
+    - primaryProductCategoryId
+    - productName
+    - description
+    - requireInventory
+    - inventoryItemTypeId
+    - taxable
+    - chargeShipping
+    - returnable
+    - isVirtual
+    - isVariant
+    relations:
+    - to: ProductType
+      kind: many-to-one
+      via: productTypeId
+    - to: ProductCategory
+      kind: many-to-one
+      via: primaryProductCategoryId
+    - to: OrderItem
+      kind: one-to-many
+      via: productId
+    - to: InvoiceItem
+      kind: one-to-many
+      via: productId
+    - to: ProductPrice
+      kind: one-to-many
+      via: productId
+    - to: ProductAssoc
+      kind: one-to-many
+      via: productId
+    - to: ProductAssoc
+      kind: one-to-many
+      via: productIdTo
+    - to: ProductFeatureAppl
+      kind: one-to-many
+      via: productId
+    - to: ShipmentItem
+      kind: one-to-many
+      via: productId
+    - to: ShipmentReceipt
+      kind: one-to-many
+      via: productId
+    - to: ReturnItem
+      kind: one-to-many
+      via: productId
+  ProductType:
+    fields:
+    - productTypeId
+    - parentTypeId
+    - isPhysical
+    - isDigital
+    relations:
+    - to: ProductType
+      kind: many-to-one
+      via: parentTypeId
+    - to: Product
+      kind: one-to-many
+      via: productTypeId
+    - to: ProductType
+      kind: one-to-many
+      via: parentTypeId
+  ProductCategory:
+    fields:
+    - productCategoryId
+    - productCategoryTypeId
+    - primaryParentCategoryId
+    - categoryName
+    relations:
+    - to: Product
+      kind: one-to-many
+      via: primaryProductCategoryId
+    - to: ProductCategoryRollup
+      kind: one-to-many
+      via: productCategoryId
+    - to: ProductCategoryRollup
+      kind: one-to-many
+      via: parentProductCategoryId
+  ProductCategoryRollup:
+    fields:
+    - productCategoryId
+    - parentProductCategoryId
+    - fromDate
+    - thruDate
+    - sequenceNum
+    relations:
+    - to: ProductCategory
+      kind: many-to-one
+      via: productCategoryId
+    - to: ProductCategory
+      kind: many-to-one
+      via: parentProductCategoryId
+  ProductStoreCatalog:
+    fields:
+    - productStoreId
+    - prodCatalogId
+    - fromDate
+    - thruDate
+    - sequenceNum
+  ProductStoreGroup:
+    fields:
+    - productStoreGroupId
+    - primaryParentGroupId
+    - productStoreGroupName
+    relations:
+    - to: ProductStoreGroup
+      kind: many-to-one
+      via: primaryParentGroupId
+    - to: ProductStoreGroup
+      kind: one-to-many
+      via: primaryParentGroupId
+    - to: ProductPrice
+      kind: one-to-many
+      via: productStoreGroupId
+  ProductPrice:
+    fields:
+    - productId
+    - productPriceTypeId
+    - productPricePurposeId
+    - currencyUomId
+    - productStoreGroupId
+    - price
+    - fromDate
+    - thruDate
+    - taxInPrice
+    relations:
+    - to: Product
+      kind: many-to-one
+      via: productId
+    - to: ProductStoreGroup
+      kind: many-to-one
+      via: productStoreGroupId
+  ProductAssoc:
+    fields:
+    - productId
+    - productIdTo
+    - productAssocTypeId
+    - fromDate
+    - thruDate
+    - sequenceNum
+    - quantity
+    - scrapFactor
+    relations:
+    - to: Product
+      kind: many-to-one
+      via: productId
+    - to: Product
+      kind: many-to-one
+      via: productIdTo
+  ProductFeature:
+    fields:
+    - productFeatureId
+    - productFeatureTypeId
+    - description
+    - uomId
+    relations:
+    - to: ProductFeatureAppl
+      kind: one-to-many
+      via: productFeatureId
+  ProductFeatureAppl:
+    fields:
+    - productId
+    - productFeatureId
+    - fromDate
+    - thruDate
+    - amount
+    relations:
+    - to: Product
+      kind: many-to-one
+      via: productId
+    - to: ProductFeature
+      kind: many-to-one
+      via: productFeatureId
+  QuantityBreak:
+    fields:
+    - quantityBreakId
+    - quantityBreakTypeId
+    - fromQuantity
+    - thruQuantity
+  Party:
+    fields:
+    - partyId
+    - partyTypeId
+    - externalId
+    - preferredCurrencyUomId
+    - statusId
+    relations:
+    - to: PartyType
+      kind: many-to-one
+      via: partyTypeId
+    - to: OrderItemShipGroup
+      kind: one-to-many
+      via: carrierPartyId
+    - to: OrderRole
+      kind: one-to-many
+      via: partyId
+    - to: Invoice
+      kind: one-to-many
+      via: partyIdFrom
+    - to: Invoice
+      kind: one-to-many
+      via: partyId
+    - to: InvoiceRole
+      kind: one-to-many
+      via: partyId
+    - to: Payment
+      kind: one-to-many
+      via: partyIdFrom
+    - to: Payment
+      kind: one-to-many
+      via: partyIdTo
+    - to: PaymentMethod
+      kind: one-to-many
+      via: partyId
+    - to: FinAccount
+      kind: one-to-many
+      via: ownerPartyId
+    - to: FinAccountTrans
+      kind: one-to-many
+      via: partyId
+    - to: Person
+      kind: one-to-many
+      via: partyId
+    - to: PartyGroup
+      kind: one-to-many
+      via: partyId
+    - to: PartyRole
+      kind: one-to-many
+      via: partyId
+    - to: PartyRelationship
+      kind: one-to-many
+      via: partyIdFrom
+    - to: PartyRelationship
+      kind: one-to-many
+      via: partyIdTo
+    - to: CommunicationEvent
+      kind: one-to-many
+      via: partyIdFrom
+    - to: CommunicationEvent
+      kind: one-to-many
+      via: partyIdTo
+    - to: Shipment
+      kind: one-to-many
+      via: partyIdTo
+    - to: Shipment
+      kind: one-to-many
+      via: partyIdFrom
+    - to: ShipmentRouteSegment
+      kind: one-to-many
+      via: carrierPartyId
+    - to: ReturnHeader
+      kind: one-to-many
+      via: fromPartyId
+    - to: ReturnHeader
+      kind: one-to-many
+      via: toPartyId
+  PartyType:
+    fields:
+    - partyTypeId
+    - parentTypeId
+    - hasTable
+    relations:
+    - to: PartyType
+      kind: many-to-one
+      via: parentTypeId
+    - to: Party
+      kind: one-to-many
+      via: partyTypeId
+    - to: PartyType
+      kind: one-to-many
+      via: parentTypeId
+  Person:
+    fields:
+    - partyId
+    - firstName
+    - middleName
+    - lastName
+    - birthDate
+    - gender
+    relations:
+    - to: Party
+      kind: many-to-one
+      via: partyId
+  PartyGroup:
+    fields:
+    - partyId
+    - groupName
+    - officeSiteName
+    - numEmployees
+    - annualRevenue
+    relations:
+    - to: Party
+      kind: many-to-one
+      via: partyId
+  PartyRole:
+    fields:
+    - partyId
+    - roleTypeId
+    relations:
+    - to: Party
+      kind: many-to-one
+      via: partyId
+    - to: RoleType
+      kind: many-to-one
+      via: roleTypeId
+  RoleType:
+    fields:
+    - roleTypeId
+    - parentTypeId
+    - hasTable
+    relations:
+    - to: RoleType
+      kind: many-to-one
+      via: parentTypeId
+    - to: OrderRole
+      kind: one-to-many
+      via: roleTypeId
+    - to: Invoice
+      kind: one-to-many
+      via: roleTypeId
+    - to: InvoiceRole
+      kind: one-to-many
+      via: roleTypeId
+    - to: PartyRole
+      kind: one-to-many
+      via: roleTypeId
+    - to: RoleType
+      kind: one-to-many
+      via: parentTypeId
+  ContactMech:
+    fields:
+    - contactMechId
+    - contactMechTypeId
+    - infoString
+    relations:
+    - to: PostalAddress
+      kind: one-to-many
+      via: contactMechId
+    - to: CommunicationEvent
+      kind: one-to-many
+      via: contactMechIdTo
+  PostalAddress:
+    fields:
+    - contactMechId
+    - toName
+    - address1
+    - city
+    - postalCode
+    - countryGeoId
+    relations:
+    - to: ContactMech
+      kind: many-to-one
+      via: contactMechId
+  PartyRelationship:
+    fields:
+    - partyIdFrom
+    - partyIdTo
+    - roleTypeIdFrom
+    - roleTypeIdTo
+    - partyRelationshipTypeId
+    - fromDate
+    - thruDate
+    - statusId
+    relations:
+    - to: Party
+      kind: many-to-one
+      via: partyIdFrom
+    - to: Party
+      kind: many-to-one
+      via: partyIdTo
+  CommunicationEvent:
+    fields:
+    - communicationEventId
+    - communicationEventTypeId
+    - partyIdFrom
+    - partyIdTo
+    - contactMechIdTo
+    - statusId
+    relations:
+    - to: Party
+      kind: many-to-one
+      via: partyIdFrom
+    - to: Party
+      kind: many-to-one
+      via: partyIdTo
+    - to: ContactMech
+      kind: many-to-one
+      via: contactMechIdTo
+  Shipment:
+    fields:
+    - shipmentId
+    - shipmentTypeId
+    - statusId
+    - primaryOrderId
+    - primaryReturnId
+    - primaryShipGroupSeqId
+    - originFacilityId
+    - destinationFacilityId
+    - partyIdTo
+    - partyIdFrom
+    - estimatedShipDate
+    - estimatedArrivalDate
+    relations:
+    - to: OrderHeader
+      kind: many-to-one
+      via: primaryOrderId
+    - to: ReturnHeader
+      kind: many-to-one
+      via: primaryReturnId
+    - to: Party
+      kind: many-to-one
+      via: partyIdTo
+    - to: Party
+      kind: many-to-one
+      via: partyIdFrom
+    - to: ShipmentItem
+      kind: one-to-many
+      via: shipmentId
+    - to: ShipmentRouteSegment
+      kind: one-to-many
+      via: shipmentId
+    - to: ShipmentPackage
+      kind: one-to-many
+      via: shipmentId
+    - to: ShipmentPackageContent
+      kind: one-to-many
+      via: shipmentId
+    - to: ShipmentReceipt
+      kind: one-to-many
+      via: shipmentId
+    - to: ShipmentStatus
+      kind: one-to-many
+      via: shipmentId
+  ShipmentItem:
+    fields:
+    - shipmentId
+    - shipmentItemSeqId
+    - productId
+    - quantity
+    - shipmentContentDescription
+    relations:
+    - to: Shipment
+      kind: many-to-one
+      via: shipmentId
+    - to: Product
+      kind: many-to-one
+      via: productId
+  ShipmentRouteSegment:
+    fields:
+    - shipmentId
+    - shipmentRouteSegmentId
+    - originFacilityId
+    - destFacilityId
+    - carrierPartyId
+    - shipmentMethodTypeId
+    - trackingIdNumber
+    - estimatedStartDate
+    - estimatedArrivalDate
+    - actualStartDate
+    - actualArrivalDate
+    - actualCost
+    relations:
+    - to: Shipment
+      kind: many-to-one
+      via: shipmentId
+    - to: Party
+      kind: many-to-one
+      via: carrierPartyId
+    - to: ShipmentMethodType
+      kind: many-to-one
+      via: shipmentMethodTypeId
+  ShipmentPackage:
+    fields:
+    - shipmentId
+    - shipmentPackageSeqId
+    - shipmentBoxTypeId
+    - dimensionUomId
+    - weight
+    - weightUomId
+    - insuredValue
+    relations:
+    - to: Shipment
+      kind: many-to-one
+      via: shipmentId
+  ShipmentPackageContent:
+    fields:
+    - shipmentId
+    - shipmentPackageSeqId
+    - shipmentItemSeqId
+    - quantity
+    relations:
+    - to: Shipment
+      kind: many-to-one
+      via: shipmentId
+  ShipmentReceipt:
+    fields:
+    - receiptId
+    - shipmentId
+    - productId
+    - quantityAccepted
+    - quantityRejected
+    relations:
+    - to: Shipment
+      kind: many-to-one
+      via: shipmentId
+    - to: Product
+      kind: many-to-one
+      via: productId
+  ShipmentStatus:
+    fields:
+    - statusId
+    - shipmentId
+    - statusDate
+    - changeByUserLoginId
+    relations:
+    - to: Shipment
+      kind: many-to-one
+      via: shipmentId
+  ShipmentMethodType:
+    fields:
+    - shipmentMethodTypeId
+    - description
+    relations:
+    - to: OrderItemShipGroup
+      kind: one-to-many
+      via: shipmentMethodTypeId
+    - to: ShipmentRouteSegment
+      kind: one-to-many
+      via: shipmentMethodTypeId
+  ReturnHeader:
+    fields:
+    - returnId
+    - returnHeaderTypeId
+    - statusId
+    - fromPartyId
+    - toPartyId
+    - paymentMethodId
+    - finAccountId
+    - needsInventoryReceive
+    - currencyUomId
+    relations:
+    - to: Party
+      kind: many-to-one
+      via: fromPartyId
+    - to: Party
+      kind: many-to-one
+      via: toPartyId
+    - to: PaymentMethod
+      kind: many-to-one
+      via: paymentMethodId
+    - to: FinAccount
+      kind: many-to-one
+      via: finAccountId
+    - to: Shipment
+      kind: one-to-many
+      via: primaryReturnId
+    - to: ReturnItem
+      kind: one-to-many
+      via: returnId
+    - to: ReturnStatus
+      kind: one-to-many
+      via: returnId
+    - to: ReturnItemBilling
+      kind: one-to-many
+      via: returnId
+    - to: ReturnAdjustment
+      kind: one-to-many
+      via: returnId
+  ReturnItem:
+    fields:
+    - returnId
+    - returnItemSeqId
+    - returnReasonId
+    - returnTypeId
+    - returnItemTypeId
+    - productId
+    - orderId
+    - orderItemSeqId
+    - returnQuantity
+    - receivedQuantity
+    - returnPrice
+    - statusId
+    relations:
+    - to: ReturnHeader
+      kind: many-to-one
+      via: returnId
+    - to: Product
+      kind: many-to-one
+      via: productId
+    - to: OrderHeader
+      kind: many-to-one
+      via: orderId
+  ReturnStatus:
+    fields:
+    - returnStatusId
+    - statusId
+    - returnId
+    - returnItemSeqId
+    - statusDatetime
+    relations:
+    - to: ReturnHeader
+      kind: many-to-one
+      via: returnId
+  ReturnItemResponse:
+    fields:
+    - returnItemResponseId
+    - orderPaymentPreferenceId
+    - replacementOrderId
+    - paymentId
+    - billingAccountId
+    - responseAmount
+    - responseDate
+    relations:
+    - to: OrderPaymentPreference
+      kind: many-to-one
+      via: orderPaymentPreferenceId
+    - to: OrderHeader
+      kind: many-to-one
+      via: replacementOrderId
+    - to: Payment
+      kind: many-to-one
+      via: paymentId
+  ReturnItemBilling:
+    fields:
+    - returnId
+    - returnItemSeqId
+    - invoiceId
+    relations:
+    - to: ReturnHeader
+      kind: many-to-one
+      via: returnId
+    - to: Invoice
+      kind: many-to-one
+      via: invoiceId
+  ReturnAdjustment:
+    fields:
+    - returnAdjustmentId
+    - returnId
+    - returnItemSeqId
+    - returnAdjustmentTypeId
+    - amount
+    relations:
+    - to: ReturnHeader
+      kind: many-to-one
+      via: returnId
+contracts:
+  storefront-checkout:
+    kind: http
+    producer: Storefront clients
+    consumers:
+    - orders
+    idempotency: externalId on the order allows safe checkout retries
+    on_failure: 'na: synchronous http'
+    rules:
+    - ORD-R02
+    - ORD-R10
+    - ORD-R11
+  gateway-authorization:
+    kind: http
+    producer: payments
+    consumers:
+    - Payment gateway
+    idempotency: paymentGatewayResponseId on Payment deduplicates gateway callbacks
+    on_failure: ERROR result retries or cancels the order per ORD-R10
+    rules:
+    - ORD-R10
+    - PMT-R03
+  order-completion:
+    kind: event
+    producer: orders
+    consumers:
+    - invoices
+    - payments
+    idempotency: order completion generates the invoice and captures payments once per orderId
+    on_failure: post-commit handlers retry; completed order keeps billing flags until settled
+    rules:
+    - ORD-R09
+    - INV-R07
+    - PMT-R14
+  invoice-cancel-reversal:
+    kind: event
+    producer: invoices
+    consumers:
+    - orders
+    idempotency: reversal copies AcctgTransEntry rows with inverted amounts keyed by acctgTransId
+    on_failure: reversal entries post in the same transaction as the cancel
+    rules:
+    - INV-R10
+    - INV-R12
+  carrier-tracking:
+    kind: http
+    producer: shipments
+    consumers:
+    - Carrier services
+    idempotency: tracking lookups by trackingIdNumber are read-only
+    on_failure: 'na: read-only query'
+    rules:
+    - SHP-R05
+    - SHP-R09
+external:
+- Storefront clients
+- Payment gateway
+- Carrier services
+- SMTP relay
+structure:
+- applications/<component>/ (order, accounting, product, party, content)
+- framework/{entity,service,minilang,webtools}/
+- applications/order/widget/ checkout screens

@@ -1,0 +1,63 @@
+domain: access
+prefix: ACC
+summary: "Users, roles, authentication methods (local, OAuth2, LDAP, API keys, admin secret) and projects."
+patterns: [strategy, rbac-matrix]
+pattern_details:
+  strategy:
+    roles:
+      context: authenticated request principal
+      strategy: bearer/API-key/OAuth2/LDAP auth backends
+      impls: [BearerTokenAuthBackend, ApiKeyInterceptor, OAuth2AuthorizationServer, LDAP auth]
+    evidence: ["src/phoenix/server/bearer_auth.py", "src/phoenix/server/oauth2.py", "src/phoenix/server/ldap.py", "src/phoenix/server/api/helpers/api_key_policy.py"]
+    note: "multiple credential types resolve to a single PhoenixUser principal"
+  rbac-matrix:
+    roles:
+      actors: [SYSTEM, ADMIN, MEMBER, VIEWER]
+      resolver: PhoenixUser.is_admin/is_viewer + permission_classes
+      matrix: [UserRole.name]
+    evidence: ["src/phoenix/server/authorization.py", "src/phoenix/db/models.py"]
+    note: "UserRole names gate GraphQL mutations via permission_classes and FastAPI routes via require_admin/require_auth_enabled"
+entities:
+  User: [id, username, email, password_hash, password_salt, user_role_id, reset_password]
+  UserRole: [id, name]
+  ApiKey: [id, user_id, name, token_hash, scopes, audience, expires_at]
+  Project: [id, name, description, trace_retention_policy_id]
+  Secret: [key, value, user_id]
+states:
+  ApiKey: "active -> expired | deleted"
+  User: "active -> password-reset-pending -> active"
+permissions:
+  admin: [manage users and roles, secrets, system settings, all projects]
+  member: [create and edit datasets, experiments, prompts, evaluators, annotations]
+  viewer: [read traces, spans, sessions, datasets, experiments]
+  api_client: [call REST v1, GraphQL and OTLP endpoints within API key scopes]
+  system: [act as SYSTEM principal via PHOENIX_ADMIN_SECRET bearer token]
+rules:
+  ACC-R01: "User roles are SYSTEM, ADMIN, MEMBER and VIEWER stored in user_roles; GraphQL mutations require permission classes such as IsNotReadOnly and IsNotViewer."
+  ACC-R02: "Passwords are hashed with PBKDF2-HMAC-SHA256 plus a per-user salt; a password reset flow issues tokens stored in password_reset_tokens."
+  ACC-R03: "Authentication supports local basic auth, OAuth2 (including a built-in authorization server with clients, grants, codes and refresh tokens), LDAP and bearer API keys; PHOENIX_ADMIN_SECRET authenticates as the SYSTEM user."
+  ACC-R04: "API keys belong to a user, store only a token_hash, and may carry optional scopes, audience and expires_at; expired keys are rejected."
+  ACC-R05: "Project names are unique; every trace, session, dataset, experiment, prompt, evaluator and annotation is scoped to a project."
+  ACC-R06: "When PHOENIX_ENABLE_AUTH is disabled, requests run without authentication checks as an admin-equivalent principal."
+  ACC-R07: "Secrets (model provider keys, credentials) are stored Fernet-encrypted in the secrets table keyed by name; writes of unencrypted values are rejected."
+  ACC-R08: "A project optionally links a ProjectTraceRetentionPolicy that deletes old traces on a cron schedule."
+use_cases:
+  ACC-UC01:
+    priority: P1
+    story: Admin creates a user and API key for an integration
+    rules: [ACC-R01, ACC-R03, ACC-R04]
+    acceptance:
+      - "Given an admin session, when a MEMBER user is created, then the user can log in and mutate non-admin resources"
+      - "Given an API key with an expiry, when it expires, then requests with it are rejected"
+  ACC-UC02:
+    priority: P1
+    story: Service account sends OTLP spans with an API key
+    rules: [ACC-R04, ACC-R05, ACC-R06]
+    acceptance:
+      - "Given a valid API key, when spans are posted for project 'prod', then they are stored under that project"
+      - "Given auth disabled, when any request arrives, then it is treated as admin"
+edge_cases:
+  - "Expired API key -> ACC-R04"
+  - "Duplicate project name -> ACC-R05"
+  - "Unencrypted secret write -> ACC-R07"
+  - "Viewer attempting a mutation -> ACC-R01"

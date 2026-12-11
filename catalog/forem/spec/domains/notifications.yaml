@@ -1,0 +1,98 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: notifications
+prefix: NTF
+summary: In-app and email notifications - polymorphic targets, actions, follower/comment/reaction flows, delays, blocks and per-channel settings.
+patterns: [polymorphic-relation, embedded-queue, observer]
+pattern_details:
+  polymorphic-relation:
+    roles:
+      entity: Notification
+      types: [Article, Comment, Mention, Reaction]
+      keys: [notifiable_type, notifiable_id]
+    evidence: ["app/models/notification.rb", "app/models/notification_subscription.rb"]
+    note: "notifications point at any notifiable record and dedupe per user+notifiable+action"
+  embedded-queue:
+    roles:
+      queue: Sidekiq notification workers
+      workers: [Comments::SendEmailNotificationWorker, Follows::SendEmailNotificationWorker, Mentions::SendEmailNotificationWorker, Events::SendNotificationsWorker]
+    evidence: ["app/workers/comments/send_email_notification_worker.rb", "app/workers/follows/", "app/workers/mentions/", "app/workers/events/"]
+    note: "email and delayed notifications are enqueued as Sidekiq jobs, including the 1h new-follower delay"
+  observer:
+    roles:
+      subject: model callbacks
+      listeners: [Notifications::Send, email workers]
+    evidence: ["app/models/comment.rb", "app/models/reaction.rb", "app/services/notifications.rb"]
+    note: "after_create/after_commit callbacks create notifications and enqueue delivery"
+entities:
+  Notification:
+  - id
+  - user_id
+  - organization_id
+  - notifiable_type
+  - notifiable_id
+  - action
+  - read
+  - subforem_id
+  - created_at
+  NotificationSubscription:
+  - id
+  - user_id
+  - notifiable_type
+  - notifiable_id
+states:
+  Notification: unread -> read
+permissions:
+  member: [receive_notifications, manage_subscriptions, mark_read]
+  moderator: [receive_mod_newsletters]
+  administrator: [manage_notification_settings_for_users]
+rules:
+  NTF-R01: Notifications are polymorphic - notifiable can be an Article (Published or CoAuthor actions), Comment, Mention or Reaction - and are unique per user or organization plus notifiable plus action.
+  NTF-R02: Exactly one of user_id or organization_id must be present; organization notifications aggregate comments and mentions for the org rather than individuals.
+  NTF-R03: New-follower notifications are delayed by one hour when the follower registered less than 48 hours ago, as a spam check, and are skipped entirely when a UserBlock exists between the parties.
+  NTF-R04: Comment reply email notifications are delayed 120 seconds and require the parent author's email opt-in, the commenter having badges and the article accepting notifications.
+  NTF-R05: Reaction notifications are skipped when the reaction is configured to skip that receiver or when a user block exists between reactor and receiver.
+  NTF-R06: Publishing an article or adding a co-author sends notifications to followers through a background worker carrying the action name.
+  NTF-R07: Old notifications are cleaned up automatically after each new notification is created, bounding table growth.
+  NTF-R08: Comment and mention notifications also produce notification_subscriptions rows so users can unsubscribe per thread.
+  NTF-R09: Each notification channel has its own boolean in users_notification_settings, and every toggle emits a consent event for external sync.
+  NTF-R10: Moderator role holders receive tag-moderator and community-moderator newsletters driven by their roles rather than manual toggles.
+  NTF-R11: Notifications carry a subforem_id so multi-subforem deployments scope delivery to the right community.
+use_cases:
+  NTF-UC01:
+    priority: P1
+    story: Follower gets notified of new article
+    rules: [NTF-R01, NTF-R06]
+    acceptance:
+    - "Given users follow an author, when the author publishes an article, then Published notifications are enqueued to followers"
+    - "Given a user block exists between author and follower, when notified, then the notification is suppressed"
+  NTF-UC02:
+    priority: P1
+    story: Parent author gets reply email
+    rules: [NTF-R04]
+    acceptance:
+    - "Given a comment replies to a user's comment and all conditions hold, when 120 seconds pass, then the email notification is sent"
+    - "Given the commenter has no badges, when the comment is created, then no email is sent"
+  NTF-UC03:
+    priority: P2
+    story: New user follow is delayed for spam check
+    rules: [NTF-R03]
+    acceptance:
+    - "Given a follower registered 10 hours ago follows a user, when the follow happens, then the notification job runs after 1 hour instead of immediately"
+  NTF-UC04:
+    priority: P2
+    story: User unsubscribes from a thread
+    rules: [NTF-R08]
+    acceptance:
+    - "Given a user is subscribed to a comment thread, when they unsubscribe, then the notification_subscription row is removed and future replies do not notify them"
+  NTF-UC05:
+    priority: P3
+    story: Organization aggregates notifications
+    rules: [NTF-R02]
+    acceptance:
+    - "Given comments mention an organization, when notifications are created, then they target organization_id with user_id nil"
+edge_cases:
+  - "Spam-check delay for new followers -> NTF-R03"
+  - "Blocked user reaction notification -> NTF-R05"
+  - "Notification table growth -> NTF-R07"
+  - "Per-subforem scoping -> NTF-R11"

@@ -1,0 +1,71 @@
+domain: webhooks
+prefix: WHK
+summary: Account-level webhook endpoints receive signed JSON events for form, submission and template lifecycle changes with retries and deduplication.
+patterns: [outbox, polymorphic-relation, embedded-queue]
+pattern_details:
+  outbox:
+    roles:
+      event_store: WebhookEvent
+      delivery_log: WebhookAttempt
+      dispatcher: SendWebhookRequest
+    evidence: ["app/models/webhook_event.rb", "app/models/webhook_attempt.rb", "lib/send_webhook_request.rb"]
+    note: "events are persisted with status pending then success/error, deduplicated by unique (uuid, webhook_url_id), each delivery stored as a WebhookAttempt"
+  polymorphic-relation:
+    roles:
+      host: WebhookEvent
+      relation: record
+      targets: [Submission, Submitter, Template]
+    evidence: ["app/models/webhook_event.rb"]
+    note: "belongs_to :record, polymorphic links an event to the record that triggered it"
+  embedded-queue:
+    roles:
+      enqueuer: WebhookUrls
+      jobs: [SendFormCompletedWebhookRequestJob, SendSubmissionCompletedWebhookRequestJob, SendTemplateCreatedWebhookRequestJob]
+      backend: Sidekiq
+    evidence: ["lib/webhook_urls.rb", "app/jobs/send_form_completed_webhook_request_job.rb"]
+    note: "EVENT_TYPE_TO_JOB_CLASS maps each event type to a job pushed in bulk via Sidekiq::Client.push_bulk"
+entities:
+  WebhookUrl: [id, account_id, url, secret, hmac_secret, sha1, events, created_at, updated_at]
+  WebhookEvent: [id, webhook_url_id, uuid, event_type, status, response_code, response_body, attempts, created_at]
+  WebhookPayload: [event_type, timestamp, data per record serializer]
+states:
+  WebhookUrl: "active -> deleted"
+  WebhookEvent: "queued -> sent | failed (after max attempts)"
+permissions:
+  sender: [create, read, update, delete, test]
+  api_client: [create, read, update, delete]
+rules:
+  WHK-R01: "The event catalog is fixed: form.viewed, form.started, form.completed, form.declined, submission.created, submission.completed, submission.expired, submission.archived, template.created, template.updated, template.archived; a webhook subscribes to a subset."
+  WHK-R02: url, secret and hmac_secret are encrypted at rest; sha1(url) is stored for quick lookup.
+  WHK-R03: Signing secrets are generated as 'whsec_' + base64(24 random bytes); the signature header is "timestamp.HMAC-SHA256(secret, timestamp.body)" verifiable within a 5-minute tolerance and compared with secure_compare.
+  WHK-R04: Each dispatch generates a UUIDv7 event_uuid shared by all attempts to the same webhook_url; the pair (webhook_url_id, uuid) is unique, making retries idempotent.
+  WHK-R05: Delivery is attempted synchronously by a dedicated job per event type; on missing response or HTTP status >= 400 the job reschedules with backoff 2^attempt minutes, up to 12 attempts.
+  WHK-R06: submission.completed is enqueued only for the last completing submitter (is_last), while form.completed fires for every completed signer.
+  WHK-R07: submission.expired is emitted only when the scheduled expiry job revalidates that the submission is still pending, unarchived, undeclined and its expire_at matches the scheduled timestamp.
+  WHK-R08: "Payloads are serialized per record type: submitter payloads include values, documents, audit info and decline_reason; submission payloads include status derived from its submitters."
+  WHK-R09: form.started fires once per submitter (first value submission), not on every form open.
+  WHK-R10: In non-multitenant mode, webhooks configured on linked accounts may serve submissions of the linked account when the primary account has no matching endpoints.
+  WHK-R11: A test webhook job exists to verify an endpoint before enabling it for real events.
+use_cases:
+  WHK-UC01:
+    priority: P1
+    story: API client registers an endpoint for submission.completed and verifies signatures.
+    rules: [WHK-R01, WHK-R03, WHK-R04]
+    acceptance:
+      - "Given a webhook_url subscribed to submission.completed, when a submission finishes, then a POST is sent with a X-Docuseal-Signature header verifiable via timestamp.body HMAC"
+  WHK-UC02:
+    priority: P1
+    story: Endpoint temporarily down causes retries with exponential backoff.
+    rules: [WHK-R05]
+    acceptance:
+      - "Given a 503 response, when delivery fails, then the job reschedules in 2^attempt minutes and stops after 12 attempts recording last_status"
+  WHK-UC03:
+    priority: P2
+    story: Retried delivery is not double-processed by the receiver.
+    rules: [WHK-R04]
+    acceptance:
+      - "Given the same event_uuid retried twice, when the receiver deduplicates on uuid, then the second delivery is a no-op"
+edge_cases:
+- "Webhook URL blank -> WHK-R05 (job returns early, no request)"
+- "Event not in webhook's subscribed events -> WHK-R01 (skipped before dispatch)"
+- "Non-multitenant linked account -> WHK-R10 (fallback to linked account endpoints)"

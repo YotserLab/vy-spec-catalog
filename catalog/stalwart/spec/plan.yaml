@@ -1,0 +1,136 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Single Rust binary (stalwart mail server), AGPL-3.0"
+  protocols: "JMAP primary; IMAP4, SMTP submission, CalDAV and CardDAV bridges"
+  storage: "Pluggable store: RocksDB, FoundationDB or SQLite locally; PostgreSQL or MySQL remotely"
+  blobs: "Pluggable blob storage: filesystem, S3-compatible or Azure Blob"
+  search: "Pluggable full-text: built-in engine, Meilisearch, Elasticsearch, OpenSearch, PostgreSQL or MySQL"
+  cache: "Redis for caching and pub/sub"
+  tls: "ACME/Let's Encrypt certificate automation per domain"
+  management: "Management API/registry for domains, principals and server configuration"
+decisions:
+  D01:
+    decision: "Ship one self-contained Rust binary with pluggable storage, blob and search backends instead of separate services per concern"
+    because: "Operators get a single deployable artifact while still choosing database, blob store and search engine per environment (constraints.infra_allowed)."
+    rejected: "Splitting mail, JMAP, search and management into separately deployed services"
+    accepted_loss: "All subsystems share one release cycle and one process failure domain"
+    revisit_when: "Scale or isolation requirements force process separation"
+  D02:
+    decision: "Make JMAP the primary API and derive IMAP/SMTP/CalDAV/CardDAV behavior on top of the same account data"
+    because: "JMAP gives push-friendly session, state tokens and batch semantics that legacy protocols cannot express (JM-R01, JM-R05, JM-R09)."
+    rejected: "Building each protocol as an independent stack with its own data model"
+    accepted_loss: "Protocol parity bugs surface as JMAP-correct but IMAP-quirky behavior"
+    revisit_when: "A protocol diverges enough to need its own storage path"
+  D03:
+    decision: "Record every mutation in a per-account, per-collection change log with monotonic change ids powering state tokens"
+    because: "Clients get optimistic concurrency and efficient sync via ifInState and Changes/get instead of polling (NF01, NF02, JM-R09)."
+    rejected: "Timestamp-based or request-scoped consistency checks"
+    accepted_loss: "Every write pays change-log bookkeeping and storage grows with history"
+    revisit_when: "Change-log retention becomes a storage cost problem"
+  D04:
+    decision: "Compile Sieve scripts to bytecode at write time and keep at most one active user script per account"
+    because: "Inbound delivery never parses source and quota/size limits are enforced once at write (NF04, SV-R04, SV-R06)."
+    rejected: "Interpreting Sieve source on every inbound message"
+    accepted_loss: "Script debugging requires inspecting bytecode or re-uploading source"
+    revisit_when: "Sieve dialect extensions outgrow the compiler"
+data_model:
+  Principal:
+    fields: [id, type, name, description, email, timezone, capabilities, accounts]
+    relations:
+      - {to: AccessToken, kind: one-to-many, via: account_id}
+      - {to: Identity, kind: one-to-many, via: id}
+  Identity:
+    fields: [id, name, email, reply_to, bcc, text_signature, html_signature, may_delete]
+    relations:
+      - {to: EmailSubmission, kind: one-to-many, via: identity_id}
+  Domain:
+    fields: [name, aliases, enable, dkim_management, dns_management, catch_all_address, sub_addressing, allow_relaying]
+    relations: []
+  Email:
+    fields: [id, blob_id, thread_id, mailbox_ids, keywords, size, received_at, headers, body_parts]
+    relations:
+      - {to: Thread, kind: many-to-one, via: thread_id}
+      - {to: Mailbox, kind: many-to-many, via: mailbox_ids}
+      - {to: EmailSubmission, kind: one-to-many, via: email_id}
+  Thread:
+    fields: [id, email_ids, subject]
+    relations:
+      - {to: Email, kind: one-to-many, via: email_ids}
+      - {to: EmailSubmission, kind: one-to-many, via: thread_id}
+  Session:
+    fields: [api_url, accounts, primary_accounts, capabilities, state, username]
+    relations:
+      - {to: Principal, kind: many-to-many, via: accounts}
+      - {to: AccessToken, kind: one-to-one, via: state}
+  AccessToken:
+    fields: [account_id, secondary_ids, oauth_scopes, capabilities]
+    relations:
+      - {to: Principal, kind: many-to-one, via: account_id}
+      - {to: Session, kind: one-to-one, via: state}
+  Mailbox:
+    fields: [id, name, parent_id, role, sort_order, total_emails, unread_emails, total_threads, unread_threads, acls, is_subscribed, metadata]
+    relations:
+      - {to: Mailbox, kind: many-to-one, via: parent_id}
+      - {to: Email, kind: one-to-many, via: mailbox_ids}
+  SieveScript:
+    fields: [id, name, blob_id, size, is_active, compiled_bytecode]
+    relations: []
+  ManagedScript:
+    fields: [id, name, active]
+    relations: []
+  EmailSubmission:
+    fields: [id, email_id, thread_id, identity_id, envelope_from, envelope_to, undo_status, delivery_status, queue_id]
+    relations:
+      - {to: Email, kind: many-to-one, via: email_id}
+      - {to: Thread, kind: many-to-one, via: thread_id}
+      - {to: Identity, kind: many-to-one, via: identity_id}
+contracts:
+  jmap-session-api:
+    kind: http
+    producer: jmap-core
+    consumers: [jmap-clients]
+    idempotency: "Set responses carry per-collection state tokens; ifInState aborts stale writes with stateMismatch (JM-R05, JM-R09)"
+    rules: "session discovery and capability filtering -> JM-R01, JM-R02; shared accounts require share rights -> JM-R04; bearer token auth -> JM-R10"
+  email-submission-queue:
+    kind: queue
+    producer: submission
+    consumers: [destination-mta]
+    idempotency: "Each envelope recipient gets its own deliveryStatus entry; queued sends can be undone while undoStatus=pending (SB-R05, SB-R06)"
+    on_failure: "Per-recipient deliveryStatus records accepted or rejected; failed recipients do not silently drop (SB-R05)"
+    rules: "envelope sender must match identity -> SB-R02; recipients derived from headers -> SB-R03; submit right on shared accounts -> SB-R10"
+  inbound-smtp-ingest:
+    kind: queue
+    producer: mta-peers
+    consumers: [email, sieve]
+    idempotency: "Inbound messages are imported as blobs and grouped into threads by Message-ID headers; re-delivery dedupes on message identity (EM-R09, EM-R10)"
+    on_failure: "Rejected messages get an SMTP error at the protocol layer; nothing is partially stored (EM-R01, EM-R08)"
+    rules: "mailbox membership required -> EM-R01; sieve runs on inbound delivery -> SV-R09; import via blobId -> JM-R11"
+  sieve-write-pipeline:
+    kind: job
+    producer: sieve
+    consumers: [email]
+    idempotency: "Script content is compiled once at write; the active script id is stored per account (SV-R04, SV-R06)"
+    on_failure: "Compile errors reject the write; the previously active script keeps serving inbound mail (SV-R04, SV-R07)"
+    rules: "compile-on-write -> SV-R04; single active script -> SV-R06; reserved managed script -> SV-R05, SV-R10"
+  management-api:
+    kind: http
+    producer: accounts
+    consumers: [admin-console]
+    idempotency: "Domain and principal updates are registry writes validated by enable flags and management modes (AC-R06, AC-R07)"
+    rules: "domain policy fields -> AC-R06..AC-R10; identity sender rules -> AC-R03..AC-R05"
+  blob-storage-io:
+    kind: http
+    producer: jmap-core
+    consumers: [blob-storage]
+    idempotency: "Blob upload must precede use; a missing blobId yields an error, never a partial object (JM-R11)"
+    rules: "blob-backed email import -> EM-R09; blobId requirement -> JM-R11"
+external:
+  - jmap-clients
+  - mta-peers
+  - destination-mta
+  - admin-console
+  - dns-server
+  - acme-ca
+  - blob-storage
+  - search-engine
+structure: "crates/jmap (JMAP methods), crates/jmap-proto (protocol types), crates/email, crates/sieve, crates/registry, crates/store, crates/imap, crates/smtp, crates/management"

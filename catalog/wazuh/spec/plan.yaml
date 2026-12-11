@@ -1,0 +1,241 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  manager_daemons: "wazuh-manager C daemons (authd, cluster, remoted, wazuh-db, modulesd)"
+  api_layer: "Python 3 framework/wazuh/core business layer + aiohttp REST API under api/"
+  rbac_store: "rbac.db SQLite via SQLAlchemy (wazuh.rbac.orm)"
+  agent_data: "wazuh-db global.db for agent registry plus on-disk group config directories"
+  indexer: "wazuh-indexer (OpenSearch fork) for alerts and package inventory"
+  cluster_sync: "master-push encrypted file sync with checksums over the cluster control channel"
+  vulnerability: "vulnerability_scanner module plus CTI content feed with atomic offset commits"
+decisions:
+  D01:
+    decision: "Keep the data plane in C daemons and implement the REST/RBAC layer in Python"
+    because: "Agent-facing throughput (authd, remoted, wazuh-db) needs C performance while API orchestration benefits from Python; upstream already ships this split"
+    rejected: "Rewriting the whole manager in a single language"
+    accepted_loss: "Two runtimes must be packaged and versioned together"
+    revisit_when: "The C/Python boundary becomes the dominant maintenance cost"
+  D02:
+    decision: "Cluster sync pushes whole configuration files with checksums instead of a transactional store"
+    because: "Agent-group config is file-based on disk; checksum diffing keeps sync idempotent and resumable (CLU-R04)"
+    rejected: "A centralized replicated database for cluster state"
+    accepted_loss: "Sync is eventually consistent and file-granular"
+    revisit_when: "Cross-node transactional guarantees become a requirement"
+  D03:
+    decision: "Persist RBAC users, roles, policies and token blacklists in a local SQLite rbac.db"
+    because: "NF03 requires zero external database dependencies for a self-hosted manager"
+    rejected: "External SQL database or directory service for RBAC"
+    accepted_loss: "Single-writer SQLite limits horizontal scaling of the auth path"
+    revisit_when: "Multi-manager write scaling outgrows SQLite"
+  D04:
+    decision: "Vulnerability detection consumes a CTI content feed committed atomically with an offset"
+    because: "The offset plus completion sentinel makes interrupted feed downloads safe and reproducible (VDT-R02)"
+    rejected: "Streaming feed entries directly into scans"
+    accepted_loss: "Scans only start after the whole feed is committed"
+    revisit_when: "Feed size makes atomic commit impractical"
+data_model:
+  Agent:
+    fields:
+      - "id: integer"
+      - "name: string"
+      - "ip: string"
+      - "internal_key: string"
+      - "version: string"
+      - "status: enum"
+      - "connection_status: enum"
+      - "groups: list"
+      - "manager_host: string"
+      - "date_add: timestamp"
+      - "date_modified: timestamp"
+    relations:
+      - {to: AgentGroup, kind: many-to-many, via: groups}
+      - {to: AgentTask, kind: one-to-many, via: agent_ids}
+      - {to: PackageInventory, kind: one-to-one, via: agent_id}
+      - {to: VulnerabilityFinding, kind: one-to-many, via: agent_id}
+  EnrollmentToken:
+    fields:
+      - "id: integer"
+      - "address: string"
+      - "port: integer"
+      - "prefix: string"
+      - "expires: timestamp"
+      - "max_uses: integer"
+      - "uses: integer"
+      - "revoked: boolean"
+      - "credential: string"
+      - "description: string"
+    relations: []
+  AgentTask:
+    fields:
+      - "task_id: string"
+      - "type: enum"
+      - "agent_ids: list"
+      - "status: enum"
+      - "created_at: timestamp"
+    relations:
+      - {to: Agent, kind: many-to-many, via: agent_ids}
+  AgentGroup:
+    fields:
+      - "id: string"
+      - "config_dir: string"
+      - "agent_count: integer"
+      - "files: list"
+    relations:
+      - {to: GroupConfigFile, kind: one-to-many, via: group_id}
+      - {to: GroupMembership, kind: one-to-many, via: group_id}
+  GroupConfigFile:
+    fields:
+      - "group_id: string"
+      - "file_name: string"
+      - "content: string"
+      - "checksum: string"
+    relations:
+      - {to: AgentGroup, kind: many-to-one, via: group_id}
+  GroupMembership:
+    fields:
+      - "agent_id: integer"
+      - "group_id: string"
+      - "position: integer"
+    relations:
+      - {to: Agent, kind: many-to-one, via: agent_id}
+      - {to: AgentGroup, kind: many-to-one, via: group_id}
+  ClusterNode:
+    fields:
+      - "node_id: string"
+      - "name: string"
+      - "ip: string"
+      - "node_type: enum"
+      - "status: enum"
+      - "version: string"
+      - "files_status: enum"
+    relations:
+      - {to: ClusterSyncTask, kind: one-to-many, via: node_id}
+  ClusterConfig:
+    fields:
+      - "component: string"
+      - "configuration: json"
+      - "status: enum"
+    relations: []
+  ClusterSyncTask:
+    fields:
+      - "sync_type: enum"
+      - "files: list"
+      - "checksums: json"
+      - "status: enum"
+    relations: []
+  RbacUser:
+    fields:
+      - "id: integer"
+      - "username: string"
+      - "password_hash: string"
+      - "allow_run_as: boolean"
+      - "created_at: timestamp"
+    relations:
+      - {to: TokenBlacklistEntry, kind: one-to-many, via: scope}
+  RbacRole:
+    fields:
+      - "id: integer"
+      - "name: string"
+      - "created_at: timestamp"
+    relations: []
+  RbacPolicy:
+    fields:
+      - "id: integer"
+      - "name: string"
+      - "policy: json"
+      - "created_at: timestamp"
+    relations: []
+  SecurityRule:
+    fields:
+      - "id: integer"
+      - "name: string"
+      - "rule: string"
+      - "created_at: timestamp"
+    relations: []
+  TokenBlacklistEntry:
+    fields:
+      - "scope: string"
+      - "nbf_invalid_until: timestamp"
+    relations:
+      - {to: RbacUser, kind: many-to-one, via: scope}
+  VulnerabilityFeed:
+    fields:
+      - "offset: integer"
+      - "status: enum"
+      - "last_successful_update: timestamp"
+      - "feed_complete: boolean"
+    relations: []
+  PackageInventory:
+    fields:
+      - "agent_id: integer"
+      - "packages: json"
+      - "sync_state: enum"
+    relations:
+      - {to: Agent, kind: many-to-one, via: agent_id}
+  VulnerabilityFinding:
+    fields:
+      - "cve_id: string"
+      - "agent_id: integer"
+      - "severity: enum"
+      - "package: string"
+      - "status: enum"
+    relations:
+      - {to: Agent, kind: many-to-one, via: agent_id}
+contracts:
+  manager-api:
+    kind: http
+    producer: agents
+    consumers: [wazuh-dashboard, api-client]
+    idempotency: "GET reads are idempotent; mutations that fan out create chunked AgentTask rows reported per item (AGT-R07, NF04)"
+    rules: [AGT-R02, AGT-R07, AGT-R10, AGT-R15]
+  rbac-api:
+    kind: http
+    producer: rbac
+    consumers: [wazuh-dashboard, api-client]
+    idempotency: "JWT issuance and run_as login are non-idempotent; token invalidation is enforced via not-before timestamps (RBK-R01, RBK-R04)"
+    rules: [RBK-R01, RBK-R04, RBK-R08, RBK-R09]
+  agent-enrollment:
+    kind: http
+    producer: agents
+    consumers: [wazuh-agent]
+    idempotency: "Enrollment tokens carry max_uses and expiry; replayed use beyond limits is refused (AGT-R03)"
+    rules: [AGT-R03, AGT-R12, CLU-R01]
+  agent-task-queue:
+    kind: queue
+    producer: agents
+    consumers: [wazuh-agent]
+    idempotency: "Tasks are chunked per agent with individual success/failure reporting; re-issue creates new tasks (AGT-R07)"
+    on_failure: "Failed items are reported individually in the response; no automatic retry is guaranteed"
+    rules: [AGT-R07, AGT-R14, CLU-R10]
+  cluster-control-channel:
+    kind: event
+    producer: cluster
+    consumers: [cluster-worker]
+    idempotency: "File pushes are checksum-diffed so replays converge to the same state (CLU-R04)"
+    on_failure: "Sync tasks record status and retry on the next push cycle; workers reload daemons after syncing (CLU-R08)"
+    rules: [CLU-R02, CLU-R03, CLU-R04, CLU-R05]
+  group-config-sync:
+    kind: http
+    producer: agent-groups
+    consumers: [wazuh-agent]
+    idempotency: "Group files are content-addressed by checksum; identical re-syncs are no-ops (GRP-R09)"
+    rules: [GRP-R07, GRP-R09, GRP-R10, CLU-R05]
+  vulnerability-scan:
+    kind: job
+    producer: vulnerability-detector
+    consumers: [wazuh-agent]
+    idempotency: "On-demand scans are queued per agent; agents without inventory produce no work (VDT-R05)"
+    on_failure: "Scan failures surface through agent task status; feed commits are atomic so partial feeds never scan (VDT-R02)"
+    rules: [VDT-R02, VDT-R05, VDT-R06, AGT-R09]
+  indexer-writes:
+    kind: http
+    producer: agents
+    consumers: [wazuh-indexer]
+    idempotency: "Inventory and alert writes are upserts keyed by agent id; deletions are tracked until the indexer confirms (AGT-R06, AGT-R10)"
+    rules: [AGT-R06, AGT-R10, VDT-R04, VDT-R07]
+external:
+- wazuh-agent
+- wazuh-dashboard
+- wazuh-indexer
+- api-client
+- cluster-worker
+structure: "na: upstream monorepo layout (framework/, api/, src/, wodles/) is fixed by the deployment, not chosen by this spec"

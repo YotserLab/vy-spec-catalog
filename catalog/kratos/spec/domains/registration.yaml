@@ -1,0 +1,83 @@
+domain: registration
+prefix: REG
+summary: Registration flow initialization, schema validation, duplicate handling, identity creation and first-session issuance.
+patterns: [strategy, state-machine, observer]
+pattern_details:
+  strategy:
+    roles:
+      context: registration.StrategyProvider
+      strategy: registration.Strategy
+      impls: [password.Strategy, oidc.Strategy, code.Strategy, webauthn.Strategy, passkey.Strategy, profile.Strategy]
+    evidence: ["selfservice/flow/registration/strategy.go", "selfservice/strategy/password/strategy.go", "selfservice/strategy/code/strategy_registration.go"]
+  state-machine:
+    roles:
+      states: [choose_method, sent_email, passed_challenge]
+      context: registration.Flow
+    evidence: ["selfservice/flow/state.go"]
+  observer:
+    roles:
+      subject: registration.Flow
+      listeners: [SessionIssuer, SessionDestroyer, RequireVerifiedAddress, ShowVerificationUI, WebHook, NotifyPreviousAddresses, VerifyNewAddress]
+    evidence: ["selfservice/hook/hooks.go", "selfservice/hook/session_issuer.go", "selfservice/hook/web_hook.go", "selfservice/hook/require_verified_address.go"]
+    note: "configured hooks run after identity persistence; hooks continue with Context.WithoutCancel"
+entities:
+  RegistrationFlow: [id, type, expiresAt, issuedAt, requestUrl, returnTo, activeMethod, ui, csrfToken, state, identitySchema, oauth2LoginChallenge, internalContext, transientPayload]
+  RegistrationSubmission: [method, traits, csrfToken, transientPayload]
+  RegistrationResult: [identity, session, sessionToken, continueWith]
+states:
+  RegistrationFlow: "choose_method -> sent_email -> passed_challenge"
+permissions:
+  anonymous_user: [start, submit]
+  application_client: [start_browser_flow, start_api_flow]
+  admin_client: [create_identity_directly]
+rules:
+  REG-R01: A new registration flow starts in choose_method, records issuedAt in UTC and expires at issuedAt plus the configured registration lifespan, which defaults to one hour.
+  REG-R02: A registration flow whose expiresAt is before the current time is invalid and must be restarted.
+  REG-R03: The identity_schema query parameter is resolved at flow creation, and an unknown or disallowed schema prevents the flow from being created.
+  REG-R04: return_to is pre-validated at flow creation against the default return URL, allowed return domains and self-service public URLs.
+  REG-R05: Before persistence, the submitted identity traits are validated against the selected identity schema.
+  REG-R06: Identity creation happens before post-persist hooks; after that point hook execution continues even if the client disconnects because the identity cannot be rolled back.
+  REG-R07: Successful registration creates the identity, activates and persists a session, records the authentication method and returns a session token for API flows.
+  REG-R08: A duplicate credential identifier causes creation to fail while preserving submitted trait values in the flow UI; for a linkable strategy the duplicate can be converted into account linking.
+  REG-R09: A registration flow internally converted for account linking while registration is disabled must never create a new identity and requires an existing conflicting identity.
+  REG-R10: In the code registration strategy the state advances from choose_method to sent_email and then passed_challenge, and passed_challenge is terminal.
+use_cases:
+  REG-UC01:
+    priority: P1
+    story: Anonymous user registers with valid schema traits and receives a session
+    rules: [REG-R01, REG-R05, REG-R07]
+    acceptance:
+      - "Given a new unexpired registration flow and valid traits, when submission succeeds, then the identity and an active session are persisted"
+      - "Given an API flow, when registration succeeds, then the response contains the identity, session and session token"
+  REG-UC02:
+    priority: P1
+    story: Anonymous user cannot use an expired registration flow
+    rules: [REG-R02]
+    acceptance:
+      - "Given expiresAt in the past, when the flow is submitted, then a flow-expired error is returned"
+  REG-UC03:
+    priority: P1
+    story: Duplicate registration is rejected or converted to account linking
+    rules: [REG-R08, REG-R09]
+    acceptance:
+      - "Given a password identifier already registered, when registration is submitted, then a duplicate-credentials error is returned with submitted traits preserved"
+      - "Given registration is disabled and no conflicting identity exists for an internally converted flow, when persistence is attempted, then registration-disabled is returned"
+  REG-UC04:
+    priority: P2
+    story: Application client selects a non-default identity schema
+    rules: [REG-R03]
+    acceptance:
+      - "Given a configured identity_schema value, when the flow is created, then that schema ID is retained in the flow"
+      - "Given an unknown identity_schema value, when the flow is created, then creation fails before a flow ID is issued"
+  REG-UC05:
+    priority: P2
+    story: Registration using a one-time email code advances the flow state
+    rules: [REG-R10]
+    acceptance:
+      - "Given choose_method and a valid address submission, when the code is sent, then the flow is in sent_email"
+      - "Given sent_email and the correct code, when submission succeeds, then the flow is in passed_challenge"
+edge_cases:
+  - "Client disconnects after the identity row is committed but before hooks finish -> REG-R06"
+  - "return_to points to a domain outside the allow list -> REG-R04"
+  - "Flow expires while the user is typing the registration form -> REG-R02"
+  - "Duplicate credential appears only after schema validation succeeds -> REG-R08"

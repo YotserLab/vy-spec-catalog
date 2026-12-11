@@ -1,0 +1,179 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Java service-layer API (lh-toolkit), Spring-free core with service interfaces and implementations"
+  orm: "Hibernate via .hbm.xml mappings; domain objects carry id + uuid (NF01)"
+  migrations: "Liquibase changelogs (liquibase-*.xml) applied at startup"
+  db: "MySQL/MariaDB (docker-compose ships mysql:5.7); schema portable via Hibernate dialects"
+  authz: "named privileges granted through roles, enforced by @Authorized on service methods (NF03)"
+decisions:
+  D01:
+    decision: "Authorization lives in the service layer via @Authorized privilege checks, not in controllers or the database"
+    because: "NF03 requires server-side enforcement for every caller including internal services and scheduled tasks; a single service-layer gate covers web, REST and module callers uniformly"
+    rejected: "controller-level or DB-row-level security (rejected: ACL-R01 needs one enforceable point; row-level security would duplicate privilege logic per query)"
+    accepted_loss: "privilege checks are coarse-grained per method; fine-grained record rules live in encounter-type restrictions (ACL-R06..R07) instead"
+    revisit_when: "a requirement emerges for attribute/record-level authorization beyond encounter types"
+  D02:
+    decision: "All clinical entities support soft delete via void+reason, with purge as a separate privileged hard delete"
+    because: "NF02 and NF04 require audit-safe deletion: voided rows are excluded by default yet recoverable; medical records legally need reversible deletion"
+    rejected: "hard delete only or full audit-event sourcing (rejected: void is simpler and already the domain language; event sourcing would add a rebuildable-state burden no NF requires)"
+    accepted_loss: "voided rows accumulate; purge must be run explicitly and is easy to forget"
+    revisit_when: "storage growth from voided rows or a compliance requirement for immutable audit trails"
+  D03:
+    decision: "Patient identity is a Person aggregate with typed PatientIdentifier rows validated per identifier type (regex, check digit, uniqueness, location)"
+    because: "PAT-R01..R06 require configurable identifier semantics per deployment; types as data (PatientIdentifierType with validator/format/uniquenessBehavior) keeps validation declarative"
+    rejected: "single national-id field or hard-coded identifier rules (rejected: PAT-R03..R06 need per-type format, validator and uniqueness behavior)"
+    accepted_loss: "validation logic is split between type metadata and validator classes; new types need code for check digits"
+    revisit_when: "identifier types proliferate beyond what validator classes can cover"
+  D04:
+    decision: "Forms are versioned metadata (name+version identifies a revision) bound to encounter types, with ordered/nestable FormFields"
+    because: "FRM-R01..R04 require published immutable revisions scoped to encounters; versioning lets sites evolve forms without breaking historical encounters"
+    rejected: "single mutable form per name (rejected: FRM-R12 needs latest-version resolution and historical encounters must keep their form revision)"
+    accepted_loss: "form versioning adds bookkeeping; field merges and dedup are manual utilities (FRM-R13)"
+    revisit_when: "form authors need diff/merge tooling beyond the existing merge utility"
+  D05:
+    decision: "Orders are first-class clinical objects with order numbers, concept links, frequencies, care settings and discontinue/revise/void lifecycle"
+    because: "ORD-R01..R15 model medication and test ordering with audit-safe state changes; concept linkage reuses the dictionary instead of duplicating drug data"
+    rejected: "free-text order instructions only (rejected: ORD-R02/R11 need traceable order numbers and per-concept history)"
+    accepted_loss: "order correctness depends on concept dictionary quality, which is out of scope here"
+    revisit_when: "concept management moves into this repo or drug-specific ordering requirements appear"
+data_model:
+  User:
+    fields: [id, uuid, username, person, roles, privileges, retired, enabled]
+    relations:
+      - {to: Role, kind: many-to-many, via: roles}
+      - {to: Privilege, kind: many-to-many, via: privileges}
+  Role:
+    fields: [id, uuid, name, description, inherits, childRoles]
+    relations:
+      - {to: Role, kind: many-to-many, via: inherits}
+      - {to: Role, kind: many-to-many, via: childRoles}
+  Privilege:
+    fields: [id, uuid, name, description]
+    relations: []
+  Visit:
+    fields: [id, uuid, patient, visitType, startDatetime, stopDatetime, voided, voidReason, attributes]
+    relations:
+      - {to: Patient, kind: many-to-one, via: patient}
+      - {to: VisitType, kind: many-to-one, via: visitType}
+  VisitType:
+    fields: [id, uuid, name, retired, description, attributes]
+    relations: []
+  Encounter:
+    fields: [id, uuid, patient, encounterType, encounterDatetime, location, provider, visit, orders, observations, voided, voidReason]
+    relations:
+      - {to: Patient, kind: many-to-one, via: patient}
+      - {to: EncounterType, kind: many-to-one, via: encounterType}
+      - {to: User, kind: many-to-one, via: provider}
+      - {to: Visit, kind: many-to-one, via: visit}
+      - {to: Order, kind: one-to-many, via: orders}
+      - {to: Obs, kind: one-to-many, via: observations}
+  EncounterType:
+    fields: [id, uuid, name, retired, description, attributes]
+    relations: []
+  EncounterRole:
+    fields: [id, uuid, name, retired, description]
+    relations: []
+  Form:
+    fields: [id, uuid, name, formId, version, build, published, encounterType, formFields, retired, retireReason]
+    relations:
+      - {to: EncounterType, kind: many-to-one, via: encounterType}
+      - {to: FormField, kind: one-to-many, via: formFields}
+  FormField:
+    fields: [id, uuid, form, parent, concept, type, required, repeat, defaultValue, display, answers, order, precise]
+    relations:
+      - {to: Form, kind: many-to-one, via: form}
+      - {to: FormField, kind: many-to-one, via: parent}
+      - {to: FieldType, kind: many-to-one, via: type}
+  FieldType:
+    fields: [id, uuid, name, retired, description, concept]
+    relations: []
+  FormResource:
+    fields: [id, uuid, form, name, dataType, value]
+    relations:
+      - {to: Form, kind: many-to-one, via: form}
+  Obs:
+    fields: [id, uuid, obsDatetime, person, concept, encounter, visit, value, valueCoded, valueNumeric, valueText, valueDatetime, group, voided, voidReason, comment]
+    relations:
+      - {to: Patient, kind: many-to-one, via: person}
+      - {to: Encounter, kind: many-to-one, via: encounter}
+      - {to: Visit, kind: many-to-one, via: visit}
+      - {to: Obs, kind: many-to-one, via: group}
+  ComplexObsHandler:
+    fields: [key, handlerClass]
+    relations: []
+  Order:
+    fields: [id, uuid, orderNumber, action, patient, orderType, concept, careSetting, orderer, dateActivated, dateStopped, autoExpireDate, urgency, frequency, quantity, duration, dosageInstructions, voided, voidReason, orderGroup]
+    relations:
+      - {to: Patient, kind: many-to-one, via: patient}
+      - {to: OrderType, kind: many-to-one, via: orderType}
+      - {to: CareSetting, kind: many-to-one, via: careSetting}
+      - {to: User, kind: many-to-one, via: orderer}
+      - {to: OrderFrequency, kind: many-to-one, via: frequency}
+      - {to: OrderGroup, kind: many-to-one, via: orderGroup}
+  OrderType:
+    fields: [id, uuid, name, conceptClass, retired, description]
+    relations: []
+  OrderFrequency:
+    fields: [id, uuid, name, concept, retired]
+    relations: []
+  CareSetting:
+    fields: [id, uuid, name, retired, description]
+    relations: []
+  OrderGroup:
+    fields: [id, uuid, name, orders]
+    relations:
+      - {to: Order, kind: one-to-many, via: orders}
+  Patient:
+    fields: [id, uuid, personId, identifiers, names, addresses, attributes, dead, person, created, changed]
+    relations:
+      - {to: PatientIdentifier, kind: one-to-many, via: identifiers}
+      - {to: PersonAttribute, kind: one-to-many, via: attributes}
+  PatientIdentifier:
+    fields: [id, uuid, identifier, identifierType, preferred, location, voided, voidReason]
+    relations:
+      - {to: PatientIdentifierType, kind: many-to-one, via: identifierType}
+  PatientIdentifierType:
+    fields: [id, uuid, name, format, formatDescription, required, uniquenessBehavior, locationBehavior, checkDigit, validator, retired]
+    relations: []
+  PersonAttribute:
+    fields: [id, attributeType, value, voided]
+    relations: []
+contracts:
+  patients_service:
+    kind: http
+    producer: patients
+    consumers: ["lh-rest REST API"]
+    idempotency: "patient save revalidates all identifier rules; void/unvoid are state transitions, purge is one-way (PAT-R01..R08)"
+    rules: [PAT-R01, PAT-R03, PAT-R04, PAT-R05, PAT-R07, PAT-R08, PAT-R09]
+  encounters_service:
+    kind: http
+    producer: encounters
+    consumers: ["lh-rest REST API", observations, orders]
+    idempotency: "encounter save triggers SaveHandlers including visit assignment; void cascades per ENC-R05/R06"
+    rules: [ENC-R03, ENC-R05, ENC-R06, ENC-R07, ENC-R09, ENC-R13]
+  observations_service:
+    kind: http
+    producer: observations
+    consumers: ["lh-rest REST API", encounters]
+    idempotency: "obs void/unvoid/purge mirror clinical record lifecycle; includeVoided controls visibility (OBS-R03/R04)"
+    rules: [OBS-R01, OBS-R02, OBS-R03, OBS-R05, OBS-R07, OBS-R09]
+  orders_service:
+    kind: http
+    producer: orders
+    consumers: ["lh-rest REST API", encounters]
+    idempotency: "orderNumber is unique per order lineage; discontinue/revise create linked orders instead of mutating (ORD-R02..R04)"
+    rules: [ORD-R01, ORD-R02, ORD-R03, ORD-R04, ORD-R05, ORD-R12, ORD-R14]
+  forms_service:
+    kind: http
+    producer: forms
+    consumers: ["lh-rest REST API", encounters]
+    idempotency: "form name+version identifies an immutable revision; publish is a flag flip (FRM-R01, FRM-R02)"
+    rules: [FRM-R01, FRM-R02, FRM-R03, FRM-R04, FRM-R10, FRM-R12]
+  authorization_enforcement:
+    kind: http
+    producer: access-control
+    consumers: [patients, encounters, observations, orders, forms]
+    idempotency: "privilege checks are read-only per call; denied calls throw APIAuthenticationException (ACL-R08)"
+    rules: [ACL-R01, ACL-R03, ACL-R06, ACL-R07, ACL-R08, ACL-R12]
+external: ["lh-rest REST API", "Liquibase", "MySQL/MariaDB database", "OpenMRS-compatible API clients", "HL7/SMS/reporting modules", "webapp module"]
+structure: "na: cataloged spec, not a source tree; upstream is a Maven multi-module build (api, webapp, web, test)"

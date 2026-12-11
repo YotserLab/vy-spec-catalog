@@ -1,0 +1,123 @@
+domain: consent
+prefix: CON
+summary: Login and consent orchestration - challenges, verifiers, skip and remember logic, and the persisted flow state machine.
+patterns: [state-machine, strategy, repository, observer]
+pattern_details:
+  state-machine:
+    roles:
+      entity: Flow
+      states: [FlowStateLoginUnused, FlowStateLoginUsed, FlowStateConsentUnused, FlowStateConsentUsed, DeviceFlowStateUnused, DeviceFlowStateUsed, FlowStateLoginError, FlowStateConsentError]
+      guard: "State.IsAny checked before every shift"
+      transitions: StateTransition
+    evidence: ["flow/flow.go", "flow/state_transition.go"]
+    note: "named flow states with guarded transitions driven by login, consent and device request handling"
+  strategy:
+    roles:
+      context: "InternalRegistry.ConsentStrategy()"
+      strategy: defaultStrategy
+      impls: [pairwiseObfuscate, "public subject"]
+    evidence: ["consent/strategy_default.go", "consent/subject_identifier_pairwise.go", "driver/registry_sql.go"]
+    note: "defaultStrategy drives requestAuthentication/requestConsent; client subject_type selects pairwise vs public subject algorithm"
+  repository:
+    roles:
+      interfaces: [consent.Manager, consent.LoginManager, consent.LogoutManager, consent.ObfuscatedSubjectManager]
+      impl: sql.Persister
+    evidence: ["consent/manager.go", "persistence/sql/persister_consent.go", "persistence/sql/persister.go"]
+    note: "consent persistence sits behind manager interfaces; RegistrySQL delegates all of them to the SQL persister"
+  observer:
+    roles:
+      subject: consent.Handler
+      listeners: [events.Trace]
+    evidence: ["consent/handler.go", "x/events/events.go"]
+    note: "login/consent outcomes emit semconv events LoginAccepted, LoginRejected, ConsentAccepted, ConsentRejected, ConsentRevoked, DeviceUserCodeAccepted"
+entities:
+  Flow:
+  - id
+  - request_url
+  - client_id
+  - requested_scope
+  - requested_audience
+  - subject
+  - session_id
+  - state
+  - login_challenge
+  - login_csrf
+  - consent_challenge
+  - consent_csrf
+  - consent_skip
+  - consent_remember
+  - consent_remember_for
+  - login_remember
+  - device_challenge_id
+  LoginSession:
+  - id
+  - subject
+  - authenticated_at
+  - expires_at
+states:
+  Flow: login_initialized -> login_unused -> login_used -> consent_initialized -> consent_unused -> consent_used | login_error | consent_error
+permissions:
+  login_app:
+  - accept_login
+  - reject_login
+  consent_app:
+  - accept_consent
+  - reject_consent
+  resource_owner:
+  - configure_login_url
+  - configure_consent_url
+rules:
+  CON-R01: Hydra never authenticates users itself; it redirects the browser to the configured login URL with a login_challenge.
+  CON-R02: The login app accepts or rejects via the challenge; accept returns a login_verifier bound to the subject and auth time.
+  CON-R03: After login, Hydra redirects to the consent URL with a consent_challenge unless consent can be skipped.
+  CON-R04: Login is skipped when a remembered login session cookie exists and is still valid; subject and auth time carry over.
+  CON-R05: prompt=login or select_account forces the login app even with a valid session; prompt=none errors with login_required when no session exists.
+  CON-R06: Consent is skipped when prompt=consent is absent, the client identity is assured (https or localhost redirect for public clients), and a remembered consent covers the requested scopes.
+  CON-R07: Device-authorization flows never skip consent; the user must explicitly authorize the device.
+  CON-R08: Consent remember stores granted scopes with an expiry (consent_remember_for capped by server lifespan); skip requires all requested scopes be covered.
+  CON-R09: Accepting consent returns a consent_verifier; submitting it completes the authorize request and issues the redirect.
+  CON-R10: Verifiers are single-use; reuse or use of a non-granted verifier yields access_denied.
+  CON-R11: Rejecting login or consent aborts the flow and redirects back to the client with an OAuth2 error.
+  CON-R12: Flow state is persisted (login/consent/device states) so challenges survive restarts and cannot be replayed across states.
+use_cases:
+  CON-UC01:
+    priority: P1
+    story: End user logs in via external app
+    rules:
+    - CON-R01
+    - CON-R02
+    - CON-R05
+    acceptance:
+    - Given a new authorize request, when Hydra processes it, then the browser is redirected to the login URL with a login_challenge
+    - Given the login app accepts with subject "alice", when the verifier is submitted, then the flow moves to consent
+    - Given prompt=none and no session, when the request arrives, then login_required is returned without redirect
+  CON-UC02:
+    priority: P1
+    story: Returning user is silently authorized
+    rules:
+    - CON-R04
+    - CON-R06
+    - CON-R08
+    acceptance:
+    - Given a remembered login session and remembered consent covering the scopes, when authorize runs, then no UI is shown and the code is issued
+    - Given remembered consent missing a requested scope, when authorize runs, then consent is requested again
+  CON-UC03:
+    priority: P2
+    story: User rejects consent
+    rules:
+    - CON-R10
+    - CON-R11
+    acceptance:
+    - Given an active consent challenge, when the consent app rejects, then the client receives an access_denied redirect
+    - Given a used consent verifier, when submitted again, then access_denied is returned
+  CON-UC04:
+    priority: P2
+    story: Device flow requires explicit consent
+    rules:
+    - CON-R07
+    acceptance:
+    - Given a device authorization request, when the user completes login, then consent is always shown even with remembered consent
+edge_cases:
+- remembered consent exists but requested scope not covered -> consent shown -> CON-R06
+- public client with non-https non-localhost redirect -> consent never auto-skipped -> CON-R06
+- verifier submitted twice -> access_denied -> CON-R10

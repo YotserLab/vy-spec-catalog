@@ -1,0 +1,443 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: Go CLI (single `tofu` binary)
+  config: HCL2 parsed via hcl/v2; native syntax plus JSON variant
+  plugins: provider and provisioner binaries over a versioned gRPC protocol, spawned as child processes
+  state: lineage+serial state documents with optional remote backends and state locking
+  modules: module installer resolving local paths, git, registry and HTTP sources into .terraform/modules
+  testing: tofu test runner executing .tftest.hcl run blocks with plan/apply and mocked providers
+decisions:
+  D01:
+    decision: Keep the core as a single Go binary that orchestrates provider plugins over gRPC
+    because: PRV/NF02 rules require provider isolation and a stable plugin protocol; child processes bound blast radius
+    rejected: in-process provider SDK calls
+    accepted_loss: plugin lifecycle management (install, handshake, kill) is core complexity
+    revisit_when: plugin startup or schema-transfer overhead dominates plan time
+  D02:
+    decision: Version state documents with lineage and serial and lock during plan/apply
+    because: ST/WSK/NF01 rules require detecting concurrent writers and stale state before mutations
+    rejected: stateless diffing without a state document
+    accepted_loss: every backend must implement locking semantics correctly
+    revisit_when: lock-free designs or CRDT state merge become practical
+  D03:
+    decision: Pin dependency versions in .terraform.lock.hcl with per-platform checksums
+    because: PRV/NF04 rules require reproducible installs verified against recorded hashes
+    rejected: floating latest-version resolution
+    accepted_loss: lock file churn on provider upgrades and multi-platform checksum management
+    revisit_when: supply-chain tooling replaces per-platform checksum lists
+  D04:
+    decision: Implement tofu test as real plan/apply runs inside run blocks instead of a separate mock-only harness
+    because: TST rules require asserting on planned/applied state with variables, providers and mocks
+    rejected: pure unit tests of HCL expressions
+    accepted_loss: test runs execute the full engine and are slower than mocks alone
+    revisit_when: test suite size makes full plan/apply runs prohibitive
+data_model:
+  Configuration:
+    fields:
+    - root_module
+    - child_modules
+    - provider_blocks
+    - terraform_block
+    - moved_blocks
+    - removed_blocks
+    - import_blocks
+    relations:
+    - to: ModuleBlock
+      kind: one-to-many
+      via: child_modules
+    - to: ResourceBlock
+      kind: one-to-many
+      via: root_module
+  ResourceBlock:
+    fields:
+    - type
+    - name
+    - provider
+    - count
+    - for_each
+    - depends_on
+    - lifecycle
+    relations:
+    - to: ProviderRequirement
+      kind: many-to-one
+      via: provider
+    - to: ResourceBlock
+      kind: many-to-many
+      via: depends_on
+  DataBlock:
+    fields:
+    - type
+    - name
+    - provider
+    - count
+    - for_each
+    relations:
+    - to: ProviderRequirement
+      kind: many-to-one
+      via: provider
+  ModuleBlock:
+    fields:
+    - source
+    - version
+    - providers
+    - count
+    - for_each
+    relations:
+    - to: ProviderRequirement
+      kind: many-to-many
+      via: providers
+  ModuleCall:
+    fields:
+    - source
+    - version
+    - providers
+    - inputs
+    relations:
+    - to: ModulePackage
+      kind: many-to-one
+      via: source
+  ModulePackage:
+    fields:
+    - source
+    - version
+    - local_path
+  ModuleOutput:
+    fields:
+    - name
+    - value
+    - sensitive
+  Plan:
+    fields:
+    - mode
+    - changes
+    - prior_state
+    - config_snapshot
+    - applyable
+    relations:
+    - to: StateDocument
+      kind: many-to-one
+      via: prior_state
+    - to: Configuration
+      kind: many-to-one
+      via: config_snapshot
+    - to: Change
+      kind: one-to-many
+      via: changes
+  Change:
+    fields:
+    - address
+    - action
+    - before
+    - after
+    relations:
+    - to: ResourceInstance
+      kind: many-to-one
+      via: address
+  PlanFile:
+    fields:
+    - plan
+    - prior_state
+    - config_snapshot
+    relations:
+    - to: Plan
+      kind: one-to-one
+      via: plan
+    - to: StateDocument
+      kind: many-to-one
+      via: prior_state
+    - to: Configuration
+      kind: many-to-one
+      via: config_snapshot
+  ProviderRequirement:
+    fields:
+    - source
+    - version_constraint
+  ProviderPlugin:
+    fields:
+    - source
+    - version
+    - protocol
+    - local_path
+  DependencyLock:
+    fields:
+    - provider
+    - version
+    - hashes
+    relations:
+    - to: ProviderPlugin
+      kind: many-to-one
+      via: provider
+  ProviderSchema:
+    fields:
+    - resource_types
+    - data_sources
+    - functions
+  StateDocument:
+    fields:
+    - lineage
+    - serial
+    - outputs
+    - resources
+    - check_results
+    relations:
+    - to: ResourceInstance
+      kind: one-to-many
+      via: resources
+  ResourceInstance:
+    fields:
+    - address
+    - provider
+    - attributes
+    - status
+    relations:
+    - to: ProviderPlugin
+      kind: many-to-one
+      via: provider
+  StateSnapshot:
+    fields:
+    - lineage
+    - serial
+    - payload
+  StateLock:
+    fields:
+    - id
+    - operation
+    - who
+    - created
+  TestFile:
+    fields:
+    - name
+    - variables
+    - run_blocks
+    - mocks
+    relations:
+    - to: Variable
+      kind: many-to-many
+      via: variables
+    - to: RunBlock
+      kind: one-to-many
+      via: run_blocks
+    - to: MockProvider
+      kind: many-to-many
+      via: mocks
+  RunBlock:
+    fields:
+    - command
+    - variables
+    - providers
+    - plan_options
+    - asserts
+    relations:
+    - to: Variable
+      kind: many-to-many
+      via: variables
+    - to: MockProvider
+      kind: many-to-many
+      via: providers
+    - to: Assertion
+      kind: one-to-many
+      via: asserts
+  Assertion:
+    fields:
+    - condition
+    - error_message
+  MockProvider:
+    fields:
+    - target
+    - values
+  Variable:
+    fields:
+    - name
+    - type
+    - default
+    - sensitive
+    - nullable
+    - description
+    - validation
+  OutputValue:
+    fields:
+    - name
+    - value
+    - sensitive
+    - depends_on
+    relations:
+    - to: Variable
+      kind: many-to-many
+      via: depends_on
+  VariableAssignment:
+    fields:
+    - source
+    - value
+  Workspace:
+    fields:
+    - name
+    - state_key
+    - lineage
+    - serial
+    relations:
+    - to: WorkspaceState
+      kind: one-to-many
+      via: workspace
+  WorkspaceState:
+    fields:
+    - workspace
+    - state_document
+    relations:
+    - to: Workspace
+      kind: many-to-one
+      via: workspace
+    - to: StateDocument
+      kind: many-to-one
+      via: state_document
+contracts:
+  provider_plugin_protocol:
+    kind: http
+    producer: providers
+    consumers:
+    - config
+    - plan-apply
+    - state
+    rules:
+    - PRV-R01
+    - PRV-R02
+    - PRV-R03
+    - PRV-R04
+    - PRV-R05
+    - PRV-R06
+    - PRV-R07
+    - PRV-R08
+    - PRV-R09
+    - PRV-R10
+    - PRV-R11
+    - PRV-R12
+    - CFG-R01
+    - CFG-R02
+    - CFG-R03
+    - CFG-R04
+    - CFG-R05
+    - CFG-R06
+    - PLN-R01
+    - PLN-R02
+    - PLN-R03
+    - ST-R01
+    - ST-R02
+  state_backend:
+    kind: http
+    producer: state
+    consumers:
+    - workspaces
+    - plan-apply
+    - testing
+    rules:
+    - ST-R01
+    - ST-R02
+    - ST-R03
+    - ST-R04
+    - ST-R05
+    - ST-R06
+    - ST-R07
+    - ST-R08
+    - ST-R09
+    - ST-R10
+    - ST-R11
+    - ST-R12
+    - ST-R13
+    - WSK-R01
+    - WSK-R02
+    - WSK-R03
+    - WSK-R04
+    - WSK-R05
+    - WSK-R06
+    - WSK-R07
+    - WSK-R08
+    - PLN-R04
+    - PLN-R05
+  plan_apply_lifecycle:
+    kind: job
+    producer: plan-apply
+    consumers:
+    - state
+    - providers
+    - variables
+    - config
+    idempotency: saved plan files are content-addressed; apply replays the recorded changes against refreshed state
+    on_failure: failed apply leaves state serial unchanged or advanced atomically; lock is released on exit
+    rules:
+    - PLN-R01
+    - PLN-R02
+    - PLN-R03
+    - PLN-R04
+    - PLN-R05
+    - PLN-R06
+    - PLN-R07
+    - PLN-R08
+    - PLN-R09
+    - PLN-R10
+    - PLN-R11
+    - PLN-R12
+    - PLN-R13
+    - ST-R01
+    - ST-R02
+    - ST-R03
+    - VAR-R01
+    - VAR-R02
+    - CFG-R01
+  module_install:
+    kind: http
+    producer: modules
+    consumers:
+    - config
+    - providers
+    rules:
+    - MOD-R01
+    - MOD-R02
+    - MOD-R03
+    - MOD-R04
+    - MOD-R05
+    - MOD-R06
+    - MOD-R07
+    - MOD-R08
+    - MOD-R09
+    - MOD-R10
+    - MOD-R11
+    - CFG-R01
+    - CFG-R02
+    - CFG-R03
+    - CFG-R04
+  test_run:
+    kind: job
+    producer: testing
+    consumers:
+    - plan-apply
+    - providers
+    - variables
+    idempotency: each run block executes against a fresh state snapshot; re-runs are independent
+    on_failure: failed assertions mark the run failed with diagnostics; state from failed runs is discarded
+    rules:
+    - TST-R01
+    - TST-R02
+    - TST-R03
+    - TST-R04
+    - TST-R05
+    - TST-R06
+    - TST-R07
+    - TST-R08
+    - TST-R09
+    - TST-R10
+    - PLN-R01
+    - VAR-R01
+    - PRV-R01
+external:
+- remote state backends (S3, Azure Blob, GCS, Consul, HTTP)
+- OpenTofu Registry (modules and providers)
+- provider plugin binaries
+- cloud/provider APIs reached through plugins
+- VCS hosts for module sources
+structure:
+- 'internal/: core engine packages'
+- 'internal/command: CLI subcommands'
+- 'internal/configs: HCL config model'
+- 'internal/states: state backends and locking'
+- 'internal/modsdir: module installer'
+- 'internal/providercache: plugin install/lock'
+- 'internal/backend: backend abstraction'

@@ -1,0 +1,116 @@
+domain: notifications
+prefix: NTF
+summary: Notification rules matching domain events to webhook channels, creating notification events and tracking per-channel delivery statuses.
+patterns: [observer, strategy]
+pattern_details:
+  observer:
+    roles:
+      subject: system events topic (watermill)
+      listeners: [consumer invoice handler, consumer entitlement balance threshold, consumer entitlement reset, consumer entitlement snapshot]
+    evidence: ["openmeter/notification/consumer/consumer.go", "openmeter/notification/consumer/invoice.go", "openmeter/notification/consumer/entitlementbalancethreshold.go", "openmeter/notification/consumer/entitlementreset.go", "openmeter/notification/consumer/entitlementsnapshot.go"]
+    note: "watermill consumers react to domain events and create notification events per matching rules"
+  strategy:
+    roles:
+      context: webhook delivery
+      strategy: WebhookHandler
+      impls: [svix, noop]
+    evidence: ["openmeter/notification/webhook/handler.go", "openmeter/notification/webhook/svix/", "openmeter/notification/webhook/noop/"]
+    note: "webhook channel handler is pluggable; svix delivers, noop is the test implementation"
+entities:
+  NotificationChannel:
+  - id
+  - namespace
+  - name
+  - type
+  - url
+  - custom_headers
+  - signing_secret
+  - disabled
+  - deleted_at
+  NotificationRule:
+  - id
+  - namespace
+  - name
+  - event_type
+  - conditions
+  - channel_ids
+  - deleted_at
+  NotificationEvent:
+  - id
+  - rule_id
+  - event_type
+  - payload
+  - created_at
+  EventDeliveryStatus:
+  - event_id
+  - channel_id
+  - state
+  - next_attempt_at
+  - failure_reason
+  - provider_attempts
+states:
+  NotificationEvent: matched -> pending_delivery -> delivered | failed
+  EventDeliveryStatus: pending -> sending -> resending -> success | failed
+permissions:
+  billing_admin:
+  - create_channel
+  - update_channel
+  - disable_channel
+  - create_rule
+  - update_rule
+  - delete_rule
+  api_integrator:
+  - list_notification_events
+  - query_delivery_status
+rules:
+  NTF-R01: A notification rule selects one event type, type-specific conditions and one to five channels; rule and channel types are immutable.
+  NTF-R02: The only channel type is webhook; a channel owns its URL, custom headers, signing secret, disabled state and provider data.
+  NTF-R03: Channels and rules are namespaced and soft-deleted; a channel cannot be deleted while a rule still references it.
+  NTF-R04: A matched source event creates a notification event per rule and trigger containing a payload snapshot and one delivery status per assigned channel.
+  NTF-R05: Delivery states are PENDING, SENDING, RESENDING, SUCCESS and FAILED.
+  NTF-R06: Disabling a channel stops delivery but keeps its rule assignment, and rule reads still include disabled channels.
+  NTF-R07: Balance-threshold rules select ordinary balance recalculations while reset rules independently select usage-period reset operations.
+  NTF-R08: Notification events have no update or delete lifecycle; payload compatibility and retention matter for historical data.
+  NTF-R09: Channel event type filters are refreshed in the same transaction as rule assignment changes.
+use_cases:
+  NTF-UC01:
+    priority: P1
+    story: Billing admin wires a webhook channel to a balance threshold rule
+    rules:
+    - NTF-R01
+    - NTF-R02
+    - NTF-R03
+    acceptance:
+    - Given a webhook channel, when the admin creates a rule selecting the entitlement value event and the channel, then matching events produce deliveries to that channel
+    - Given a rule still references a channel, when the admin deletes the channel, then deletion is rejected
+  NTF-UC02:
+    priority: P1
+    story: System delivers a notification event to its channels
+    rules:
+    - NTF-R04
+    - NTF-R05
+    acceptance:
+    - Given a matched source event, when the notification event is created, then each assigned channel gets a delivery status starting at PENDING
+    - Given a failed delivery, when retries run, then the status cycles through RESENDING until SUCCESS or FAILED
+  NTF-UC03:
+    priority: P2
+    story: Billing admin disables a noisy channel without removing assignments
+    rules:
+    - NTF-R06
+    - NTF-R09
+    acceptance:
+    - Given a channel assigned to rules, when the admin disables it, then deliveries stop but the rule still lists the channel
+    - Given the last rule referencing a channel is removed, when assignments refresh, then the channel filter becomes empty and the channel stays enabled
+  NTF-UC04:
+    priority: P3
+    story: Balance worker selects which recalculations emit events
+    rules:
+    - NTF-R07
+    - NTF-R08
+    acceptance:
+    - Given an active balance-threshold rule, when usage changes, then an ordinary recalculation emits a value event for that rule
+    - Given only a reset rule, when a reset runs, then the reset operation is selected without needing a threshold rule
+edge_cases:
+- One source event matching two rules -> NTF-R04
+- Channel delete while referenced -> NTF-R03
+- Rule snapshot references mutable rule -> NTF-R08

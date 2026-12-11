@@ -1,0 +1,102 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: snapshots
+prefix: SNAP
+summary: Snapshot modes that decide when table data is copied, chunked snapshot reads, and signal-driven incremental snapshots.
+patterns: [state-machine, strategy, command, plugin-architecture]
+pattern_details:
+  state-machine:
+    roles:
+      context: AbstractIncrementalSnapshotContext
+      states: [window_opened, paused, stopped]
+      transitions: [openWindow, closeWindow, pauseSnapshot, resumeSnapshot, requestSnapshotStop]
+    evidence: ["debezium-connector-common/src/main/java/io/debezium/pipeline/source/snapshot/incremental/AbstractIncrementalSnapshotContext.java"]
+    note: "window open/close flags and pause/stop requests drive chunked incremental snapshot progress"
+  strategy:
+    roles:
+      strategy: Snapshotter
+      impls: [InitialSnapshotter, InitialOnlySnapshotter, NoDataSnapshotter, AlwaysSnapshotter, RecoverySnapshotter, WhenNeededSnapshotter, WhenNeededNoDataSnapshotter, ConfigurationBasedSnapshotter]
+    evidence: ["debezium-api/src/main/java/io/debezium/spi/snapshot/Snapshotter.java", "debezium-connector-common/src/main/java/io/debezium/snapshot/mode/"]
+    note: "snapshot.mode selects a Snapshotter deciding whether schema, data or neither is captured"
+  command:
+    roles:
+      invoker: SignalProcessor
+      command: [ExecuteSnapshot, StopSnapshot, OpenIncrementalSnapshotWindow, CloseIncrementalSnapshotWindow, PauseIncrementalSnapshot, ResumeIncrementalSnapshot]
+      receiver: AbstractIncrementalSnapshotContext
+    evidence: ["debezium-connector-common/src/main/java/io/debezium/pipeline/signal/SignalProcessor.java", "debezium-connector-common/src/main/java/io/debezium/pipeline/signal/actions/snapshotting/", "debezium-connector-common/src/main/java/io/debezium/pipeline/signal/actions/StandardActionProvider.java"]
+    note: "StandardActionProvider maps named signals to SignalAction objects executed against the snapshot context"
+  plugin-architecture:
+    roles:
+      spi: [Snapshotter, SignalActionProvider]
+      registry: SnapshotterServiceProvider
+      discovery: "META-INF/services/io.debezium.spi.snapshot.Snapshotter"
+    evidence: ["debezium-connector-common/src/main/resources/META-INF/services/io.debezium.spi.snapshot.Snapshotter", "debezium-connector-common/src/main/java/io/debezium/snapshot/SnapshotterServiceProvider.java"]
+    note: "custom snapshotters and signal actions register through ServiceLoader manifests"
+entities:
+  Snapshot:
+  - mode
+  - type
+  - data_collections
+  - chunk_size
+  - window_open
+  IncrementalSnapshot:
+  - id
+  - data_collections
+  - additional_condition
+  - chunk_size
+  - status
+  SnapshotSignal:
+  - type
+  - data
+  - status
+states:
+  IncrementalSnapshot: "requested -> window_open -> chunked_read -> window_closed | paused | stopped | failed"
+  SnapshotSignal: "received -> validated -> executed | rejected"
+permissions:
+  platform_engineer:
+  - configure_snapshot_mode
+  - trigger_incremental_snapshot
+  - pause_resume_snapshot
+rules:
+  SNAP-R01: "snapshot.mode selects one of initial, initial_only, when_needed, when_needed_no_data, no_data, always, recovery, configuration_based or a custom implementation."
+  SNAP-R02: "initial mode snapshots schema and data when no usable offset exists or when the schema is incomplete, then transitions to streaming."
+  SNAP-R03: "when_needed mode snapshots data only when the schema changed or the offset is unusable, otherwise it goes straight to streaming."
+  SNAP-R04: "no_data mode snapshots schema only and never copies table rows."
+  SNAP-R05: "always mode re-snapshots schema and data on every startup regardless of stored offsets."
+  SNAP-R06: "recovery mode re-snapshots only the data required to recover a consistent streaming position."
+  SNAP-R07: "configuration_based mode decides via snapshot.mode.configuration.based.snapshot.data and .schema whether each is captured."
+  SNAP-R08: "Snapshot rows are read in chunks bounded by fetch size and thread count so memory stays constant for large tables."
+  SNAP-R09: "An execute-snapshot signal names the data collections to capture and an optional additional condition restricting rows."
+  SNAP-R10: "Incremental snapshot reads happen in chunks of incremental.snapshot.chunk.size rows to bound each query."
+  SNAP-R11: "Open and close window signals bracket the period during which streaming changes to snapshotted rows are also captured, keeping the snapshot consistent."
+  SNAP-R12: "pause, resume and stop snapshot signals control a running incremental snapshot without restarting the connector."
+  SNAP-R13: "A blocking snapshot pauses streaming while a consistent snapshot of selected tables runs to completion."
+  SNAP-R14: "Snapshot rows are emitted with operation r (read) so consumers can distinguish backfill events from live changes."
+  SNAP-R15: "When incremental.snapshot.allow.schema.changes is enabled, DDL during an incremental snapshot forces re-selection of the current chunk."
+use_cases:
+  SNAP-UC01:
+    priority: P1
+    story: Engineer bootstraps a connector with a full initial snapshot
+    rules: [SNAP-R01, SNAP-R02, SNAP-R08, SNAP-R14]
+    acceptance:
+      - "Given a database with no prior offset, when the connector starts in initial mode, then schema and all table rows are snapshotted in chunks before streaming begins"
+      - "Given snapshot rows emitted, when a consumer reads them, then each carries op r"
+  SNAP-UC02:
+    priority: P1
+    story: Operator refreshes a subset of tables without a full re-snapshot
+    rules: [SNAP-R09, SNAP-R10, SNAP-R11, SNAP-R12]
+    acceptance:
+      - "Given an execute-snapshot signal for one table, when processed, then the table is re-read in chunks while streaming continues for other tables"
+      - "Given a pause signal mid-snapshot, when processed, then chunk reads halt until a resume signal arrives"
+  SNAP-UC03:
+    priority: P2
+    story: Engineer avoids data copy on schema-only capture
+    rules: [SNAP-R04, SNAP-R07]
+    acceptance:
+      - "Given snapshot.mode no_data, when the connector starts, then schemas are captured but no rows are emitted"
+      - "Given configuration_based mode with data disabled, when the connector starts, then only the configured parts are captured"
+edge_cases:
+  - "Snapshot on empty table -> SNAP-R08"
+  - "DDL during incremental snapshot -> SNAP-R15"
+  - "Signal for unknown data collection -> SNAP-R09"
+  - "Restart during initial snapshot -> SNAP-R02"

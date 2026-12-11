@@ -1,0 +1,176 @@
+domain: flows
+prefix: FLW
+summary: Versioned automation definitions, draft mutation, validation, publication,
+  enablement and deletion.
+patterns: [command, state-machine, plugin-architecture]
+pattern_details:
+  command:
+    roles:
+      invoker: flowVersionService.applyOperation
+      commands: [FlowOperationRequest, FlowOperationType]
+      ops: [IMPORT_FLOW, UPDATE_SAMPLE_DATA_INFO, LOCK_FLOW, USE_AS_DRAFT, ADD_NOTE]
+    evidence: ["packages/server/api/src/app/flows/flow-version/flow-version.service.ts",
+      "packages/server/api/src/app/flows/flow/flow.service.ts"]
+    note: "draft writes are operations-as-objects applied sequentially; a locked version is cloned into a draft via IMPORT_FLOW"
+  state-machine:
+    roles:
+      entities: [Flow, FlowVersion]
+      states: [FlowStatus.ENABLED, FlowStatus.DISABLED, FlowVersionState.DRAFT, FlowVersionState.LOCKED]
+      serializer: distributedLock
+    evidence: ["packages/server/api/src/app/flows/flow/flow.service.ts"]
+    note: "publish locks a draft and swaps publishedVersionId; status changes run under a Redis distributedLock"
+  plugin-architecture:
+    roles:
+      seam: hooksFactory.create
+      hooks: [publishHooksFactory, flowPublishHooks]
+      default_impls: [PublishHooks, FlowPublishHooks]
+    evidence: ["packages/server/api/src/app/helper/hooks-factory.ts",
+      "packages/server/api/src/app/flows/flow/flow-publish-hooks.ts"]
+    note: "editions replace the publish hook bundle so enterprise can route publish into an approval flow"
+entities:
+  Flow:
+  - id
+  - projectId
+  - folderId
+  - status
+  - externalId
+  - publishedVersionId
+  - metadata
+  - operationStatus
+  - timeSavedPerRun
+  - ownerId
+  - templateId
+  - createdBy
+  - workerGroupId
+  FlowVersion:
+  - id
+  - flowId
+  - displayName
+  - schemaVersion
+  - trigger
+  - connectionIds
+  - agentIds
+  - updatedBy
+  - valid
+  - state
+  - backupFiles
+  - notes
+  Folder:
+  - id
+  - projectId
+  - displayName
+states:
+  Flow: disabled -> enabled -> disabled -> deleting
+  FlowVersion: draft -> locked
+permissions:
+  project_admin:
+  - create
+  - read
+  - update
+  - publish
+  - enable
+  - disable
+  - delete
+  project_editor:
+  - create
+  - read
+  - update
+  - publish
+  - enable
+  - disable
+  - delete
+  project_viewer:
+  - read
+  system:
+  - lock_versions
+  - migrate_versions
+  - invalidate_cache
+rules:
+  FLW-R01: A new flow is created disabled, has no published version, receives a generated
+    external id when none is supplied and is written together with its first empty draft
+    version in one transaction.
+  FLW-R02: externalId is unique within a project only while operationStatus is not DELETING,
+    so a deleting flow cannot block reuse of the same external id.
+  FLW-R03: A flow version is either DRAFT or LOCKED; publication applies LOCK_FLOW and
+    uses the locked version id as publishedVersionId.
+  FLW-R04: When the latest version is already locked, the next structural draft mutation
+    first clones a new draft from that locked snapshot; if the first mutation fails,
+    the newly created draft is removed.
+  FLW-R05: Draft mutations run inside distributed lock flow-draft-update-{flowId}, while
+    status and publish operations run inside flow-status-change-{flowId}.
+  FLW-R06: A flow cannot be enabled or republished enabled unless its trigger is selected;
+    a piece trigger without triggerName raises FLOW_OPERATION_INVALID.
+  FLW-R07: Before publication, missing required actions and unresolvable references are
+    checked unless the operation explicitly skips the required-actions check.
+  FLW-R08: Publication routes through publish hooks as PUBLISH_NOW or NEEDS_APPROVAL;
+    NEEDS_APPROVAL submits the exact candidate version and returns without changing
+    publishedVersionId or flow status.
+  FLW-R09: A successful publication disables the prior trigger source when needed, sets
+    publishedVersionId inside a transaction, notifies workers and then changes status.
+  FLW-R10: A piece trigger republish is considered trigger-unchanged only when the trigger
+    pieceName, triggerName, input and pieceVersion all match the previously published
+    trigger while the requested status is ENABLED.
+  FLW-R11: CHANGE_STATUS to the current status is a no-op, but changing to a different
+    status without publishedVersionId fails with publish-before-enable validation.
+  FLW-R12: Flow deletion uses operationStatus DELETING and asynchronous cleanup; project
+    deletion cascades flow rows, versions and runs, while publishedVersion deletion is
+    restricted by the flow relation.
+use_cases:
+  FLW-UC01:
+    priority: P1
+    story: Editor creates a flow and prepares its first draft
+    rules:
+    - FLW-R01
+    - FLW-R02
+    acceptance:
+    - Given a unique external id in the project, when creation succeeds, then the flow
+      is disabled and publishedVersionId is null
+    - Given no external id, when creation succeeds, then the system generates one
+    - Given a duplicate external id in a live flow, when creation is attempted, then
+      validation rejects it
+  FLW-UC02:
+    priority: P1
+    story: Editor modifies a flow after publication
+    rules:
+    - FLW-R03
+    - FLW-R04
+    - FLW-R05
+    acceptance:
+    - Given latest version state LOCKED, when a step is edited, then a new DRAFT is cloned
+      before the operation is applied
+    - Given the clone is created but the edit is invalid, when the write fails, then the
+      clone is deleted
+    - Given two simultaneous edits, when they reach the service, then they execute one
+      at a time under the same distributed lock
+  FLW-UC03:
+    priority: P1
+    story: Editor publishes and enables a valid flow
+    rules:
+    - FLW-R06
+    - FLW-R07
+    - FLW-R08
+    - FLW-R09
+    acceptance:
+    - Given a missing trigger selection, when enablement is requested, then publication
+      fails before changing status
+    - Given the publish route is PUBLISH_NOW, when publication succeeds, then the locked
+      version id becomes publishedVersionId
+    - Given the publish route is NEEDS_APPROVAL, when publication is requested, then no
+      immediate publication or status change occurs
+  FLW-UC04:
+    priority: P2
+    story: Publisher republishes without unnecessary trigger churn
+    rules:
+    - FLW-R09
+    - FLW-R10
+    acceptance:
+    - Given only non-trigger steps changed, when republishing enabled, then republish
+      and trigger-unchanged detection preserve the trigger registration path
+    - Given the piece version changed, when republishing, then the trigger is not treated
+      as unchanged
+edge_cases:
+- Publish requested while another status operation owns the flow lock -> FLW-R05
+- First edit after publication is invalid and must not leave an orphan draft -> FLW-R04
+- Flow published but trigger piece or input changed -> FLW-R10
+- Status already equals requested status -> FLW-R11
+- Deleting flow still occupies unique external id -> FLW-R02

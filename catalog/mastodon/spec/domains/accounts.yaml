@@ -1,0 +1,199 @@
+domain: accounts
+prefix: ACC
+summary: Local user registration and lifecycle, profile constraints, lock and silence flags, suspension, deletion delay and account migration.
+patterns: [state-machine, observer]
+pattern_details:
+  state-machine:
+    roles:
+      context: Account
+      states: [active, silenced, suspended, deleted]
+      transitions: [SuspendAccountService, UnsuspendAccountService, DeleteAccountService]
+    evidence: ["app/models/account.rb", "app/services/suspend_account_service.rb", "app/services/delete_account_service.rb"]
+    note: "suspension and silence are timestamp flags driven by admin and moderation actions"
+  observer:
+    roles:
+      subject: Account
+      listeners: [TriggerWebhookWorker]
+    evidence: ["app/models/account.rb", "app/workers/trigger_webhook_worker.rb"]
+    note: "after_update_commit hooks emit account.* webhooks and update counters"
+entities:
+  Account:
+  - id
+  - username
+  - domain
+  - display_name
+  - note
+  - uri
+  - url
+  - inbox_url
+  - locked
+  - bot
+  - silenced_at
+  - suspended_at
+  - suspension_origin
+  - moved_to_account_id
+  - protocol
+  - memorial
+  User:
+  - id
+  - account_id
+  - email
+  - confirmed_at
+  - unconfirmed_email
+  - approved
+  - disabled
+  - role_id
+  - invite_id
+  - otp_required_for_login
+  - webauthn_id
+  UserRole:
+  - id
+  - name
+  - permissions
+  - position
+  - highlighted
+  AccountDeletionRequest:
+  - id
+  - account_id
+  - created_at
+  AccountMigration:
+  - id
+  - account_id
+  - target_account_id
+  - followers_count
+  - created_at
+  Invite:
+  - id
+  - user_id
+  - code
+  - uses
+  - max_uses
+  - expires_at
+  - disabled
+states:
+  User: unconfirmed -> confirmed ; pending -> approved ; enabled -> disabled
+  Account: active -> silenced | suspended | deleted ; suspended -> active
+permissions:
+  user:
+  - register
+  - update_profile
+  - lock_profile
+  - migrate_account
+  - delete_account
+  moderator:
+  - view_account_details
+  admin:
+  - approve_user
+  - disable_user
+  - assign_role
+  remote_actor:
+  - update_remote_profile
+  - send_move_activity
+  visitor:
+  - read_public_profile
+rules:
+  ACC-R01: A local username is required, unique, matches only letters, digits and underscores, is at most 30 characters
+    and must not collide with a reserved name; remote usernames allow dots and dashes up to 2048 characters.
+  ACC-R02: A local profile limits the display name to 40 characters, the note to 500 characters and at most 4 custom
+    fields, while federated input is hard-capped at 2048 characters per name and 20 kilobytes per note.
+  ACC-R03: Registration requires accepting the server rules, a valid email whose MX record is checked when DNS validation
+    is enabled, a date of birth when a minimum age is configured, and silently rejects submissions that fill the honeypot
+    website or confirm-password fields.
+  ACC-R04: The registration mode is open, approved or none; in approved mode a new user stays pending until staff
+    approval and the instance may require an invite request text.
+  ACC-R05: An unconfirmed user is asked to confirm email, a pending user waits for approval and a disabled user cannot
+    sign in; a user created already-disabled is not sent a confirmation email.
+  ACC-R06: A user may protect sign-in with TOTP two-factor authentication plus backup codes or with a WebAuthn security
+    key.
+  ACC-R07: Suspending an account stamps suspended_at with a local or remote origin, creates a deletion request, stores a
+    canonical hash of its email to block re-registration and terminates its streaming sessions.
+  ACC-R08: A suspended account is temporary while its deletion request exists and permanent without one; unsuspending
+    clears suspended_at and the deletion request.
+  ACC-R09: An account deletion request schedules irreversible deletion 30 days after its creation, giving a suspended or
+    self-deleted account a grace window before purge.
+  ACC-R10: Silencing stamps silenced_at and removes the account from public surfaces; silenced authors post unlisted at
+    best and their follow attempts become requests.
+  ACC-R11: A locked account requires manual approval of every follower, and its statuses default to private visibility.
+  ACC-R12: A remote account must carry a unique ActivityPub URI and an inbox URL, and its record is considered stale
+    after 1 day with routine background re-resolution at most weekly and a 6 hour fetch deadline.
+  ACC-R13: A user role has an ordering position; assigning a role equal or above the operator's own position is rejected,
+    and a user cannot change the position of their own role.
+  ACC-R14: Migrating an account marks the profile moved_to the target, re-points local followers to the target and
+    distributes Update and Move activities; a moved account refuses new follows.
+  ACC-R15: A profile link is only marked verified when the linked page links back to the account with a rel-me
+    attribute.
+use_cases:
+  ACC-UC01:
+    priority: P1
+    story: Visitor registers a local account
+    rules:
+    - ACC-R03
+    - ACC-R04
+    - ACC-R05
+    acceptance:
+    - Given open registrations and a valid email, when the visitor signs up, then the user is created unconfirmed and
+      must confirm the email before full use
+    - Given approved registration mode, when the visitor signs up, then the account stays pending until staff approves
+    - Given a submission filling the honeypot website field, when registration runs, then it is rejected as spam
+  ACC-UC02:
+    priority: P1
+    story: Admin suspends an abusive account
+    rules:
+    - ACC-R07
+    - ACC-R08
+    - ACC-R09
+    acceptance:
+    - Given a local account, when the admin suspends it, then suspended_at is set, a deletion request and a canonical
+      email block exist and streaming sessions are killed
+    - Given a suspended account whose deletion request was removed, when inspected, then it counts as permanently
+      suspended
+    - Given a suspended account, when the admin unsuspends it, then suspended_at clears and the deletion request is
+      destroyed
+  ACC-UC03:
+    priority: P1
+    story: User locks their profile
+    rules:
+    - ACC-R11
+    acceptance:
+    - Given a locked account, when someone follows it, then a follow request is created awaiting the owner's approval
+    - Given a locked account posting without explicit visibility, when the status is saved, then it is private
+  ACC-UC04:
+    priority: P2
+    story: User migrates to another account
+    rules:
+    - ACC-R14
+    acceptance:
+    - Given a valid target account, when migration runs, then the source profile is marked moved and followers are
+      re-pointed to the target
+    - Given a moved account, when a user tries to follow it, then the follow is refused
+  ACC-UC05:
+    priority: P2
+    story: Admin grants a staff role
+    rules:
+    - ACC-R13
+    acceptance:
+    - Given a moderator-positioned operator, when they try to assign a higher-positioned role, then the assignment is
+      rejected
+  ACC-UC06:
+    priority: P2
+    story: Remote actor record is refreshed
+    rules:
+    - ACC-R12
+    acceptance:
+    - Given a remote account last resolved 2 days ago, when a fresh signature needs its key, then the account is
+      re-fetched from its origin
+  ACC-UC07:
+    priority: P3
+    story: User verifies ownership of a profile link
+    rules:
+    - ACC-R15
+    acceptance:
+    - Given a profile field linking to a page that links back with rel-me, when verification runs, then the field is
+      marked verified
+edge_cases:
+- Suspending creates a canonical email block, so the same address cannot re-register after suspension -> ACC-R07
+- A disabled-at-creation user never gets a confirmation mail and stays disabled until staff action -> ACC-R05
+- The instance actor account mastodon.internal is exempt from the suspended check so instance-level signing keeps
+  working -> ACC-R07
+- A follow to a moved account is refused even though the old profile still resolves -> ACC-R14
+- Remote profile fields bypass the local 40 and 500 character limits up to the hard federated caps -> ACC-R02

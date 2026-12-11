@@ -1,0 +1,111 @@
+domain: events
+prefix: EV
+summary: Event model and lifecycle - canonical hashing, depth, state resolution inputs, auth-event requirements, persistence of rejected and outlier events, redaction and history visibility.
+patterns: [builder, cache]
+pattern_details:
+  builder:
+    roles:
+      builder: EventBuilder
+      director: EventBuilderFactory
+      product: EventBase
+    evidence: ["synapse/events/builder.py"]
+    note: "events assembled field by field through EventBuilder then finalized with build()"
+  cache:
+    roles:
+      cache: "cached descriptor"
+      source: DataStore
+      key: cache_metrics
+    evidence: ["synapse/util/caches/descriptors.py", "synapse/storage/databases/main/cache.py"]
+    note: "storage getters memoized via @cached decorators with per-cache metrics and invalidation"
+entities:
+  Event:
+  - event_id
+  - room_id
+  - sender
+  - type
+  - state_key
+  - depth
+  - content
+  - auth_events
+  - prev_events
+  - signatures
+  - rejected_reason
+  - outlier
+  StateSnapshot:
+  - room_id
+  - state_map
+  - depth
+  RedactionEvent:
+  - event_id
+  - redacts
+  - content
+states:
+  Event: received -> authed -> persisted -> redacted | rejected
+permissions:
+  user:
+  - send_events_in_joined_rooms
+  - redact_own_messages
+  - read_visible_history
+  remote_server:
+  - deliver_pdus_for_its_users
+  admin:
+  - purge_events
+  - redact_any_event
+rules:
+  EV-R01: Every event carries an event_id derived from a hash of its canonical JSON content, so identical content maps to the same id and duplicates are idempotent.
+  EV-R02: An event's depth equals the maximum depth of its prev_events plus one, capped at the maximum 64-bit signed integer.
+  EV-R03: State events carry a non-empty state_key; for the same type and state_key only the newest event contributes to current state.
+  EV-R04: The auth_events list must include the room create event plus the state events required to authorize the event type, such as power levels, membership and join rules.
+  EV-R05: An event that fails authorization is still persisted marked as rejected with a reason, so room history remains consistent across servers.
+  EV-R06: An event whose prev or auth events are not yet known is stored as an outlier and is processed once the missing dependencies arrive.
+  EV-R07: The canonical JSON of a PDU must not exceed 65536 bytes and each of sender, room_id, type, state_key and event_id is limited to 255 characters.
+  EV-R08: A redaction event replaces the target event's content with an empty object while preserving type, state_key and signatures; the sender needs redact power level or must be the original sender.
+  EV-R09: A sender may only write state events for themselves unless their power level meets the send level required for that event type.
+  EV-R10: Membership events require the target user's own membership event to be present in auth_events so state can be computed.
+  EV-R11: Events arriving for a room the server is not a member of are dropped unless they qualify as an invite rescission leave.
+  EV-R12: "history_visibility state controls reads: invited users see events since their invite, joined users see all, shared allows peeking non-members, world_readable is public."
+  EV-R13: Every persisted room event is fanned out to all remote homeservers that have joined members, and each recipient re-runs authorization independently.
+  EV-R14: Third-party invite membership events must carry a verified third_party_signed block before they are honored.
+  EV-R15: Events older than the room's minimum retained depth do not trigger push notification actions.
+use_cases:
+  EV-UC01:
+    priority: P1
+    story: Client sends a message event and it is persisted and fanned out
+    rules: [EV-R02, EV-R04, EV-R07, EV-R13]
+    acceptance:
+    - "Given a joined member, when they send a valid m.room.message, then the event is persisted with depth prev+1 and delivered to member servers"
+    - "Given an oversized PDU, when submitted, then it is rejected before persistence"
+  EV-UC02:
+    priority: P1
+    story: Malicious or buggy event fails auth but is stored as rejected
+    rules: [EV-R04, EV-R05]
+    acceptance:
+    - "Given an event missing required auth_events, when received, then it is persisted with a rejected reason instead of breaking the room"
+  EV-UC03:
+    priority: P1
+    story: Event arrives before its dependencies
+    rules: [EV-R06, EV-R10]
+    acceptance:
+    - "Given a PDU whose auth_events are unknown, when received, then it is held as an outlier until dependencies are fetched"
+    - "Given the dependencies later arrive, when processed, then the outlier is de-outliered and evaluated"
+  EV-UC04:
+    priority: P2
+    story: User redacts their own message
+    rules: [EV-R08]
+    acceptance:
+    - "Given a message event, when its sender sends a redaction, then the target content becomes empty and the redaction is signed"
+    - "Given another user's event and insufficient power level, when redaction is attempted, then it is rejected"
+  EV-UC05:
+    priority: P2
+    story: Non-member reads room history per visibility rules
+    rules: [EV-R12]
+    acceptance:
+    - "Given history_visibility joined, when a non-member queries events, then only events after a hypothetical join boundary rules allow are hidden"
+    - "Given history_visibility world_readable, when anyone queries, then all events are returned"
+edge_cases:
+- "Duplicate event id received twice -> EV-R01"
+- "Event field longer than 255 characters -> EV-R07"
+- "Event with missing auth chain -> EV-R06"
+- "Redaction of already redacted event -> EV-R08"
+- "State event for another user's state_key without power -> EV-R09"
+- "Push actions for very old event -> EV-R15"

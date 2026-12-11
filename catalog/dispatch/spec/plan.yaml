@@ -1,0 +1,172 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Python 3.11+ FastAPI application (src/dispatch) with service-layer managers"
+  orm: "SQLAlchemy 2 models with alembic migrations"
+  database: "PostgreSQL; schema-per-organization tenancy with shared dispatch_core schema (NF05)"
+  jobs: "in-process scheduled jobs per project via the schedule runner (NF04)"
+  frontend: "React SPA served separately (out of spec scope)"
+decisions:
+  D01:
+    decision: "Schema-per-organization PostgreSQL tenancy with a shared dispatch_core schema"
+    because: "Organizations must be hard-isolated; per-org schemas keep tenant data separated without row-level security complexity (NF05)"
+    rejected: "Shared-schema multi-tenancy with organization_id filters on every query"
+    accepted_loss: "Cross-organization reporting requires federation or export; schema migrations run per org"
+    revisit_when: "Org count makes per-org schema migrations too slow"
+  D02:
+    decision: "Integer primary keys for business entities, UUIDv4 for signal instances"
+    because: "Signal instances arrive from external systems with their own ids; UUIDs avoid collisions while ints keep joins cheap (NF01)"
+    rejected: "UUID primary keys everywhere or external ids as primary keys"
+    accepted_loss: "Two id styles to handle in code and serializers"
+    revisit_when: "never expected; ids are already public API surface"
+  D03:
+    decision: "Signal deduplication via filter windows with a 1-hour default lookback"
+    because: "Alerting systems retry and flap; a bounded lookback collapses duplicates without unbounded state (NF02)"
+    rejected: "Exact-once dedup by external id only, or no dedup"
+    accepted_loss: "Genuinely repeated signals inside the window are suppressed"
+    revisit_when: "Operators need sub-window dedup granularity per signal type"
+  D04:
+    decision: "Case/incident status changes go through explicit transition flows that stamp timestamps and emit timeline events"
+    because: "Every lifecycle change must be auditable and idempotent; transitions are the single place that enforces ordering (NF03)"
+    rejected: "Free-form status field updates scattered across endpoints"
+    accepted_loss: "New statuses require touching the transition map"
+    revisit_when: "State machine grows enough to need a dedicated workflow engine"
+data_model:
+  Organization:
+    fields: [id, name, slug, default, description, bannerEnabled, bannerColor, bannerText]
+    relations:
+      - {to: Project, kind: one-to-many, via: organizationId}
+      - {to: DispatchUserOrganization, kind: one-to-many, via: organizationId}
+  Project:
+    fields: [id, name, displayName, description, default, color, annualEmployeeCost, businessYearHours, ownerEmail, organizationId, enabled, allowSelfJoin, sendDailyReports, sendWeeklyReports, stablePriorityId]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organizationId}
+      - {to: DispatchUserProject, kind: one-to-many, via: projectId}
+      - {to: Individual, kind: one-to-many, via: projectId}
+      - {to: SignalInstance, kind: one-to-many, via: projectId}
+      - {to: SignalFilter, kind: one-to-many, via: projectId}
+      - {to: Case, kind: one-to-many, via: projectId}
+      - {to: Incident, kind: one-to-many, via: projectId}
+  DispatchUser:
+    fields: [id, email, name]
+    relations:
+      - {to: DispatchUserOrganization, kind: one-to-many, via: userId}
+      - {to: DispatchUserProject, kind: one-to-many, via: userId}
+  DispatchUserOrganization:
+    fields: [id, userId, organizationId, role]
+    relations:
+      - {to: DispatchUser, kind: many-to-one, via: userId}
+      - {to: Organization, kind: many-to-one, via: organizationId}
+  DispatchUserProject:
+    fields: [id, userId, projectId, role]
+    relations:
+      - {to: DispatchUser, kind: many-to-one, via: userId}
+      - {to: Project, kind: many-to-one, via: projectId}
+  Signal:
+    fields: [id, name, description, variant, externalId, createCase, caseTypeId, casePriorityId, caseSeverityId, conversationTarget, oncallServiceId, entityTypes, filters, workflows, engagements, tags]
+    relations:
+      - {to: CaseType, kind: many-to-one, via: caseTypeId}
+      - {to: SignalInstance, kind: one-to-many, via: signalId}
+  SignalInstance:
+    fields: [id, signalId, caseId, projectId, raw, filterAction, canary, conversationTarget, caseTypeId, casePriorityId, oncallServiceId, engagementThreadTs, entities, createdAt]
+    relations:
+      - {to: Signal, kind: many-to-one, via: signalId}
+      - {to: Case, kind: many-to-one, via: caseId}
+      - {to: Project, kind: many-to-one, via: projectId}
+  SignalFilter:
+    fields: [id, name, expression, mode, action, expiration, window, projectId]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+  SignalEngagement:
+    fields: [id, name, description, message, requireMfa, entityTypeId, creatorId]
+    relations:
+      - {to: DispatchUser, kind: many-to-one, via: creatorId}
+  Case:
+    fields: [id, name, title, description, status, resolution, resolutionReason, visibility, dedicatedChannel, projectId, caseTypeId, caseSeverityId, casePriorityId, reporterId, assigneeId, resolvedById, escalatedAt, signalThreadTs, tags, related, duplicates, incidents, caseNotes, caseCosts]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+      - {to: CaseType, kind: many-to-one, via: caseTypeId}
+      - {to: CaseNotes, kind: one-to-many, via: caseId}
+      - {to: Participant, kind: one-to-many, via: caseId}
+      - {to: SignalInstance, kind: one-to-many, via: caseId}
+      - {to: Incident, kind: many-to-many, via: incidents}
+  CaseType:
+    fields: [id, name, conversationTarget, oncallServiceId, visibility, autoClose, caseSeverityId]
+    relations:
+      - {to: Case, kind: one-to-many, via: caseTypeId}
+      - {to: Signal, kind: one-to-many, via: caseTypeId}
+  CaseNotes:
+    fields: [id, content, caseId, lastUpdatedById]
+    relations:
+      - {to: Case, kind: many-to-one, via: caseId}
+  Incident:
+    fields: [id, name, title, description, status, visibility, resolution, incidentTypeId, incidentPriorityId, projectId, commanderId, reporterId, reportedAt, stableAt, closedAt, participantsTeam, participantsLocation, commandersLocation, reportersLocation, delayExecutiveReportReminder, delayTacticalReportReminder]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+      - {to: IncidentTask, kind: one-to-many, via: incidentId}
+      - {to: IncidentCost, kind: one-to-many, via: incidentId}
+      - {to: Report, kind: one-to-many, via: incidentId}
+      - {to: Case, kind: many-to-many, via: cases}
+  IncidentTask:
+    fields: [id, title, status, source, incidentId, assigneeId]
+    relations:
+      - {to: Incident, kind: many-to-one, via: incidentId}
+  IncidentCost:
+    fields: [id, incidentId, costModelId, totalCost]
+    relations:
+      - {to: Incident, kind: many-to-one, via: incidentId}
+  Report:
+    fields: [id, incidentId, type, content, createdAt]
+    relations:
+      - {to: Incident, kind: many-to-one, via: incidentId}
+  Participant:
+    fields: [id, caseId, incidentId, individualId, team, department, location, addedReason]
+    relations:
+      - {to: Case, kind: many-to-one, via: caseId}
+      - {to: Incident, kind: many-to-one, via: incidentId}
+      - {to: Individual, kind: many-to-one, via: individualId}
+      - {to: ParticipantRole, kind: one-to-many, via: participantId}
+  ParticipantRole:
+    fields: [id, participantId, role]
+    relations:
+      - {to: Participant, kind: many-to-one, via: participantId}
+  Individual:
+    fields: [id, email, name, projectId]
+    relations:
+      - {to: Project, kind: many-to-one, via: projectId}
+contracts:
+  signal_ingest_api:
+    kind: http
+    producer: alerting systems
+    consumers: [signals, cases]
+    idempotency: "signal instance dedup by UUID plus dedup-filter lookback window (NF02); retries collapse"
+    on_failure: "na: synchronous request/response"
+    rules: [SIG-R01, SIG-R03, SIG-R07, CAS-R01]
+  case_escalation:
+    kind: event
+    producer: cases
+    consumers: [incidents]
+    idempotency: "escalation copies context exactly once; escalatedAt guards re-entry"
+    on_failure: "failed escalation retries; case remains in escalated state until incident exists"
+    rules: [CAS-R06, CAS-R07, CAS-R08, INC-R01]
+  project_scheduler:
+    kind: job
+    producer: organizations
+    consumers: [cases, incidents]
+    idempotency: "each scheduled job run is keyed by project + schedule slot (NF04)"
+    on_failure: "failed run is logged and retried on next scheduled tick"
+    rules: [ORG-R01, INC-R08, CAS-R12]
+  plugin_dispatch:
+    kind: http
+    producer: cases
+    consumers: [slack, on-call paging, conversation backends, storage plugins]
+    idempotency: "plugin calls carry case/incident ids; plugins dedupe on their side"
+    on_failure: "na: synchronous plugin call; core state already committed"
+    rules: [CAS-R10, INC-R05]
+external:
+  - alerting systems
+  - slack
+  - on-call paging
+  - conversation backends
+  - storage plugins
+  - plugin transports
+structure: "src/dispatch (FastAPI app, one package per domain), alembic migrations, docker/"

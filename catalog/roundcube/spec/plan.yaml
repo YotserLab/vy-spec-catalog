@@ -1,0 +1,167 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "PHP on the Roundcube framework (rcube_ classes, hooks, tasks/actions)"
+  api: "task/action HTTP endpoints with CSRF tokens; skins render HTML+JS"
+  frontend: "server-rendered skins with jQuery client scripts"
+  data: "IMAP server as the message store; SQL (MySQL/PostgreSQL/SQLite) for prefs, cache, contacts, identities"
+  cache: "per-user heavy data cached in DB or APCu/memcache/Redis (NF02)"
+  plugins: "PHP plugin classes registering hooks, actions and tasks"
+decisions:
+  D01:
+    decision: "Keep mail on the IMAP server and treat Roundcube as a stateless-ish PHP client over it"
+    because: "Users' mail already lives on IMAP; constraints require only an IMAP server plus an SQL database, and NF02 caches heavy reads locally."
+    rejected: "Mirroring all mail into a local SQL store"
+    accepted_loss: "every listing/search round-trips to IMAP"
+    revisit_when: "IMAP latency makes interactive search unusable"
+  D02:
+    decision: "Expose extension points as PHP hooks, actions and tasks rather than a separate plugin runtime"
+    because: "PLG-R01..R08 define in-process registration; a separate runtime would break hook args mutation."
+    rejected: "Sandboxed plugin processes or a JS-only plugin API"
+    accepted_loss: "plugins run with full PHP privileges"
+    revisit_when: "untrusted third-party plugins need isolation"
+  D03:
+    decision: "Store per-user preferences, identities, contacts and cache rows in SQL"
+    because: "SET-R06 requires DB-backed per-user overrides; contacts and groups are relational (CTC-R01..R03)."
+    rejected: "Flat-file or IMAP-metadata storage for preferences"
+    accepted_loss: "SQL schema must be migrated on upgrade"
+    revisit_when: "never: relational data fits the SQL backends already supported"
+  D04:
+    decision: "Validate recipients into structured addresses before send and size messages in bytes"
+    because: "NF03 rejects malformed recipients; NF01 enforces max_message_size with a 1.33 base64 factor."
+    rejected: "Passing raw recipient strings to SMTP"
+    accepted_loss: "draft saves bypass strict recipient validation"
+    revisit_when: "never: header injection prevention is non-negotiable"
+data_model:
+  Folder:
+    fields: ["name: string", "namespace: string", "delimiter: string", "subscribed: bool", "special_use: string", "rights: string", "message_count: int", "unread_count: int"]
+    relations:
+      - {to: Namespace, kind: many-to-one, via: namespace}
+      - {to: Message, kind: one-to-many, via: folder}
+  Namespace:
+    fields: ["prefix: string", "delimiter: string", "personal: bool", "other_users: bool", "shared: bool"]
+    relations:
+      - {to: Folder, kind: one-to-many, via: prefix}
+  Message:
+    fields: ["uid: int", "folder: string", "subject: string", "from: string", "to: string", "date: timestamp", "size: int", "flags: list", "has_attachments: bool", "thread_id: string"]
+    relations:
+      - {to: Folder, kind: many-to-one, via: folder}
+      - {to: Attachment, kind: one-to-many, via: uid}
+      - {to: SearchSet, kind: one-to-many, via: thread_id}
+  Attachment:
+    fields: ["id: string", "filename: string", "mimetype: string", "size: int", "disposition: string", "content: blob"]
+    relations:
+      - {to: Message, kind: many-to-one, via: id}
+  SearchSet:
+    fields: ["criteria: map", "folder: string", "incomplete: bool"]
+    relations:
+      - {to: Folder, kind: many-to-one, via: folder}
+      - {to: Message, kind: many-to-many, via: criteria}
+  ComposeSession:
+    fields: ["id: string", "mode: enum", "draft_uid: int", "identity_id: int", "attachments: list"]
+    relations:
+      - {to: Identity, kind: many-to-one, via: identity_id}
+      - {to: OutgoingMessage, kind: one-to-one, via: id}
+      - {to: SentCopy, kind: one-to-one, via: id}
+  OutgoingMessage:
+    fields: ["to: list", "cc: list", "bcc: list", "reply_to: string", "subject: string", "body_text: string", "body_html: string", "charset: string", "in_reply_to: string", "references: list"]
+    relations:
+      - {to: ComposeSession, kind: one-to-one, via: id}
+      - {to: Identity, kind: many-to-one, via: identity_id}
+  SentCopy:
+    fields: ["folder: string", "message_id: string"]
+    relations:
+      - {to: Folder, kind: many-to-one, via: folder}
+      - {to: ComposeSession, kind: one-to-one, via: id}
+  Contact:
+    fields: ["contact_id: int", "user_id: int", "name: string", "firstname: string", "surname: string", "email: string", "vcard: string", "photo: blob", "del: bool"]
+    relations:
+      - {to: AddressBook, kind: many-to-one, via: contact_id}
+      - {to: GroupMember, kind: one-to-many, via: contact_id}
+  ContactGroup:
+    fields: ["contactgroup_id: int", "user_id: int", "name: string", "del: bool"]
+    relations:
+      - {to: AddressBook, kind: many-to-one, via: contactgroup_id}
+      - {to: GroupMember, kind: one-to-many, via: contactgroup_id}
+  GroupMember:
+    fields: ["contactgroup_id: int", "contact_id: int"]
+    relations:
+      - {to: ContactGroup, kind: many-to-one, via: contactgroup_id}
+      - {to: Contact, kind: many-to-one, via: contact_id}
+  AddressBook:
+    fields: ["id: string", "name: string", "writeable: bool", "groups: bool", "autocomplete: bool"]
+    relations:
+      - {to: Contact, kind: one-to-many, via: contact_id}
+      - {to: ContactGroup, kind: one-to-many, via: contactgroup_id}
+  Identity:
+    fields: ["identity_id: int", "user_id: int", "name: string", "email: string", "organization: string", "reply-to: string", "bcc: string", "signature: string", "html_signature: string", "standard: bool", "del: bool"]
+    relations:
+      - {to: ComposeSession, kind: one-to-many, via: identity_id}
+      - {to: OutgoingMessage, kind: one-to-many, via: identity_id}
+  UserPreference:
+    fields: ["user_id: int", "name: string", "value: string"]
+  ResponseTemplate:
+    fields: ["response_id: int", "user_id: int", "name: string", "data: string"]
+  Plugin:
+    fields: ["name: string", "vendor: string", "version: string", "require: string", "enabled: bool"]
+    relations:
+      - {to: Hook, kind: one-to-many, via: owner}
+      - {to: PluginAction, kind: one-to-many, via: owner}
+  Hook:
+    fields: ["name: string", "owner: string", "callback: callable"]
+    relations:
+      - {to: Plugin, kind: many-to-one, via: owner}
+  PluginAction:
+    fields: ["name: string", "owner: string", "task: string"]
+    relations:
+      - {to: Plugin, kind: many-to-one, via: owner}
+contracts:
+  imap-mailbox:
+    kind: http
+    producer: "IMAP server"
+    consumers: [mailboxes, messages]
+    idempotency: "UID-based operations; expunge uses UIDPLUS when available (MSG-R08)"
+    rules: [MBX-R01, MBX-R09, MSG-R01, MSG-R08]
+  smtp-delivery:
+    kind: http
+    producer: compose
+    consumers: ["SMTP server"]
+    idempotency: "send is validated before delivery; retries are user-initiated, not automatic"
+    rules: [CMP-R01, CMP-R02, CMP-R05, CMP-R07]
+  draft-autosave:
+    kind: job
+    producer: compose
+    consumers: ["IMAP server"]
+    idempotency: "autosave overwrites the same draft uid in the drafts folder (CMP-R01/R08)"
+    on_failure: "autosave failure leaves the compose session intact; manual save remains available"
+    rules: [CMP-R01, CMP-R08]
+  ldap-addressbook:
+    kind: http
+    producer: "LDAP directory"
+    consumers: [contacts]
+    idempotency: "address book sources are read-only lookups resolved through list/resolve hooks"
+    rules: [CTC-R02]
+  cache-backend:
+    kind: http
+    producer: "cache backend"
+    consumers: [mailboxes, messages, compose]
+    idempotency: "cache entries are keyed per user and rebuildable from IMAP/DB on miss (NF02)"
+    rules: [MBX-R10, MSG-R07]
+  plugin-extension:
+    kind: screen
+    producer: plugins
+    consumers: [mailboxes, messages, compose, contacts, settings]
+    idempotency: "hooks pass a mutable args array; abort flag short-circuits the operation (PLG-R03)"
+    rules: [PLG-R01, PLG-R02, PLG-R03, PLG-R05]
+external:
+  - "IMAP server"
+  - "SMTP server"
+  - "LDAP directory"
+  - "cache backend"
+  - "plugin classes"
+structure:
+  - "program/actions and program/tasks (task controllers)"
+  - "program/lib (Roundcube framework, rcube_* classes)"
+  - "program/include and program/localization"
+  - "plugins (bundled plugin packages)"
+  - "skins and program/js (client UI)"
+  - "SQL schema for prefs, cache, contacts, identities"

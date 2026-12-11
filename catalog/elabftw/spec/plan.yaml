@@ -1,0 +1,245 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP 8.x application on Symfony components with Twig templates"
+  database: "single relational database (MySQL/MariaDB, PostgreSQL or SQLite) via PDO"
+  frontend: "server-rendered Twig pages plus ES module JavaScript bundles"
+  storage: "local filesystem or S3-compatible object storage for uploads"
+  async: "cron-triggered scheduled tasks for notifications and maintenance"
+decisions:
+  D01:
+    decision: "Single PHP/Symfony codebase deployed as one web application"
+    because: "eLabFTW targets simple self-hosting on a single VM or container; one deployable keeps installation and upgrades trivial (constraints.infra_allowed)"
+    rejected: "split services per domain"
+    accepted_loss: "all domains scale and deploy together"
+    revisit_when: "a deployment needs independent scaling of a single domain"
+  D02:
+    decision: "All business state in one relational database accessed through PDO with parameter binding"
+    because: "NF01 requires transactional integrity for changelog, audit and entity state"
+    rejected: "document store or per-domain databases"
+    accepted_loss: "schema changes touch shared tables"
+    revisit_when: "never under current infra constraints"
+  D03:
+    decision: "Shared integer state enum (Normal, Archived, Deleted, Pending, Processing, Error) across entity types"
+    because: "NF03 keeps state handling uniform for experiments, items and compounds"
+    rejected: "per-entity bespoke status machines"
+    accepted_loss: "states not meaningful for an entity are ignored"
+    revisit_when: "an entity needs a state outside the shared enum"
+  D04:
+    decision: "Uploads stored on local filesystem or S3-compatible storage behind a storage abstraction"
+    because: "constraints.infra_allowed permits both; operators choose per deployment"
+    rejected: "database blob storage only"
+    accepted_loss: "two storage backends to maintain"
+    revisit_when: "a third storage backend is required"
+data_model:
+  User:
+    fields: ["userid: int unique", "email: string unique", "firstname: string", "lastname: string", "usergroup: int", "validated: bool", "is_sysadmin: bool", "mfa_secret: string encrypted", "orcid: string"]
+    relations:
+      - {to: ApiKey, kind: one-to-many, via: userid}
+      - {to: ResetPasswordKey, kind: one-to-many, via: email}
+      - {to: Users2Teams, kind: one-to-many, via: users_id}
+      - {to: Users2TeamGroups, kind: one-to-many, via: userid}
+      - {to: Experiment, kind: one-to-many, via: userid}
+      - {to: Item, kind: one-to-many, via: userid}
+      - {to: Compound, kind: one-to-many, via: userid}
+      - {to: Upload, kind: one-to-many, via: userid}
+      - {to: BodyRevision, kind: one-to-many, via: userid}
+      - {to: BookingEvent, kind: one-to-many, via: userid}
+      - {to: BookingApprover, kind: one-to-many, via: userid}
+      - {to: Comment, kind: one-to-many, via: userid}
+      - {to: ExclusiveEditMode, kind: one-to-many, via: locked_by}
+  ApiKey:
+    fields: ["id: int", "name: string", "api_key: string secret", "userid: int FK User"]
+    relations:
+      - {to: User, kind: many-to-one, via: userid}
+  ResetPasswordKey:
+    fields: ["id: int", "email: string", "hash: string", "expires: datetime"]
+    relations: []
+  Team:
+    fields: ["id: int", "name: string", "org: int", "archived: bool", "visibility: int"]
+    relations:
+      - {to: Users2Teams, kind: one-to-many, via: teams_id}
+      - {to: TeamGroups, kind: one-to-many, via: team}
+      - {to: Experiment, kind: one-to-many, via: team}
+      - {to: Item, kind: one-to-many, via: team}
+      - {to: Compound, kind: one-to-many, via: team}
+      - {to: ItemType, kind: one-to-many, via: team}
+      - {to: ItemCategory, kind: one-to-many, via: team}
+  Users2Teams:
+    fields: ["users_id: int FK User", "teams_id: int FK Team", "is_admin: bool", "is_validated: bool", "is_archived: bool"]
+    relations:
+      - {to: User, kind: many-to-one, via: users_id}
+      - {to: Team, kind: many-to-one, via: teams_id}
+  TeamGroups:
+    fields: ["id: int", "team: int FK Team", "name: string"]
+    relations:
+      - {to: Team, kind: many-to-one, via: team}
+      - {to: Users2TeamGroups, kind: one-to-many, via: teamgroupid}
+  Users2TeamGroups:
+    fields: ["userid: int FK User", "teamgroupid: int FK TeamGroups"]
+    relations:
+      - {to: User, kind: many-to-one, via: userid}
+      - {to: TeamGroups, kind: many-to-one, via: teamgroupid}
+  AccessRule:
+    fields: ["canread_base: int", "canwrite_base: int", "canbook_base: int", "canread: json ACL", "canwrite: json ACL", "canbook: json ACL"]
+    relations: []
+  ExclusiveEditMode:
+    fields: ["entity_id: int", "locked_by: int FK User", "locked_at: datetime"]
+    relations:
+      - {to: User, kind: many-to-one, via: locked_by}
+  AccessKey:
+    fields: ["entity_id: int", "key: string"]
+    relations: []
+  Experiment:
+    fields: ["id: int", "elabid: string unique", "title: string", "body: text", "date: datetime", "category: int", "status: int", "state: int", "custom_id: int", "userid: int FK User", "team: int FK Team", "rating: int", "locked: bool"]
+    relations:
+      - {to: User, kind: many-to-one, via: userid}
+      - {to: Team, kind: many-to-one, via: team}
+      - {to: StepGroup, kind: one-to-many, via: entity_id}
+      - {to: Comment, kind: one-to-many, via: entity_id}
+      - {to: UploadGroup, kind: one-to-many, via: entity_id}
+      - {to: BodyRevision, kind: one-to-many, via: entity_id}
+      - {to: AccessRule, kind: one-to-one, via: entity_id}
+      - {to: ExclusiveEditMode, kind: one-to-one, via: entity_id}
+  ExperimentTemplate:
+    fields: ["id: int", "title: string", "body: text", "category: int", "canread_base: int", "canwrite_base: int"]
+    relations: []
+  Step:
+    fields: ["id: int", "item_id: int", "group_id: int FK StepGroup", "body: text", "ordering: int", "finished: bool", "finished_time: datetime"]
+    relations:
+      - {to: StepGroup, kind: many-to-one, via: group_id}
+  StepGroup:
+    fields: ["id: int", "entity_id: int", "name: string", "ordering: int"]
+    relations:
+      - {to: Step, kind: one-to-many, via: group_id}
+      - {to: Experiment, kind: many-to-one, via: entity_id}
+  Comment:
+    fields: ["id: int", "entity_id: int", "userid: int FK User", "body: text"]
+    relations:
+      - {to: User, kind: many-to-one, via: userid}
+      - {to: Experiment, kind: many-to-one, via: entity_id}
+  Tag:
+    fields: ["id: int", "name: string"]
+    relations: []
+  Item:
+    fields: ["id: int", "elabid: string unique", "title: string", "body: text", "category: int", "status: int", "state: int", "custom_id: int", "userid: int FK User", "team: int FK Team", "is_bookable: bool", "rating: int"]
+    relations:
+      - {to: User, kind: many-to-one, via: userid}
+      - {to: Team, kind: many-to-one, via: team}
+      - {to: ItemCategory, kind: many-to-one, via: category}
+      - {to: BookingEvent, kind: one-to-many, via: item}
+      - {to: StepGroup, kind: one-to-many, via: entity_id}
+      - {to: UploadGroup, kind: one-to-many, via: entity_id}
+  ItemType:
+    fields: ["id: int", "title: string", "team: int FK Team", "canread_base: int", "canwrite_base: int"]
+    relations:
+      - {to: Team, kind: many-to-one, via: team}
+  ItemCategory:
+    fields: ["id: int", "title: string", "team: int FK Team"]
+    relations:
+      - {to: Team, kind: many-to-one, via: team}
+  BookingEvent:
+    fields: ["id: int", "item: int FK Item", "userid: int FK User", "start: datetime", "end: datetime", "approval_status: int", "recurrence_id: int"]
+    relations:
+      - {to: Item, kind: many-to-one, via: item}
+      - {to: User, kind: many-to-one, via: userid}
+      - {to: BookingApprover, kind: one-to-many, via: entity_id}
+  BookingApprover:
+    fields: ["entity_id: int FK BookingEvent", "userid: int FK User"]
+    relations:
+      - {to: BookingEvent, kind: many-to-one, via: entity_id}
+      - {to: User, kind: many-to-one, via: userid}
+  Compound:
+    fields: ["id: int", "elabid: string unique", "name: string", "smiles: string", "inchi: string", "cas: string", "team: int FK Team", "userid: int FK User", "state: int"]
+    relations:
+      - {to: Team, kind: many-to-one, via: team}
+      - {to: User, kind: many-to-one, via: userid}
+      - {to: CompoundFingerprint, kind: one-to-many, via: compound_id}
+      - {to: GhsStatement, kind: one-to-many, via: compound_id}
+      - {to: ReactionComponent, kind: one-to-many, via: compound_id}
+      - {to: StepGroup, kind: one-to-many, via: entity_id}
+  CompoundFingerprint:
+    fields: ["id: int", "compound_id: int FK Compound", "type: int", "value: string"]
+    relations:
+      - {to: Compound, kind: many-to-one, via: compound_id}
+  GhsStatement:
+    fields: ["id: int", "compound_id: int FK Compound", "signal_word: string", "statement: string"]
+    relations:
+      - {to: Compound, kind: many-to-one, via: compound_id}
+  Reaction:
+    fields: ["id: int", "name: string", "yield: float", "conditions: text"]
+    relations:
+      - {to: ReactionComponent, kind: one-to-many, via: reaction_id}
+  ReactionComponent:
+    fields: ["id: int", "reaction_id: int FK Reaction", "compound_id: int FK Compound", "role: int", "quantity: float"]
+    relations:
+      - {to: Reaction, kind: many-to-one, via: reaction_id}
+      - {to: Compound, kind: many-to-one, via: compound_id}
+  Upload:
+    fields: ["id: int", "entity_id: int", "long_name: string", "hash: string", "filesize: int", "state: int", "immutable: bool", "userid: int FK User"]
+    relations:
+      - {to: User, kind: many-to-one, via: userid}
+  UploadGroup:
+    fields: ["id: int", "entity_id: int", "name: string"]
+    relations:
+      - {to: Upload, kind: one-to-many, via: entity_id}
+      - {to: Experiment, kind: many-to-one, via: entity_id}
+  BodyRevision:
+    fields: ["id: int", "entity_id: int", "body: text", "userid: int FK User", "timestamp: datetime"]
+    relations:
+      - {to: User, kind: many-to-one, via: userid}
+  StorageUnit:
+    fields: ["id: int", "name: string", "quota: int"]
+    relations: []
+contracts:
+  experiment_http_api:
+    kind: http
+    producer: experiments
+    consumers: [accounts, access, uploads]
+    idempotency: "GET reads are idempotent; entity mutations transition through the shared state enum"
+    rules: [EXP-R01, EXP-R02, EXP-R03, EXP-R04, EXP-R05]
+  item_booking_api:
+    kind: http
+    producer: inventory
+    consumers: [accounts, teams, access]
+    idempotency: "booking creation is guarded by canbook permission and approval workflow; repeated submissions create distinct BookingEvent rows"
+    rules: [ITM-R01, ITM-R02, ITM-R03, ITM-R04, ITM-R05]
+  compound_api:
+    kind: http
+    producer: compounds
+    consumers: [accounts, teams]
+    idempotency: "compound creation is idempotent on CAS/INCHI identity checks"
+    rules: [CMP-R01, CMP-R02, CMP-R03]
+  upload_attachment_api:
+    kind: http
+    producer: uploads
+    consumers: [experiments, inventory, compounds]
+    idempotency: "uploads are immutable once stored; repeated upload calls create new Upload rows"
+    rules: [UPL-R01, UPL-R02, UPL-R03]
+  permission_check_screen:
+    kind: screen
+    producer: access
+    consumers: [accounts, teams, experiments, inventory, compounds]
+    rules: [PER-R01, PER-R02, PER-R03, PER-R04, PER-R05]
+  notification_job:
+    kind: job
+    producer: accounts
+    consumers: [SMTP server]
+    idempotency: "cron sends each queued notification once; failures retry on next run"
+    on_failure: "notification remains queued and is retried by the next cron run"
+    rules: [ACC-R10, ACC-R11]
+  team_membership_api:
+    kind: http
+    producer: teams
+    consumers: [accounts, access]
+    idempotency: "membership changes are validated transitions; re-adding an existing member is a no-op"
+    rules: [TMS-R01, TMS-R02, TMS-R03, TMS-R04]
+external:
+  - "SMTP server"
+  - "S3-compatible object storage"
+  - "ORCID"
+  - "PubChem"
+  - "ChemSpider"
+structure:
+  - "src/ (Symfony controllers, services, repositories)"
+  - "src/i18n, templates/"
+  - "spec/domains/ per bounded context"

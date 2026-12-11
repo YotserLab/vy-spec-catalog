@@ -1,0 +1,102 @@
+domain: payouts
+prefix: POU
+summary: Merchant payout lifecycle from creation through confirmation to terminal processor outcomes.
+patterns: [state-machine, repository, embedded-queue, ports-and-adapters]
+pattern_details:
+  state-machine:
+    roles:
+      entity: [Payout, PayoutAttempt]
+      states: [PayoutStatus]
+      guard: "is_terminal_status on the status enum"
+    evidence: ["crates/common_enums/src/enums.rs", "crates/router/src/core/payouts.rs"]
+    note: "payout status advances through processor outcomes to a terminal state"
+  repository:
+    roles:
+      interfaces: [PayoutsInterface, PayoutAttemptInterface]
+      impls: [RouterStore, KVRouterStore, KafkaStore]
+    evidence: ["crates/hyperswitch_domain_models/src/payouts.rs", "crates/router/src/db.rs", "crates/router/src/db/kafka_store.rs"]
+    note: "payout persistence sits behind storage traits with multiple store adapters"
+  embedded-queue:
+    roles:
+      jobs: [PayoutSyncWorkflow, AttachPayoutAccountWorkflow]
+      queue: ProcessTracker
+    evidence: ["crates/router/src/workflows/payout_sync.rs", "crates/router/src/workflows/attach_payout_account_workflow.rs"]
+    note: "payout sync and account attach run as process tracker workflows"
+  ports-and-adapters:
+    roles:
+      ports: "Payouts + payout flow traits on Connector"
+      adapters: "hyperswitch_connectors::connectors::*"
+    evidence: ["crates/hyperswitch_interfaces/src/api.rs", "crates/hyperswitch_connectors/src/connectors/"]
+    note: "payout-capable processors implement the Payouts trait behind the connector interface"
+entities:
+  Payout:
+  - id
+  - merchant_id
+  - amount
+  - currency
+  - payout_type
+  - status
+  - payout_link
+  - destination
+  - failure_reason
+  - metadata
+  PayoutAttempt:
+  - id
+  - payout_id
+  - connector
+  - status
+  - error_code
+states:
+  Payout: requires_creation -> requires_confirmation -> requires_payout_method_data -> requires_vendor_account_creation -> initiated ->
+    processing -> success | failed | cancelled | expired | reversed | requires_review | ineligible | not_permitted
+permissions:
+  merchant:
+  - create_payout
+  - confirm_payout
+  - cancel_payout
+  - view_payout
+  - list_payouts
+rules:
+  POU-R01: A payout requires amount, currency and payout type; payout type is mandatory and must be set before confirmation.
+  POU-R02: Payouts progress through requires-creation, requires-confirmation, requires-payout-method-data, vendor-account creation,
+    initiated and processing before reaching a terminal status.
+  POU-R03: Terminal payout statuses are success, failed, cancelled, expired, reversed and not-permitted; ineligible is deliberately
+    non-terminal and emits no webhook.
+  POU-R04: Payout failure statuses include failed, cancelled, expired, ineligible and not-permitted; not-permitted is a conclusive refusal
+    such as payee verification failure.
+  POU-R05: Payout status changes emit outgoing webhook events payout-success, payout-failed, payout-initiated, payout-processing,
+    payout-cancelled, payout-expired, payout-reversed, payout-not-permitted and payout-review-required.
+  POU-R06: Payouts are scoped to the owning merchant account.
+  POU-R07: Payout attempts record connector routing and processor outcomes similar to payment attempts.
+use_cases:
+  POU-UC01:
+    priority: P1
+    story: Merchant creates and confirms a payout
+    rules:
+    - POU-R01
+    - POU-R02
+    - POU-R03
+    acceptance:
+    - "Given valid payout details, when created and confirmed, then the payout is initiated to the connector and reaches success or a
+      terminal failure"
+    - "Given a payout without payout type, when confirmation is attempted, then it is rejected"
+  POU-UC02:
+    priority: P2
+    story: Payout fails at the processor
+    rules:
+    - POU-R04
+    - POU-R05
+    acceptance:
+    - "Given an initiated payout, when the processor refuses it, then status becomes not-permitted or failed and payout-failed is emitted"
+  POU-UC03:
+    priority: P3
+    story: Payout requires manual review
+    rules:
+    - POU-R02
+    - POU-R05
+    acceptance:
+    - "Given a payout flagged for review, when status updates, then requires-review is set and payout-review-required is emitted"
+edge_cases:
+  - "Ineligible payee non-terminal -> POU-R03"
+  - "Reversed payout after success -> POU-R03"
+  - "Missing payout method data -> POU-R02"

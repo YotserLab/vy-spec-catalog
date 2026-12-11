@@ -1,0 +1,61 @@
+domain: triggers
+prefix: TRG
+summary: Trigger state storage, disable and re-enable recovery, backfills and definition hashing.
+patterns: [state-machine, repository]
+pattern_details:
+  state-machine:
+    roles:
+      entity: io.kestra.core.scheduler.model.TriggerState
+      guards: [io.kestra.core.scheduler.model.TriggerState.lastEventId, io.kestra.scheduler.internals.TriggerResumer]
+    evidence: ["core/src/main/java/io/kestra/core/scheduler/model/TriggerState.java", "scheduler/src/main/java/io/kestra/scheduler/internals/TriggerResumer.java"]
+    note: "flag-based lifecycle (disabled, locked, backfill) guarded by a lastEventId so replayed events cannot overwrite newer state"
+  repository:
+    roles:
+      repository: [io.kestra.core.scheduler.store.TriggerStateStore, io.kestra.core.repositories.TriggerRepositoryInterface]
+      impls: [io.kestra.scheduler.stores.KnownTypeTriggerStateStore, io.kestra.scheduler.stores.CachedTriggerStateStore]
+    evidence: ["core/src/main/java/io/kestra/core/scheduler/store/TriggerStateStore.java", "scheduler/src/main/java/io/kestra/scheduler/stores/"]
+    note: "trigger state persists through a store interface decorated by the cached store"
+entities:
+  TriggerState: [tenant_id, namespace, flow_id, trigger_id, next_evaluation_date, evaluated_at, backfill, disabled, locked, worker_id, flow_revision, definition_hash, execution_id]
+  Backfill: [start, end, current_date, paused, inputs, labels, previous_next_execution_date]
+states:
+  TriggerState: "active -> disabled -> reenabled_skipping | reenabled_recovering, with locked while evaluating"
+permissions:
+  author: [configure_trigger, pause_trigger]
+  operator: [disable_trigger, resume_trigger, run_backfill]
+  scheduler: [evaluate, mutate_state]
+rules:
+  TRG-R01: Trigger state is keyed by tenant, namespace, flow id and trigger id and carries the next evaluation date plus the flow revision and definition hash it was computed from.
+  TRG-R02: Disabling a realtime trigger already running on a worker sends it a kill signal; the disabled flag alone has no effect on the running instance.
+  TRG-R03: Re-enabling a trigger recomputes the next evaluation date so missed schedules are skipped by default, not backfilled.
+  TRG-R04: Re-enabling with explicit recovery requests resumes the schedule so missed slots are evaluated.
+  TRG-R05: The state records which event id last mutated it, so out-of-order or replayed events do not overwrite newer state.
+  TRG-R06: A trigger state carries an optional backfill with its own current date, pause flag, inputs and labels.
+  TRG-R07: Missed schedule recovery behavior is per trigger one of LAST, NONE or ALL, defaulting per trigger type.
+  TRG-R08: When the trigger definition hash changes, the stored next evaluation date is recomputed from the last evaluation rather than trusted.
+  TRG-R09: The last published revision's trigger definitions drive scheduler state after a flow is deleted, never draft-only triggers.
+use_cases:
+  TRG-UC01:
+    priority: P1
+    story: Operator disables a realtime trigger during maintenance
+    rules: [TRG-R02, TRG-R01]
+    acceptance:
+      - "Given a running realtime trigger, when disabled, then a kill signal is sent to its worker instance"
+      - "Given the same trigger already stopped, when disabled, then only the state flag changes"
+  TRG-UC02:
+    priority: P1
+    story: Operator re-enables a schedule trigger after downtime
+    rules: [TRG-R03, TRG-R04]
+    acceptance:
+      - "Given 5 missed slots during the disabled window, when re-enabled without recovery, then the next evaluation date is the first future slot"
+      - "Given the same window, when re-enabled with recovery requested, then evaluation resumes from the missed period"
+  TRG-UC03:
+    priority: P2
+    story: Scheduler reacts to an edited trigger definition
+    rules: [TRG-R08, TRG-R01]
+    acceptance:
+      - "Given a stored next evaluation date computed from an older cron expression, when the definition hash differs, then the date is recomputed from the last evaluation"
+edge_cases:
+  - "Replayed disable event with an older event id arrives after re-enable -> TRG-R05"
+  - "Backfill is paused mid-run and resumes from its current date -> TRG-R06"
+  - "Draft-only trigger never reaches the scheduler after deletion -> TRG-R09"

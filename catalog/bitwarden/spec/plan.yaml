@@ -1,0 +1,172 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "C# on .NET (ASP.NET Core)"
+  services: "Api, Identity, Admin, EventsProcessor, Notifications and Billing services in one solution (src/)"
+  data_access: "EF Core (Infrastructure.EntityFramework) over SQL Server, PostgreSQL, MySQL or SQLite; Dapper/NPoco repositories for hot paths"
+  cache: "Redis via FusionCache backplane and AspNetCoreRateLimit.Redis"
+  auth: "custom bearer tokens issued by the Identity service; per-user KDF parameters; TOTP/WebAuthn two-factor providers"
+decisions:
+  D01:
+    decision: "Vault content is stored as client-side encrypted blobs opaque to the server"
+    because: "zero-knowledge model keeps plaintext credentials off the server (VLT-R03)"
+    rejected: "server-side encryption or searchable vault indexes"
+    accepted_loss: "the server cannot search, audit or recover vault item contents"
+    revisit_when: "a product requirement needs server-side vault search"
+  D02:
+    decision: "OrganizationUser lifecycle is a guarded state machine (staged -> invited -> accepted -> confirmed, revocable)"
+    because: "seat counting, policy enforcement and restore semantics depend on exact prior status (ORG-R01, ORG-R02)"
+    rejected: "free-form status updates on the membership record"
+    accepted_loss: "every new status needs explicit transition code and tests"
+    revisit_when: "membership workflows are redesigned upstream"
+  D03:
+    decision: "Effective collection access is stored as join rows (CollectionUser, CollectionGroup) with read-only/hide-passwords/manage flags, unioned at read time"
+    because: "direct plus group-inherited grants must resolve to one permission set per cipher (COL-R08, VLT-R08)"
+    rejected: "computing access from role matrices at request time"
+    accepted_loss: "grant changes must update join rows and push sync events"
+    revisit_when: "collection ACLs grow per-field granularity"
+  D04:
+    decision: "EF Core with per-provider migration assemblies (SqlServer, Postgres, MySql, Sqlite)"
+    because: "self-hosters choose their database engine (constraints.infra_allowed)"
+    rejected: "single-provider Dapper-only data layer"
+    accepted_loss: "four migration assemblies to keep in sync"
+    revisit_when: "upstream drops a provider"
+data_model:
+  User:
+    fields: ["id: guid", "email: string unique", "email_verified: bool", "master_password_hash: string", "kdf: enum", "kdf_iterations: int", "kdf_memory: int", "kdf_parallelism: int", "two_factor_providers: list", "security_stamp: string", "key: blob", "public_key: blob", "private_key: blob", "signed_public_key: blob", "force_password_reset: bool", "failed_login_count: int", "last_failed_login_date: datetime"]
+    relations:
+      - {to: Device, kind: one-to-many, via: user_id}
+      - {to: AuthRequest, kind: one-to-many, via: user_id}
+      - {to: OrganizationUser, kind: one-to-many, via: user_id}
+      - {to: Cipher, kind: one-to-many, via: user_id}
+      - {to: Folder, kind: one-to-many, via: user_id}
+  Device:
+    fields: ["id: guid", "user_id: guid", "name: string", "type: enum", "identifier: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  AuthRequest:
+    fields: ["id: guid", "user_id: guid", "type: enum", "expires: datetime"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  Organization:
+    fields: ["id: guid", "name: string", "plan_type: enum", "seats: int", "enabled: bool", "status: enum", "use_policies: bool", "use_sso: bool", "use_groups: bool", "use_reset_password: bool", "public_key: blob", "private_key: blob"]
+    relations:
+      - {to: OrganizationUser, kind: one-to-many, via: organization_id}
+      - {to: Group, kind: one-to-many, via: organization_id}
+      - {to: Collection, kind: one-to-many, via: organization_id}
+      - {to: Policy, kind: one-to-many, via: organization_id}
+      - {to: Cipher, kind: one-to-many, via: organization_id}
+  OrganizationUser:
+    fields: ["id: guid", "organization_id: guid", "user_id: guid", "email: string", "status: enum", "type: enum", "key: blob", "reset_password_key: blob", "permissions: blob", "access_secrets_manager: bool"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_id}
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: GroupUser, kind: one-to-many, via: organization_user_id}
+      - {to: CollectionUser, kind: one-to-many, via: organization_user_id}
+      - {to: PolicyDetails, kind: one-to-many, via: organization_user_id}
+  Group:
+    fields: ["id: guid", "organization_id: guid", "name: string", "external_id: string"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_id}
+      - {to: GroupUser, kind: one-to-many, via: group_id}
+      - {to: CollectionGroup, kind: one-to-many, via: group_id}
+  GroupUser:
+    fields: ["group_id: guid", "organization_user_id: guid"]
+    relations:
+      - {to: Group, kind: many-to-one, via: group_id}
+      - {to: OrganizationUser, kind: many-to-one, via: organization_user_id}
+  Collection:
+    fields: ["id: guid", "organization_id: guid", "name: string", "type: enum", "external_id: string", "default_user_collection_email: string"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_id}
+      - {to: CollectionUser, kind: one-to-many, via: collection_id}
+      - {to: CollectionGroup, kind: one-to-many, via: collection_id}
+      - {to: CollectionCipher, kind: one-to-many, via: collection_id}
+  CollectionUser:
+    fields: ["collection_id: guid", "organization_user_id: guid", "read_only: bool", "hide_passwords: bool", "manage: bool"]
+    relations:
+      - {to: Collection, kind: many-to-one, via: collection_id}
+      - {to: OrganizationUser, kind: many-to-one, via: organization_user_id}
+  CollectionGroup:
+    fields: ["collection_id: guid", "group_id: guid", "read_only: bool", "hide_passwords: bool", "manage: bool"]
+    relations:
+      - {to: Collection, kind: many-to-one, via: collection_id}
+      - {to: Group, kind: many-to-one, via: group_id}
+  Policy:
+    fields: ["id: guid", "organization_id: guid", "type: enum", "enabled: bool", "data_model: json"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_id}
+  PolicyDetails:
+    fields: ["organization_id: guid", "organization_user_id: guid", "user_id: guid", "status: enum", "type: enum"]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization_id}
+      - {to: OrganizationUser, kind: many-to-one, via: organization_user_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  PolicyRequirement:
+    fields: ["type: enum", "exempt_roles: list", "exempt_statuses: list", "exempt_providers: list"]
+    relations: []
+  Cipher:
+    fields: ["id: guid", "user_id: guid", "organization_id: guid", "type: enum", "data: blob", "key: blob", "folders: list", "favorites: list", "attachments: list", "deleted_date: datetime", "revision_date: datetime", "reprompt: int"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: Organization, kind: many-to-one, via: organization_id}
+      - {to: CollectionCipher, kind: one-to-many, via: cipher_id}
+      - {to: SecurityTask, kind: one-to-many, via: cipher_id}
+  Folder:
+    fields: ["id: guid", "user_id: guid", "name: string"]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  CollectionCipher:
+    fields: ["collection_id: guid", "cipher_id: guid"]
+    relations:
+      - {to: Collection, kind: many-to-one, via: collection_id}
+      - {to: Cipher, kind: many-to-one, via: cipher_id}
+  SecurityTask:
+    fields: ["id: guid", "cipher_id: guid", "type: enum", "status: enum", "organization_id: guid"]
+    relations:
+      - {to: Cipher, kind: many-to-one, via: cipher_id}
+      - {to: Organization, kind: many-to-one, via: organization_id}
+contracts:
+  account_api:
+    kind: http
+    producer: accounts
+    consumers: ["bitwarden clients"]
+    idempotency: "na: request/response endpoints; mutations carry revision semantics where needed"
+    rules: [ACC-R01, ACC-R02, ACC-R04, ACC-R06]
+  organization_api:
+    kind: http
+    producer: organizations
+    consumers: ["bitwarden clients", "admin portal"]
+    idempotency: "na: request/response endpoints"
+    rules: [ORG-R01, ORG-R03, ORG-R06, ORG-R09]
+  collection_api:
+    kind: http
+    producer: collections
+    consumers: ["bitwarden clients"]
+    idempotency: "na: request/response endpoints"
+    rules: [COL-R03, COL-R04, COL-R08]
+  policy_api:
+    kind: http
+    producer: policies
+    consumers: ["bitwarden clients", "admin portal"]
+    idempotency: "na: request/response endpoints"
+    rules: [POL-R01, POL-R03, POL-R11]
+  vault_sync_api:
+    kind: http
+    producer: vault
+    consumers: ["bitwarden clients"]
+    idempotency: "Cipher mutations are idempotent soft-delete/restore no-ops (VLT-R05)"
+    rules: [VLT-R04, VLT-R07, VLT-R10, VLT-R12]
+  sync_push:
+    kind: event
+    producer: vault
+    consumers: ["bitwarden clients", "notification pipeline"]
+    idempotency: "Events are recorded per mutation; clients converge by replaying sync on reconnect (NF04)"
+    on_failure: "Push delivery retries via the notification pipeline; the event record remains for later delivery"
+    rules: [VLT-R12, NF04]
+external:
+  - "relational database"
+  - "redis"
+  - "bitwarden clients"
+  - "admin portal"
+  - "notification pipeline"
+structure: "na: upstream ASP.NET Core solution layout under src/ (Api, Identity, Core, Infrastructure.*)"

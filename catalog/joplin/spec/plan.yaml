@@ -1,0 +1,168 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "TypeScript core (packages/lib) shared by desktop, mobile and CLI clients"
+  storage: "Local SQLite database per profile; all timestamps are Unix epoch milliseconds (NF01)"
+  sync: "Pluggable file-api drivers (filesystem, WebDAV, S3, Dropbox, OneDrive, Nextcloud, Joplin Server/Cloud)"
+  crypto: "Opt-in end-to-end encryption with per-item cipher text, master keys and recipient public-private keys (NF03)"
+  search: "Dedicated FTS index table keyed by item id for notes, folders, tags and resources"
+  sharing: "Client-side share model: share_id propagation, per-recipient permissions and PPK re-encryption"
+  clients: "Electron desktop, React Native mobile and terminal CLI shells over the same lib core"
+decisions:
+  D01:
+    decision: "Local-first storage: every mutation is journaled in item_changes and applied to the local SQLite database before any sync."
+    because: "The app must work fully offline per constraints.infra_forbidden (always_online_requirement); item_changes doubles as sync queue and audit trail (SYN-R01)."
+    rejected: "A server-authoritative model where the backend owns the data."
+    accepted_loss: "Conflict resolution and deletion tracking add per-item bookkeeping tables."
+    revisit_when: "A real-time collaborative editing mode is introduced."
+  D02:
+    decision: "Pluggable sync targets behind a file-api driver abstraction with stable numeric target ids."
+    because: "Users choose filesystem, WebDAV, S3 or Joplin Server without code changes (SYN-R08, SYN-R14, NF02)."
+    rejected: "A single built-in sync protocol tied to one backend."
+    accepted_loss: "Each driver must implement the same upload/download/delete contract and its own error modes."
+    revisit_when: "A driver interface cannot express a needed target capability."
+  D03:
+    decision: "Per-recipient PPK re-encryption for shared encrypted items instead of sharing the owner master key."
+    because: "Recipients must decrypt content without ever holding the owner's master key (SHR-R04, SHR-R11)."
+    rejected: "Sharing the owner master key or a group key."
+    accepted_loss: "Re-sharing to new recipients requires re-encrypting content for each PPK."
+    revisit_when: "A group-key or MLS-style encryption scheme is adopted."
+  D04:
+    decision: "Sync conflicts keep the local version canonical and materialize the remote version as an is_conflict duplicate."
+    because: "Losing either version is unacceptable; the conflict copy preserves the remote state for manual resolution (SYN-R05, NOT-R06)."
+    rejected: "Last-write-wins or automatic merge for all conflicts."
+    accepted_loss: "Users must resolve conflicts manually unless note auto-merge applies (SYN-R06)."
+    revisit_when: "Auto-merge quality improves enough to make manual conflicts rare."
+data_model:
+  Folder:
+    fields: [id, title, parent_id, icon, is_shared, share_id, deleted_time, encryption_applied, encryption_cipher_text, master_key_id, user_created_time, user_updated_time, created_time, updated_time]
+    relations:
+      - {to: Folder, kind: many-to-one, via: parent_id}
+      - {to: StateShare, kind: many-to-one, via: share_id}
+  Note:
+    fields: [id, title, body, parent_id, is_todo, todo_due, todo_completed, markup_language, is_conflict, conflict_original_id, is_locked, is_shared, share_id, deleted_time, encryption_applied, encryption_cipher_text, master_key_id, latitude, longitude, altitude, source, source_application, source_url, order, user_created_time, user_updated_time, created_time, updated_time]
+    relations:
+      - {to: Folder, kind: many-to-one, via: parent_id}
+      - {to: Note, kind: many-to-one, via: conflict_original_id}
+      - {to: Resource, kind: many-to-many, via: NoteResource}
+      - {to: StateShare, kind: many-to-one, via: share_id}
+  Revision:
+    fields: [id, item_id, item_type, item_updated_time, title_diff, body_diff, metadata_diff, encryption_applied, is_locked]
+    relations:
+      - {to: Note, kind: many-to-one, via: item_id}
+  SmartFilter:
+    fields: [id, title, conditions]
+    relations: []
+  Resource:
+    fields: [id, title, filename, mime, size, file_extension, blob_updated_time, is_shared, share_id, is_locked, encryption_applied, encryption_blob_encrypted, encryption_cipher_text, ocr_status, ocr_text, ocr_error, ocr_driver_id, user_created_time, user_updated_time, created_time, updated_time]
+    relations:
+      - {to: NoteResource, kind: one-to-many, via: resource_id}
+      - {to: ResourceLocalState, kind: one-to-one, via: resource_id}
+      - {to: StateShare, kind: many-to-one, via: share_id}
+  NoteResource:
+    fields: [id, note_id, resource_id]
+    relations:
+      - {to: Note, kind: many-to-one, via: note_id}
+      - {to: Resource, kind: many-to-one, via: resource_id}
+  ResourceLocalState:
+    fields: [id, resource_id, fetch_status, fetch_error]
+    relations:
+      - {to: Resource, kind: many-to-one, via: resource_id}
+  StateShare:
+    fields: [id, type, folder_id, note_id, master_key_id, user]
+    relations:
+      - {to: Folder, kind: many-to-one, via: folder_id}
+      - {to: Note, kind: many-to-one, via: note_id}
+      - {to: ShareUser, kind: one-to-many, via: share_id}
+  ShareUser:
+    fields: [id, share_id, user_id, status, can_read, can_write]
+    relations:
+      - {to: StateShare, kind: many-to-one, via: share_id}
+  ShareInvitation:
+    fields: [id, master_key, share, status, can_read, can_write]
+    relations:
+      - {to: StateShare, kind: many-to-one, via: share}
+  SyncItem:
+    fields: [id, item_type, item_id, item_location, sync_target, sync_time, remote_item_updated_time, sync_disabled, sync_disabled_reason, sync_warning_ignored, force_sync, base_body, base_title, base_conflict_note_id]
+    relations:
+      - {to: DeletedItem, kind: one-to-many, via: sync_target}
+      - {to: ItemChange, kind: one-to-many, via: item_id}
+  ItemChange:
+    fields: [id, item_type, item_id, type, source, created_time, before_change_item]
+    relations:
+      - {to: SyncItem, kind: many-to-one, via: item_id}
+  DeletedItem:
+    fields: [id, item_type, item_id, sync_target, deleted_time]
+    relations:
+      - {to: SyncItem, kind: many-to-one, via: sync_target}
+  Tag:
+    fields: [id, title, parent_id, is_shared, share_id, deleted_time, encryption_applied, encryption_cipher_text, user_created_time, user_updated_time, created_time, updated_time]
+    relations:
+      - {to: Tag, kind: many-to-one, via: parent_id}
+      - {to: Note, kind: many-to-many, via: NoteTag}
+      - {to: StateShare, kind: many-to-one, via: share_id}
+  NoteTag:
+    fields: [id, note_id, tag_id, type_]
+    relations:
+      - {to: Note, kind: many-to-one, via: note_id}
+      - {to: Tag, kind: many-to-one, via: tag_id}
+contracts:
+  sync_cycle:
+    kind: job
+    producer: sync
+    consumers: [notebooks, notes, resources, tags]
+    idempotency: "Each sync_items row per target records item_location, sync_time and remote_item_updated_time so already-synced items are skipped; force_sync overrides (SYN-R02, SYN-R11)."
+    on_failure: "Failed uploads mark the item via sync_warning_ignored/sync_disabled_reason and are retried on the next cycle (SYN-R10, SYN-R11)."
+    rules: [SYN-R01, SYN-R02, SYN-R08, SYN-R10, SYN-R11, SYN-R13, SYN-R14]
+  conflict_resolution:
+    kind: job
+    producer: sync
+    consumers: [notes]
+    idempotency: "Divergence is detected from base/remote snapshots in sync_items; the local version stays canonical and the remote becomes an is_conflict duplicate (SYN-R04, SYN-R05, NOT-R06)."
+    on_failure: "When auto-merge is disabled a manual resolution flow is offered; the conflict note keeps both versions for the user (SYN-R06, SYN-R07)."
+    rules: [SYN-R04, SYN-R05, SYN-R06, SYN-R07, NOT-R06, NOT-R07]
+  deletion_propagation:
+    kind: event
+    producer: sync
+    consumers: [sync]
+    idempotency: "A deleted_items entry per target is removed only after the target processes the deletion, so delivery is never assumed (SYN-R03)."
+    on_failure: "Unprocessed deletions stay in deleted_items and are retried on the next sync cycle (SYN-R03)."
+    rules: [SYN-R03]
+  resource_fetch:
+    kind: job
+    producer: resources
+    consumers: [notes]
+    idempotency: "fetch_status transitions IDLE -> STARTED -> DONE or ERROR; an interrupted STARTED fetch resets to IDLE for retry (RES-R03)."
+    on_failure: "A failed fetch records fetch_error and leaves fetch_status ERROR until retried (RES-R12)."
+    rules: [RES-R02, RES-R03, RES-R05, RES-R11, RES-R12]
+  share_invitation:
+    kind: http
+    producer: share
+    consumers: ["Joplin Server"]
+    idempotency: "Invitations are answered once by the recipient; accepting imports the shared tree locally and rejecting discards it (SHR-R05)."
+    on_failure: "na: synchronous request/response; a rejected or expired invitation simply discards the pending share."
+    rules: [SHR-R03, SHR-R05, SHR-R11, SHR-R12]
+  share_publish:
+    kind: http
+    producer: share
+    consumers: ["Joplin Server"]
+    idempotency: "Publishing sets is_shared on all descendants and creates one public link; unpublishing clears both (SHR-R02, SHR-R06, NBF-R05)."
+    on_failure: "na: synchronous call; failure leaves the folder unpublished locally."
+    rules: [SHR-R02, SHR-R06, SHR-R09, NBF-R05]
+  e2ee_upload:
+    kind: job
+    producer: sync
+    consumers: [notes, notebooks, tags, resources]
+    idempotency: "With E2EE enabled, title/body are encrypted before upload and the encryption state travels with the item; re-upload of unchanged ciphertext is skipped by sync_items (SYN-R09)."
+    on_failure: "Ciphertext stays opaque until decrypted locally; an encryption failure aborts the upload for that item (SYN-R09, NBF-R07)."
+    rules: [SYN-R09, NBF-R06, NBF-R07, NOT-R14, TAG-R08, RES-R07]
+external:
+  - "Joplin Server"
+  - "Joplin Cloud sync target"
+  - "Filesystem, WebDAV, S3, Dropbox, OneDrive and Nextcloud sync targets"
+  - "OCR driver providers for resource text extraction"
+structure:
+  packages/lib: "Core models, sync engine, E2EE, file-api drivers and share logic"
+  packages/app-desktop: "Electron desktop shell"
+  packages/app-mobile: "React Native mobile shell"
+  packages/app-cli: "Terminal CLI shell"
+  packages/server: "Joplin Server backend (out of spec scope, referenced by share contracts)"

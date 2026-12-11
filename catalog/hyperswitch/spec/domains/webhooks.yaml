@@ -1,0 +1,112 @@
+domain: webhooks
+prefix: WHK
+summary: 'Bidirectional webhook handling: verified inbound connector notifications and signed outbound merchant event deliveries with retries.'
+patterns: [outbox, ports-and-adapters, observer, embedded-queue]
+pattern_details:
+  outbox:
+    roles:
+      record: "webhook_events rows"
+      dispatcher: OutgoingWebhookRetryWorkflow
+      queue: ProcessTracker
+    evidence: ["crates/router/src/core/webhooks/outgoing.rs", "crates/router/src/core/webhooks/webhook_events.rs", "crates/router/src/workflows/outgoing_webhook_retry.rs"]
+    note: "outbound merchant events are persisted then delivered with scheduled retries"
+  ports-and-adapters:
+    roles:
+      ports: [ConnectorVerifyWebhookSource, ConnectorVerifyWebhookSourceV2]
+      adapters: "hyperswitch_connectors::connectors::*"
+    evidence: ["crates/hyperswitch_interfaces/src/api.rs", "crates/router/src/core/webhooks/incoming.rs", "crates/router/src/core/webhooks/source_verification.rs"]
+    note: "each connector adapter verifies signatures/secrets for inbound events behind a shared trait"
+  observer:
+    roles:
+      subject: "router event publishers"
+      listeners: "events::EventSink impls (logger, Kafka, actix)"
+    evidence: ["crates/events/src/lib.rs", "crates/events/src/actix.rs", "crates/router/src/events.rs"]
+    note: "generic Event/EventInfo/EventSink traits route emitted events to pluggable sinks"
+  embedded-queue:
+    roles:
+      jobs: [OutgoingWebhookRetryWorkflow]
+      queue: ProcessTracker
+    evidence: ["crates/router/src/core/webhooks/outgoing.rs", "crates/scheduler/src/consumer.rs"]
+    note: "add_outgoing_webhook_retry_task_to_process_tracker schedules each delivery attempt"
+entities:
+  IncomingWebhookEvent:
+  - id
+  - merchant_id
+  - connector
+  - event_type
+  - payload
+  - received_at
+  OutgoingWebhookEndpoint:
+  - id
+  - merchant_id
+  - url
+  - description
+  - enabled
+  - event_types
+  WebhookEvent:
+  - id
+  - merchant_id
+  - event_type
+  - primary_object_id
+  - content
+  - delivery_attempt
+  - status
+states: 'na: endpoints are enabled or disabled flags rather than a lifecycle'
+permissions:
+  merchant:
+  - create_webhook_endpoint
+  - update_webhook_endpoint
+  - delete_webhook_endpoint
+  - list_webhook_events
+  - retry_webhook_delivery
+  connector:
+  - deliver_connector_webhook
+rules:
+  WHK-R01: Incoming connector webhooks are authenticated per connector through signature verification, source IP allowlists and optional
+    mTLS before processing.
+  WHK-R02: Unverified incoming webhooks are rate limited before authentication completes.
+  WHK-R03: Verified incoming webhooks are normalized into domain updates for payments, refunds, disputes and payouts; unknown or
+    malformed events are logged without corrupting state.
+  WHK-R04: Outgoing webhook endpoints belong to a merchant, declare a URL and subscribe to a set of event types.
+  WHK-R05: Domain state changes emit typed events such as payment-succeeded, refund-failed, dispute-opened and payout-success mapped
+    from internal status transitions.
+  WHK-R06: Outgoing deliveries are signed requests to the endpoint URL; delivery attempts are tracked per event with an attempt counter.
+  WHK-R07: Failed outgoing deliveries are retried on a configurable schedule defaulting to first retry after 60 seconds then 5 retries at
+    300 second intervals; non-retryable errors stop the schedule.
+  WHK-R08: Merchants can list delivery attempts for an event and manually retry a failed delivery attempt.
+  WHK-R09: Duplicate outgoing deliveries are prevented through idempotent event ids derived from the primary object, event type and
+    delivery attempt.
+use_cases:
+  WHK-UC01:
+    priority: P1
+    story: Connector webhook updates payment status
+    rules:
+    - WHK-R01
+    - WHK-R02
+    - WHK-R03
+    acceptance:
+    - "Given a signed connector webhook, when received, then the matching payment attempt is updated and an outgoing event is queued"
+    - "Given an invalid signature, when received, then the webhook is rejected"
+  WHK-UC02:
+    priority: P1
+    story: Merchant receives and retries outgoing webhooks
+    rules:
+    - WHK-R04
+    - WHK-R06
+    - WHK-R07
+    - WHK-R08
+    acceptance:
+    - "Given a subscribed endpoint, when a payment succeeds, then a signed webhook event is delivered"
+    - "Given a failed delivery, when retries are scheduled, then attempts continue per the retry schedule until success or exhaustion"
+  WHK-UC03:
+    priority: P3
+    story: Merchant manually retries a delivery
+    rules:
+    - WHK-R08
+    - WHK-R09
+    acceptance:
+    - "Given a failed delivery attempt, when manually retried, then a new attempt is recorded for the same event"
+edge_cases:
+  - "Replay of same webhook -> WHK-R03"
+  - "Endpoint returns 4xx -> WHK-R07"
+  - "Event type not subscribed -> WHK-R04"

@@ -1,0 +1,78 @@
+domain: topology
+prefix: TOP
+summary: "Runtime pipeline mechanics: inter-component memory and disk buffers, when-full policies, sink batching, retry with Fibonacci backoff, request concurrency, graceful shutdown and the introspection API."
+patterns: [plugin-architecture]
+pattern_details:
+  plugin-architecture:
+    roles:
+      host: "vector topology"
+      plugins: ["SourceConfig implementations", "TransformConfig implementations", "SinkConfig implementations"]
+    evidence: ["src/config/source.rs", "src/config/transform.rs", "src/config/sink.rs", "src/config/builder.rs"]
+    note: "sources, transforms and sinks implement a common *Config trait and self-register by component name, and the topology graph wires them by declared inputs"
+entities:
+  BufferStage:
+  - type
+  - max_size
+  - max_events
+  - when_full
+  - data_dir
+  Batch:
+  - max_events
+  - max_bytes
+  - timeout
+  RetryPolicy:
+  - attempts
+  - initial_backoff
+  - max_duration
+  - jitter
+states:
+  BufferStage: open -> full -> drained
+  Batch: collecting -> full_or_timeout -> flushed
+  RetryPolicy: attempt -> backoff -> retry | exhausted
+permissions:
+  operator:
+  - configure_buffers
+  - configure_batching
+  - configure_retry
+  - query_topology
+rules:
+  TOP-R01: "Each sink input is backed by a buffer stage that defaults to an in-memory buffer of 500 events with when_full block; memory buffers can also be bounded by max_size bytes."
+  TOP-R02: "Disk buffers require a data_dir, persist events with 500ms sync granularity, and must declare max_size of at least 256 MiB."
+  TOP-R03: "When a buffer is full the when_full policy applies: block (default) applies backpressure upstream, drop_newest discards the event, and overflow chains to the next buffer stage."
+  TOP-R04: "A buffer topology can chain multiple stages (for example memory then disk); overflow is only valid when at least two stages are configured and the last stage must use block or drop_newest."
+  TOP-R05: "Sink batching groups events until max_events, max_bytes or timeout_secs is reached; realtime sinks default to 1 second timeout and bulk sinks to 300 seconds."
+  TOP-R06: "Batch max_bytes and max_events must be greater than zero, and each sink enforces its own allowed limits on these settings."
+  TOP-R07: "Failed outbound requests retry with Fibonacci backoff starting at retry_initial_backoff_secs (default 1s), capped per-attempt at retry_max_duration_secs (default 30s), up to retry_attempts times (default unlimited)."
+  TOP-R08: "HTTP-based sinks default to a 60 second request timeout, unlimited retry attempts, adaptive concurrency, and full jitter on retry delays unless jitter_mode disables it."
+  TOP-R09: "Rate limiting on outbound requests defaults to effectively unlimited requests per second; adaptive concurrency adjusts in-flight request counts based on observed latency."
+  TOP-R10: "On SIGINT or SIGTERM Vector stops accepting new input and drains buffers for up to graceful_shutdown_limit_secs, defaulting to 60 seconds, then force-exits; a zero-equivalent no-limit mode waits indefinitely."
+  TOP-R11: "A crashed or fatally errored component triggers a graceful shutdown of the whole topology rather than running degraded indefinitely."
+  TOP-R12: "Setting api.enabled exposes a gRPC introspection API streaming per-component event counts and throughputs plus component health for tools like vector top."
+  TOP-R13: "End-to-end acknowledgements only reach a source when every sink in its downstream paths supports acknowledgements; unsupported sinks degrade the guarantee silently by design of propagation."
+use_cases:
+  TOP-UC01:
+    priority: P1
+    story: Operator survives a sink outage without losing buffered events
+    rules: [TOP-R02, TOP-R03, TOP-R07]
+    acceptance:
+    - "Given a disk buffer of 512 MiB on a sink input, when the sink is down, then events accumulate on disk and flush after recovery"
+    - "Given a full memory buffer with when_full block, when the sink stalls, then upstream sources slow down instead of dropping events"
+  TOP-UC02:
+    priority: P1
+    story: Operator tunes batching and retry for a high-latency endpoint
+    rules: [TOP-R05, TOP-R07, TOP-R08]
+    acceptance:
+    - "Given a sink with max_bytes 10MB and timeout 5s, when events arrive slowly, then a batch flushes at the timeout even below max_bytes"
+    - "Given a sink returning 503, when a request fails, then retries follow Fibonacci backoff with full jitter until success or attempt exhaustion"
+  TOP-UC03:
+    priority: P2
+    story: Operator observes live pipeline throughput
+    rules: [TOP-R12]
+    acceptance:
+    - "Given api.enabled true, when a client streams component metrics, then per-component received and sent event totals are returned"
+edge_cases:
+  - "buffer full with drop_newest -> TOP-R03"
+  - "disk buffer max_size below 256 MiB -> TOP-R02"
+  - "batch with zero max_events -> TOP-R06"
+  - "retry attempts exhausted -> TOP-R07"
+  - "component crash during drain -> TOP-R11"

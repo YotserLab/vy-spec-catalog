@@ -1,0 +1,109 @@
+domain: runner
+prefix: RUN
+summary: Scheduler that maps models to runner subprocesses, predicts memory, places models across GPUs, multiplexes parallel slots and expires idle runners.
+patterns: [embedded-queue, command]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: pendingReqCh
+      workers: [processPending, processCompleted]
+    evidence: ["server/sched.go"]
+    note: "in-process channel queue drained by scheduler goroutines; requests wait until a runner frees VRAM"
+  command:
+    roles:
+      invoker: Scheduler
+      command: LlmRequest
+      receiver: llm.LlamaServer
+    evidence: ["server/sched.go", "llm/server.go"]
+    note: "each inference request is a LlmRequest carrying model, options and session duration consumed by the runner"
+entities:
+  Model:
+  - name
+  - digest
+  Runner:
+  - model_key
+  - process
+  - num_parallel
+  - gpus
+  - context_length
+  - memory_size
+  - vram_size
+  - ref_count
+  - expires_at
+  - session_duration
+  RunnerRef:
+  - runner
+  - ref_count
+  - expire_timer
+  - session_duration
+states:
+  Model: unloaded -> loading -> loaded -> busy -> idle -> expired -> unloaded
+  Runner: spawned -> ready -> serving -> terminating
+permissions:
+  operator:
+  - configure_parallelism
+  - configure_context_length
+  - configure_spread
+  - configure_keep_alive
+  api_client:
+  - list_loaded_models
+rules:
+  RUN-R01: Each loaded model key maps to at most one runner subprocess that serves all its requests; a different key (model plus incompatible options) spawns a separate runner.
+  RUN-R02: Before launching, the scheduler predicts the runner's memory footprint from the model file, context length and parallelism and selects GPU placement from that estimate.
+  RUN-R03: Unless spread scheduling is enabled, the scheduler prefers a single GPU whose available memory covers at least 80 percent headroom above the prediction; otherwise it spreads layers across GPUs.
+  RUN-R04: Parallel slots per runner come from server configuration (default backend-chosen); non-completion models on non-MLX runners are forced to a single slot.
+  RUN-R05: The effective context budget per request scales with parallelism, so KV memory is reserved as context times slots.
+  RUN-R06: When a model goes idle, its keep_alive session duration starts a timer; when the timer fires and no request holds a reference, the runner subprocess is terminated and the model unloads.
+  RUN-R07: keep_alive of zero or less makes the runner expire as soon as the last in-flight request finishes, instead of waiting for a timer.
+  RUN-R08: A new request bumps the runner's ref count and, when it completes, either starts, resets or clears the expiry timer based on the session duration.
+  RUN-R09: When memory is needed for a new model, the scheduler unloads an existing runner chosen by an eviction policy rather than failing immediately.
+  RUN-R10: If a runner hits an out-of-memory error at runtime, all idle loaded runners are expired so the next request retries on freed memory.
+  RUN-R11: If a load fails with OOM, the scheduler retries with a reduced automatic context length and batch size when the context was auto-selected.
+  RUN-R12: The ps endpoint lists loaded models with size, VRAM size, context length, runner name, digest and expires_at snapshot from the scheduler.
+  RUN-R13: Requests for the same model queue on the runner's parallel slots; excess requests wait rather than spawning extra runners for that key.
+  RUN-R14: MLX-backed models let the MLX runtime own batching, so the scheduler does not apply llama.cpp-style parallel-slot accounting to them.
+use_cases:
+  RUN-UC01:
+    priority: P1
+    story: First inference request loads the model onto the best GPU
+    rules: [RUN-R01, RUN-R02, RUN-R03, RUN-R05]
+    acceptance:
+      - "Given an unloaded model, when generate arrives, then a runner spawns with GPU placement chosen from predicted VRAM"
+      - "Given two GPUs where only one fits the prediction, when the model loads, then it lands entirely on the fitting GPU"
+      - "Given num_parallel 4 and num_ctx 4096, when the runner launches, then KV memory is budgeted for 16384 effective context tokens"
+  RUN-UC02:
+    priority: P1
+    story: Concurrent requests share one runner's slots
+    rules: [RUN-R04, RUN-R13]
+    acceptance:
+      - "Given a loaded runner with N slots, when N+1 requests arrive, then N run in parallel and the extra waits"
+      - "Given an embedding-only model on llama.cpp, when requests arrive, then the runner serves them serially with one slot"
+  RUN-UC03:
+    priority: P1
+    story: Idle model expires and frees memory
+    rules: [RUN-R06, RUN-R07, RUN-R08, RUN-R12]
+    acceptance:
+      - "Given keep_alive '5m', when the last request finishes, then after 5 minutes the runner terminates and ps stops listing the model"
+      - "Given keep_alive 0, when the response completes, then the model unloads immediately and ps is empty"
+      - "Given a new request during the idle window, when it completes, then the expiry timer resets"
+  RUN-UC04:
+    priority: P2
+    story: Memory pressure evicts or shrinks runners
+    rules: [RUN-R09, RUN-R10, RUN-R11]
+    acceptance:
+      - "Given a new model that does not fit alongside loaded ones, when scheduled, then an existing runner is unloaded to make room"
+      - "Given a runtime OOM during generation, when the error surfaces, then idle runners expire so the retry has memory"
+      - "Given auto num_ctx and a load OOM, when retried, then context and batch shrink until the load succeeds or gives up"
+  RUN-UC05:
+    priority: P3
+    story: Operator spreads layers across GPUs
+    rules: [RUN-R03, RUN-R14]
+    acceptance:
+      - "Given spread enabled and a model too large for one GPU, when it loads, then layers distribute across GPUs"
+      - "Given an MLX model, when scheduled, then slot accounting follows MLX batching rather than llama.cpp rules"
+edge_cases:
+- keep_alive negative or zero -> RUN-R07
+- Request arrives while runner is loading -> RUN-R01
+- Expiry timer fires with active requests -> RUN-R08
+- Model fits no single GPU without spread -> RUN-R03
+- Runtime OOM mid-generation -> RUN-R10

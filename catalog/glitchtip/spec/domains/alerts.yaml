@@ -1,0 +1,61 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per line, no repeating another rule.
+domain: alerts
+prefix: ALT
+summary: Project alert rules that fire notifications when event counts cross thresholds or uptime monitors change state.
+patterns: [embedded-queue, strategy]
+pattern_details:
+  embedded-queue:
+    roles:
+      jobs: [process_event_alerts, process_alert, send_notification]
+      enqueuer: aenqueue
+    evidence: ["apps/alerts/tasks.py"]
+    note: "django.tasks @task workers; recent issue ids are drained from a Valkey set via a Lua SMEMBERS+DEL script"
+  strategy:
+    roles:
+      context: AlertRecipient.send
+      strategy: RecipientType
+      impls: [send_email_notification, send_webhook_notification]
+    evidence: ["apps/alerts/models.py", "apps/alerts/constants.py", "apps/alerts/email.py", "apps/alerts/webhooks.py"]
+    note: "recipient_type EMAIL dispatches to SMTP, all other recipient types render provider-specific webhook payloads"
+entities:
+  ProjectAlert: [id, projectId, name, timespanMinutes, quantity, uptime, environments]
+  AlertRecipient: [id, alertId, recipientType, url, config, tagsToAdd]
+  Notification: [id, projectAlertId, isSent, issues, created]
+states:
+  Notification: "created -> sent"
+permissions:
+  member: [read, write]
+  admin: [read, write, admin]
+  manager: [read, write, admin]
+  owner: [read, write, admin]
+rules:
+  ALT-R01: An event-count alert defines timespan_minutes and quantity; it fires when at least quantity events land on a single issue within that window.
+  ALT-R02: Only issues with status unresolved or resolved are alert candidates; ignored issues never alert.
+  ALT-R03: An alert scoped to environments only counts events whose environment tag is in the alert's environment list (bounded list size).
+  ALT-R04: Each issue notifies a given alert at most once; issues already linked to a notification of that alert are excluded from later evaluations.
+  ALT-R05: Setting the uptime flag on an alert makes it fire on uptime monitor state changes instead of event counts.
+  ALT-R06: Recipients are typed (email or webhook) and unique per (alert, recipient_type, url); email recipients are sent directly while others POST to the configured URL.
+  ALT-R07: A notification without configured recipients falls back to email delivery; with recipients, all are notified concurrently and one failing recipient does not block the others.
+  ALT-R08: When an issue reopens, pending notifications linking it are deleted so stale alerts do not linger.
+  ALT-R09: Users can subscribe or unsubscribe per project via UserProjectAlert, and subscribe_by_default controls whether new projects auto-subscribe them.
+  ALT-R10: Webhook payloads may carry extra tags_to_add and per-recipient config merged into the notification body.
+use_cases:
+  ALT-UC01:
+    priority: P1
+    story: Member configures "15 events in 5 minutes" alert with an email recipient
+    rules: [ALT-R01, ALT-R02, ALT-R06, ALT-R07]
+    acceptance:
+      - "Given an alert of 15 events in 5 minutes, when an issue accumulates 15 events in the window, then a notification is created and emailed to recipients"
+      - "Given an ignored issue crosses the threshold, when the alert runs, then no notification is created for it"
+  ALT-UC02:
+    priority: P2
+    story: Member routes alerts to a Slack-compatible webhook
+    rules: [ALT-R06, ALT-R10]
+    acceptance:
+      - "Given a webhook recipient with tags_to_add, when a notification fires, then the webhook POST includes the notification payload plus the extra tags"
+edge_cases:
+  - "Issue already notified for this alert -> ALT-R04"
+  - "All recipients fail -> ALT-R07"
+  - "Alert with empty environments -> ALT-R03"
+  - "Issue reopened after notification -> ALT-R08"

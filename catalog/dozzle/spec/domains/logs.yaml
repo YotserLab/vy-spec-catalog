@@ -1,0 +1,75 @@
+domain: logs
+prefix: LOG
+summary: Live and historical container log access over SSE and batch endpoints with regex/level/time filters, automatic backfill for narrowing searches and safe HTML-escaped delivery.
+patterns: [observer, chain-of-responsibility]
+pattern_details:
+  observer:
+    roles:
+      subject: ClientService
+      listeners: [StreamLogs, Store.SubscribeEvents]
+    evidence: ["internal/web/logs.go", "internal/container/store.go", "internal/container/store_fanout.go"]
+    note: "log events and container events are pushed through Go channels (liveLogs, backfill) to SSE handlers; narrowing filters trigger a backfill channel"
+  chain-of-responsibility:
+    roles:
+      handler: levelMatcher
+      chain: [levelTiers, midLineMatchers]
+    evidence: ["internal/container/logparse/level_guesser.go"]
+    note: "guessFromString walks confidence tiers of levelMatcher regexes in order and stops at the first that identifies a level"
+entities:
+  LogEvent:
+  - id
+  - timestamp
+  - stream (stdout|stderr)
+  - message
+  - level
+  - container_id
+  - host
+  LogStream:
+  - scope (container|containers|labels|group|host)
+  - filters
+  - since
+  - std_types
+states:
+  LogStream: connecting -> live -> closed
+permissions:
+  viewer: [stream_logs, fetch_logs]
+  operator: [download_logs, fetch_logs]
+rules:
+  LOG-R01: Live log streaming uses Server-Sent Events and supports one container, several merged containers, a label set, a group, a host group or a whole host per connection.
+  LOG-R02: Every stream or fetch request must select at least one of stdout or stderr stream types or it is rejected.
+  LOG-R03: The filter parameter is a search expression matched case-insensitively when written all lowercase, inverse=true negates it, and levels selects canonical log levels; all filters combine conjunctively.
+  LOG-R04: The since parameter must be an RFC3339 timestamp and sets the lower bound for both the live tail and any backfill.
+  LOG-R05: A narrowing filter makes the live tail start now and triggers a backfill walk that fetches matching history down to since or the container start.
+  LOG-R06: Backfill fetches windows of up to 500 events by default, widening backwards in doubling steps until the requested minimum matches or the container start is reached, and keeps the newest limit matches oldest-first.
+  LOG-R07: Log message values are HTML-escaped before being written to the SSE stream or batch response.
+  LOG-R08: Container lifecycle events such as started and stopped are pushed on the same SSE stream as container-event messages.
+  LOG-R09: A container that starts while a stream is open and matches its scope is tailed automatically and announced with a container-started event.
+  LOG-R10: Batch log reads support plain text, JSONL and ZIP formats, and ZIP downloads require the download role when authentication is enabled.
+  LOG-R11: Log levels are guessed per line from JSON fields, bracketed single letters, syslog-style prefixes and numeric ranges, resolving ambiguous candidates by confidence.
+  LOG-R12: Search matches are wrapped in private-use marker characters in the response so the client can highlight them.
+use_cases:
+  LOG-UC01:
+    priority: P1
+    story: Viewer watches a container's live logs
+    rules: [LOG-R01, LOG-R02, LOG-R07]
+    acceptance:
+    - Given a running container, when the viewer opens its log stream with stdout selected, then new log lines arrive over SSE as they are produced
+    - Given a request without stdout or stderr, when it reaches the server, then it is rejected as bad request
+  LOG-UC02:
+    priority: P1
+    story: Viewer searches errors in recent history
+    rules: [LOG-R03, LOG-R05, LOG-R06]
+    acceptance:
+    - Given a filter for ERROR over the last hour, when the stream opens, then matching historical lines are backfilled and delivered oldest-first up to the limit
+    - Given no matches in the fetched window, when the window widens backwards, then older windows are fetched until minimum matches or container start
+  LOG-UC03:
+    priority: P2
+    story: Viewer downloads logs as ZIP
+    rules: [LOG-R10]
+    acceptance:
+    - Given an operator with the download role, when they request format=zip, then a ZIP archive of the filtered logs is returned
+    - Given a user without the download role and auth enabled, when they request ZIP, then the request is forbidden
+edge_cases:
+- since in the future -> LOG-R04
+- filter that matches nothing in recent windows -> LOG-R06
+- container restarted while streaming -> LOG-R09

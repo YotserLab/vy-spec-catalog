@@ -1,0 +1,95 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "NestJS API (apps/api) exposing REST endpoints for workflows, triggers, subscribers and preferences"
+  worker: "NestJS worker (apps/worker) consuming BullMQ jobs on Redis and executing workflow steps per subscriber"
+  realtime: "WebSocket service (apps/ws) for inbox delivery to subscribers"
+  datastore: "MongoDB via libs/dal (mongoose) with mandatory environment/organization scoping (NF01)"
+  queue: "Redis + BullMQ for per-step job queues, retries and delayed scheduling"
+  analytics: "ClickHouse for trace/log storage, also filtered by environment and organization (NF01)"
+  dashboard: "React SPA (apps/dashboard) for workflow, subscriber and preference management"
+decisions:
+  D01:
+    decision: "Fan out each trigger into one job chain per subscriber per step, queued through BullMQ on Redis"
+    because: "WKF-R05/R06/R09 require independent per-subscriber chains where a digest or delay gates downstream steps, and NF02 keeps the hot path free of extra datastore reads"
+    rejected: "a single synchronous run per event shared across subscribers"
+    accepted_loss: "job volume scales with subscribers times steps, so queue depth and worker count must be sized accordingly"
+    revisit_when: "subscriber counts make per-subscriber job fan-out too expensive"
+  D02:
+    decision: "Store all domain data in MongoDB through the libs/dal repositories with environment or organization filters on every query"
+    because: "NF01 requires tenant isolation on every read and write, and the upstream DAL already centralizes scoping"
+    rejected: "per-module ad-hoc queries without tenant filters"
+    accepted_loss: "schema flexibility of MongoDB shifts integrity checks into application code"
+    revisit_when: "relational invariants become too costly to enforce in application code"
+  D03:
+    decision: "Model digest and delay as action steps that schedule jobs instead of executing immediately"
+    because: "WKF-R03 and DGD rules require batching windows, backoff extension, timed scheduling and dynamic delays that gate downstream channel steps"
+    rejected: "collapsing batching into the delivery provider or the trigger handler"
+    accepted_loss: "scheduled state must be persisted and resumable across worker restarts"
+    revisit_when: "a scheduling primitive outside the job queue can express the same semantics more simply"
+  D04:
+    decision: "Resolve channel delivery through merged preference overrides in order workflow, template, subscriber, with critical workflows bypassing opt-out"
+    because: "PRF-R04/R05 define the precedence and the mandatory-delivery path for critical workflows"
+    rejected: "single-level per-subscriber toggles only"
+    accepted_loss: "preference resolution adds a lookup on the delivery path for every job"
+    revisit_when: "preference lookup latency shows up on the hot path (NF02)"
+data_model:
+  Workflow: {fields: [id, workflowId, name, description, tags, active, critical, severity, steps, created_at], relations: [{to: Step, kind: one-to-many, via: steps}]}
+  Step: {fields: [stepId, type, name, controlValues]}
+  Job: {fields: [id, workflowRun_id, step_id, subscriber_id, type, status, created_at], relations: [{to: Step, kind: many-to-one, via: step_id}, {to: Subscriber, kind: many-to-one, via: subscriber_id}]}
+  DigestMetadata: {fields: [type, amount, unit, digestKey, digestValue, backoff, backoffAmount, backoffUnit, updateMode, timed]}
+  TimedConfig: {fields: [atTime, weekDays, monthDays, ordinal, ordinalValue]}
+  DelayMetadata: {fields: [type, amount, unit, dynamic]}
+  Subscriber: {fields: [id, subscriberId, email, phone, firstName, lastName, channels, created_at], relations: [{to: SubscriberPreference, kind: one-to-many, via: subscriber_id}]}
+  SubscriberPreference: {fields: [level, enabled, channels, overrides, schedule], relations: [{to: Workflow, kind: many-to-one, via: workflow_id}]}
+  WorkflowOverride: {fields: [workflow_id, preference channels, active], relations: [{to: Workflow, kind: many-to-one, via: workflow_id}]}
+contracts:
+  trigger_event:
+    kind: http
+    producer: "Novu API clients"
+    consumers: [workflows]
+    idempotency: "triggers are keyed by the developer-supplied event id so a retried trigger does not duplicate job chains"
+    on_failure: "an invalid or unprocessable trigger returns an API error before any job is queued"
+    rules: [WKF-R05, WKF-R06, WKF-R09, WKF-R10]
+  job_queue:
+    kind: queue
+    producer: workflows
+    consumers: [workflows, digest_delay]
+    idempotency: "each job carries a stable id and a per-step position, so a retried enqueue is deduplicated by the worker"
+    on_failure: "a failed step marks its job failed and the chain stops deterministically instead of skipping ahead (WKF-R09)"
+    rules: [WKF-R03, WKF-R06, WKF-R09, DGD-R03, DGD-R04]
+  preference_api:
+    kind: http
+    producer: "subscriber preference clients"
+    consumers: [preferences]
+    rules: [PRF-R01, PRF-R02, PRF-R03, PRF-R04, PRF-R06, PRF-R09, PRF-R10]
+  provider_dispatch:
+    kind: event
+    producer: workflows
+    consumers: ["email providers", "sms providers", "push providers", "chat providers"]
+    idempotency: "delivery attempts are keyed by job id and provider message id to avoid duplicate sends on retry"
+    on_failure: "a failed provider send retries the job with backoff and eventually marks it failed for inspection"
+    rules: [WKF-R01, WKF-R02, WKF-R04, WKF-R07]
+  digest_schedule:
+    kind: job
+    producer: digest_delay
+    consumers: [workflows]
+    idempotency: "the collected digest produces a single delivery job when the window closes; re-triggering inside the window updates or extends instead of duplicating"
+    on_failure: "an expired or unmergeable digest window drops the batch and the chain continues to the next step"
+    rules: [DGD-R02, DGD-R05, DGD-R06, DGD-R07, DGD-R08, DGD-R10]
+external:
+  - "Novu API clients"
+  - "subscriber preference clients"
+  - "email providers"
+  - "sms providers"
+  - "push providers"
+  - "chat providers"
+  - "MongoDB"
+  - "Redis"
+  - "ClickHouse"
+structure:
+  - "apps/api: NestJS REST API"
+  - "apps/worker: NestJS background worker"
+  - "apps/ws: WebSocket service"
+  - "apps/dashboard: React SPA"
+  - "libs/dal: mongoose data access layer"
+  - "libs/application-generic: shared business logic and queues"

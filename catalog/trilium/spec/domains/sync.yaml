@@ -1,0 +1,74 @@
+domain: sync
+prefix: SYN
+summary: Document sync protocol - HMAC login, entity_changes push/pull, sector content-hash verification and divergence guards.
+patterns: [outbox]
+pattern_details:
+  outbox:
+    roles:
+      outbox: entity_changes
+      dispatcher: "sync service"
+      entities: [BNote, BBranch, BAttribute, BAttachment]
+    evidence: ["packages/trilium-core/src/services/entity_changes.ts", "packages/trilium-core/src/services/sync.ts"]
+    note: "mutations write rows to the entity_changes log in the same transaction; sync replays them to remote instances later"
+entities:
+  EntityChange:
+  - entityName
+  - entityId
+  - isDeleted
+  - utcDateModified
+  - isErased
+  SyncContext:
+  - instanceId
+  - cookieJar
+  - serverMaxEntityChangeId
+  - blobUploads
+states:
+  EntityChange: pending -> pushed -> acknowledged
+permissions:
+  user:
+  - synchronize
+rules:
+  SYN-R01: Sync login posts timestamp and an HMAC of the document secret over that timestamp to the sync server; the response issues a session cookie.
+  SYN-R02: If the sync server's instanceId equals the local instance id, sync aborts because the client appears configured to sync with itself.
+  SYN-R03: Local entity modifications are journaled as entity_changes rows that drive what gets pushed to the sync server.
+  SYN-R04: Each sync round pushes local changes then pulls remote changes, repeating until both sides converge.
+  SYN-R05: Changes are grouped into sectors keyed by the first character of the entity id for content-hash comparison.
+  SYN-R06: After push/pull, a per-entity content hash is computed over each sector on both sides; a mismatch re-queues that sector on both ends.
+  SYN-R07: A sector may fail the hash check at most 3 times per sync run before the divergence is treated as unresolvable and reported as a sync error.
+  SYN-R08: A single sync run is capped at 50 push/pull/check rounds; exceeding it aborts with a sync error instead of looping forever.
+  SYN-R09: The login request carries a pullCursor so the sync server can detect that its data directory was rolled back.
+  SYN-R10: On first login, if the sync server lacks the document schema, the client seeds it before authenticating.
+  SYN-R11: Options marked isSynced participate in sync; instance-local options do not.
+  SYN-R12: Erased entities still contribute to content hashes via an isErased marker so both sides agree on deletion.
+use_cases:
+  SYN-UC01:
+    priority: P1
+    story: Two instances converge a shared document
+    rules: [SYN-R01, SYN-R03, SYN-R04]
+    acceptance:
+      - "Given a configured sync target, when sync runs, then login authenticates with HMAC and pending entity_changes are pushed"
+      - "Given remote changes, when the pull phase runs, then they are applied locally until no outstanding changes remain"
+  SYN-UC02:
+    priority: P1
+    story: Sync detects and heals diverged sectors
+    rules: [SYN-R05, SYN-R06, SYN-R07, SYN-R08]
+    acceptance:
+      - "Given both sides edited the same entity kind, when content hashes are compared per sector, then diverged sectors are re-queued"
+      - "Given a sector still mismatched after 3 attempts, when the run continues, then it is reported as a sync error rather than retried forever"
+      - "Given 50 rounds without convergence, when the cap is hit, then sync aborts with an error"
+  SYN-UC03:
+    priority: P2
+    story: Client refuses to sync with itself
+    rules: [SYN-R02]
+    acceptance:
+      - "Given the sync URL points back to the same instance, when login returns the local instanceId, then sync aborts with a configuration error"
+  SYN-UC04:
+    priority: P2
+    story: Server rollback is detected via pull cursor
+    rules: [SYN-R09]
+    acceptance:
+      - "Given the sync server data was restored from an older backup, when the client logs in with its pullCursor, then the server can detect the rollback"
+edge_cases:
+  - "Sync target URL misconfigured to self -> SYN-R02"
+  - "Blob erased on one side only -> SYN-R06, SYN-R12"
+  - "Concurrent edit during hash check -> SYN-R07"

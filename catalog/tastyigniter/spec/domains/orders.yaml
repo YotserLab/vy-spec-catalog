@@ -1,0 +1,95 @@
+domain: orders
+prefix: ORD
+summary: Cart validation, order placement for delivery/collection, status lifecycle and cancellation rules.
+patterns: [observer, strategy, embedded-queue, rbac-matrix, polymorphic-relation]
+pattern_details:
+  observer:
+    roles:
+      subject: Orders_model
+      listeners: [Status_history_model, extension event handlers]
+    evidence: ["app/admin/models/Orders_model.php", "app/admin/models/Status_history_model.php", "app/admin/traits/LogsStatusHistory.php"]
+    note: "status changes fire admin.order.* events and append status history rows"
+  strategy:
+    roles:
+      context: PaymentGateways
+      strategy: BasePaymentGateway
+      impls: [extension-registered gateway classes]
+    evidence: ["app/admin/classes/PaymentGateways.php", "app/admin/classes/BasePaymentGateway.php"]
+    note: "payment methods are interchangeable gateway objects registered by extensions and chosen per order"
+  embedded-queue:
+    roles:
+      queue: Admin\Jobs\AllocateAssignable
+      producer: Allocator
+    evidence: ["app/admin/classes/Allocator.php", "app/admin/jobs/AllocateAssignable.php"]
+    note: "staff assignment work is dispatched as ShouldQueue jobs inside the app"
+  rbac-matrix:
+    roles:
+      manager: PermissionManager
+      roles: [Staff_roles_model, Staff_groups_model]
+    evidence: ["app/admin/classes/PermissionManager.php", "app/admin/models/Staff_roles_model.php"]
+    note: "staff permissions resolve through role/group grants scoped per location"
+  polymorphic-relation:
+    roles:
+      relation: Status_history_model
+      targets: [Orders_model, Reservations_model]
+    evidence: ["app/admin/models/Status_history_model.php", "app/admin/traits/LogsStatusHistory.php"]
+    note: "status_history morphTo object links history rows to orders and reservations"
+entities:
+  Order: [order_id, customer_id, location_id, order_type, order_date, order_time, order_time_is_asap, payment, processed, status_id, total_items, order_total, hash, address_id]
+  OrderStatus: [status_id, status_name, status_for (order|reservation), status_color]
+  OrderTotal: [order_id, code, title, value, is_summable]
+  PaymentLog: [order_id, message, is_success, is_refundable, request, response]
+states:
+  Order: "unpaid/processed -> completed | canceled (statuses from configurable catalog; default, completed and canceled ids are settings)"
+permissions:
+  customer: [order, view_own, cancel_own]
+  staff: [manage_assigned_locations]
+  manager: [manage_all]
+rules:
+  ORD-R01: "Checkout validates in order - non-empty cart, location present, order type enabled, order time inside schedule window, then per-item menu, option, quantity and stock rules."
+  ORD-R02: A delivery order requires a delivery address; the address is created or updated and becomes the customer's default.
+  ORD-R03: The placed order records order_type, location, customer, order_date/time; ASAP flag and lead time are applied to the scheduled datetime.
+  ORD-R04: Orders with total 0 skip payment selection; positive totals require an active payment method applicable to the order total, including any payment fee condition.
+  ORD-R05: Every order gets a unique random hash at creation for unauthenticated lookup.
+  ORD-R06: Order lines and totals are snapshotted from the cart at save time; later cart changes do not alter the order.
+  ORD-R07: Status changes append to status history with optional customer notification and assignee; default status comes from settings when none chosen.
+  ORD-R08: An order counts as completed only when payment was processed and it holds the configured completed status; canceled is the configured canceled status.
+  ORD-R09: Cancellation is allowed only while the order datetime is in the future and beyond the location's order-cancellation timeout for that order type.
+  ORD-R10: Payment attempts are logged with success flag, request/response payloads and refundability for reconciliation.
+  ORD-R11: Minimum order total per order type is enforced against the cart subtotal before placement.
+use_cases:
+  ORD-UC01:
+    priority: P1
+    story: Customer places a delivery order end to end
+    rules: [ORD-R01, ORD-R02, ORD-R03, ORD-R04, ORD-R06]
+    acceptance:
+      - "Given a valid cart and address, when the customer pays, then an order is saved with lines, totals, order_type and a unique hash"
+      - "Given an empty cart, when checkout runs, then validation fails before any order is created"
+  ORD-UC02:
+    priority: P1
+    story: ASAP order gets lead-time-shifted datetime
+    rules: [ORD-R03]
+    acceptance:
+      - "Given ASAP selected with a 30-minute lead, when the order is placed at 19:00, then order_time becomes 19:30 and order_time_is_asap is set"
+  ORD-UC03:
+    priority: P2
+    story: Staff advances order status with notification
+    rules: [ORD-R07, ORD-R08]
+    acceptance:
+      - "Given a new order, when staff sets status to preparing with notify, then history records it and the customer is emailed; completed requires processed payment"
+  ORD-UC04:
+    priority: P2
+    story: Customer cancels within the allowed window
+    rules: [ORD-R09]
+    acceptance:
+      - "Given an order 2 hours ahead and a 1-hour cancellation timeout, when the customer cancels, then the canceled status is applied; inside the timeout it is refused"
+  ORD-UC05:
+    priority: P3
+    story: Zero-total order skips payment
+    rules: [ORD-R04]
+    acceptance:
+      - "Given a fully discounted cart totaling 0, when placing the order, then no payment method is required"
+edge_cases:
+  - "Payment method inactive or below its minimum order total blocks payment -> ORD-R04"
+  - "Order hash collisions are retried until unique -> ORD-R05"
+  - "Cancellation timeout is per order type, so delivery and collection differ -> ORD-R09"

@@ -1,0 +1,171 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP 8.2+ CodeIgniter 3 (HMVC modules under application/modules, Query Builder)"
+  database: "MySQL / MariaDB"
+  frontend: "Server-rendered PHP views with jQuery/Bootstrap assets built by Yarn/Grunt"
+  integrations: "Stripe and PayPal gateways, PHPMailer SMTP, mPDF PDF generation"
+  deployment: "docker-compose or classic PHP hosting; external cron calls the recurring endpoint"
+decisions:
+  D01:
+    decision: "Claim external payment captures with an atomic conditional update on the invoice balance"
+    because: "Two concurrent gateway callbacks must not both credit the same outstanding balance (PAY-R04, NF01, NF03)"
+    rejected: "Read-then-write balance checks in application code"
+    accepted_loss: "Over-captures beyond the balance are rejected and only logged"
+    revisit_when: "Gateway retry patterns produce a measurable false-rejection rate"
+  D02:
+    decision: "Expose recurring generation as an HTTP endpoint guarded by a timing-safe cron key with per-IP rate limiting"
+    because: "The app is single-tenant shared-hosting friendly and has no internal scheduler; the operator's cron must authenticate without a session (REC-R03, REC-R04)"
+    rejected: "An internal daemon or queue worker inside the request lifecycle"
+    accepted_loss: "Generation granularity depends on the operator's cron frequency"
+    revisit_when: "Operators demand sub-minute billing cycles"
+  D03:
+    decision: "Recompute document totals server-side from items, taxes and payments on every mutation"
+    because: "Clients never submit authoritative totals; invoice_balance is total minus paid and negative totals are refused (INV-R08, INV-R09, NF03)"
+    rejected: "Trusting posted totals or storing them as independent fields"
+    accepted_loss: "Every save repeats the full calculation pass"
+    revisit_when: "Large documents make recalculation measurably slow"
+  D04:
+    decision: "Store gateway credentials encrypted and decrypt only at the moment of use"
+    because: "Stripe and PayPal keys sit in settings and must not be recoverable from a database dump (SET-R05)"
+    rejected: "Plaintext settings or environment-only secrets"
+    accepted_loss: "Key rotation requires re-encrypting stored settings"
+    revisit_when: "A secrets manager becomes a supported deployment option"
+data_model:
+  Client:
+    fields: ["id: int", "name: string required", "surname: string", "title: string", "company: string", "email: email", "phone: string", "mobile: string", "fax: string", "web: string", "address_1: string", "address_2: string", "city: string", "state: string", "zip: string", "country: string", "vat_id: string", "tax_code: string", "language: string", "active: bool", "date_created: datetime", "date_modified: datetime"]
+    relations:
+      - {to: UserClient, kind: one-to-many, via: client_id}
+      - {to: Invoice, kind: one-to-many, via: client_id}
+      - {to: Quote, kind: one-to-many, via: client_id}
+  UserClient:
+    fields: ["user_id: fk user", "client_id: fk Client"]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+  Invoice:
+    fields: ["id: int", "client_id: fk Client", "user_id: fk", "invoice_group_id: fk InvoiceGroup", "status_id: enum", "number: string unique", "date_created: date", "date_due: date", "url_key: string", "terms: text", "discount_amount: decimal", "discount_percent: decimal", "payment_method: string", "is_read_only: bool", "creditinvoice_parent_id: fk Invoice", "password: string"]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+      - {to: InvoiceGroup, kind: many-to-one, via: invoice_group_id}
+      - {to: Invoice, kind: many-to-one, via: creditinvoice_parent_id}
+      - {to: InvoiceAmount, kind: one-to-one, via: invoice_id}
+      - {to: InvoiceItem, kind: one-to-many, via: invoice_id}
+      - {to: InvoiceTaxRate, kind: one-to-many, via: invoice_id}
+      - {to: Payment, kind: one-to-many, via: invoice_id}
+      - {to: PaymentLog, kind: one-to-many, via: invoice_id}
+      - {to: RecurringInvoice, kind: one-to-many, via: invoice_id}
+      - {to: Quote, kind: one-to-many, via: invoice_id}
+  InvoiceAmount:
+    fields: ["id: int", "invoice_id: fk Invoice", "item_subtotal: decimal", "item_tax_total: decimal", "tax_total: decimal", "total: decimal", "paid: decimal", "balance: decimal", "sign: int"]
+    relations:
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+  InvoiceItem:
+    fields: ["id: int", "invoice_id: fk Invoice", "product_id: fk", "task_id: fk", "name: string", "description: text", "quantity: decimal", "price: decimal", "discount_amount: decimal", "tax_rate_id: fk TaxRate", "order: int", "is_recurring: bool"]
+    relations:
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+      - {to: TaxRate, kind: many-to-one, via: tax_rate_id}
+  InvoiceTaxRate:
+    fields: ["id: int", "invoice_id: fk Invoice", "tax_rate_id: fk TaxRate", "include_item_tax: bool", "amount: decimal"]
+    relations:
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+      - {to: TaxRate, kind: many-to-one, via: tax_rate_id}
+  InvoiceGroup:
+    fields: ["id: int", "name: string", "identifier_format: string template", "next_id: int counter", "left_pad: int"]
+    relations:
+      - {to: Invoice, kind: one-to-many, via: invoice_group_id}
+      - {to: Quote, kind: one-to-many, via: invoice_group_id}
+  Payment:
+    fields: ["id: int", "invoice_id: fk Invoice", "method_id: fk PaymentMethod", "date: date", "amount: decimal", "note: string", "external_id: string unique"]
+    relations:
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+      - {to: PaymentMethod, kind: many-to-one, via: method_id}
+  PaymentMethod:
+    fields: ["id: int", "name: string"]
+    relations:
+      - {to: Payment, kind: one-to-many, via: method_id}
+  PaymentLog:
+    fields: ["id: int", "invoice_id: fk Invoice", "driver: string", "response: text", "reference: string", "date: datetime"]
+    relations:
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+  Quote:
+    fields: ["id: int", "client_id: fk Client", "user_id: fk", "invoice_group_id: fk InvoiceGroup", "status_id: enum", "number: string unique", "date_created: date", "date_expires: date", "password: string", "url_key: string", "discount_amount: decimal", "discount_percent: decimal", "invoice_id: fk Invoice", "notes: text"]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+      - {to: InvoiceGroup, kind: many-to-one, via: invoice_group_id}
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+      - {to: QuoteAmount, kind: one-to-one, via: quote_id}
+      - {to: QuoteItem, kind: one-to-many, via: quote_id}
+      - {to: QuoteTaxRate, kind: one-to-many, via: quote_id}
+  QuoteAmount:
+    fields: ["id: int", "quote_id: fk Quote", "item_subtotal: decimal", "item_tax_total: decimal", "tax_total: decimal", "total: decimal"]
+    relations:
+      - {to: Quote, kind: many-to-one, via: quote_id}
+  QuoteItem:
+    fields: ["id: int", "quote_id: fk Quote", "product_id: fk", "name: string", "description: text", "quantity: decimal", "price: decimal", "discount_amount: decimal", "tax_rate_id: fk TaxRate", "order: int"]
+    relations:
+      - {to: Quote, kind: many-to-one, via: quote_id}
+      - {to: TaxRate, kind: many-to-one, via: tax_rate_id}
+  QuoteTaxRate:
+    fields: ["id: int", "quote_id: fk Quote", "tax_rate_id: fk TaxRate", "include_item_tax: bool", "amount: decimal"]
+    relations:
+      - {to: Quote, kind: many-to-one, via: quote_id}
+      - {to: TaxRate, kind: many-to-one, via: tax_rate_id}
+  RecurringInvoice:
+    fields: ["id: int", "invoice_id: fk Invoice", "start_date: date", "end_date: date", "frequency: enum", "next_date: date", "status: enum"]
+    relations:
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+  Setting:
+    fields: ["key: string", "value: text", "group: string"]
+    relations: []
+  TaxRate:
+    fields: ["id: int", "name: string", "percent: decimal"]
+    relations:
+      - {to: InvoiceItem, kind: one-to-many, via: tax_rate_id}
+      - {to: InvoiceTaxRate, kind: one-to-many, via: tax_rate_id}
+      - {to: QuoteItem, kind: one-to-many, via: tax_rate_id}
+      - {to: QuoteTaxRate, kind: one-to-many, via: tax_rate_id}
+  EmailTemplate:
+    fields: ["id: int", "title: string", "subject: string", "body: text", "from_email: email", "from_name: string", "cc: string", "bcc: string", "pdf_template: string"]
+    relations: []
+contracts:
+  guest_portal:
+    kind: screen
+    producer: [invoices, quotes]
+    consumers: ["guest portal"]
+    idempotency: "na: portal is read-oriented; status transitions are guarded by current quote status (QUO-R03)"
+    rules: "Public document views and guest quote decisions are restricted by url_key, assigned clients and status -> INV-R14, QUO-R03, QUO-R10, QUO-R11"
+  recurring_cron_endpoint:
+    kind: http
+    producer: ["external cron scheduler"]
+    consumers: [recurring, invoices]
+    idempotency: "Due schedules are claimed by conditionally advancing next_date inside a transaction so parallel runs generate once (REC-R04, REC-R06)"
+    rules: "Cron key authentication and transactional generation of recurring invoices -> REC-R03, REC-R04, REC-R05, REC-R06"
+  payment_gateway_callback:
+    kind: http
+    producer: ["payment gateways"]
+    consumers: [payments, invoices]
+    idempotency: "Duplicate external payment ids are ignored and outstanding balance is claimed atomically (PAY-R03, PAY-R04)"
+    rules: "Gateway callbacks validate currency and amount before recording payments -> PAY-R03, PAY-R04, PAY-R05, PAY-R07"
+  manual_payment_entry:
+    kind: http
+    producer: [payments]
+    consumers: [invoices]
+    idempotency: "na: each payment row is a distinct append-only record validated against remaining balance (PAY-R01)"
+    rules: "Manual payments recalculate invoice paid and balance and can revert paid to sent -> PAY-R01, PAY-R02"
+  quote_to_invoice_conversion:
+    kind: http
+    producer: [quotes]
+    consumers: [invoices]
+    idempotency: "na: conversion stores the new invoice id on the quote; repeating conversion targets the same stored invoice (QUO-R08)"
+    rules: "Quote conversion copies client, group, discounts, items, tax rates and notes into a draft invoice -> QUO-R08"
+  document_email_delivery:
+    kind: job
+    producer: [invoices, quotes, recurring]
+    consumers: ["SMTP mail server"]
+    idempotency: "na: status-change emails fire only when the status actually changed (QUO-R04)"
+    on_failure: "na: mail failure is logged; generated recurring invoices still persist, marked sent only on success (REC-R07)"
+    rules: "Status emails and automatic recurring invoice delivery use configured templates -> QUO-R04, REC-R07, SET-R06"
+external: ["guest portal", "payment gateways", "external cron scheduler", "SMTP mail server"]
+structure:
+  backend: "application/modules (CodeIgniter HMVC: clients, invoices, quotes, recurring, settings, guest, mailer)"
+  views: "application/views + assets (Yarn/Grunt build)"
+  config: "ipconfig.php constants"

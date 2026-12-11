@@ -1,0 +1,84 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: triggers
+prefix: TRG
+summary: Event, webhook, cron and scheduled triggers that start workflow runs, with CEL-based filters and conditions that gate or skip tasks.
+patterns: [repository, adapter, observer]
+pattern_details:
+  repository:
+    roles:
+      store: Repository
+      impls: [TriggersRepository, DurableEventsRepository]
+    evidence: ["pkg/repository/repository.go", "pkg/repository/durable_events.go"]
+    note: "event ingestion and trigger definitions are persisted through the shared repository"
+  adapter:
+    roles:
+      adapter: cel
+      adaptee: cel-go
+      target: workflowStrEnv/stepRunEnv/eventEnv
+    evidence: ["internal/cel/cel.go", "internal/cel/common.go", "pkg/repository/filters.go"]
+    note: "CEL expressions for trigger filters and conditions are compiled and cost-limited through an internal wrapper"
+  observer:
+    roles:
+      subject: UserEvent
+      listeners: [EventTrigger, IngestTriggerRuns]
+    evidence: ["pkg/repository/durable_events.go", "pkg/repository/multiplexer.go"]
+    note: "ingested user events are matched against event triggers to spawn workflow runs"
+entities:                   # Entity: [fields]
+  UserEvent: [event_id, key, payload, additional_metadata, scope, priority, seen_at, tenant_id]
+  EventTrigger: [event_key, filters, scope]
+  CronTrigger: [name, expression, input, additional_metadata, enabled]
+  ScheduledRun: [workflow_name, scheduled_at, input]
+  TaskConditions: [wait_for, skip_if, cancel_if]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  CronTrigger: "active -> paused -> active | deleted"
+  UserEvent: "ingested -> matched | unmatched | replayed"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  workflow_developer: [push_event, replay_event, create_cron_trigger, create_scheduled_run, declare_filters]
+  tenant_api_token: [push_event, create_cron_trigger, create_scheduled_run]
+  tenant_member: [push_event, create_cron_trigger]
+rules:
+  TRG-R01: Events are pushed or bulk-pushed to the tenant with a key, a payload, optional additional metadata, priority and scope.
+  TRG-R02: A workflow version subscribes to event triggers by event key; only events whose key matches a trigger can start a run.
+  TRG-R03: Event filters and default filters are CEL expressions evaluated against the event and task data; CEL evaluation failures are recorded as observability events.
+  TRG-R04: An event's scope subsets the candidate filters evaluated for it, so scoped events do not evaluate unrelated triggers.
+  TRG-R05: Incoming webhook payloads are validated before they can trigger workflows, and failed validations are recorded with the webhook name and error text.
+  TRG-R06: A cron trigger references a workflow by name and stores a cron expression, optional input and additional metadata; expressions must parse with minute, hour, day-of-month, month and day-of-week fields.
+  TRG-R07: Cron triggers can be created, listed, retrieved, updated and deleted per tenant, and can be enabled or paused.
+  TRG-R08: When a cron expression fires, a workflow run is started with the configured input and additional metadata.
+  TRG-R09: A scheduled run starts a workflow at a chosen future time, separate from recurring cron triggers.
+  TRG-R10: A task can declare wait-for, skip-if and cancel-if conditions; when a skip condition is satisfied the task is skipped instead of running.
+  TRG-R11: A workflow run stores signals that can be awaited by durable tasks, and durable task invocations are counted per run for observability.
+  TRG-R12: Pushed events can be replayed individually so a previously ingested event re-evaluates its matching triggers.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  TRG-UC01:
+    priority: P1
+    story: Event-driven workflow starts when a matching event arrives
+    rules: [TRG-R01, TRG-R02, TRG-R03]
+    acceptance:
+      - "Given a workflow triggered by event key order.created, when an event with that key is pushed, then a workflow run starts with the event payload as input"
+      - "Given the event does not match the filter expression, when pushed, then no run starts"
+  TRG-UC02:
+    priority: P1
+    story: Developer schedules recurring work with a cron trigger
+    rules: [TRG-R06, TRG-R07, TRG-R08]
+    acceptance:
+      - "Given a valid 5-field cron expression, when the trigger is created, then it is registered and paused or active per its flag"
+      - "Given the cron fires, when the scheduler runs, then a workflow run starts with the configured input"
+  TRG-UC03:
+    priority: P2
+    story: Operator replays an event after fixing a downstream bug
+    rules: [TRG-R12]
+    acceptance:
+      - "Given an event that was ingested but unmatched, when it is replayed, then its triggers are evaluated again and matching workflows start"
+  TRG-UC04:
+    priority: P3
+    story: Workflow gates tasks with skip and cancel conditions
+    rules: [TRG-R10]
+    acceptance:
+      - "Given a task whose skip-if condition evaluates true, when it becomes schedulable, then the task is skipped and dependents proceed"
+edge_cases:               # "situation -> TRG-R01" (each one points to a rule)
+- "CEL expression fails during event filter evaluation -> TRG-R03"
+- "Webhook payload fails validation -> TRG-R05"
+- "Invalid cron expression submitted -> TRG-R06"
+- "Scoped event would match unrelated tenant triggers -> TRG-R04"

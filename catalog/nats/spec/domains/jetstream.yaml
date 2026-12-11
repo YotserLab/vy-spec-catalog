@@ -1,0 +1,137 @@
+# JetStream: persistent streams, consumers, retention/discard, limits, replication,
+# mirroring/sourcing, KV buckets and object store.
+domain: jetstream
+prefix: JET
+summary: Persistent streaming layer with account-scoped streams that capture subjects, consumers with
+  deliver/ack policies, limits and optional Raft replication, plus KV and object-store abstractions.
+patterns: [event-sourcing, strategy, state-machine]
+pattern_details:
+  event-sourcing:
+    roles:
+      log: server\stream
+      store: [server\fileStore, server\memStore]
+      handler: server\ProcessJetStreamMsgHandler
+    evidence: ["server/stream.go", "server/store.go", "server/filestore.go", "server/memstore.go"]
+    note: "streams are append-only sequenced message logs; KV and object store are built on top"
+  strategy:
+    roles:
+      context: server\stream
+      strategy: server\StreamStore
+      impls: [server\fileStore, server\memStore]
+    evidence: ["server/store.go", "server/filestore.go", "server/memstore.go"]
+    note: "storage backend selected by StreamConfig.Storage (file vs memory)"
+  state-machine:
+    roles:
+      context: server\consumer
+      states: [pending, delivered, acked, redelivered]
+    evidence: ["server/consumer.go"]
+    note: "consumer tracks delivered/acknowledged message sequences with redelivery on expiry"
+entities:
+  Stream:
+  - name
+  - subjects
+  - retention
+  - discard
+  - max_msgs
+  - max_bytes
+  - max_age
+  - max_msgs_per_subject
+  - replicas
+  - storage
+  - mirror
+  - sources
+  - sealed
+  - deny_delete
+  - deny_purge
+  Consumer:
+  - name
+  - stream
+  - durable
+  - deliver_policy
+  - ack_policy
+  - filter_subjects
+  - max_deliver
+  - max_ack_pending
+  - max_waiting
+  - rate_limit_bps
+  - inactive_threshold
+states:
+  Stream: "created -> updated -> sealed | deleted"
+  Consumer: "created -> active -> inactive -> deleted"
+permissions:
+  application: [stream_manage, consumer_manage, publish, subscribe]
+  operator: [configure_limits, delete_stream]
+  service_account: [publish, subscribe]
+rules:
+  JET-R01: JetStream must be enabled for an account before streams, consumers, KV buckets or object stores
+    can be created inside it.
+  JET-R02: A stream binds one or more subjects and stores every message published to them; consumers provide
+    at-least-once delivery with acknowledgements.
+  JET-R03: Stream retention is limits (default), interest (message removed once all consumers ack) or
+    workqueue (removed once the first consumer acks).
+  JET-R04: Discard policy old evicts the oldest messages to satisfy limits; discard new rejects incoming
+    messages, optionally per subject.
+  JET-R05: Stream limits cap max messages, max bytes, max age and max messages per subject, with -1 meaning
+    unlimited; storage is file or memory.
+  JET-R06: A stream deduplicates published messages carrying the same Nats-Msg-Id within its duplicate
+    window.
+  JET-R07: A stream replica count ranges from 1 to 5; replicas above 1 require JetStream clustering and
+    Raft groups per asset.
+  JET-R08: A stream can mirror another stream exactly or source from several upstream streams, with optional
+    subject transforms and filters.
+  JET-R09: Stream updates cannot change name or storage type, cannot move retention to or from workqueue,
+    cannot unseal a sealed stream and cannot cancel deny-delete or deny-purge.
+  JET-R10: "Consumer deliver policy selects the start position: all, new only, last, last per
+    subject, or by start time or start sequence."
+  JET-R11: Consumer ack policy is none, all (acking a sequence acks all below) or explicit (default);
+    explicit ack defaults max_ack_pending to 1000 and max_deliver defaults to unlimited (-1).
+  JET-R12: Push consumers deliver to a deliver subject; pull consumers fetch batches with expires or
+    no_wait, and max_waiting bounds queued pull requests.
+  JET-R13: Consumers are durable or ephemeral; ephemeral consumers are deleted after an inactivity
+    threshold that defaults to 5 seconds unless configured otherwise.
+  JET-R14: A consumer can nak a message with a delay to schedule redelivery, term it to stop delivery, or
+    send in-progress flow control; max_deliver caps redeliveries.
+  JET-R15: A KV bucket is a stream named KV_<bucket> whose per-subject limit equals the history depth and
+    whose keys are subjects; an object store is a pair of chunk and metadata streams under $O_<bucket>.
+use_cases:
+  JET-UC01:
+    priority: P1
+    story: Application creates a stream on an order subject and consumes messages reliably
+    rules: [JET-R02, JET-R03, JET-R11]
+    acceptance:
+      - "Given a stream on 'orders.*' with limits retention, when a message is published, then it is stored
+        and delivered to consumers until acked and limits are reached"
+      - "Given an interest-retention stream, when all consumers ack a message, then it is removed"
+  JET-UC02:
+    priority: P1
+    story: Worker pulls a batch of messages and naks one for later redelivery
+    rules: [JET-R12, JET-R14]
+    acceptance:
+      - "Given a pull consumer, when it requests a batch with expires, then up to batch size messages are
+        delivered"
+      - "Given a delivered message, when the consumer naks with a delay, then it is redelivered after the
+        delay"
+  JET-UC03:
+    priority: P1
+    story: Operator replicates a stream across the cluster for fault tolerance
+    rules: [JET-R07, JET-R08]
+    acceptance:
+      - "Given JetStream clustering enabled, when a stream is created with replicas 3, then its Raft group
+        spans 3 peers"
+      - "Given a replica count above 1 on a standalone server, when the stream is created, then the request
+        is rejected"
+  JET-UC04:
+    priority: P2
+    story: Application uses a KV bucket to store per-key latest values with history
+    rules: [JET-R15, JET-R05]
+    acceptance:
+      - "Given a KV bucket, when a key is written twice, then only the latest value is visible by default
+        while history retains prior versions up to the limit"
+edge_cases:
+- Stream created on a subject already captured by another stream in the same account -> JET-R02
+- Consumer created before any message exists with deliver_policy new -> JET-R10
+- Ephemeral consumer idles past inactive_threshold -> JET-R13
+- Max deliver reached on a failing message -> JET-R14
+- KV bucket name colliding with an existing stream -> JET-R15
+- Stream update attempting to change storage from file to memory -> JET-R09
+- Discard new per subject without max msgs per subject -> JET-R04

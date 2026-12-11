@@ -1,0 +1,125 @@
+domain: auth
+prefix: AUT
+summary: Token lifecycle and auth methods userpass, approle and jwt issuing policy-scoped,
+  TTL-bound tokens with renewable, batch, service and orphan types.
+patterns: [factory, plugin-architecture]
+pattern_details:
+  factory:
+    roles:
+      factory: logical.Factory
+      products: [userpass.Factory, approle.Factory, jwt.Factory]
+    evidence: ["sdk/logical/logical.go", "internal/builtin/credential/userpass/backend.go", "internal/builtin/credential/approle/backend.go"]
+    note: "each auth method backend is built through a Factory func registered by name"
+  plugin-architecture:
+    roles:
+      registry: BuiltinRegistry
+      catalog: PluginCatalog
+      hook: mount_table
+    evidence: ["internal/vault/core.go", "internal/vault/plugin_catalog.go"]
+    note: "auth methods and secret engines mount through the builtin registry/plugin catalog"
+entities:
+  Token:
+  - id
+  - policies
+  - ttl
+  - maxTtl
+  - explicitMaxTtl
+  - period
+  - renewable
+  - numUses
+  - type
+  - orphan
+  - displayName
+  - meta
+  - boundCidrs
+  AuthMount:
+  - path
+  - type
+  - defaultLeaseTtl
+  - maxLeaseTtl
+  AppRole:
+  - roleName
+  - bindSecretId
+  - secretIdTtl
+  - secretIdNumUses
+  - secretIdBoundCidrs
+  - tokenPolicies
+  - tokenTtl
+  - tokenMaxTtl
+  - tokenNumUses
+  - tokenPeriod
+  - tokenType
+  SecretId:
+  - accessor
+  - numUses
+  - ttl
+  - cidrList
+  - expirationTime
+states:
+  Token: active -> expired -> revoked
+  SecretId: active -> consumed | expired | revoked
+permissions:
+  admin: [create, read, update, delete, list, renew, revoke, sudo]
+  reader: [read, list]
+  machine_client: [login, renew]
+  system: [maintain]
+  operator: [maintain]
+rules:
+  AUT-R01: Every successful login through an auth method returns a token carrying resolved
+    policies, a TTL, a renewable flag and an optional lease.
+  AUT-R02: Token TTL is bounded by the mount's max lease TTL and the system default and
+    maximum; explicit_max_ttl caps the total lifetime across renewals.
+  AUT-R03: Token types are service (default, revocable), batch (non-revocable,
+    non-renewable, encrypted at rest, cannot register leases) and orphan (no parent link).
+  AUT-R04: A root policy token can only be created by a root parent token, and batch tokens
+    can never carry the root policy.
+  AUT-R05: num_uses decrements on each token use; when it reaches zero the token is scheduled
+    for revocation, and a role's token_num_uses caps any child token's limit.
+  AUT-R06: userpass login bcrypt-verifies the password and returns the same error for unknown
+    user or wrong password; each user carries its own policies, TTL and bound CIDRs.
+  AUT-R07: approle login requires role_id, plus secret_id when bind_secret_id is set; each
+    secret_id has its own TTL, usage limit and bound CIDR list.
+  AUT-R08: A secret_id's CIDR list must be a subset of the role's secret_id_bound_cidrs and
+    login from outside those CIDRs is refused.
+  AUT-R09: When a secret_id's last allowed use succeeds its entry is deleted, so concurrent
+    replays of the same credential fail.
+  AUT-R10: Tokens include the default policy unless no_default_policy is set; token_period
+    yields a non-expiring token that must be renewed periodically.
+  AUT-R11: display_name and meta are stored on the token for audit and are returned by
+    token lookup.
+  AUT-R12: Creating an orphan token (no parent) requires sudo privileges; role-based
+    orphans come from the role's orphan flag.
+use_cases:
+  AUT-UC01:
+    priority: P1
+    story: Application obtains a short-lived token via approle
+    rules: [AUT-R01, AUT-R07, AUT-R08, AUT-R09]
+    acceptance:
+    - Given a role with bind_secret_id, when login presents role_id and a valid secret_id,
+      then a token with the role's policies is issued
+    - Given the secret_id has one use left, when login succeeds, then the secret_id entry is
+      deleted
+    - Given login from an unbound CIDR, when the request arrives, then it is refused
+  AUT-UC02:
+    priority: P1
+    story: Admin issues constrained service tokens
+    rules: [AUT-R02, AUT-R04, AUT-R05, AUT-R10]
+    acceptance:
+    - Given explicit_max_ttl set, when renewals exceed it, then the token cannot renew
+      further
+    - Given a non-root parent, when a root-policy token is requested, then it is refused
+    - Given num_uses 1, when the token is used once, then it is revoked
+  AUT-UC03:
+    priority: P2
+    story: User logs in with username and password
+    rules: [AUT-R06]
+    acceptance:
+    - Given a valid user entry, when login presents the right password, then a token with
+      the user's policies is issued
+    - Given a wrong password or unknown user, when login is attempted, then the same invalid
+      credentials error is returned
+edge_cases:
+- Batch token renewal or revocation attempt -> AUT-R03
+- Root token creation by non-root parent -> AUT-R04
+- Secret_id replay after last use -> AUT-R09
+- Orphan token creation without sudo -> AUT-R12

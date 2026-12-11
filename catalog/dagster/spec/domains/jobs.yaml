@@ -1,0 +1,85 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: jobs
+prefix: JOB
+summary: Jobs, graphs and ops that define executable units, run configuration and resource injection, step execution ordering, retries and the run status lifecycle.
+patterns: [state-machine, strategy, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      states: DagsterRunStatus
+      entity: DagsterRun
+      groups: [ACTIVE_RUN_STATUSES, NON_ACTIVE_RUN_STATUSES, FINISHED_STATUSES, CANCELABLE_RUN_STATUSES]
+    evidence: ["python_modules/dagster/dagster/_core/storage/dagster_run.py"]
+    note: "QUEUED->NOT_STARTED->STARTING->STARTED->SUCCESS|FAILURE plus CANCELING->CANCELED, MANAGED and SUSPENDED; status sets drive concurrency and cancel rules"
+  strategy:
+    roles:
+      strategy: [Executor, RunLauncher, RunCoordinator]
+      impls: [InProcessExecutor, MultiprocessExecutor, StepDelegatingExecutor, DefaultRunLauncher, QueuedRunCoordinator]
+    evidence: ["python_modules/dagster/dagster/_core/executor/base.py", "python_modules/dagster/dagster/_core/launcher/base.py", "python_modules/dagster/dagster/_core/run_coordinator/queued_run_coordinator.py"]
+    note: "execution substrate is swappable per deployment through ConfigurableClass implementations"
+  embedded-queue:
+    roles:
+      queue: QueuedRunCoordinator
+      worker: QueuedRunCoordinatorDaemon
+    evidence: ["python_modules/dagster/dagster/_daemon/run_coordinator/queued_run_coordinator_daemon.py", "python_modules/dagster/dagster/_core/run_coordinator/queued_run_coordinator.py"]
+    note: "runs dequeue in the dagster-daemon process respecting tag-based concurrency limits"
+entities:
+  Job: [name, graph_def, config_mapping, tags, op_selection]
+  Graph: [name, dependency_structure, input_defs, output_defs]
+  Op: [name, compute_fn, input_defs, output_defs, retry_policy, hooks, required_resource_keys]
+  Step: [key, op, inputs, outputs, status]
+  Run: [run_id, job_name, status, run_config, tags, ops, assets]
+  Resource: [key, resource_fn, config_schema, required]
+  Hook: [name, hook_fn, target]
+states:
+  Run: "not_started -> queued -> starting -> started -> success | failure | canceled | canceling"
+  Step: "pending -> started -> success | failure | skipped"
+permissions:
+  engineer: [define_job, define_op, define_graph, attach_resource, attach_hook, set_retry_policy]
+  operator: [launch_run, launch_backfill, cancel_run, view_run_status]
+rules:
+  JOB-R01: A job is a named executable unit composed of ops and graphs; execution resolves the job's dependency structure into a set of steps ordered by data dependencies.
+  JOB-R02: Steps execute only after every upstream step they depend on has succeeded; a step whose upstream step failed or was skipped is itself marked skipped.
+  JOB-R03: Run config is validated against the job's config schema before execution; a run request with invalid config is rejected instead of launched.
+  JOB-R04: Resources are injected into ops by key; every required resource must be bound at definition or launch time, otherwise the definition is invalid.
+  JOB-R05: A retry policy defines max retries, delay and optional backoff/jitter per op; a failed step is retried up to that limit before the step is marked failed.
+  JOB-R06: Hooks declared on an op or job run when the target completes; success hooks fire on success and failure hooks fire on failure.
+  JOB-R07: A graph composes ops into a reusable dependency structure and can be nested inside jobs and other graphs.
+  JOB-R08: Runs carry tags and run config; tags such as partition and job selectors are recorded on the run and influence step behavior.
+  JOB-R09: A run transitions through not_started, queued, starting, started and then a terminal status of success, failure or canceled; canceling is the intermediate state before canceled.
+  JOB-R10: Canceling a started run marks it canceling and the executor terminates in-flight steps; already completed steps keep their events.
+  JOB-R11: A job can be derived implicitly from an asset selection, in which case its steps are the assets needed to materialize the selection.
+  JOB-R12: Steps with no data dependency between them may execute concurrently when the executor supports parallelism.
+  JOB-R13: Op outputs feed downstream inputs by name; a step with unsatisfied required inputs cannot be scheduled.
+use_cases:
+  JOB-UC01:
+    priority: P1
+    story: Engineer defines a job chaining ops with data dependencies
+    rules: [JOB-R01, JOB-R02, JOB-R07, JOB-R13]
+    acceptance:
+      - "Given ops A, B and C where B depends on A and C depends on B, when the job runs, then execution order is A then B then C"
+      - "Given A fails, when the run continues, then B and C are marked skipped and the run ends in failure"
+  JOB-UC02:
+    priority: P1
+    story: Operator launches a run and observes its status lifecycle
+    rules: [JOB-R09]
+    acceptance:
+      - "Given a launched run, when execution starts, then status moves to started and finally to success or failure"
+  JOB-UC03:
+    priority: P1
+    story: Step retries per retry policy before failing the run
+    rules: [JOB-R05, JOB-R02]
+    acceptance:
+      - "Given an op with max_retries 2 that fails once then succeeds, when the step runs, then it succeeds after one retry"
+      - "Given an op with max_retries 1 that always fails, when the step runs, then the run ends in failure"
+  JOB-UC04:
+    priority: P2
+    story: Invalid run config is rejected at launch
+    rules: [JOB-R03]
+    acceptance:
+      - "Given a job whose config schema requires field x, when a run is launched without x, then the launch is rejected"
+edge_cases:
+  - "Two ops produce the same output name in one graph -> JOB-R01"
+  - "Cancel requested while steps are mid-flight -> JOB-R10"
+  - "Downstream op input has no matching upstream output -> JOB-R13"

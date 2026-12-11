@@ -1,0 +1,111 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go (single binary: web server, API, federation and CLI moderation)"
+  orm: "GORM over SQLite (default), PostgreSQL or MySQL configured at startup"
+  web: "server-rendered templates plus JSON API for the pad/draft editor"
+  federation: "ActivityPub: each collection is an actor with a keypair; follows, likes and post activities go to follower inboxes"
+  auth: "session cookies for browsers, one-time and sudo access tokens for API clients, invite-gated registration"
+decisions:
+  D01:
+    decision: "Single Go binary with a pluggable SQL dialect instead of per-engine code paths or a microservice split"
+    because: "ACC/PUB rules describe one schema and request flow; constraints.infra_allowed lists only the binary plus an optional database, and size S keeps the surface minimal"
+    rejected: "Separate federation worker service or per-dialect forks of business logic"
+    accepted_loss: "Federation deliveries run synchronously in the request path (NF04), so slow remote inboxes add latency"
+    revisit_when: "Delivery volume makes synchronous federation a measurable bottleneck"
+  D02:
+    decision: "Federation is optional per instance: a private instance never federates"
+    because: "ACC-R14 and NF04 restrict outbound deliveries to enabled, non-private instances, letting self-hosters run a closed blog without ActivityPub"
+    rejected: "Mandatory federation for every deployment"
+    accepted_loss: "Private instances lose fediverse reachability entirely"
+    revisit_when: "Operators need federation without public discoverability"
+  D03:
+    decision: "Anonymous posts are first-class drafts authorized by a 32-char modify token until claimed"
+    because: "PUB-R10/R11 let visitors write without accounts and claim later by id+token pairs, keeping registration friction low"
+    rejected: "Requiring an account before any post can be created"
+    accepted_loss: "Token theft before claiming allows hijacking the draft"
+    revisit_when: "Abuse reports show token-guessing or claim races in practice"
+data_model:
+  User:
+    fields: [id, username, password_hash, email, created, status]
+    relations:
+      - {to: Collection, kind: one-to-many, via: owner_id}
+      - {to: AccessToken, kind: one-to-many, via: user_id}
+      - {to: UserInvite, kind: one-to-many, via: owner_id}
+      - {to: Post, kind: one-to-many, via: owner_id}
+  AccessToken:
+    fields: [token, user_id, one_time, sudo, expires, created]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  UserInvite:
+    fields: [id, owner_id, max_uses, created, expires, inactive]
+    relations:
+      - {to: User, kind: many-to-one, via: owner_id}
+  RemoteUser:
+    fields: [id, actor_id, inbox, shared_inbox, url, created]
+    relations:
+      - {to: RemoteFollow, kind: one-to-many, via: remote_user_id}
+  RemoteFollow:
+    fields: [collection_id, remote_user_id, created]
+    relations:
+      - {to: Collection, kind: many-to-one, via: collection_id}
+      - {to: RemoteUser, kind: many-to-one, via: remote_user_id}
+  Collection:
+    fields: [id, alias, title, description, style_sheet, script, format, privacy, owner_id, view_count]
+    relations:
+      - {to: User, kind: many-to-one, via: owner_id}
+      - {to: Post, kind: one-to-many, via: collection_id}
+      - {to: CollectionPassword, kind: one-to-one, via: collection_id}
+      - {to: RemoteFollow, kind: one-to-many, via: collection_id}
+  Post:
+    fields: [id, slug, modify_token, text_appearance, language, rtl, privacy, owner_id, collection_id, pinned_position, created, updated, view_count, title, content]
+    relations:
+      - {to: Collection, kind: many-to-one, via: collection_id}
+      - {to: User, kind: many-to-one, via: owner_id}
+  CollectionPassword:
+    fields: [collection_id, password_hash]
+    relations:
+      - {to: Collection, kind: many-to-one, via: collection_id}
+contracts:
+  publishing_api:
+    kind: http
+    producer: registered_users
+    consumers: publishing
+    idempotency: "duplicate slugs retry once with a generated unique slug; scheduled future posts stay out of listings until their date (PUB-R06, PUB-R09)"
+    rules: [PUB-R01, PUB-R02, PUB-R04, PUB-R05, PUB-R06, PUB-R07, PUB-R09, PUB-R12, PUB-R13, PUB-R14]
+  anonymous_post_claim:
+    kind: http
+    producer: site_visitors
+    consumers: publishing
+    idempotency: "claiming submits id+modify_token pairs; once owned, token access is refused and only the owner may update or delete (PUB-R10, PUB-R11)"
+    rules: [PUB-R10, PUB-R11, PUB-R15]
+  auth_session:
+    kind: http
+    producer: site_visitors
+    consumers: accounts
+    idempotency: "password login throttled to one attempt per 3s per username; expired or one-time tokens are rejected (ACC-R09, ACC-R10)"
+    rules: [ACC-R08, ACC-R09, ACC-R10, ACC-R11]
+  federation_delivery:
+    kind: event
+    producer: publishing
+    consumers: remote_instances
+    idempotency: "create/update/delete activities are POSTed once per follower inbox; scheduled future posts are excluded until published (ACC-R15)"
+    on_failure: "delivery is synchronous (NF04): a failed POST returns an error and the activity is not queued for later retry"
+    rules: [ACC-R14, ACC-R15, PUB-R09, PUB-R14]
+  federation_inbox:
+    kind: http
+    producer: remote_instances
+    consumers: accounts
+    idempotency: "inbound Follow is answered with Accept and stored as a RemoteFollow linking remote user to collection; repeats are idempotent per actor (ACC-R14)"
+    on_failure: "invalid or unsigned activities are rejected; federation only runs when enabled and the instance is not private (ACC-R14)"
+    rules: [ACC-R14, ACC-R15]
+external:
+  - site_visitors
+  - registered_users
+  - remote_instances
+  - smtp_server
+  - oauth_providers
+structure:
+  - "cmd/writefreely/: main binary and admin CLI"
+  - "controllers/: HTTP handlers for web, API, pad and federation inboxes"
+  - "models/: GORM entities and database access"
+  - "templates/: server-rendered pages"

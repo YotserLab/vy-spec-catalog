@@ -1,0 +1,208 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Python 3 / Django 3.2 + Django REST Framework monolith; plugins (learn, coach, facility) extend core via viewsets and frontend modules"
+  sync: "morango 0.8 sync framework exchanging facility and content data between peer Kolibri devices and a central server"
+  database: "embedded SQLite by default (separate content database for channel trees) with optional PostgreSQL; django-mptt for content trees"
+  frontend: "Vue.js 2.7 single-page app in packages/kolibri and packages/kolibri-common"
+  content: "versioned channel zips imported/exported over HTTP; files fetched on demand via content requests"
+decisions:
+  D01:
+    decision: "Keep the whole platform offline-capable on a single device with asynchronous peer sync via morango sessions"
+    because: "NF01 requires full function without connectivity; FLT rules schedule sync through SyncQueue and per-user sync status"
+    rejected: "a client-server-only architecture that requires a central backend for every operation"
+    accepted_loss: "conflict handling and ordering are delegated to morango's session protocol rather than custom logic"
+    revisit_when: "sync scale exceeds what a single SQLite device can merge"
+  D02:
+    decision: "Partition every facility-scoped model by a dataset foreign key"
+    because: "NF05 requires facility datasets to bound permissions and morango sync partitions per facility"
+    rejected: "a single global namespace with facility ids only on users"
+    accepted_loss: "every facility query must filter by dataset, adding join cost"
+    revisit_when: "a deployment mode without facility boundaries is supported"
+  D03:
+    decision: "Store content as MPTT trees of ContentNode rows per channel with UUID primary keys and morango source ids"
+    because: "CNT rules require efficient subtree operations and deterministic cross-device merge of content metadata"
+    rejected: "nested JSON documents or per-file rows without tree structure"
+    accepted_loss: "tree rebuilds on channel import are batch operations that temporarily lock large subtrees"
+    revisit_when: "channel sizes outgrow batched MPTT rebuild performance"
+  D04:
+    decision: "Fetch content files on demand through content requests instead of syncing binaries with metadata"
+    because: "FLT-R10 keeps metadata sync small while CNT-R09 tracks file acquisition separately"
+    rejected: "eager replication of all channel files to every device"
+    accepted_loss: "learners may wait for file downloads after assignment"
+    revisit_when: "pre-fetch or delta file sync becomes a product requirement"
+data_model:
+  FacilityUser:
+    fields: [id, username, full_name, facility_id, dataset_id, gender, birth_year, id_number, date_joined, date_deleted, last_login, password, picture_password]
+    relations:
+      - {to: FacilityDataset, kind: many-to-one, via: dataset_id}
+      - {to: Membership, kind: one-to-many, via: id}
+      - {to: Role, kind: one-to-many, via: id}
+      - {to: ContentSessionLog, kind: one-to-many, via: id}
+      - {to: ContentSummaryLog, kind: one-to-many, via: id}
+      - {to: MasteryLog, kind: one-to-many, via: id}
+      - {to: AttemptLog, kind: one-to-many, via: id}
+      - {to: UserSessionLog, kind: one-to-many, via: id}
+      - {to: UserSyncStatus, kind: one-to-many, via: id}
+      - {to: LessonAssignment, kind: one-to-many, via: id}
+  FacilityDataset:
+    fields: [preset, learner_can_edit_password, learner_can_login_with_no_password, picture_password_settings]
+    relations:
+      - {to: Collection, kind: one-to-many, via: dataset_id}
+      - {to: ContentRequest, kind: one-to-many, via: id}
+      - {to: FacilityUser, kind: one-to-many, via: dataset_id}
+  Collection:
+    fields: [id, name, kind, parent_id, dataset_id]
+    relations:
+      - {to: Collection, kind: many-to-one, via: parent_id}
+      - {to: FacilityDataset, kind: many-to-one, via: dataset_id}
+      - {to: Membership, kind: one-to-many, via: id}
+      - {to: Role, kind: one-to-many, via: id}
+      - {to: Lesson, kind: one-to-many, via: id}
+      - {to: CourseSession, kind: one-to-many, via: id}
+      - {to: LessonAssignment, kind: one-to-many, via: id}
+      - {to: CourseSessionAssignment, kind: one-to-many, via: id}
+  Membership:
+    fields: [user_id, collection_id]
+    relations:
+      - {to: FacilityUser, kind: many-to-one, via: user_id}
+      - {to: Collection, kind: many-to-one, via: collection_id}
+  Role:
+    fields: [user_id, collection_id, kind]
+    relations:
+      - {to: FacilityUser, kind: many-to-one, via: user_id}
+      - {to: Collection, kind: many-to-one, via: collection_id}
+  ContentNode:
+    fields: [id, parent_id, tree_id, lft, rght, title, kind, content_id, channel_id, description, duration, available, sort_order, coach_content, options]
+    relations:
+      - {to: ContentNode, kind: many-to-one, via: parent_id}
+      - {to: ChannelMetadata, kind: many-to-one, via: channel_id}
+      - {to: File, kind: one-to-many, via: id}
+      - {to: ContentRequest, kind: one-to-many, via: id}
+  ChannelMetadata:
+    fields: [id, name, version, min_schema_version, root_id, public, partial, library]
+    relations:
+      - {to: ContentNode, kind: many-to-one, via: root_id}
+  File:
+    fields: [id, contentnode_id, local_file_id, preset, supplementary, thumbnail, priority]
+    relations:
+      - {to: ContentNode, kind: many-to-one, via: contentnode_id}
+      - {to: LocalFile, kind: many-to-one, via: local_file_id}
+  LocalFile:
+    fields: [id, extension, available, file_size, upstream_url]
+  ContentRequest:
+    fields: [id, facility_id, type, reason, status, priority, contentnode_id, channel_version]
+    relations:
+      - {to: FacilityDataset, kind: many-to-one, via: facility_id}
+      - {to: ContentNode, kind: many-to-one, via: contentnode_id}
+  DeviceSettings:
+    fields: [id, default_facility_id, landing_page, allow_guest_access, allow_peer_unlisted_channel_import, allow_learner_unassigned_resource_access, subset_of_users_device, name]
+    relations:
+      - {to: FacilityDataset, kind: many-to-one, via: default_facility_id}
+      - {to: PinnedDevice, kind: one-to-many, via: id}
+  NetworkLocation:
+    fields: [id, type, base_url, connection_status, last_checked]
+    relations:
+      - {to: PinnedDevice, kind: one-to-many, via: id}
+  PinnedDevice:
+    fields: [id, network_location_id]
+    relations:
+      - {to: NetworkLocation, kind: many-to-one, via: network_location_id}
+  SyncQueue:
+    fields: [id, status, keep_alive, last_sync, next_attempt, attempt_count, time_to_attempt]
+    relations:
+      - {to: UserSyncStatus, kind: one-to-many, via: sync_session_id}
+  UserSyncStatus:
+    fields: [user_id, status, sync_session_id]
+    relations:
+      - {to: FacilityUser, kind: many-to-one, via: user_id}
+      - {to: SyncQueue, kind: many-to-one, via: sync_session_id}
+  Lesson:
+    fields: [id, title, description, resources, is_active, collection_id, created_by]
+    relations:
+      - {to: Collection, kind: many-to-one, via: collection_id}
+      - {to: FacilityUser, kind: many-to-one, via: created_by}
+      - {to: LessonAssignment, kind: one-to-many, via: id}
+  LessonAssignment:
+    fields: [id, lesson_id, collection_id, user_id, assigned_by]
+    relations:
+      - {to: Lesson, kind: many-to-one, via: lesson_id}
+      - {to: Collection, kind: many-to-one, via: collection_id}
+      - {to: FacilityUser, kind: many-to-one, via: user_id}
+      - {to: FacilityUser, kind: many-to-one, via: assigned_by}
+  CourseSession:
+    fields: [id, title, description, is_active, collection_id, created_by, channel_version]
+    relations:
+      - {to: Collection, kind: many-to-one, via: collection_id}
+      - {to: FacilityUser, kind: many-to-one, via: created_by}
+      - {to: CourseSessionAssignment, kind: one-to-many, via: id}
+  CourseSessionAssignment:
+    fields: [id, course_session_id, collection_id, assigned_by]
+    relations:
+      - {to: CourseSession, kind: many-to-one, via: course_session_id}
+      - {to: Collection, kind: many-to-one, via: collection_id}
+      - {to: FacilityUser, kind: many-to-one, via: assigned_by}
+  ContentSessionLog:
+    fields: [user_id, content_id, channel_id, start_timestamp, end_timestamp, time_spent, progress, kind]
+    relations:
+      - {to: FacilityUser, kind: many-to-one, via: user_id}
+      - {to: ContentNode, kind: many-to-one, via: content_id}
+      - {to: ChannelMetadata, kind: many-to-one, via: channel_id}
+      - {to: AttemptLog, kind: one-to-many, via: id}
+  ContentSummaryLog:
+    fields: [user_id, content_id, channel_id, start_timestamp, end_timestamp, completion_timestamp, time_spent, progress]
+    relations:
+      - {to: FacilityUser, kind: many-to-one, via: user_id}
+      - {to: ContentNode, kind: many-to-one, via: content_id}
+      - {to: ChannelMetadata, kind: many-to-one, via: channel_id}
+      - {to: MasteryLog, kind: one-to-many, via: summarylog_id}
+  MasteryLog:
+    fields: [user_id, summarylog_id, mastery_criterion, mastery_level, complete, time_spent]
+    relations:
+      - {to: FacilityUser, kind: many-to-one, via: user_id}
+      - {to: ContentSummaryLog, kind: many-to-one, via: summarylog_id}
+      - {to: AttemptLog, kind: one-to-many, via: masterylog_id}
+  AttemptLog:
+    fields: [user_id, item, masterylog_id, sessionlog_id, correct, hinted, complete, error]
+    relations:
+      - {to: FacilityUser, kind: many-to-one, via: user_id}
+      - {to: MasteryLog, kind: many-to-one, via: masterylog_id}
+      - {to: ContentSessionLog, kind: many-to-one, via: sessionlog_id}
+  UserSessionLog:
+    fields: [user_id, start_timestamp, last_interaction_timestamp, device_info]
+    relations:
+      - {to: FacilityUser, kind: many-to-one, via: user_id}
+contracts:
+  kolibri-rest-api:
+    kind: http
+    producer: content
+    consumers: ["Kolibri client apps", "peer Kolibri devices"]
+    idempotency: "na: DRF viewsets are request/response; mutations validate per call"
+    rules: "CNT-R01 CNT-R06 USR-R01 COL-R01 LES-R01 PRG-R01"
+  morango-device-sync:
+    kind: event
+    producer: fleet-sync
+    consumers: ["peer Kolibri devices"]
+    idempotency: "morango sessions queue changes per model partition; replayed batches deduplicate by source id"
+    on_failure: "failed sessions stay queued in SyncQueue with attempt_count/next_attempt backoff until keep_alive expires"
+    rules: "FLT-R04 FLT-R05 FLT-R06 FLT-R07 FLT-R08"
+  channel-import-export:
+    kind: http
+    producer: content
+    consumers: ["content portal", "peer Kolibri devices"]
+    idempotency: "channel zips carry a schema version; re-import rebuilds the node tree deterministically"
+    rules: "CNT-R05 CNT-R06 CNT-R07 CNT-R10"
+  content-file-fetch:
+    kind: http
+    producer: content
+    consumers: ["learner devices"]
+    idempotency: "files are content-addressed by channel version; repeated fetches return the same bytes"
+    rules: "FLT-R10 CNT-R09 CNT-R11"
+  progress-export:
+    kind: job
+    producer: progress
+    consumers: ["facility admin exports"]
+    idempotency: "CSV exports are generated from stored logs; regenerating produces the same filtered dataset"
+    on_failure: "the GenerateCSVLogRequest record keeps the job retryable instead of losing the request"
+    rules: "PRG-R09 PRG-R10"
+external: ["Kolibri client apps", "peer Kolibri devices", "content portal", "learner devices", "facility admin exports"]
+structure: "kolibri/core (auth, content, device, lessons, tasks), kolibri/plugins/* (learn, coach, facility), packages/kolibri* Vue frontend, python_packages for workspace deps"

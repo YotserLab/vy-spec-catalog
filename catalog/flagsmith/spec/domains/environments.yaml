@@ -1,0 +1,81 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per line, no repeating another rule.
+domain: environments
+prefix: ENV
+summary: Environments within a project holding flag states, API keys, SDK document endpoint and cloning.
+patterns: [cache, prototype, adapter, observer]
+pattern_details:
+  cache:
+    roles:
+      caches: [environment_cache, environment_document_cache, environment_segments_cache, bad_environments_cache]
+      accessors: [Environment.get_from_cache, Environment.write_environment_documents, Environment.clear_environment_cache]
+    evidence: ["api/environments/models.py", "api/environments/authentication.py"]
+    note: "Django caches memoize environments and SDK documents keyed by api_key; invalidated on save/delete hooks"
+  prototype:
+    roles:
+      template: Environment
+      cloner: Environment.clone
+    evidence: ["api/environments/models.py", "api/environments/tasks.py"]
+    note: "Environment.clone deepcopies configuration and feature states under a new api_key, optionally async"
+  adapter:
+    roles:
+      adapter: [DynamoEnvironmentWrapper, DynamoEnvironmentV2Wrapper, DynamoEnvironmentAPIKeyWrapper, DynamoIdentityWrapper]
+      adaptee: [Environment, EnvironmentAPIKey, Identity]
+      target: "DynamoDB document schema"
+    evidence: ["api/environments/dynamodb/wrappers/environment_wrapper.py", "api/environments/dynamodb/wrappers/base.py", "api/environments/dynamodb/wrappers/environment_api_key_wrapper.py", "api/environments/dynamodb/wrappers/identity_wrapper.py"]
+    note: "BaseDynamoEnvironmentWrapper subclasses adapt ORM environments, API keys and identities to DynamoDB documents for edge SDK reads"
+  observer:
+    roles:
+      subject: Environment
+      listeners: [create_feature_states, clear_environment_cache, update_environment_document_cache, delete_from_dynamo, delete_environment_document_from_cache, enable_v2_versioning]
+    evidence: ["api/environments/models.py"]
+    note: "django-lifecycle @hook AFTER_CREATE/AFTER_UPDATE/AFTER_DELETE keep flag states, caches and Dynamo in sync"
+entities:
+  Environment: [id, projectId, name, apiKey, uuid, minimumChangeRequestApprovals, allowClientTraits, hideDisabledFlags, hideSensitiveData, useV2FeatureVersioning, useIdentityCompositeKeyForHashing, isCreating, firstEvaluatedAt, updatedAt]
+  EnvironmentAPIKey: [id, environmentId, key, name, expiresAt, active, createdAt]
+  Webhook: [id, environmentId, url, secret, enabled, triggers]
+states:
+  EnvironmentAPIKey: "active -> expired (expires_at) | deactivated"
+  Environment: "created -> evaluated (first_evaluated_at set on first SDK call)"
+permissions:
+  organisation_admin: [read, write, admin]
+  organisation_user: [read, write]
+  sdk_client: [read_document]
+rules:
+  ENV-R01: An environment belongs to a project and has a unique api_key used by SDKs and the X-Environment-Key header.
+  ENV-R02: Server-side API keys (EnvironmentAPIKey, prefix ser.) can be created per environment with optional expiry and an active flag.
+  ENV-R03: Cloning an environment copies its configuration and feature states under a new name and new api_key, optionally asynchronously.
+  ENV-R04: The SDK environment document endpoint requires a valid environment key and returns flags plus metadata with a Last-Modified style updated-at header.
+  ENV-R05: allow_client_traits=false prevents client-side SDKs from writing traits for that environment.
+  ENV-R06: hide_disabled_flags removes disabled flags from SDK responses to reduce payload size.
+  ENV-R07: hide_sensitive_data strips sensitive fields from documents served to clients.
+  ENV-R08: minimum_change_request_approvals on the environment overrides the project default for change request approval counts; null means no requirement.
+  ENV-R09: use_v2_feature_versioning switches state comparison from live_from/version to published EnvironmentFeatureVersion ordering.
+  ENV-R10: use_identity_composite_key_for_hashing changes identity bucketing keys for multivariate hashing consistency.
+  ENV-R11: Webhooks attach to an environment with a URL, optional HMAC secret and enabled flag, triggered by flag lifecycle events.
+  ENV-R12: An environment records first_evaluated_at and first_evaluated_sdk_label on first SDK evaluation for adoption analytics.
+  ENV-R13: Environment names are not required unique per project; the api_key is the unique identifier.
+use_cases:
+  ENV-UC01:
+    priority: P1
+    story: Admin clones production environment to staging with all flag states
+    rules: [ENV-R03, ENV-R01]
+    acceptance:
+      - "Given a production environment, when cloned as 'staging', then a new environment exists with copied feature states and a distinct api_key"
+  ENV-UC02:
+    priority: P1
+    story: SDK fetches the environment document for local evaluation
+    rules: [ENV-R04, ENV-R06, ENV-R07]
+    acceptance:
+      - "Given a valid server key, when GET /environment-document is called, then the full flag document is returned with an updated-at header"
+      - "Given hide_disabled_flags enabled, when the document is served, then disabled flags are omitted"
+  ENV-UC03:
+    priority: P2
+    story: Admin issues a read-only server key for a backend service
+    rules: [ENV-R02]
+    acceptance:
+      - "Given an environment, when a ser. key is created with expires_at, then it authenticates until expiry or deactivation"
+edge_cases:
+  - "Clone while async -> ENV-R03"
+  - "Expired API key -> ENV-R02"
+  - "Client traits on disallowed env -> ENV-R05"

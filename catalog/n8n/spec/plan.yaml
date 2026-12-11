@@ -1,0 +1,154 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language_runtime: TypeScript on Node.js
+  datastore: SQLite, PostgreSQL or MySQL depending on deployment size
+  execution_storage: database, filesystem, S3 or Azure Blob for payloads
+  triggers: webhook, schedule and polling triggers inside the main process
+  scaling: single process, or queue mode with dedicated workers over Redis
+decisions:
+  D01:
+    decision: TypeScript monorepo with a CLI package hosting the server, workers and workers UI
+    because: upstream n8n is a pnpm workspace where packages/cli carries the runtime
+    rejected: separate repositories per concern
+    accepted_loss: one release train couples server, UI and nodes together
+    revisit_when: a component needs an independent release cadence
+  D02:
+    decision: workflows as versioned node graphs executed by a graph engine
+    because: WKF and TRG rules require publish/unpublish, versioning and trigger activation over stored graphs
+    rejected: imperative script-style automations without a graph model
+    accepted_loss: the engine must interpret node types and expressions at runtime
+    revisit_when: typed compiled workflows become the primary authoring model
+  D03:
+    decision: publication and trigger registration are split by a durable outbox handoff
+    because: NF03 requires a published version to be durable before asynchronous registration completes
+    rejected: registering triggers inside the publication transaction
+    accepted_loss: a brief window where a version is published but triggers are not yet active
+    revisit_when: trigger registration can be made synchronous without hurting publish latency
+  D04:
+    decision: execution payloads may be offloaded to filesystem or object storage
+    because: NF04 keeps execution rows queryable while large payloads leave the database
+    rejected: storing all payloads inline in the database
+    accepted_loss: two storage systems must be kept consistent on writes
+    revisit_when: payload sizes stay small enough that database storage is simpler
+  D05:
+    decision: queue mode runs workers over Redis when horizontal execution scaling is needed
+    because: constraints.infra_allowed lists Redis plus worker processes as the sanctioned scale-out path
+    rejected: shared-nothing multi-instance without a broker
+    accepted_loss: queue mode adds operational components that single-process mode avoids
+    revisit_when: a single process meets throughput targets for the deployment
+
+data_model:
+  Workflow:
+    fields: [id, name, description, nodes, connections, settings, staticData, pinData, versionId, activeVersionId, versionCounter, triggerCount, isArchived, parentFolderId, createdAt, updatedAt]
+    relations:
+      - {to: WorkflowVersion, kind: many-to-one, via: activeVersionId}
+  WorkflowVersion:
+    fields: [workflowId, versionId, nodes, connections, settings, authors, autosaved, createdAt]
+    relations:
+      - {to: Workflow, kind: many-to-one, via: workflowId}
+  Project:
+    fields: [id, type, name]
+  SharedWorkflow:
+    fields: [workflowId, projectId, role]
+    relations:
+      - {to: Workflow, kind: many-to-one, via: workflowId}
+      - {to: Project, kind: many-to-one, via: projectId}
+  TriggerNode:
+    fields: [id, name, type, typeVersion, disabled, parameters, webhookId]
+  WebhookEndpoint:
+    fields: [workflowId, webhookPath, method, node, webhookId, pathLength]
+    relations:
+      - {to: Workflow, kind: many-to-one, via: workflowId}
+  PublicationTriggerStatus:
+    fields: [workflowId, nodeId, versionId, status, triggerKind, errorMessage]
+    relations:
+      - {to: Workflow, kind: many-to-one, via: workflowId}
+      - {to: WorkflowVersion, kind: many-to-one, via: versionId}
+  ScheduledJob:
+    fields: [id, name, ownerType, ownerId, ownerMemberId, taskType, payload, cronExpression, timezone, enabled, nextRunAt, maxAttempts, timeoutSeconds, misfirePolicy]
+  PollerState:
+    fields: [workflowId, nodeId, cursor, consecutiveErrors, backoffUntil]
+    relations:
+      - {to: Workflow, kind: many-to-one, via: workflowId}
+  Credential:
+    fields: [id, name, description, data, type, isManaged, isGlobal, isResolvable, resolvableAllowFallback, resolverId, usageScope, pendingAuthorizationExpiresAt, createdAt, updatedAt]
+    relations:
+      - {to: CredentialType, kind: many-to-one, via: type}
+  SharedCredential:
+    fields: [credentialId, projectId, role]
+    relations:
+      - {to: Credential, kind: many-to-one, via: credentialId}
+      - {to: Project, kind: many-to-one, via: projectId}
+  CredentialType:
+    fields: [name, displayName, properties, extends, test, authenticate]
+    relations:
+      - {to: CredentialType, kind: many-to-one, via: extends}
+  InstanceCredentialAssignment:
+    fields: [credentialId, credentialUseId]
+    relations:
+      - {to: Credential, kind: many-to-one, via: credentialId}
+  Execution:
+    fields: [id, mode, status, createdAt, startedAt, stoppedAt, deletedAt, workflowId, workflowVersionId, waitTill, retryOf, retrySuccessId, deduplicationKey, storedAt, jsonSizeBytes, binaryDataSizeBytes, resumeAttempts, usedPrivateCredentials]
+    relations:
+      - {to: Workflow, kind: many-to-one, via: workflowId}
+      - {to: WorkflowVersion, kind: many-to-one, via: workflowVersionId}
+      - {to: Execution, kind: many-to-one, via: retryOf}
+      - {to: Execution, kind: many-to-one, via: retrySuccessId}
+  ExecutionData:
+    fields: [executionId, data, workflowData]
+    relations:
+      - {to: Execution, kind: one-to-one, via: executionId}
+  ExecutionAnnotation:
+    fields: [executionId, vote, tags, note]
+    relations:
+      - {to: Execution, kind: many-to-one, via: executionId}
+  BinaryDataSize:
+    fields: [jsonSizeBytes, binaryDataSizeBytes]
+
+contracts:
+  workflow_api:
+    kind: http
+    producer: api_client
+    consumers: [workflows]
+    idempotency: "na: REST calls use optimistic checksums such as expectedChecksum per WKF-R06"
+    rules: [WKF-R01, WKF-R04, WKF-R06, WKF-R12]
+  webhook_endpoint:
+    kind: http
+    producer: webhook_caller
+    consumers: [triggers]
+    idempotency: deduplicationKey on executions prevents duplicate runs per EXE-R09
+    rules: [TRG-R05, TRG-R06, TRG-R07, TRG-R08, EXE-R09]
+  schedule_dispatch:
+    kind: job
+    producer: triggers
+    consumers: [executions]
+    idempotency: scheduled occurrences deduplicate on workflowId, nodeId and schedule key per TRG-R09
+    on_failure: misfire and retry policies with maxAttempts and timeoutSeconds bound failures per TRG-R10 and TRG-R14
+    rules: [TRG-R09, TRG-R10, TRG-R14, EXE-R03]
+  poll_trigger:
+    kind: job
+    producer: triggers
+    consumers: [executions]
+    idempotency: "na: poll triggers deliberately carry no deduplication key per TRG-R11"
+    on_failure: consecutive errors trigger exponential backoff until backoffUntil per TRG-R12 and TRG-R13
+    rules: [TRG-R11, TRG-R12, TRG-R13]
+  node_api_calls:
+    kind: http
+    producer: credentials
+    consumers: [external_api]
+    idempotency: "na: each node decides its own idempotency against the target API"
+    rules: [CRD-R04, CRD-R15, EXE-R07]
+  execution_api:
+    kind: http
+    producer: api_client
+    consumers: [executions]
+    idempotency: retry creates a new root execution linked by retryOf per EXE-R06
+    rules: [EXE-R01, EXE-R05, EXE-R06, EXE-R09, EXE-R12]
+
+external: [api_client, webhook_caller, external_api]
+structure:
+  - packages/cli (server, workers, editor backend)
+  - packages/core (workflow engine and execution lifecycle)
+  - packages/workflow (workflow model and helpers)
+  - packages/nodes-base (node definitions)
+  - packages/@n8n (frontend and UI packages)

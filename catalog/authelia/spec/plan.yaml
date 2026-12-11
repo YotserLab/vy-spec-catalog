@@ -1,0 +1,151 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go single binary, fasthttp-based HTTP server (internal/server, internal/handlers)"
+  storage: "pluggable providers: SQLite (modernc), MySQL, PostgreSQL; optional Redis cache (internal/storage)"
+  config: "YAML/TOML/JSON/env layered config via koanf; secrets from files or env"
+  crypto: "argon2/bcrypt/sha2crypt/pbkdf2/scrypt password hashes; TOTP, WebAuthn and Duo second factors"
+  oidc: "authelia.com/provider/oauth2 + jose for OAuth2/OIDC endpoints, JWT and JWKS"
+  sessions: "server-side session records, encrypted and authenticated; opaque session/CSRF/authz cookies"
+  ldap: "go-ldap/ldap/v3 user and group provider"
+  notifications: "SMTP email via notifier plus file notifier"
+  frontend: "bundled static portal assets served by the same binary"
+decisions:
+  D01:
+    decision: "Pluggable storage backends (SQLite, MySQL, PostgreSQL) with optional Redis cache"
+    because: "self-hosters pick their database per constraints.infra_allowed; NF03 requires regulation state to persist"
+    rejected: "a single hardcoded database engine"
+    accepted_loss: "every storage feature must be implemented per backend"
+    revisit_when: "a storage backend is deprecated upstream"
+  D02:
+    decision: "Session payload stored server-side encrypted and authenticated; cookies carry only an opaque session id"
+    because: "NF02 confidentiality/integrity and fast authz checks for ForwardAuth consumers without decrypting payloads per request"
+    rejected: "stateless encrypted session cookies as the sole session state"
+    accepted_loss: "a storage lookup per request and a hard dependency on the session store"
+    revisit_when: "authz endpoint latency becomes measurable in production"
+  D03:
+    decision: "OIDC provider implemented in-process on authelia.com/provider/oauth2 and jose"
+    because: "a single binary keeps deployment simple per constraints.infra_allowed; NF05 requires signed tokens"
+    rejected: "delegating the OIDC provider role to an external service"
+    accepted_loss: "the project must track OAuth2/OIDC specification revisions itself"
+    revisit_when: "spec compliance gaps are reported against the provider"
+  D04:
+    decision: "Brute-force regulation persisted in the storage backend, not in memory"
+    because: "NF03 requires bans to survive restarts; REG-R02 appends every attempt"
+    rejected: "in-memory counters reset on restart"
+    accepted_loss: "a storage write on every authentication attempt"
+    revisit_when: "attempt volume makes those writes a bottleneck"
+data_model:
+  UserDetails:
+    fields: [username, password_hash, display_name, email, groups, attributes, disabled]
+    relations:
+      - {to: FactorCredential, kind: one-to-many, via: username}
+      - {to: PasswordResetToken, kind: one-to-many, via: username}
+      - {to: UserSession, kind: one-to-many, via: username}
+      - {to: OidcGrant, kind: one-to-many, via: subject}
+      - {to: SessionRecord, kind: one-to-many, via: username}
+  PasswordResetToken:
+    fields: [username, token_digest, expires_at, used]
+    relations:
+      - {to: UserDetails, kind: many-to-one, via: username}
+  FactorCredential:
+    fields: [factor_type, secret_or_credential, credential_data, configured_at, last_used]
+    relations:
+      - {to: UserDetails, kind: many-to-one, via: username}
+  UserSession:
+    fields: [username, authentication_method_refs, first_factor_authn_timestamp, second_factor_authn_timestamp, second_factor_possession_authn_timestamp, keep_me_logged_in, last_activity, webauthn_state, totp_state, password_reset_state, elevations]
+    relations:
+      - {to: UserDetails, kind: many-to-one, via: username}
+      - {to: SessionRecord, kind: one-to-one, via: session_id}
+  SessionRecord:
+    fields: [session_id, domain, username, data, expires_at, last_activity]
+    relations:
+      - {to: UserDetails, kind: many-to-one, via: username}
+  AccessControlRule:
+    fields: [position, domains, domains_regex, resources, query, methods, networks, subjects, policy]
+  AuthorizationObject:
+    fields: [scheme, host, path, method, query]
+  RegisteredClient:
+    fields: [client_id, redirect_uris, grant_types, response_types, scopes, token_endpoint_auth_method, consent_policy, authorization_policy, pkce_required, lifespan_overrides]
+    relations:
+      - {to: OidcGrant, kind: one-to-many, via: client_id}
+  OidcGrant:
+    fields: [client_id, subject, scopes, claims, refresh_chain, expires_at]
+    relations:
+      - {to: RegisteredClient, kind: many-to-one, via: client_id}
+      - {to: UserDetails, kind: many-to-one, via: subject}
+  AuthenticationAttempt:
+    fields: [username, successful, banned, ip, timestamp, auth_type]
+  BanRecord:
+    fields: [ban_type, value, expires_at]
+contracts:
+  portal-sign-in:
+    kind: http
+    producer: authentication
+    consumers: ["web browsers"]
+    idempotency: "factor endpoints are session-bound; replayed requests re-verify state (AUT-R09)"
+    rules: [AUT-R01, AUT-R03, AUT-R04, AUT-R12]
+  forwardauth-authz:
+    kind: http
+    producer: authorization
+    consumers: ["reverse proxies"]
+    idempotency: "authz checks are read-only evaluations of AccessControlRule per request (ACL-R05)"
+    rules: [ACL-R05, ACL-R06, ACL-R09, ACL-R11]
+  session-cookies:
+    kind: http
+    producer: sessions
+    consumers: ["reverse proxies", "web browsers"]
+    idempotency: "cookie issuance is per login; regeneration on elevation prevents fixation (SES-R09)"
+    rules: [SES-R01, SES-R02, SES-R10]
+  oidc-provider:
+    kind: http
+    producer: oidc
+    consumers: ["OIDC clients"]
+    idempotency: "authorization codes and PAR request_uris are single-use; refresh tokens rotate (OID-R06, OID-R09)"
+    rules: [OID-R03, OID-R05, OID-R09, OID-R10, OID-R11]
+  oidc-device-flow:
+    kind: http
+    producer: oidc
+    consumers: ["OIDC clients"]
+    idempotency: "device codes are single-approval; polling the token endpoint is safe to repeat (OID-R08)"
+    rules: [OID-R08]
+  brute-force-regulation:
+    kind: http
+    producer: authentication
+    consumers: [regulation]
+    idempotency: "attempts are appended once per request; ban checks precede credential verification (REG-R01)"
+    on_failure: "regulation storage errors fail closed for banned checks and log the attempt failure"
+    rules: [REG-R01, REG-R02, REG-R04, AUT-R11, AUT-R12]
+  password-reset-notify:
+    kind: http
+    producer: accounts
+    consumers: ["SMTP servers"]
+    idempotency: "reset tokens are single-use digests; resending invalidates or expires prior tokens (ACC-R04)"
+    on_failure: "notification failure leaves the token unused; the user can request a new reset"
+    rules: [ACC-R04, ACC-R05]
+  ldap-user-provider:
+    kind: http
+    producer: accounts
+    consumers: ["LDAP servers"]
+    idempotency: "user/group lookups are read-only directory queries with attribute mapping (ACC-R02)"
+    on_failure: "LDAP unavailability fails authentication for LDAP-backed users; file provider unaffected"
+    rules: [ACC-R02]
+  external-identity-sign-in:
+    kind: http
+    producer: authentication
+    consumers: ["external identity providers"]
+    idempotency: "federated sign-in links authOpenIDSub-style identities once per user (AUT-R13)"
+    on_failure: "provider outage blocks only external-identity sign-in; password path unaffected"
+    rules: [AUT-R01, AUT-R13]
+external:
+  - reverse proxies
+  - web browsers
+  - OIDC clients
+  - SMTP servers
+  - LDAP servers
+  - external identity providers
+structure:
+  - internal/handlers HTTP endpoints per domain
+  - internal/storage provider implementations
+  - internal/session encrypted session manager
+  - internal/oidc OAuth2/OIDC provider wiring
+  - internal/commands CLI entrypoints

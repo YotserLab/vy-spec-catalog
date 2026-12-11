@@ -1,0 +1,98 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: connectors
+prefix: CON
+summary: Connector and task lifecycle, configuration validation, runtime integration with Kafka Connect and standalone engines, and error handling.
+patterns: [template-method, factory, plugin-architecture]
+pattern_details:
+  template-method:
+    roles:
+      abstract: ChangeEventSourceCoordinator
+      concrete: [PostgresChangeEventSourceCoordinator, SqlServerChangeEventSourceCoordinator]
+    evidence: ["debezium-connector-common/src/main/java/io/debezium/pipeline/ChangeEventSourceCoordinator.java", "debezium-connector-postgres/src/main/java/io/debezium/connector/postgresql/PostgresChangeEventSourceCoordinator.java"]
+    note: "coordinator executes the snapshot phase then the streaming phase via doSnapshot/executeCatchUpStreaming/streamEvents; connector coordinators override steps"
+  factory:
+    roles:
+      factory: ChangeEventSourceFactory
+      products: [SnapshotChangeEventSource, StreamingChangeEventSource, IncrementalSnapshotChangeEventSource]
+    evidence: ["debezium-connector-common/src/main/java/io/debezium/pipeline/source/spi/ChangeEventSourceFactory.java", "debezium-connector-sqlserver/src/main/java/io/debezium/connector/sqlserver/SqlServerChangeEventSourceFactory.java"]
+    note: "each connector supplies a factory (PostgresChangeEventSourceFactory, SqlServerChangeEventSourceFactory...) that builds its snapshot, streaming and incremental event sources"
+  plugin-architecture:
+    roles:
+      hook: SignalActionProvider
+      registry: SignalProcessor
+      plugins: [StandardActionProvider, MySqlSignalActionProvider]
+    evidence: ["debezium-connector-common/src/main/java/io/debezium/pipeline/signal/actions/SignalActionProvider.java", "debezium-connector-mysql/src/main/java/io/debezium/connector/mysql/signal/MySqlSignalActionProvider.java", "debezium-connector-common/src/main/java/io/debezium/pipeline/ChangeEventSourceCoordinator.java"]
+    note: "signal action providers are discovered via ServiceLoader and merged into the per-task signal registry"
+entities:
+  Connector:
+  - name
+  - task_class
+  - version
+  ConnectorTask:
+  - id
+  - config
+  - offset_context
+  - change_event_source_coordinator
+  ConnectorConfig:
+  - hostname
+  - port
+  - database_include_list
+  - table_include_list
+  - snapshot_mode
+  - tasks_max
+  ErrorHandler:
+  - behavior
+  - max_retries
+states:
+  ConnectorTask: "stopped -> starting -> snapshotting -> streaming -> stopped | failed"
+permissions:
+  platform_engineer:
+  - configure_connector
+  - start_stop_tasks
+  - read_metrics
+  connector_developer:
+  - implement_connector
+rules:
+  CON-R01: "A connector implementation pairs a Connector entry point with one or more ConnectorTask classes and reports its version and task support."
+  CON-R02: "Each task binds to one source database instance and captures only databases, schemas and tables allowed by its include and exclude filters."
+  CON-R03: "Connector configuration is validated at startup through strongly typed field definitions with required flags, defaults, validators and documentation."
+  CON-R04: "A task runs a coordinator that executes the snapshot phase and then the streaming phase, each restartable independently."
+  CON-R05: "Captured events flow through the pipeline to whichever runtime hosts the connector: Kafka Connect, Debezium Engine, Debezium Server or embedded."
+  CON-R06: "Runtime errors during event processing are routed to an error handler that decides between failing the task and skipping the offending event."
+  CON-R07: "Connectors expose JMX metrics for snapshot progress, streaming throughput and emitted event counts."
+  CON-R08: "Schema changes detected in the source database are emitted as schema change events so downstream schemas evolve with the tables."
+  CON-R09: "Operators trigger administrative actions such as incremental snapshots through a signal channel (Kafka topic, file, JMX or embedded)."
+  CON-R10: "Heartbeat events are emitted on a dedicated topic when captured topics stay idle so consumers can detect a stalled connector."
+  CON-R11: "Delivery is at-least-once; consumers must deduplicate because offsets commit asynchronously relative to emitted events."
+  CON-R12: "A failed task restarts from its last committed offset and resumes streaming instead of restarting the snapshot when a valid offset exists."
+  CON-R13: "Connectors whose source spans multiple partitions (for example replica sets) map each source partition to an independent offset partition."
+  CON-R14: "Common options such as snapshot.mode and heartbeat are shared via a common connector config; connector-specific options live in each connector's own config class."
+  CON-R15: "Debezium Engine hosts connectors without Kafka Connect and delivers each record to a user-provided consumer function."
+use_cases:
+  CON-UC01:
+    priority: P1
+    story: Platform engineer captures a database into Kafka topics
+    rules: [CON-R02, CON-R03, CON-R04, CON-R05]
+    acceptance:
+      - "Given a connector config with include filters, when the task starts, then only matching tables are captured"
+      - "Given an invalid config, when the task starts, then validation fails before any event is emitted"
+      - "Given a fresh database, when the task starts, then it snapshots first and then streams changes"
+  CON-UC02:
+    priority: P2
+    story: Operator inspects connector health and throughput
+    rules: [CON-R07, CON-R10]
+    acceptance:
+      - "Given an idle connector, when the heartbeat interval elapses, then a heartbeat event is emitted on the heartbeat topic"
+      - "Given a running task, when JMX metrics are queried, then snapshot and streaming counters are exposed"
+  CON-UC03:
+    priority: P2
+    story: Connector developer adds a new database connector on the shared SPI
+    rules: [CON-R01, CON-R04, CON-R14, CON-R15]
+    acceptance:
+      - "Given a new Connector and ConnectorTask implementation, when hosted by Debezium Engine, then it runs the same snapshot-then-stream lifecycle"
+edge_cases:
+  - "Event fails processing -> CON-R06"
+  - "Task crashes mid-stream -> CON-R12"
+  - "Offset store unavailable on restart -> CON-R12"
+  - "Duplicate events after restart -> CON-R11"

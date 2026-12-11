@@ -1,0 +1,94 @@
+domain: delivery
+prefix: MSG
+summary: Outbound and inbound message pipeline — queueing, spam inspection, endpoint delivery, retries, bounces, suppression lists and send limits.
+patterns: [embedded-queue, strategy]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: QueuedMessage
+      worker: ProcessQueuedMessagesJob
+      locking: HasLocking
+    evidence: ["app/models/queued_message.rb", "app/lib/worker/jobs/process_queued_messages_job.rb", "app/models/concerns/has_locking.rb"]
+    note: "rows locked via locked_by/locked_at/retry_after/attempts and drained by in-app jobs"
+  strategy:
+    roles:
+      context: Postal::MessageInspector
+      strategy: MessageInspector.inspectors
+      impls: [Postal::MessageInspectors::Rspamd, Postal::MessageInspectors::SpamAssassin, Postal::MessageInspectors::Clamav]
+    evidence: ["lib/postal/message_inspector.rb", "lib/postal/message_inspectors/"]
+    note: "spam scanner chosen from enabled config; Rspamd preferred over SpamAssassin"
+entities:
+  QueuedMessage: [id, serverId, messageId, domain, routeId, lockedBy, lockedAt, retryAfter, attempts, ipAddressId, manual, batchKey, priority, createdAt, updatedAt]
+  Message: [id, uuid, serverId, scope, endpointType, endpointId, rcptTo, sender, subject, status, held, holdExpiry, spam, spamScore, threat, inspected, tag, bounce, bounceForId, timestamp, createdAt]
+  Delivery: [id, messageId, status, details, output, timestamp]
+  Suppression: [id, type, address, reason, timestamp, keepUntil]
+states:
+  Message: "Pending -> Sent | SoftFail(delayed) -> HardFail | Held -> expired (held messages expire after the hold window)"
+  QueuedMessage: "queued -> locked -> processed (removed from queue) | retry_after"
+permissions:
+  org_admin: [view_messages, resend, hold, release, delete]
+  org_member: [view_messages]
+  api_client: [send]
+rules:
+  MSG-R01: Every queued message carries a scope of incoming or outgoing; outgoing messages are produced when mail is accepted via SMTP/API for a route, incoming when remote mail arrives for a local route.
+  MSG-R02: Before delivery, a message must still exist in the message database, belong to a domain that exists, and have at least one RCPT TO recipient; violations hard fail immediately.
+  MSG-R03: Messages are inspected by configured spam checkers (SpamAssassin, Rspamd, ClamAV); the resulting spam score and threat flag are stored and spam headers (X-Postal-Spam, score, threshold) are appended to incoming messages.
+  MSG-R04: A server has a spam threshold that flags a message as spam and a higher spam failure threshold that hard fails it; outgoing messages also fail when the score exceeds the server's outbound spam threshold.
+  MSG-R05: Route spam mode decides the fate of flagged incoming mail — Mark delivers it flagged, Quarantine holds it, Fail hard fails it; manually requeued messages bypass this rule.
+  MSG-R06: A credential flagged hold parks every non-manual message authenticated by it; manual retries bypass the hold.
+  MSG-R07: Recipients on the suppression list (type recipient, unexpired keepUntil) have outgoing messages held with a Held delivery; suppression entries auto-expire after a configurable number of days (default 30) and are pruned by a scheduled task.
+  MSG-R08: A recipient is automatically added to the suppression list after a hard fail within the last 24 hours or when outgoing delivery attempts are exhausted (default maximum 18 attempts); a successful send removes the recipient from the list.
+  MSG-R09: Delivery results are Sent, SoftFail (retry later), HardFail (permanent) or Held; each attempt writes a delivery record and triggers the matching webhook event (MessageSent, MessageDelayed, MessageDeliveryFailed, MessageHeld).
+  MSG-R10: Soft failures and connection errors requeue the message with retry_after backoff and reallocate an outbound IP address; attempts are capped and reaching the cap hard fails the message — incoming messages then get a bounce, outgoing recipients get suppressed.
+  MSG-R11: Held messages carry a hold expiry (default 7 days); expired holds are cleaned up so messages cannot be parked forever.
+  MSG-R12: A server send limit pauses outbound delivery when the daily send volume reaches the limit (messages held), flags approaching at 90% of the limit, and triggers SendLimitApproaching/SendLimitExceeded webhook events plus email warnings at most once per hour.
+  MSG-R13: Servers in Development mode hold all outbound messages instead of sending; suspended servers hold every queued message regardless of scope.
+  MSG-R14: Raw messages are retained for a configurable number of days and megabytes; parsed message metadata is retained separately (defaults 30 days/2048 MB raw, 60 days metadata); privacy mode restricts what is stored.
+  MSG-R15: Bounce messages are detected and linked back to the original outgoing message (bounceForId), marking it Bounced and triggering MessageBounced; unmatched bounces to the return path hard fail unless a __returnpath__ route exists.
+use_cases:
+  MSG-UC01:
+    priority: P1
+    story: Outbound message is queued, inspected and delivered to the endpoint
+    rules: [MSG-R02, MSG-R03, MSG-R09, MSG-R10]
+    acceptance:
+      - "Given a queued outgoing message with a valid recipient, when processed, then spam inspection runs and the message is sent to the route endpoint"
+      - "Given the endpoint returns a temporary failure, when processed, then the message is requeued with retry_after and attempts incremented"
+  MSG-UC02:
+    priority: P1
+    story: Recipient on the suppression list never receives mail
+    rules: [MSG-R07, MSG-R08]
+    acceptance:
+      - "Given recipient@x on the suppression list, when an outgoing message is processed, then it is held with reason 'recipient on suppression list'"
+      - "Given the recipient had a hard fail in the last 24 hours, when processing completes, then the recipient is added to the suppression list"
+  MSG-UC03:
+    priority: P1
+    story: Incoming spam is quarantined per route configuration
+    rules: [MSG-R03, MSG-R05]
+    acceptance:
+      - "Given route spam mode Quarantine and a message scoring above the spam threshold, when processed, then the message is held as quarantined"
+      - "Given the same message manually requeued, when processed, then the route spam mode is ignored"
+  MSG-UC04:
+    priority: P2
+    story: Server hits its daily send limit
+    rules: [MSG-R12]
+    acceptance:
+      - "Given send volume reaches send_limit, when the next message is processed, then it is held and sendLimitExceededAt is set"
+      - "Given volume is between 90% and 100% of the limit, when processed, then the message is still sent but sendLimitApproachingAt is set"
+  MSG-UC05:
+    priority: P2
+    story: Delivery attempts exhausted
+    rules: [MSG-R10, MSG-R08]
+    acceptance:
+      - "Given an outgoing message with 18 failed attempts, when processed again, then it hard fails and the recipient is added to the suppression list"
+      - "Given an incoming message with exhausted attempts, when processed, then it hard fails and a bounce is sent to the sender"
+  MSG-UC06:
+    priority: P3
+    story: Bounce from remote server is linked to the original message
+    rules: [MSG-R15]
+    acceptance:
+      - "Given an incoming bounce referencing message id 42, when processed, then message 42 is marked Bounced and MessageBounced webhook fires"
+edge_cases:
+  - "Message whose domain was deleted -> MSG-R02 (hard fail 'domain no longer exist')"
+  - "Outgoing message to suppressed recipient retried manually -> MSG-R07 (manual flag bypasses suppression hold)"
+  - "Server suspended mid-queue -> MSG-R13 (all messages held until unsuspended)"
+  - "Message removed from the message database before its queue entry is processed -> MSG-R02"

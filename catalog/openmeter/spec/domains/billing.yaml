@@ -1,0 +1,138 @@
+domain: billing
+prefix: BIL
+summary: Invoice lifecycle state machine, line rating from subscription charges and metered usage, credits, taxes and invoice sanity checks.
+patterns: [state-machine, strategy, ports-and-adapters]
+pattern_details:
+  state-machine:
+    roles:
+      context: Invoice
+      states: [gathering, draft.*, delete.*, issuing.*, issued, payment_processing, overdue, paid, uncollectible]
+      machine: StandardInvoiceStatus advancement worker
+    evidence: ["openmeter/billing/stdinvoice.go", "openmeter/billing/adapter/invoice_advancement.go"]
+    note: "dotted sub-statuses plus cached availableActions drive guarded invoice advancement"
+  strategy:
+    roles:
+      context: Charge
+      strategy: charge type
+      impls: [flatfee.Charge, usagebased.Charge, creditpurchase.Charge]
+    evidence: ["openmeter/billing/charges/charge.go", "openmeter/billing/charges/flatfee/", "openmeter/billing/charges/usagebased/", "openmeter/billing/charges/creditpurchase/"]
+    note: "charge kind selects the rating/line-engine implementation"
+  ports-and-adapters:
+    roles:
+      core: openmeter/billing service
+      ports: [adapter, httpdriver]
+      adapters: [ent DB adapter, HTTP API driver]
+    evidence: ["openmeter/billing/adapter/", "openmeter/billing/httpdriver/"]
+    note: "hexagonal layout: domain service behind repository and HTTP adapters"
+entities:
+  Invoice:
+  - id
+  - customer_id
+  - status
+  - currency
+  - invoice_at
+  - period
+  - totals
+  InvoiceLine:
+  - id
+  - invoice_id
+  - type
+  - name
+  - amount
+  - currency
+  - service_period
+  - tax_code
+  - subscription_id
+  Charge:
+  - id
+  - subscription_id
+  - rate_card_key
+  - status
+  GatheringInvoice:
+  - id
+  - customer_id
+  - lines
+  - pending_lines
+states:
+  Invoice: draft_created -> draft_waiting_for_collection -> draft_collecting -> draft_validating -> draft_syncing -> issuing -> issued -> payment_processing -> paid | overdue | uncollectible | voided | deleted
+  InvoiceLine: pending -> rated -> finalized | voided
+permissions:
+  api_integrator:
+  - create_invoice
+  - update_invoice
+  - void_invoice
+  - collect_invoice
+  - approve_invoice
+  - mark_invoice_paid
+  - patch_invoice_lines
+  billing_admin:
+  - advance_invoices
+  - enforce_sanity_checks
+rules:
+  BIL-R01: API invoice statuses are draft, gathering, issuing, issued, payment_processing, paid, overdue, uncollectible and voided.
+  BIL-R02: The draft pipeline runs created, waiting_for_collection, collecting, validating, syncing and ready_to_issue; failures produce invalid or sync_failed substates that can be retried.
+  BIL-R03: Validation issues block progression; non-critical issues route the invoice to manual approval or auto-approval waits.
+  BIL-R04: Issuing runs line finalization, then charge booking, then synchronization, each with its own failed substates.
+  BIL-R05: Payment processing tracks pending, authorized, action_required, settled and failed substates including charge booking variants.
+  BIL-R06: Workflow triggers are next, failed, delete, updated, force_collect, retry, approve, void, paid, payment_overdue, payment_uncollectible and authorized.
+  BIL-R07: Invoice lines are produced by the line engine from subscription charges and metered usage; usage-based charges read aggregated meter data.
+  BIL-R08: Credits may settle all or part of an invoice depending on the settlement mode credit_then_invoice or credit_only.
+  BIL-R09: Gathering invoices accumulate rated and pending lines until finalized; sanity checks can block invoice calls when enforceInvoiceSanityChecks is enabled.
+  BIL-R10: Invoice edits and line patches are validated and report validation issues before being applied.
+  BIL-R11: Tax is applied per line from tax codes resolved during rating; deleted tax codes are preserved on existing lines and charges.
+  BIL-R12: Subscription changes trigger invoice regeneration for affected service periods through the advance worker.
+  BIL-R13: An invoice has a single currency and its service periods are truncated to the minimum window size.
+use_cases:
+  BIL-UC01:
+    priority: P1
+    story: System generates and issues a monthly invoice for a customer
+    rules:
+    - BIL-R01
+    - BIL-R02
+    - BIL-R04
+    - BIL-R07
+    acceptance:
+    - Given a customer with active subscriptions, when the advance worker runs, then a gathering invoice collects rated lines and progresses to issued
+    - Given a validation failure during drafting, when the invoice validates, then it moves to an invalid substate and can be retried
+  BIL-UC02:
+    priority: P1
+    story: System rates usage-based charges from meter data
+    rules:
+    - BIL-R07
+    - BIL-R11
+    - BIL-R13
+    acceptance:
+    - Given a usage_based rate card, when the invoice period closes, then USAGE lines reflect aggregated meter values priced by the rate card
+    - Given a line with a tax code, when the invoice is rated, then tax is computed per line
+  BIL-UC03:
+    priority: P2
+    story: Customer balance settles an invoice via credits
+    rules:
+    - BIL-R08
+    - BIL-R09
+    acceptance:
+    - Given a credit_only settlement subscription, when its invoice is generated, then the balance is consumed and no invoice is issued for covered amounts
+    - Given credit_then_invoice, when credits cover part of the invoice, then only the remainder is invoiced
+  BIL-UC04:
+    priority: P2
+    story: Operator reviews and approves a draft invoice needing manual approval
+    rules:
+    - BIL-R03
+    - BIL-R06
+    - BIL-R10
+    acceptance:
+    - Given a draft invoice flagged for manual approval, when the operator approves it, then it proceeds to issuing
+    - Given an invoice edit with invalid lines, when the patch is validated, then validation issues are reported and the edit is rejected
+  BIL-UC05:
+    priority: P3
+    story: Payment provider events move an issued invoice through payment processing
+    rules:
+    - BIL-R05
+    - BIL-R06
+    acceptance:
+    - Given an issued invoice, when a payment is authorized, then the invoice enters payment_processing and tracks booking states until paid
+    - Given a payment marked uncollectible, when the trigger fires, then the invoice moves to uncollectible
+edge_cases:
+- Invoice stuck in sync_failed -> BIL-R02
+- Credit balance larger than invoice total -> BIL-R08
+- Deleted tax code on existing line -> BIL-R11

@@ -1,0 +1,93 @@
+domain: polls
+prefix: PLL
+summary: Lifecycle of scheduling polls and their candidate time options.
+patterns: [state-machine, soft-delete, outbox]
+pattern_details:
+  state-machine:
+    roles:
+      context: Poll
+      states: [open, closed, scheduled, canceled]
+    evidence: ["packages/database/prisma/models/poll.prisma", "apps/web/src/features/poll/mutations.ts", "apps/web/src/features/poll/schedule/mutations.ts"]
+    note: "PollStatus enum drives transitions; closedReason records auto vs manual close and scheduled/canceled are final"
+  soft-delete:
+    roles:
+      subject: Poll
+      flag: deleted
+    evidence: ["packages/database/prisma/models/poll.prisma", "apps/web/src/features/poll/mutations.ts"]
+    note: "deleted + deletedAt flags with a conditional update so concurrent deletes record one event"
+  outbox:
+    roles:
+      producer: poll lifecycle mutations
+      outbox: Activity + WebhookDelivery rows
+      dispatcher: webhook dispatcher run
+    evidence: ["apps/web/src/features/webhook/mutations.ts", "apps/web/src/features/activity/mutations.ts", "packages/database/prisma/models/space.prisma"]
+    note: "activity and delivery rows written in the same transaction, dispatched later by a cursor-based fan-out"
+entities:
+  Poll: [id, title, description, location, conferencing, timeZone, displayTimeZone, floating, status, closedReason, kind, deadline, deleted, deletedAt, hideParticipants, hideScores, disableComments, requireParticipantEmail, allowTentativeVotes, muted, userId, spaceId, scheduledEventId, createdAt, updatedAt]
+  Option: [id, startTime, duration, pollId, createdAt]
+  ScheduledEvent: [id, pollId, start, end, timeZone, conferencing]
+states:
+  Poll: "open -> closed -> scheduled | canceled; deleted is a soft-delete flag orthogonal to status"
+permissions:
+  organizer: [create, edit, close, reopen, schedule, cancel, delete, mute]
+  api_client: [create, close, delete]
+rules:
+  PLL-R01: The poll kind is derived from its options, never chosen directly — if any option has duration greater than zero the poll is a time poll, otherwise it is a date poll.
+  PLL-R02: Timezone fields only apply to time polls — timeZone defaults to UTC when not provided, displayTimeZone is always null on date polls.
+  PLL-R03: Closing a poll is idempotent — closing an already closed poll returns it unchanged without overwriting closedReason, and a scheduled poll is final and never changes back.
+  PLL-R04: A poll with closedReason "auto" was closed by the scheduler, one closed manually keeps closedReason "manual" even if closed again later.
+  PLL-R05: Open polls auto-close when every option has ended — the end of an option is its startTime plus duration, or plus 24 hours for date options with zero duration.
+  PLL-R06: The auto-close scan never updates the poll updatedAt timestamp, so closing does not reset the inactivity clock used by inactive-poll deletion.
+  PLL-R07: Open-poll limits per tier apply only when billing is enabled — guest organizers get 1 open poll, hobby spaces get the free tier limit, pro spaces are unlimited.
+  PLL-R08: The limit check takes a transaction-scoped advisory lock keyed by user and space, so two concurrent creates can never both grab the last open-poll slot.
+  PLL-R09: Adopting guest polls into a space on sign-up is never blocked by the limit, so an organizer can end up over the limit but never loses existing polls.
+  PLL-R10: Deleting a poll is a soft delete that sets the deleted flag and deletedAt; the conditional update ensures two concurrent deletes record exactly one deletion event.
+  PLL-R11: Every lifecycle event (create, close, delete, schedule) writes a poll activity record and schedules a webhook dispatch in the same transaction.
+  PLL-R12: Finalizing a poll picks one winning option, optionally mints a conferencing link with the chosen provider, creates the scheduled event and moves the poll to the final scheduled status.
+use_cases:
+  PLL-UC01:
+    priority: P1
+    story: Organizer creates a date poll with several candidate days
+    rules: [PLL-R01, PLL-R11]
+    acceptance:
+      - "Given options with zero duration, when the organizer creates the poll, then the poll kind is date and it appears as open"
+      - "Given any option with a positive duration, when the poll is created, then the kind is time and timeZone defaults to UTC"
+  PLL-UC02:
+    priority: P1
+    story: Organizer closes a poll manually once voting is done
+    rules: [PLL-R03, PLL-R04]
+    acceptance:
+      - "Given an open poll, when the organizer closes it, then the status is closed with closedReason manual"
+      - "Given an already closed poll, when close is called again, then nothing changes and the original closedReason is kept"
+  PLL-UC03:
+    priority: P1
+    story: Scheduler auto-closes polls whose options have all passed
+    rules: [PLL-R05, PLL-R06]
+    acceptance:
+      - "Given an open poll whose latest option ended yesterday, when the auto-close job runs, then the poll is closed with closedReason auto"
+      - "Given a poll that still has one future option, when the job runs, then the poll stays open"
+  PLL-UC04:
+    priority: P2
+    story: Guest organizer hits the open-poll limit and is asked to upgrade
+    rules: [PLL-R07, PLL-R08]
+    acceptance:
+      - "Given a guest with one open poll, when they create another, then creation fails with the open poll limit error"
+      - "Given two concurrent create requests for the last slot, when both commit, then exactly one succeeds"
+  PLL-UC05:
+    priority: P2
+    story: Organizer finalizes the poll picking the winning option
+    rules: [PLL-R12, PLL-R03]
+    acceptance:
+      - "Given a closed poll, when the organizer finalizes an option, then a scheduled event is created and the poll becomes scheduled"
+      - "Given a scheduled poll, when anyone tries to close or reopen it, then the poll is returned unchanged"
+  PLL-UC06:
+    priority: P3
+    story: Organizer deletes a poll and concurrent deletes do not duplicate events
+    rules: [PLL-R10]
+    acceptance:
+      - "Given two simultaneous delete requests, when both finish, then exactly one deletion activity is recorded"
+edge_cases:
+  - "Date poll options count as ended 24 hours after midnight of their day -> PLL-R05"
+  - "Sign-up adoption of guest polls pushes the account over the limit without error -> PLL-R09"
+  - "Poll reopened after the auto-close scan started stays open because batches re-check the condition -> PLL-R05"
+  - "Closing a poll does not make it look recently active for inactivity deletion -> PLL-R06"

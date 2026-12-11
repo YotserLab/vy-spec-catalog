@@ -1,0 +1,177 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go monorepo: pkg/ community services (querier, alertmanager, rules, apiserver modules, authn/authz) plus ee/ licensed enterprise modules"
+  telemetry_store: "ClickHouse via clickhouse-go for spans, traces, metrics and logs partitioned by org key"
+  metadata_store: "SQLite/PostgreSQL-compatible store via bun/sqlstore for orgs, users, dashboards, rules and channels"
+  cache: "Redis via go-redis for query and authz caching"
+  authz: "OpenFGA relation-based authorization derived from organization roles (ADMIN, EDITOR, VIEWER)"
+  ingest: "OTLP over HTTP/gRPC from the SigNoz OTel Collector into the telemetry store"
+  frontend: "Vue single-page app under frontend/ consuming the apiserver modules"
+  dashboards: "Perses v2 dashboard schema (schemaVersion v6) with panels, variables and layouts"
+decisions:
+  D01:
+    decision: "Store all telemetry in ClickHouse and keep only metadata in the relational store"
+    because: "NF01: queries execute against ClickHouse over bounded time ranges; TEL-R08 partitions telemetry by org key so tenant queries never cross boundaries"
+    rejected: "A single relational database for both metadata and telemetry"
+    accepted_loss: "Dashboards and alerts must join metadata lookups with ClickHouse queries"
+    revisit_when: "Upstream replaces ClickHouse or changes the telemetry schema"
+  D02:
+    decision: "Evaluate authorization through OpenFGA relations derived from organization roles"
+    because: "NF04 and ACC-R04: OpenFGA relations act as assignees and resources declare read/update/delete relations checked against the caller"
+    rejected: "Hard-coded role checks scattered through each service"
+    accepted_loss: "Authorization depends on an external OpenFGA service staying consistent"
+    revisit_when: "Upstream replaces OpenFGA or changes the relation model"
+  D03:
+    decision: "Adopt the Perses v2 schema for dashboards with panels, variables and layout sections"
+    because: "DSH-R01 fixes the Perses v2 schema (schemaVersion v6); DSH-R09 keeps legacy v1 dashboards listed but read-only until converted"
+    rejected: "A SigNoz-proprietary dashboard JSON format"
+    accepted_loss: "Dashboard specs must track upstream Perses schema evolution"
+    revisit_when: "Upstream migrates to a newer Perses schema version"
+  D04:
+    decision: "Partition every tenant's data by org key and scope all reads and writes by org_id"
+    because: "NF03 and TEL-R08/ALT-R09/DEL-R10: all tenant data is partitioned by org and every rule, policy and silence is filtered by org_id"
+    rejected: "Shared tables relying only on application-level filters"
+    accepted_loss: "Every query carries org scoping and cross-org analytics are impossible by design"
+    revisit_when: "Upstream introduces a different tenancy model"
+data_model:
+  Organization:
+    fields: [name, alias, display_name, key]
+    relations:
+      - {to: Membership, kind: one-to-many, via: org_id}
+      - {to: ServiceAccount, kind: one-to-many, via: org_id}
+  User:
+    fields: [email, name, auth_tokens, role_in_orgs]
+    relations:
+      - {to: Membership, kind: one-to-many, via: user_id}
+  Membership:
+    fields: [user_id, org_id, role]
+    relations:
+      - {to: Organization, kind: many-to-one, via: org_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  ServiceAccount:
+    fields: [name, org_id, tokens]
+    relations:
+      - {to: Organization, kind: many-to-one, via: org_id}
+  NotificationChannel:
+    fields: [name, display_name, kind, config]
+  NotificationPolicy:
+    fields: [name, filters, receiver, group_by, group_wait, group_interval, repeat_interval]
+    relations:
+      - {to: NotificationChannel, kind: many-to-one, via: receiver}
+  AlertRoute:
+    fields: [matchers, receiver, continue, group_by]
+    relations:
+      - {to: NotificationChannel, kind: many-to-one, via: receiver}
+  Silence:
+    fields: [matchers, starts_at, ends_at, created_by]
+  AlertRule:
+    fields: [alert_name, alert_type, rule_type, rule_condition, evaluation, notification_settings, labels, annotations, disabled]
+    relations:
+      - {to: RuleCondition, kind: one-to-one, via: rule_condition}
+  RuleCondition:
+    fields: [query, thresholds, formula, disabled]
+  EvaluationEnvelope:
+    fields: [kind, eval_window, frequency, schedule, timezone]
+  Dashboard:
+    fields: [name, display_name, spec, tags, locked, schema_version, source]
+    relations:
+      - {to: DashboardPanel, kind: one-to-many, via: spec}
+      - {to: DashboardVariable, kind: one-to-many, via: spec}
+      - {to: PublicDashboard, kind: one-to-many, via: dashboard_id}
+  DashboardPanel:
+    fields: [id, kind, name, spec]
+  DashboardVariable:
+    fields: [name, kind, spec]
+  PublicDashboard:
+    fields: [dashboard_id, secret, spec]
+    relations:
+      - {to: Dashboard, kind: many-to-one, via: dashboard_id}
+  BuilderQuery:
+    fields: [signal, filter, aggregations, group_by, order_by, limit, step_interval, disabled]
+  QueryRangeRequest:
+    fields: [start, end, request_type, composite_query, variables]
+    relations:
+      - {to: BuilderQuery, kind: one-to-many, via: composite_query}
+  QueryResult:
+    fields: [type, series, rows, total]
+  Span:
+    fields: [span_id, trace_id, parent_span_id, name, kind, start_time, duration, status_code, status_message, resource_attributes, span_attributes, events, references]
+    relations:
+      - {to: Trace, kind: many-to-one, via: trace_id}
+      - {to: Span, kind: many-to-one, via: parent_span_id}
+  Trace:
+    fields: [trace_id, root_span, span_count, services, duration]
+    relations:
+      - {to: Span, kind: many-to-one, via: root_span}
+  MetricSeries:
+    fields: [name, type, unit, temporality, resource_attributes, data_points]
+  LogRecord:
+    fields: [timestamp, severity, body, trace_id, span_id, attributes]
+    relations:
+      - {to: Trace, kind: many-to-one, via: trace_id}
+      - {to: Span, kind: many-to-one, via: span_id}
+contracts:
+  otlp_ingest:
+    kind: http
+    producer: otel_collector
+    consumers: [telemetry]
+    idempotency: "Spans carry span_id and trace_id with W3C trace_state; log and metric records carry timestamps and correlation ids, so re-ingested batches deduplicate by identity (TEL-R01, TEL-R07, TEL-R08)"
+    rules: [TEL-R01, TEL-R02, TEL-R03, TEL-R05, TEL-R06, TEL-R07, TEL-R08, TEL-R09, TEL-R10]
+  query_api:
+    kind: http
+    producer: query
+    consumers: [dashboards, alert-rules, api_clients]
+    idempotency: "Queries are scoped to the caller's organization and bounded time range; builder queries compile deterministically to ClickHouse SQL (QUY-R02, QUY-R08, QUY-R09)"
+    rules: [QUY-R01, QUY-R02, QUY-R03, QUY-R04, QUY-R05, QUY-R06, QUY-R07, QUY-R08, QUY-R09, QUY-R10, QUY-R11]
+  alert_evaluation:
+    kind: job
+    producer: alert-rules
+    consumers: [alert-delivery]
+    idempotency: "Evaluation runs per rule on its frequency inside a rolling or cumulative window and writes firing state for the alertmanager (ALT-R03, ALT-R05)"
+    on_failure: "A disabled rule is neither evaluated nor notified; failed evaluations retry on the next scheduled frequency without losing rule state (ALT-R04, ALT-R05)"
+    rules: [ALT-R01, ALT-R02, ALT-R03, ALT-R04, ALT-R05, ALT-R06, ALT-R07, ALT-R08, ALT-R09, ALT-R10, ALT-R11]
+  alert_routing:
+    kind: event
+    producer: alert-delivery
+    consumers: [slack, smtp_server, pagerduty, opsgenie, msteams, googlechat, jira, incidentio, telegram, webhook_endpoint]
+    idempotency: "Alerts sharing group_by label values are batched into one notification; route matchers evaluate top-down with continue fan-out (DEL-R06, DEL-R07)"
+    on_failure: "Channel configs are write-only and test sends validate delivery before reliance; silences and inhibitions suppress noisy repeats (DEL-R03, DEL-R08, DEL-R09)"
+    rules: [DEL-R01, DEL-R02, DEL-R03, DEL-R04, DEL-R05, DEL-R06, DEL-R07, DEL-R08, DEL-R09, DEL-R10, DEL-R11]
+  dashboard_render:
+    kind: screen
+    producer: dashboards
+    consumers: [query, public_viewers]
+    idempotency: "Dashboard variables are substituted into query filters at render time; locked dashboards reject updates and public links expose redacted read-only views (DSH-R03, DSH-R05, DSH-R08)"
+    rules: [DSH-R01, DSH-R02, DSH-R03, DSH-R04, DSH-R05, DSH-R06, DSH-R07, DSH-R08, DSH-R09, DSH-R10, DSH-R11]
+  authz_enforcement:
+    kind: http
+    producer: access
+    consumers: [query, dashboards, alert-rules, alert-delivery]
+    idempotency: "Authorization decisions are evaluated through OpenFGA relations per request against the caller's active organization (ACC-R03, ACC-R04)"
+    rules: [ACC-R01, ACC-R02, ACC-R03, ACC-R04, ACC-R05, ACC-R06, ACC-R07, ACC-R08, ACC-R09, ACC-R10]
+  public_dashboard_share:
+    kind: http
+    producer: dashboards
+    consumers: [public_viewers]
+    idempotency: "Public dashboards expose a read-only view through a shareable secret link with redacted panel queries (DSH-R08)"
+    rules: [DSH-R08, DSH-R10]
+external:
+  - otel_collector
+  - ingested_services
+  - api_clients
+  - public_viewers
+  - openfga_service
+  - saml_idp
+  - oidc_idp
+  - oauth_providers
+  - slack
+  - smtp_server
+  - pagerduty
+  - opsgenie
+  - msteams
+  - googlechat
+  - jira
+  - incidentio
+  - telegram
+  - webhook_endpoint
+structure: "pkg/ (querier, alertmanager, rules, apiserver modules, authn, authz, clickhousetelemetrystore, sqlstore), ee/ (enterprise modules), frontend/ (Vue SPA), cmd/ (service entrypoints), deploy/ (docker-compose and helm), conf/ (config schemas)"

@@ -1,0 +1,83 @@
+domain: inventory
+prefix: INV
+summary: Inventory items, per-location stock levels, availability calculation and reservation-driven reserved quantities.
+patterns: [soft-delete, repository]
+pattern_details:
+  soft-delete:
+    roles:
+      entities: [InventoryItem, InventoryLevel, ReservationItem]
+      flag: deleted_at
+    evidence: ["packages/modules/inventory/src/models/inventory-item.ts", "packages/modules/inventory/src/models/inventory-level.ts", "packages/modules/inventory/src/models/reservation-item.ts"]
+    note: "uniqueness indexes are filtered on deleted_at IS NULL; reservations restore instead of re-create"
+  repository:
+    roles:
+      service: InventoryModuleService
+      store: MikroORM entity manager
+    evidence: ["packages/modules/inventory/src/services/inventory-module.ts", "packages/core/utils/src/modules-sdk/medusa-service.ts"]
+    note: "MedusaService generates retrieve/list/create/update/softDelete/restore methods per model"
+entities:
+  InventoryItem: [id, sku, origin_country, hs_code, mid_code, material, unit_of_measure, weight, length, height, width, requires_shipping, description, title, thumbnail, metadata, stocked_quantity, reserved_quantity]
+  InventoryLevel: [id, inventory_item_id, location_id, stocked_quantity, reserved_quantity, incoming_quantity, available_quantity, metadata]
+  ReservationItem: [id, inventory_item_id, line_item_id, location_id, quantity, allow_backorder, external_id, description, created_by, metadata]
+states:
+  InventoryLevel: "available -> reserved | depleted"
+  ReservationItem: "active -> deleted | restored"
+permissions:
+  admin: [create_items, adjust_stock, create_levels, update_levels, create_reservations, update_reservations, delete_reservations]
+  api_client: [read_availability, confirm_inventory, create_reservations, update_reservations, delete_reservations]
+  fulfillment_operator: [consume_reservations]
+rules:
+  INV-R01: Inventory item SKU is unique across non-deleted inventory items when present.
+  INV-R02: An inventory level is unique per inventory item and stock location pair among non-deleted rows.
+  INV-R03: Inventory item aggregate stocked and reserved quantities are computed from location levels rather than independently editable fields.
+  INV-R04: Available quantity at a location is stocked quantity minus reserved quantity; incoming quantity is tracked separately and is not available stock.
+  INV-R05: Direct creation or update of inventory levels strips any reserved_quantity input because reserved quantity may only change through reservation lifecycle operations.
+  INV-R06: Creating a reservation requires an existing item/location inventory level; missing levels are rejected as not found.
+  INV-R07: Creating a reservation validates available quantity at that location unless the reservation explicitly allows backorder; insufficient availability is rejected.
+  INV-R08: Creating one or more reservations atomically increments reserved quantity on the affected levels by the sum of reservation quantities per item and location.
+  INV-R09: Updating a reservation quantity applies only the positive or negative delta to the location's reserved quantity; moving it between locations decrements the old location and increments the new one.
+  INV-R10: Deleting reservations decrements reserved quantity by each reservation quantity, while restoring them increments it again.
+  INV-R11: Stock adjustment is a signed delta applied to stocked_quantity for an existing item/location level and fails when that level does not exist.
+  INV-R12: Availability, stocked and reserved queries across an empty location list return zero, and inventory confirmation returns true only when available quantity is greater than or equal to requested quantity.
+use_cases:
+  INV-UC01:
+    priority: P1
+    story: API client reserves stock for checkout at a stocked location
+    rules: [INV-R04, INV-R06, INV-R07, INV-R08]
+    acceptance:
+      - "Given stocked quantity 10 and reserved quantity 2, when a reservation for 5 is created, then reserved quantity becomes 7"
+      - "Given available quantity 3 and no backorder, when a reservation for 5 is created, then it is rejected and stock is unchanged"
+  INV-UC02:
+    priority: P1
+    story: Admin adjusts physical stock after a cycle count
+    rules: [INV-R02, INV-R11]
+    acceptance:
+      - "Given an existing level with stocked quantity 8, when adjustment minus 3 is applied, then stocked quantity becomes 5"
+      - "Given no level for the item and location, when adjustment is applied, then the operation fails as not found"
+  INV-UC03:
+    priority: P1
+    story: Operator moves a reservation to another fulfillment location
+    rules: [INV-R06, INV-R07, INV-R09]
+    acceptance:
+      - "Given enough availability at the destination, when location changes, then source reserved quantity decreases and destination reserved quantity increases"
+      - "Given insufficient destination availability and no backorder, when location changes, then the update is rejected"
+  INV-UC04:
+    priority: P2
+    story: System protects reservation accounting on delete and restore
+    rules: [INV-R10]
+    acceptance:
+      - "Given a reservation of 4, when it is deleted, then reserved quantity decreases by 4"
+      - "Given the same reservation is restored, when restore completes, then reserved quantity increases by 4"
+  INV-UC05:
+    priority: P2
+    story: Integration checks availability across locations
+    rules: [INV-R03, INV-R04, INV-R12]
+    acceptance:
+      - "Given no locations are supplied, when availability is requested, then zero is returned"
+      - "Given aggregate availability equals requested quantity, when inventory is confirmed, then confirmation is true"
+edge_cases:
+  - "API caller tries to write reserved_quantity directly -> INV-R05"
+  - "Duplicate item and location level creation -> INV-R02"
+  - "Reservation quantity reduced but update validation only considers positive delta -> INV-R09"
+  - "Backorder reservation exceeding available stock -> INV-R07"
+  - "Deleting inventory item cascades its levels and reservations -> INV-R02"

@@ -1,0 +1,148 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  runtime: "PHP plugin inside the WordPress request lifecycle (classic and block checkout)"
+  language: "PHP (legacy class-wc-* classes and modern src/ namespace coexist)"
+  storage: "WordPress MySQL/MariaDB database; orders via HPOS custom tables or legacy posts interchangeably"
+  session_state: "cart and checkout session stored as WC session data keyed by cart/customer hash"
+  money: "wc_format_decimal with wc_get_rounding_precision everywhere (NF01)"
+  integration: "pluggable payment gateway, shipping method and tax provider contracts"
+decisions:
+  D01:
+    decision: "All commerce state lives inside the host WordPress database as plugin data (HPOS tables or postmeta)"
+    because: "ORD-R01/R11 and PROD-R04 make orders and products first-class plugin records on the site database; constraints.infra_allowed lists only the WordPress MySQL/MariaDB database"
+    rejected: "A separate commerce database or service outside WordPress"
+    accepted_loss: "Plugin inherits WordPress schema limits and backup boundaries"
+    revisit_when: "A deployment needs store data isolated from the WordPress database"
+  D02:
+    decision: "Payment gateways and shipping methods are pluggable contracts called synchronously outside DB transactions"
+    because: "NF03 forbids gateway calls inside a DB transaction and REF-R04 deletes the local refund when the gateway call fails; gateway internals are out of scope"
+    rejected: "Hard-coded single provider or gateway logic inside core checkout"
+    accepted_loss: "Core must reconcile provider state through callbacks and order status transitions"
+    revisit_when: "A provider contract (webhooks, idempotency keys) cannot be expressed through the pluggable interface"
+  D03:
+    decision: "Checkout idempotency is anchored on cart_hash and order locks rather than client idempotency keys"
+    because: "NF02 and ORD-R01/R02 resume or reject resubmitted checkouts by cart hash so a double submit never creates a duplicate order or double charge"
+    rejected: "Relying on browser-side disable or gateway-side dedup alone"
+    accepted_loss: "A changed cart produces a new checkout attempt and abandons the old draft order"
+    revisit_when: "Headless/API checkouts need explicit idempotency keys beyond cart hash"
+data_model:
+  Order:
+    fields: [id, number, status, currency, total, cart_hash, created_via, customer_id, payment_method, customer_ip_address, date_created, date_paid, date_completed, date_modified]
+    relations:
+      - {to: OrderItem, kind: one-to-many, via: order_id}
+      - {to: OrderNote, kind: one-to-many, via: order_id}
+      - {to: Refund, kind: one-to-many, via: parent_id}
+  OrderItem:
+    fields: [id, order_id, product_id, variation_id, quantity, subtotal, total, taxes, reduced_stock]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: ProductVariation, kind: many-to-one, via: variation_id}
+  OrderNote:
+    fields: [id, order_id, note, is_customer_note, added_by]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  Refund:
+    fields: [id, parent_id, amount, reason, currency, refunded_by, refunded_payment, date_created]
+    relations:
+      - {to: Order, kind: many-to-one, via: parent_id}
+      - {to: RefundLineItem, kind: one-to-many, via: refund_id}
+  RefundLineItem:
+    fields: [id, refund_id, refunded_item_id, quantity, total, taxes]
+    relations:
+      - {to: Refund, kind: many-to-one, via: refund_id}
+      - {to: OrderItem, kind: many-to-one, via: refunded_item_id}
+  Coupon:
+    fields: [id, code, discount_type, amount, date_expires, usage_count, usage_limit, usage_limit_per_user, limit_usage_to_x_items, individual_use, free_shipping, product_ids, excluded_product_ids, product_categories, excluded_product_categories, exclude_sale_items, minimum_amount, maximum_amount, email_restrictions, used_by]
+    relations:
+      - {to: CouponLineItem, kind: one-to-many, via: code}
+  CouponLineItem:
+    fields: [id, order_id, code, discount]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Coupon, kind: many-to-one, via: code}
+  Product:
+    fields: [id, name, type, status, regular_price, sale_price, price, sku, manage_stock, stock_quantity, stock_status, backorders, low_stock_amount, virtual, downloadable, parent_id]
+    relations:
+      - {to: Product, kind: many-to-one, via: parent_id}
+      - {to: ProductVariation, kind: one-to-many, via: product_id}
+      - {to: OrderItem, kind: one-to-many, via: product_id}
+  ProductVariation:
+    fields: [id, product_id, attributes, price, stock_quantity, stock_status]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: ProductAttribute, kind: many-to-many, via: attributes}
+  ProductAttribute:
+    fields: [id, name, options, is_variation]
+    relations:
+      - {to: ProductVariation, kind: many-to-many, via: attributes}
+  ShippingZone:
+    fields: [id, name, zone_order, locations]
+    relations:
+      - {to: ZoneLocation, kind: one-to-many, via: zone_id}
+      - {to: ShippingMethod, kind: one-to-many, via: instance_id}
+  ZoneLocation:
+    fields: [zone_id, type, code]
+    relations:
+      - {to: ShippingZone, kind: many-to-one, via: zone_id}
+  ShippingMethod:
+    fields: [id, instance_id, method_id, title, enabled, method_order, settings]
+    relations:
+      - {to: ShippingZone, kind: many-to-one, via: instance_id}
+  ShippingPackage:
+    fields: [destination, contents, contents_cost]
+    relations:
+      - {to: ShippingMethod, kind: many-to-many, via: contents}
+contracts:
+  checkout_order:
+    kind: http
+    producer: shoppers
+    consumers: orders
+    idempotency: "resubmitted checkouts resume or reject on unchanged cart hash; orders past payment return a named-order error (ORD-R01, ORD-R02, NF02)"
+    rules: [ORD-R01, ORD-R02, ORD-R03, ORD-R04, ORD-R05, ORD-R11, ORD-R12, ORD-R13]
+  payment_gateway_callback:
+    kind: http
+    producer: payment_gateways
+    consumers: orders
+    idempotency: "payment_complete applies only to pending/failed/on-hold/cancelled orders; date_paid is stamped once on first payment-complete status (ORD-R04, ORD-R05)"
+    on_failure: "failed gateway calls never run inside a DB transaction (NF03); refund gateway failure deletes the local refund (REF-R04)"
+    rules: [ORD-R02, ORD-R04, ORD-R05, REF-R04, REF-R05]
+  coupon_apply:
+    kind: http
+    producer: shoppers
+    consumers: coupons
+    idempotency: "each apply increments usage_count and records used_by; remove or order deletion decrements it (CUP-R10)"
+    rules: [CUP-R01, CUP-R04, CUP-R07, CUP-R10, CUP-R11, CUP-R13]
+  shipping_quote:
+    kind: http
+    producer: shoppers
+    consumers: shipping
+    idempotency: "zone matching is cached per destination and invalidated on zone/location writes (SHIP-R05, NF04)"
+    rules: [SHIP-R01, SHIP-R02, SHIP-R05, SHIP-R08, SHIP-R09, SHIP-R10]
+  refund_execution:
+    kind: http
+    producer: merchants
+    consumers: refunds
+    idempotency: "refund amount cannot exceed remaining refundable total; gateway refund is marked refunded_payment and cannot be rolled back (REF-R01, REF-R05)"
+    on_failure: "when the gateway refund fails the local refund is deleted and the error returned, keeping order and provider state consistent (REF-R04, NF03)"
+    rules: [REF-R01, REF-R04, REF-R05, REF-R06, REF-R07, REF-R08, REF-R11]
+  stock_sync:
+    kind: event
+    producer: orders
+    consumers: products
+    idempotency: "stock is reduced once per line item via the reduced_stock flag and restored only when the flag is still set (ORD-R07, ORD-R08, ORD-R10)"
+    on_failure: "a failed decrement adds an error note and continues with remaining items; held stock is released on cancel/fail (ORD-R09, ORD-R10)"
+    rules: [ORD-R07, ORD-R08, ORD-R09, ORD-R10, PROD-R05, PROD-R07]
+external:
+  - shoppers
+  - merchants
+  - payment_gateways
+  - shipping_carriers
+  - tax_providers
+  - webhook_consumers
+structure:
+  - "woocommerce.php: plugin bootstrap and action hooks"
+  - "src/: modern namespaced internals (blocks checkout, REST, data stores)"
+  - "includes/: legacy class-wc-* implementations"
+  - "templates/: email and page templates"
+  - "packages/: build tooling for storefront blocks"

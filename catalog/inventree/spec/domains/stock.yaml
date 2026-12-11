@@ -1,0 +1,90 @@
+domain: stock
+prefix: STK
+summary: Stock item lifecycle, quantity safeguards, serial behavior, merging, availability and audit history.
+patterns: [category-tree, observer, embedded-queue]
+pattern_details:
+  category-tree:
+    roles:
+      nodes: [StockLocation, StockItem]
+      base: InvenTreeTree
+      edges: TreeForeignKey
+    evidence: ["src/backend/InvenTree/stock/models.py", "src/backend/InvenTree/generic/models/base.py"]
+    note: "MPTT trees: locations nest locations; installed stock items nest under parents"
+  observer:
+    roles:
+      subject: [StockItem, StockLocation]
+      listeners: "post_save/post_delete receivers writing StockItemTracking; StockEvents plugins"
+    evidence: ["src/backend/InvenTree/stock/models.py", "src/backend/InvenTree/stock/events.py"]
+    note: "signal receivers append tracking entries; stockitem.* events dispatch to EventMixin plugins"
+  embedded-queue:
+    roles:
+      jobs: "stock.tasks"
+      queue: [offload_task, schedule_task]
+    evidence: ["src/backend/InvenTree/stock/tasks.py", "src/backend/InvenTree/InvenTree/tasks.py"]
+    note: "availability checks and housekeeping run as scheduled/offloaded tasks"
+entities:
+  StockItem: [id, part_id, quantity, serial, batch, status, location_id, parent_id, build_id, purchase_order_id, customer_id, serialized, stocktake_date]
+  StockLocation: [id, name, parent_id]
+  StockItemTracking: [id, item_id, tracking_type, date, user_id, notes, deltas]
+states:
+  StockItem: "available -> unavailable | destroyed; unavailable -> available"
+permissions:
+  worker: [count, add, remove, move, serialize, merge]
+  manager: [count, add, remove, move, serialize, merge, change_status]
+  integration: [count, add, remove, move, serialize]
+  system: [write_history]
+rules:
+  STK-R01: "Stock status codes are OK, attention needed, damaged, destroyed, rejected, lost, quarantined and returned."
+  STK-R02: "Only OK, attention-needed, damaged and returned stock items count as available stock."
+  STK-R03: "A stocktake count cannot be negative and locks the stock item row before quantity update."
+  STK-R04: "Stocktake records stocktake date and user whenever quantity or another tracked field changes, and records a tracking event even if no effective change occurred."
+  STK-R05: "Manual stock addition is rejected for serialized stock, invalid decimals and quantities less than or equal to zero."
+  STK-R06: "Manual stock removal is rejected for serialized stock, invalid decimals and quantities less than or equal to zero."
+  STK-R07: "Stock removal locks the row and caps removal at current quantity, so it can never drive quantity negative or record a larger removal than actually occurred."
+  STK-R08: "Add, remove and stocktake tracking entries record the operation amount and resulting quantity."
+  STK-R09: "Changing location, status or supported order references during stock operations is captured in the same tracking-entry delta."
+  STK-R10: "A serialized stock item represents quantity one and cannot be adjusted through quantity add, remove or ordinary bulk count semantics."
+  STK-R11: "Stock merge validates both directions, rejects missing rows and locks all involved rows in primary-key order before changing quantities."
+  STK-R12: "Merging stock increases the surviving item quantity, deletes or subsumes merged items, moves build and sales allocations to the survivor and preserves weighted purchase-price information when available."
+  STK-R13: "Stock merge is forbidden when either side fails compatibility checks involving serialization, production state, installation, order assignment or customer assignment."
+  STK-R14: "Destroyed stock is marked with the destroyed status and its quantity is depleted rather than remaining available inventory."
+  STK-R15: "Stock history codes distinguish manual count, add, remove, serialization, movement, installation, split, merge, disassembly, build consumption, purchase receipt, sales shipment and customer transfer."
+use_cases:
+  STK-UC01:
+    priority: P1
+    story: Worker performs a stocktake
+    rules: [STK-R03, STK-R04, STK-R08]
+    acceptance:
+      - "Given counted quantity differs, when stocktake succeeds, then quantity, stocktake user/date and history entry are updated"
+      - "Given negative count, when stocktake is attempted, then it is rejected"
+  STK-UC02:
+    priority: P1
+    story: Two workers remove stock concurrently
+    rules: [STK-R07]
+    acceptance:
+      - "Given quantity five and concurrent removals of four each, when operations complete, then total removed never exceeds five"
+  STK-UC03:
+    priority: P1
+    story: Worker merges duplicate stock rows
+    rules: [STK-R11, STK-R12, STK-R13]
+    acceptance:
+      - "Given compatible rows with allocations, when merge succeeds, then survivor quantity is summed and allocations point to survivor"
+      - "Given one row is serialized incompatibly, when merge is attempted, then it is rejected"
+  STK-UC04:
+    priority: P2
+    story: Worker isolates damaged stock
+    rules: [STK-R01, STK-R02]
+    acceptance:
+      - "Given damaged stock, when availability is calculated, then it is still grouped as available"
+      - "Given quarantined stock, when availability is calculated, then it is unavailable"
+  STK-UC05:
+    priority: P2
+    story: Serialized item is counted
+    rules: [STK-R10]
+    acceptance:
+      - "Given a serialized item, when stocktake runs, then quantity remains one and ordinary quantity adjustment is not applied"
+edge_cases:
+  - "Removing more stock than exists -> STK-R07"
+  - "Merged item deleted concurrently before lock -> STK-R11"
+  - "Stock depleted to zero with delete-on-deplete enabled -> STK-R08"
+  - "Expired stock used in build depends on setting -> STK-R02, A02"

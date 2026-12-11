@@ -1,0 +1,92 @@
+domain: sessions
+prefix: SES
+summary: Session state model and storage - client-side cookie store, Redis store with per-session tickets, refresh locking, expiry and logout.
+patterns: [factory, proxy]
+pattern_details:
+  factory:
+    roles:
+      factory: NewSessionStore
+      products: [CookieSessionStore, RedisSessionStore]
+    evidence: ["pkg/sessions/session_store.go", "pkg/sessions/cookie/session_store.go", "pkg/sessions/redis/redis_store.go"]
+    note: "session store type config selects cookie or redis backend"
+  proxy:
+    roles:
+      proxy: ticket
+      real: RedisSessionStore
+    evidence: ["pkg/sessions/persistence/ticket.go", "pkg/sessions/redis/redis_store.go", "pkg/sessions/persistence/manager.go"]
+    note: "cookie carries only a signed ticket (id + per-session secret); the encrypted SessionState lives in Redis keyed by ticket id"
+entities:
+  SessionState:
+  - access_token
+  - id_token
+  - refresh_token
+  - nonce
+  - email
+  - user
+  - groups
+  - preferred_username
+  - additional_claims
+  - created_at
+  - expires_on
+  SessionTicket:
+  - ticket_id
+  - ticket_secret
+  - store_key
+  - expires_at
+states:
+  SessionState: created -> active -> refreshed -> expired | cleared
+permissions:
+  end_user:
+  - load_session
+  - refresh_session
+  - clear_session
+  operator:
+  - choose_session_store
+  - configure_session_expiry
+rules:
+  SES-R01: A session holds access, ID and refresh tokens plus email, user, groups, preferred username, additional claims, the OIDC nonce and creation/expiry timestamps.
+  SES-R02: The cookie store serializes the whole session as msgpack, optionally lz4-compressed, AES-GCM-encrypted and signed with the cookie secret inside a ~4000-byte cookie.
+  SES-R03: Minimal cookie mode strips access, ID and refresh tokens from the stored payload while keeping identity fields.
+  SES-R04: The Redis store keeps a signed ticket cookie carrying a per-session id and secret; session data is stored encrypted under the ticket id with the configured TTL.
+  SES-R05: Both stores honor cookie name, domains, path, expire, secure, httponly and samesite; clearing expires every cookie matching the name or name_N pattern.
+  SES-R06: A session is unauthenticated once ExpiresOn is in the past; missing or undecodable session data is treated as no session.
+  SES-R07: When the configured refresh period is non-zero and the session age exceeds it, refresh runs under a per-session lock with a 5-second obtain timeout, 2-second lock duration and 10ms retry.
+  SES-R08: Refresh reloads the session under the lock, calls the provider refresh, resets the creation time and persists the result; providers without refresh support are treated as refreshed to avoid per-request validation.
+  SES-R09: Fatal refresh errors (invalid_grant, invalid_client) clear the stored session and force re-authentication; other errors keep the session and fall through to validation.
+  SES-R10: After any refresh attempt the session is re-validated for expiry and provider validity; failures drop the session.
+  SES-R11: Sign-out calls the provider backend logout URL with the ID token substituted before clearing the session cookie.
+  SES-R12: Session load errors (bad signature, decode failure, missing store entry) clear the session cookie rather than failing the request.
+use_cases:
+  SES-UC01:
+    priority: P1
+    story: Authenticated request loads and authorizes a stored session
+    rules: [SES-R01, SES-R02, SES-R06, SES-R12]
+    acceptance:
+    - Given a valid session cookie, when a protected request arrives, then the session is decrypted, loaded and attached to the request scope
+    - Given a tampered or expired cookie, when loaded, then it is treated as unauthenticated and cleared
+  SES-UC02:
+    priority: P1
+    story: Session refreshes tokens before they go stale
+    rules: [SES-R07, SES-R08, SES-R09, SES-R10]
+    acceptance:
+    - Given a session older than the refresh period, when a request arrives, then refresh runs under lock and the updated session is saved
+    - Given a concurrent refresh, when two requests race, then the second waits on the lock and reloads the refreshed session
+    - Given an invalid_grant refresh error, when refresh fails, then the session is cleared and the user must re-authenticate
+  SES-UC03:
+    priority: P2
+    story: Server-side sessions via Redis ticket
+    rules: [SES-R04, SES-R05]
+    acceptance:
+    - Given the Redis store, when a session is saved, then only a ticket cookie is set and the encrypted payload lives in Redis under the ticket id
+    - Given the ticket cookie is cleared, when sign-out runs, then the Redis entry is deleted too
+  SES-UC04:
+    priority: P2
+    story: User signs out
+    rules: [SES-R05, SES-R11]
+    acceptance:
+    - Given an active session, when sign-out is called, then the provider backend logout is invoked, the session cleared and the browser redirected
+edge_cases:
+- Two tabs refresh simultaneously -> per-session lock serializes refresh; loser reloads fresh session -> SES-R07, SES-R08
+- Redis entry evicted while ticket cookie remains -> load fails and session is cleared -> SES-R12
+- Provider revoked the refresh token -> fatal invalid_grant clears session immediately -> SES-R09
+- Cookie exceeds size limit with large claims -> minimal mode or Redis store avoids oversized cookies -> SES-R02, SES-R03

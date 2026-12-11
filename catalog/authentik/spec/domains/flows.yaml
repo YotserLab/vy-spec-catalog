@@ -1,0 +1,107 @@
+domain: flows
+prefix: FLW
+summary: Policy-gated flow planning, ordered stage execution, restoration tokens, invalid responses and completion redirects.
+patterns: [builder, template-method, iterator, cache, observer]
+pattern_details:
+  builder:
+    roles:
+      builder: FlowPlanner
+      product: FlowPlan
+      steps: [check_authentication, policy evaluation, _build_plan bindings/markers/context]
+    evidence: ["authentik/flows/planner.py", "authentik/flows/models.py"]
+    note: "FlowPlanner.plan() evaluates policies and assembles FlowPlan with ordered bindings, context and markers"
+  template-method:
+    roles:
+      skeleton: [StageView, ChallengeStageView]
+      steps: [get_challenge, challenge_valid, challenge_invalid]
+      overrides: concrete stage views
+    evidence: ["authentik/flows/stage.py"]
+    note: "get/post dispatch fixed; challenge creation and valid/invalid handling overridden per stage view"
+  iterator:
+    roles:
+      iterator: FlowPlan
+      collection: FlowStageBinding list
+      ops: [next, pop, has_stages]
+    evidence: ["authentik/flows/planner.py"]
+    note: "executor advances through bindings via next()/pop(); marker dispatch hidden inside next()"
+  cache:
+    roles:
+      cache: django cache with CACHE_PREFIX
+      key: cache_key(flow, user)
+      invalidation: invalidate_flow_cache
+    evidence: ["authentik/flows/planner.py", "authentik/flows/signals.py"]
+    note: "completed plans cached per flow/effective user; plan context replaced with current request context on reuse"
+  observer:
+    roles:
+      subjects: [Flow, FlowStageBinding]
+      listeners: invalidate_flow_cache
+      signals: [post_save, pre_delete, monitoring_set]
+    evidence: ["authentik/flows/signals.py"]
+    note: "Django signal receivers delete cached plans when flow or bindings change"
+entities:
+  Flow: [flowUuid, name, slug, title, layout, designation, background, compatibilityMode, deniedAction, authentication, stages]
+  FlowStageBinding: [fsbUuid, target, stage, evaluateOnPlan, reEvaluatePolicies, invalidResponseAction, order, policies]
+  FlowPlan: [flowPk, bindings, context, markers]
+  FlowToken: [key, identifier, user, flow, plan, expires, revokeOnExecution]
+  FlowExecution: [flow, plan, currentBinding, currentStage, sessionKeys]
+states:
+  FlowExecution: "planned -> executing -> completed | invalid | restarted | cancelled"
+permissions:
+  end_user: [execute_applicable_flow, answer_challenges, cancel_flow]
+  administrator: [create_flow, bind_stages, inspect_flow, clear_flow_cache]
+rules:
+  FLW-R01: A flow slug must be a unique valid slug, and its designation is one of authentication, authorization, invalidation, enrollment, unenrollment, recovery or stage_configuration.
+  FLW-R02: A flow's authentication requirement supports none, require_authenticated, require_unauthenticated, require_superuser, require_redirect, require_outpost and require_token; mismatches make the flow non-applicable.
+  FLW-R03: Direct flow policy bindings are evaluated before a plan is built, and a failing result makes the flow non-applicable for that user and request.
+  FLW-R04: Stage bindings are planned in ascending order, and the tuple of flow, stage and order is unique.
+  FLW-R05: A binding with evaluate_on_plan enabled is policy-checked while planning and omitted when its policies fail; a binding without it is included unconditionally at planning time.
+  FLW-R06: A binding with re_evaluate_policies enabled receives a re-evaluation marker so its policies are checked again when the executor reaches the stage.
+  FLW-R07: Completed flow plans are cached per flow and effective user except for stage-configuration flows; a cached plan's context is replaced by the current request context before use.
+  FLW-R08: If planning produces no stage bindings and empty flows are not explicitly allowed, the executor treats the flow as finished instead of rendering a stage.
+  FLW-R09: invalid_response_action retry is the default and shows access denied after canceling; restart rebuilds the flow without context, while restart_with_context rebuilds it preserving the current context.
+  FLW-R10: A successful stage cleans up its stage view, pops exactly one binding, persists the updated plan and either advances to the next stage or finishes the flow.
+  FLW-R11: At normal completion, a context redirect is used when present; otherwise only a non-absolute next URL is accepted and an absolute or missing unsafe next URL produces an invalid-stage response.
+  FLW-R12: A flow token restores its serialized plan into the session, records that the plan was restored and is deleted during restoration when revoke_on_execution is true; malformed or non-plan payloads do not restore.
+  FLW-R13: A session plan whose flow ID differs from the flow currently being executed is discarded and the existing execution is canceled before planning anew.
+  FLW-R14: "denied_action controls denial handling: message shows the denial, continue redirects onward, and message_continue can redirect to a relative next URL or show the denial."
+  FLW-R15: Flow inspector history is recorded only when the request is in debug mode or the authenticated user has object-scoped or global inspect_flow permission.
+use_cases:
+  FLW-UC01:
+    priority: P1
+    story: User executes an ordered multi-stage flow
+    rules: [FLW-R03, FLW-R04, FLW-R10, FLW-R11]
+    acceptance:
+      - "Given applicable flow policies and two ordered bindings, when the first stage succeeds, then exactly that binding is popped and the second stage is presented"
+      - "Given all stages pass and a relative next URL exists, when the flow completes, then the user is redirected to that next URL"
+  FLW-UC02:
+    priority: P1
+    story: Planner excludes or re-checks stages according to binding policy settings
+    rules: [FLW-R05, FLW-R06]
+    acceptance:
+      - "Given evaluate_on_plan true and a failing binding policy, when the plan is built, then the stage is absent"
+      - "Given re_evaluate_policies true, when execution reaches the stage, then the policy is evaluated again"
+  FLW-UC03:
+    priority: P1
+    story: Invalid stage input follows the configured recovery action
+    rules: [FLW-R09]
+    acceptance:
+      - "Given invalid_response_action restart, when the stage is invalid, then the flow is planned again without the old context"
+      - "Given invalid_response_action restart_with_context, when the stage is invalid, then the flow is planned again with the old context"
+  FLW-UC04:
+    priority: P2
+    story: User resumes a flow from a tokenized email link
+    rules: [FLW-R02, FLW-R12]
+    acceptance:
+      - "Given a valid flow token and require_token authentication, when the link is opened, then the serialized plan is restored"
+      - "Given revoke_on_execution true, when the token is read, then the token row is deleted even if its payload cannot be restored"
+  FLW-UC05:
+    priority: P2
+    story: A user cannot continue a plan in the wrong flow URL
+    rules: [FLW-R13]
+    acceptance:
+      - "Given a session plan for flow A, when the executor for flow B is opened, then the plan for flow A is removed and flow B is planned independently"
+edge_cases:
+  - "Cached plan created by an incompatible software version -> FLW-R07"
+  - "Flow contains no applicable stages -> FLW-R08"
+  - "Absolute URL supplied as next -> FLW-R11"
+  - "Anonymous user hits require_authenticated flow -> FLW-R02"

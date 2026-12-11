@@ -1,0 +1,81 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: addons
+prefix: ADD
+summary: Server-side manifest directory deployment - how YAML files and HelmChart CRDs dropped in the server data directory are staged, applied and re-applied on change.
+patterns: [observer]
+pattern_details:
+  observer:
+    roles:
+      subject: controllersv1.AddonController
+      listeners: [watcher.start, addons.OnChange]
+    evidence: ["pkg/deploy/controller.go"]
+    note: "deploy watcher re-lists the manifests directory on a 15s timer and reacts through the generated Addon controller OnChange handler"
+entities:
+  ManifestFile:
+  - path
+  - content_hash
+  - mod_time
+  - apply_state
+  Addon:
+  - name
+  - namespace
+  - gvks
+  - applied_at
+  HelmChart:
+  - name
+  - namespace
+  - chart_url
+  - values
+  - failure_policy
+states:
+  ManifestFile: pending -> applied | failed -> pending
+  Addon: absent -> applied -> updated -> deleted
+permissions:
+  add_on_manager: [drop_manifest_files, drop_helmcharts, disable_addons]
+  cluster_operator: [configure_manifests_path]
+rules:
+  ADD-R01: k3s stages addon manifests from the server data directory (default manifests/ under the k3s data dir); only server nodes run the deploy controller.
+  ADD-R02: Every .yaml/.yml file in the manifests directory is applied to the cluster as plain Kubernetes objects; files are re-applied when content or modtime changes.
+  ADD-R03: A file containing multiple YAML documents is applied document by document; a document whose GVK was seen before is annotated to record previously applied group-version-kinds.
+  ADD-R04: Deleting a manifest file removes the objects it previously applied, unless the file was marked with the --disable-components mechanism or no longer applies.
+  ADD-R05: Helm-based add-ons are expressed as HelmChart CRs (helm.cattle.io/v1) applied like other manifests; the helm-controller reconciles chart install/upgrade from spec.chart and spec.valuesContent.
+  ADD-R06: Built-in add-ons (coredns, traefik, metrics-server, local-storage, svclb via HelmChart, rolebindings, runtimes) are staged from embedded templates with variable substitution at server start.
+  ADD-R07: Component disable flags (--disable coredns etc.) remove the corresponding embedded manifest before staging, so the add-on never reaches the cluster.
+  ADD-R08: Template placeholders like %{KUBERNETES_API}%, %{SYSTEM_DEFAULT_REGISTRY}% and %{CLUSTER_CIDR}% are substituted when built-in manifests are staged.
+  ADD-R09: Files whose modtime predates a fixed epoch (immutable filesystems) are always re-checked against the recorded checksum instead of relying on modtime.
+  ADD-R10: A deploy failure on one file is logged and retried on the next poll cycle; other files still apply, so one bad manifest does not block the rest.
+  ADD-R11: The watcher polls the manifests directory on a ~15 second interval; changes are picked up without a k3s restart.
+  ADD-R12: HelmChart failurePolicy retry makes the controller keep retrying a failed chart install; forceConflicts lets the chart overwrite resource fields it manages.
+use_cases:
+  ADD-UC01:
+    priority: P1
+    story: Operator drops a custom manifest into the server manifests directory
+    rules: [ADD-R01, ADD-R02, ADD-R11]
+    acceptance:
+    - "Given a Deployment yaml written to <datadir>/manifests/myapp.yaml, when the watcher polls, then the objects are applied to the cluster within about 15 seconds"
+    - "Given the file is edited, when content or modtime changes, then the updated objects are re-applied"
+  ADD-UC02:
+    priority: P1
+    story: Operator installs a Helm chart add-on via a HelmChart manifest
+    rules: [ADD-R05, ADD-R12]
+    acceptance:
+    - "Given a HelmChart CR pointing at a chart URL with valuesContent, when applied, then the helm-controller installs the chart and retries on failure per failurePolicy"
+  ADD-UC03:
+    priority: P2
+    story: Operator removes an add-on by deleting its manifest file
+    rules: [ADD-R04, ADD-R07]
+    acceptance:
+    - "Given an applied manifest file is deleted from the directory, when the watcher runs, then the objects it managed are removed from the cluster"
+    - "Given --disable=traefik, when the server stages built-ins, then the traefik manifest is never created"
+  ADD-UC04:
+    priority: P3
+    story: Cluster runs on an immutable filesystem (e.g. Nix store)
+    rules: [ADD-R09]
+    acceptance:
+    - "Given a manifest with modtime before the immutable epoch, when polling, then the file is re-hashed and re-applied only when the checksum differs"
+edge_cases:
+- Invalid YAML in one manifest file -> ADD-R10
+- Manifest file deleted while objects still exist -> ADD-R04
+- Helm chart URL unreachable -> ADD-R12
+- Built-in addon disabled via flag -> ADD-R07

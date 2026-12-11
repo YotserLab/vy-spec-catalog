@@ -1,0 +1,114 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "TypeScript/Node.js monorepo (pnpm + lerna); Express 4 REST API and service layer in packages/nocodb"
+  frontend: "React 19 single-page app in packages/nc-gui served by the same Node.js process"
+  database: "Knex.js query builder over SQL data sources; meta store defaults to SQLite, PostgreSQL/MySQL supported"
+  api: "REST API v1/v2 with token auth; outbound webhooks for table record events"
+decisions:
+  D01:
+    decision: "Table metadata lives in a meta database while row data stays in the attached source database, queried through Knex"
+    because: "NocoDB must wrap existing databases without copying data; the meta store only holds bases, tables, columns, views and hooks (NF01)"
+    rejected: "mirroring all source data into an internal store"
+    accepted_loss: "every read/write crosses two databases and must handle source-specific SQL dialects"
+    revisit_when: "a source dialect cannot be expressed through Knex and needs a custom driver"
+  D02:
+    decision: "A single Node.js process serves the REST API, the React SPA and webhook delivery"
+    because: "self-hosting stays a one-container deployment and shares auth, meta access and event emission (constraints.infra_allowed)"
+    rejected: "separate API and UI deployments with an internal service mesh"
+    accepted_loss: "UI and API scale and fail together"
+    revisit_when: "operators need independent scaling of API and frontend"
+  D03:
+    decision: "Webhook delivery is an HTTP POST per hook event with clamped timeout and bounded retries, failures logged per attempt"
+    because: "external consumers need at-least-once notification without a message broker; ceilings keep delivery predictable (NF02)"
+    rejected: "durable queue with guaranteed delivery ordering"
+    accepted_loss: "consumers can miss events during downtime and must reconcile via the API"
+    revisit_when: "enterprise users demand exactly-once or ordered webhook delivery"
+  D04:
+    decision: "View and shared-view passwords are stored as bcrypt hashes and masked in API responses"
+    because: "shared views are reachable by anonymous visitors, so credentials must never leak through reads (NF03)"
+    rejected: "plaintext or reversible encryption of view passwords"
+    accepted_loss: "password verification is intentionally slow per request"
+    revisit_when: "bcrypt cost becomes a measurable latency problem"
+data_model:
+  Base:
+    fields: [id, title, prefix, sources, default_role]
+    relations:
+      - {to: Table, kind: one-to-many, via: base_id}
+      - {to: Source, kind: one-to-many, via: base_id}
+  Source:
+    fields: [id, base_id, alias, type, is_meta, is_schema_readonly, is_data_readonly, config]
+    relations:
+      - {to: Base, kind: many-to-one, via: base_id}
+  Table:
+    fields: [id, base_id, source_id, title, table_name, type, meta, order, created_at, updated_at, deleted, trash_meta]
+    relations:
+      - {to: Base, kind: many-to-one, via: base_id}
+      - {to: Source, kind: many-to-one, via: source_id}
+      - {to: Column, kind: one-to-many, via: fk_model_id}
+      - {to: Record, kind: one-to-many, via: table_id}
+      - {to: View, kind: one-to-many, via: fk_model_id}
+      - {to: Hook, kind: one-to-many, via: fk_model_id}
+  Column:
+    fields: [id, fk_model_id, title, column_name, uidt, dt, pk, system, meta, colOptions, order, readonly]
+    relations:
+      - {to: Table, kind: many-to-one, via: fk_model_id}
+      - {to: ColumnTypeChange, kind: one-to-many, via: column_id}
+  ColumnTypeChange:
+    fields: [column_id, from_uidt, to_uidt, destructive, data_backup]
+    relations:
+      - {to: Column, kind: many-to-one, via: column_id}
+  Record:
+    fields: [row_id, table_id, fields, created_at, updated_at, created_by, updated_by]
+    relations:
+      - {to: Table, kind: many-to-one, via: table_id}
+  BulkOperation:
+    fields: [rows, operation, partial_errors, affected_count]
+    relations: []
+  View:
+    fields: [id, fk_model_id, title, type, lock_type, owned_by, created_by, uuid, password, meta, order]
+    relations:
+      - {to: Table, kind: many-to-one, via: fk_model_id}
+      - {to: SharedView, kind: one-to-many, via: view_id}
+  SharedView:
+    fields: [view_id, uuid, password_hash, allow_sync, meta]
+    relations:
+      - {to: View, kind: many-to-one, via: view_id}
+  Hook:
+    fields: [id, fk_model_id, title, event, operation, url, headers, notification, timeout, retries, retry_interval, active, condition_filters]
+    relations:
+      - {to: Table, kind: many-to-one, via: fk_model_id}
+      - {to: HookLog, kind: one-to-many, via: hook_id}
+  HookLog:
+    fields: [id, hook_id, request_payload, response_payload, error, execution_time, created_at, retry_of]
+    relations:
+      - {to: Hook, kind: many-to-one, via: hook_id}
+      - {to: HookLog, kind: many-to-one, via: retry_of}
+contracts:
+  rest_api:
+    kind: http
+    producer: records
+    consumers: [tables, views, api_client, shared_view_visitor]
+    idempotency: "record reads are side-effect free; writes address rows by primary key with last-write semantics (REC-R01, REC-R02)"
+    rules: [REC-R01, REC-R03, REC-R05, TBL-R02, TBL-R05, VEW-R01, VEW-R04]
+  schema_lifecycle:
+    kind: http
+    producer: tables
+    consumers: [columns, records]
+    idempotency: "schema changes are validated against the resolved source before commit; read-only sources reject writes (NF01)"
+    rules: [TBL-R03, TBL-R07, COL-R02, COL-R05, COL-R09]
+  webhook_delivery:
+    kind: event
+    producer: webhooks
+    consumers: [api_client, webhook_target]
+    idempotency: "one POST per hook event per attempt; HookLog rows keyed by hook_id make retries observable (WBH-R04, WBH-R08)"
+    on_failure: "failed deliveries retry up to the configured ceiling then stop; each attempt is logged with error and payload (WBH-R05, WBH-R09, NF02)"
+    rules: [WBH-R01, WBH-R04, WBH-R05, WBH-R08, WBH-R09]
+external:
+  - api_client
+  - shared_view_visitor
+  - webhook_target
+  - data_source_database
+structure:
+  - "packages/nocodb: Express API and service layer"
+  - "packages/nc-gui: React SPA"
+  - "packages/nocodb-sdk, nocodb-sdk-v2: generated API clients"

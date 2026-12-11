@@ -1,0 +1,63 @@
+domain: delivery
+prefix: DEL
+summary: Delivery rhythms, order periods, pickup-day exceptions, delivery breaks and scheduled order-list/invoice generation.
+patterns: [embedded-queue]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: Queue.QueuedJobs
+      dispatchers: [SendOrderListsCommand, SendInvoicesToManufacturersCommand, SendDeliveryNotesCommand]
+      jobs: [GenerateOrderListTask, GenerateInvoiceForManufacturerTask, AppEmailTask]
+    evidence: ["src/Queue/Task/", "src/Command/SendOrderListsCommand.php"]
+    note: "cronjob commands enqueue tasks into the in-app cakephp-queue table; workers generate order lists and manufacturer invoices asynchronously"
+entities:
+  PickupDayException: [original_pickup_day, pickup_day, order_possible_until]
+  ProductRhythm: [delivery_rhythm_type, delivery_rhythm_count, delivery_rhythm_send_order_list_weekday, delivery_rhythm_first_delivery_day, delivery_rhythm_order_possible_until]
+  PickupDay: [pickup_day, customer_id, comment]
+  Cronjob: [type, frequency, last_run]
+  DeliveryNote: [pickup_day, content]
+states:
+  PickupDayException: "scheduled -> active -> consumed per order period"
+permissions:
+  member: [view_next_delivery_day, order_within_deadline]
+  manufacturer: [receive_order_lists, manage_delivery_breaks]
+  staff: [configure_rhythm, manage_exceptions, run_cronjobs, send_delivery_notes]
+  system: [compute_delivery_day, send_order_lists, send_reminders]
+rules:
+  DEL-R01: The shop has a configured weekly pickup weekday; the send-order-lists weekday is the pickup weekday minus a configurable delta, wrapping around the week.
+  DEL-R02: The order period for a given day is derived from weekday offsets around the send-order-list day, and the delivery day is the order period's last day plus a fixed offset.
+  DEL-R03: A pickup-day exception replaces a regular pickup day; the earlier of the regular and exception order deadlines decides eligibility, and missing the deadline rolls the order to the next order period.
+  DEL-R04: Products support delivery rhythms of type week (every N weeks anchored to a first delivery day), month (ordinal weekday of month), individual (explicit dates) or default weekly behavior for stock-managed products.
+  DEL-R05: Global no-delivery days and per-manufacturer no_delivery_days act as delivery breaks that block ordering for affected products when the next delivery falls inside the break.
+  DEL-R06: When customer pickup-day selection is enabled, delivery-break checks are bypassed because the customer chooses the day explicitly.
+  DEL-R07: Products with weekly rhythm count 1 or 2 can be restricted by configuration to orders placed only in the week before delivery, otherwise reported as a rhythm-triggered delivery break.
+  DEL-R08: The order-list cronjob maps each run day to the pickup days whose order lists are due, honoring exceptions, and sends lists to manufacturers on the configured weekdays.
+  DEL-R09: Pickup-day reminders and order reminders are sent by dedicated cron commands; delivery notes are generated per pickup day.
+  DEL-R10: The weekly pickup weekday can be shifted by one day via an artisan command for operational adjustments.
+use_cases:
+  DEL-UC01:
+    priority: P1
+    story: Member sees next delivery day for a product
+    rules: [DEL-R01, DEL-R02, DEL-R04, DEL-R05]
+    acceptance:
+      - "Given the weekly pickup configuration, when a member views a product, then the next pickup day is computed from the order period"
+      - "Given an active delivery break covering the next pickup, when the member tries to order, then the product is rejected"
+  DEL-UC02:
+    priority: P1
+    story: System sends weekly order lists to manufacturers
+    rules: [DEL-R03, DEL-R08]
+    acceptance:
+      - "Given the send-order-lists weekday, when the cronjob runs, then products grouped by pickup day produce order lists for each manufacturer"
+      - "Given a pickup-day exception, when deadlines are evaluated, then the earlier deadline wins and missed orders roll forward"
+  DEL-UC03:
+    priority: P2
+    story: Staff manages exceptions and rhythm changes
+    rules: [DEL-R03, DEL-R07, DEL-R10]
+    acceptance:
+      - "Given a pickup-day exception, when an order is placed before the earlier deadline, then it lands on the exception pickup day"
+      - "Given a one/two-week rhythm product ordered too early, when configured, then it reports a delivery break until the allowed week"
+edge_cases:
+  - "Order placed after deadline -> DEL-R03 rolls to next order period's pickup day"
+  - "Exception pickup day earlier than regular -> DEL-R03 uses the earlier order_possible_until"
+  - "Saturday-to-Wednesday/Thursday shop config -> DEL-R02 adjusts order period offsets"
+  - "Customer-select-pickup-day mode -> DEL-R06 skips break checks entirely"

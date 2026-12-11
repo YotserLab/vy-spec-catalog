@@ -1,0 +1,159 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language_runtime: "TypeScript/Node.js backend (caprover repo) plus captain-definition app schema"
+  persistence: "JSON file store under /captain/data; service names, volume names, labels and cert paths are compatibility contracts (NF01)"
+  orchestration: "Docker Swarm: every app deploys as a swarm service; nginx ingress reachable on every node (CLU-R01, CLU-R05)"
+  edge_proxy: "nginx with one generated server block per app domain; config validated by nginx -t then atomically swapped (SSR-R01, SSR-R07)"
+  tls: "certbot certonly --webroot inside a dedicated container; renewal delegated to certbot (CRT-R02, CRT-R08)"
+  auth: "single-admin bcrypt password + optional TOTP, JWT sessions 480h with tokenVersion rotation (AUT-R01, AUT-R03, AUT-R04)"
+  api: "versioned REST API under /api/v<version> preserving response shapes (AUT-R08, NF04)"
+  build_pipeline: "serialized global build queue producing docker images reconciled into swarm services (NF02, DEP-R03)"
+decisions:
+  D01:
+    decision: "CapRover is single-admin per namespace: one bcrypt password plus optional TOTP, no end-user accounts"
+    because: "the product is a personal/small-team PaaS; one credential with tokenVersion rotation keeps auth simple and revocable (AUT-R01, AUT-R04)"
+    rejected: "multi-user RBAC like a full IAM system"
+    accepted_loss: "no per-user audit attribution inside the instance"
+    revisit_when: "teams need multiple admins with distinct permissions"
+  D02:
+    decision: "All deploys serialize through one global build queue; a queued build for the same app replaces its pending source"
+    because: "docker builds are resource-heavy and swarm reconciliation must not interleave (NF02, DEP-R03)"
+    rejected: "parallel per-app build pipelines"
+    accepted_loss: "deploy throughput is capped at one build at a time"
+    revisit_when: "build volume justifies isolated builder workers per app"
+  D03:
+    decision: "Persistent state is plain JSON files under /captain/data, and derived names (service, volume, labels, cert paths) are treated as contracts"
+    because: "operators can inspect and back up state with standard tools, and upgrades must not break existing deployments (NF01, CLU-R07)"
+    rejected: "an embedded database requiring migration tooling"
+    accepted_loss: "no transactional guarantees across multi-file updates; code must verify ownership before mutating docker resources (NF03)"
+    revisit_when: "state size or concurrency outgrows file-based storage"
+  D04:
+    decision: "nginx config is generated to a future file, validated with nginx -t inside the container, then atomically swapped"
+    because: "a broken generated config must never take down routing for all apps (SSR-R07)"
+    rejected: "in-place edits or reload without validation"
+    accepted_loss: "every routing change pays a full config generation plus validation cycle"
+    revisit_when: "config generation cost becomes measurable at large app counts"
+  D05:
+    decision: "SSL lifecycle is delegated to certbot running certonly --webroot in its own container; CapRover only tracks per-domain state"
+    because: "certbot already solves ACME protocols, renewals and rate limits; CapRover stores only domain/cert-path bookkeeping (CRT-R02, CRT-R07, CRT-R08)"
+    rejected: "implementing ACME client logic inside CapRover"
+    accepted_loss: "certificate behavior depends on the bundled certbot version"
+    revisit_when: "a provider other than Let's Encrypt becomes a first-class target"
+data_model:
+  AppDefinition:
+    fields: [app_name, project_id, description, instance_count, node_id, env_vars, ports, volumes, tags, custom_domain, deployed_version, has_persistent_data, not_expose_as_web_app, force_ssl, websocket_support, http_auth]
+    relations:
+      - {to: AppVersion, kind: one-to-many, via: "deployed versions (DEP-R02)"}
+      - {to: BuildQueueEntry, kind: one-to-many, via: BuildQueueEntry.app_name}
+      - {to: AppRuntime, kind: one-to-one, via: "runtime derived from swarm tasks (DEP-R05)"}
+      - {to: ServerBlock, kind: one-to-many, via: "public_domain per app (SSR-R01)"}
+      - {to: SwarmNode, kind: many-to-one, via: node_id}
+      - {to: Certificate, kind: one-to-many, via: "app domains (CRT-R04)"}
+  AppVersion:
+    fields: [version, deployed_image_name, git_hash, timestamp]
+    relations:
+      - {to: AppDefinition, kind: many-to-one, via: app_name}
+  BuildQueueEntry:
+    fields: [app_name, source, promise]
+    relations:
+      - {to: AppDefinition, kind: many-to-one, via: app_name}
+  AppRuntime:
+    fields: [status, desired_instances, running_instances, tasks, latest_failure]
+    relations:
+      - {to: AppDefinition, kind: one-to-one, via: app_name}
+      - {to: SwarmNode, kind: many-to-many, via: "task placement across swarm nodes (DEP-R05, DEP-R06)"}
+  AdminUser:
+    fields: [hashed_password, otp_enabled, token_version]
+    relations:
+      - {to: AuthToken, kind: one-to-many, via: "JWT sessions embedding token_version (AUT-R03, AUT-R04)"}
+  AuthToken:
+    fields: [jwt, expires_in, cookie]
+  SwarmNode:
+    fields: [node_id, hostname, role, status, availability]
+    relations:
+      - {to: AppDefinition, kind: one-to-many, via: node_id}
+      - {to: Backup, kind: many-to-many, via: "restore_instructions nodeIds (CLU-R08)"}
+  Backup:
+    fields: [meta, data_archive, restore_instructions]
+  Certificate:
+    fields: [domain, cert_path, key_path, issuer, expiry]
+    relations:
+      - {to: AppDefinition, kind: many-to-one, via: "app domain association (CRT-R05)"}
+  DomainCheck:
+    fields: [domain, resolves_to_caprover]
+    relations:
+      - {to: Certificate, kind: many-to-one, via: domain}
+  ServerBlock:
+    fields: [public_domain, local_domain, has_ssl, force_ssl, websocket_support, http_basic_auth, redirect_to, nginx_template]
+    relations:
+      - {to: AppDefinition, kind: many-to-one, via: "appName-derived public_domain (SSR-R01)"}
+      - {to: Certificate, kind: many-to-one, via: "has_ssl per domain (CRT-R04)"}
+contracts:
+  rest_api:
+    kind: http
+    producer: auth-access
+    consumers: [apps, deployments, ssl-routing, certificates, clusters, dashboard_clients]
+    idempotency: "API is versioned under /api/v<version>; reads are side-effect free (AUT-R08, NF04)"
+    rules: [AUT-R07, AUT-R08, AUT-R10]
+  login_session:
+    kind: http
+    producer: auth-access
+    consumers: [dashboard_clients]
+    idempotency: "failed logins throttled by last-5-attempt queue; tokenVersion rotation revokes all prior JWTs (AUT-R04, AUT-R05)"
+    rules: [AUT-R01, AUT-R02, AUT-R03, AUT-R04, AUT-R05, AUT-R06, AUT-R09]
+  deploy_trigger:
+    kind: http
+    producer: deployments
+    consumers: [apps, ci_cd_pipelines]
+    idempotency: "per-app deploy token authorizes only that app's builds when enabled (DEP-R08)"
+    rules: [DEP-R01, DEP-R02, DEP-R08, DEP-R14]
+  git_push_webhook:
+    kind: http
+    producer: git_providers
+    consumers: [deployments]
+    idempotency: "rebuild only when the pushed branch matches the configured branch (DEP-R09)"
+    rules: [DEP-R09]
+  build_pipeline:
+    kind: job
+    producer: deployments
+    consumers: [docker_swarm]
+    idempotency: "one global queue; a queued build for the same app replaces its pending source (DEP-R03)"
+    on_failure: "failed build leaves the version without deployed_image_name while the previous version keeps running; build logs buffered then cleared on next deploy (DEP-R02, DEP-R13)"
+    rules: [DEP-R01, DEP-R02, DEP-R03, DEP-R04, DEP-R05, DEP-R13]
+  nginx_routing:
+    kind: job
+    producer: ssl-routing
+    consumers: [nginx_proxy]
+    idempotency: "config regenerated deterministically per app domain set; nginx -t gates the atomic swap (SSR-R07)"
+    on_failure: "invalid generated config is rejected by nginx -t and never swapped in; apps flagged notExposeAsWebApp get no block (SSR-R07, SSR-R08)"
+    rules: [SSR-R01, SSR-R03, SSR-R04, SSR-R05, SSR-R06, SSR-R07, SSR-R08, SSR-R09, SSR-R11]
+  ssl_issuance:
+    kind: job
+    producer: certificates
+    consumers: [certbot, ssl-routing]
+    idempotency: "certbot certonly is idempotent per domain; state tracked per app domain flags (CRT-R02, CRT-R04)"
+    on_failure: "self-signed placeholder certs are served until real issuance succeeds; custom domain SSL requires DNS resolution to the CapRover IP (CRT-R05, CRT-R06, SSR-R11)"
+    rules: [CRT-R01, CRT-R02, CRT-R03, CRT-R04, CRT-R05, CRT-R06, CRT-R07, CRT-R08]
+  cluster_management:
+    kind: http
+    producer: clusters
+    consumers: [docker_swarm, docker_registry]
+    idempotency: "node join over SSH is declarative; listing nodes reflects live swarm state (CLU-R03, CLU-R06)"
+    rules: [CLU-R01, CLU-R02, CLU-R03, CLU-R04, CLU-R05, CLU-R06, CLU-R09, CLU-R10]
+  backup_restore:
+    kind: job
+    producer: clusters
+    consumers: [swarm_nodes]
+    idempotency: "backup archives captain data; restore remaps nodeIds from restore_instructions for the new cluster (CLU-R07, CLU-R08)"
+    on_failure: "two-phase restore joins nodes first, then restores data and rebuilds services; partial restores are rerunnable per instructions"
+    rules: [CLU-R07, CLU-R08]
+external:
+  - docker_swarm
+  - docker_registry
+  - nginx_proxy
+  - certbot
+  - git_providers
+  - ci_cd_pipelines
+  - dashboard_clients
+  - swarm_nodes
+structure: "captain/ (definition, defs), src/ routes+services per domain, nginx config templates, docker-compose deployment assets"

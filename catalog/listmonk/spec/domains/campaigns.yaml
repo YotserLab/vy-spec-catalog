@@ -1,0 +1,95 @@
+domain: campaigns
+prefix: CMP
+summary: Campaign content, lifecycle transitions, audience selection, scheduling, sending rate control and open or click tracking.
+patterns: [state-machine, embedded-queue, ports-and-adapters, observer, cache]
+pattern_details:
+  state-machine:
+    roles:
+      entity: Campaign
+      states: [draft, scheduled, running, paused, finished, cancelled]
+      transition: "Store.UpdateCampaignStatus via manager.Manager"
+    evidence: ["models/campaigns.go", "internal/manager/manager.go", "cmd/campaigns.go"]
+    note: "named status constants drive the send lifecycle guarded by the campaign manager"
+  embedded-queue:
+    roles:
+      queue: manager.Manager
+      workers: "per-campaign pipe goroutines"
+      channels: [nextPipes, campMsgQ, msgQ]
+    evidence: ["internal/manager/manager.go"]
+    note: "in-process pipes, channels and a sliding-window rate limiter schedule and push campaign messages"
+  ports-and-adapters:
+    roles:
+      port: manager.Messenger
+      adapters: [email.Emailer, postback.Postback]
+      store_port: manager.Store
+    evidence: ["internal/manager/manager.go", "internal/messenger/email/email.go", "internal/messenger/postback/postback.go"]
+    note: "campaign.messenger selects the Push/Flush/Close backend; Store abstracts campaign and subscriber persistence"
+  observer:
+    roles:
+      subject: events.Events
+      listeners: "stats and admin websocket consumers via Subscribe/Unsubscribe/Publish"
+    evidence: ["internal/events/events.go"]
+    note: "internal pub/sub streams campaign progress events to subscribers"
+  cache:
+    roles:
+      cache: "Manager.links"
+      source: "tracking link UUID lookups"
+    evidence: ["internal/manager/manager.go"]
+    note: "generated track-link UUIDs memoized in a mutex-guarded map to avoid per-message DB queries"
+entities:
+  Campaign: [id, uuid, name, subject, from_email, body, content_type, type, status, send_at, messenger, template_id, to_send, sent, max_subscriber_id, last_subscriber_id, archive, archive_slug, started_at, created_at]
+  CampaignList: [campaign_id, list_id, list_name]
+  CampaignView: [id, campaign_id, subscriber_id, created_at]
+  Link: [id, uuid, url, created_at]
+  LinkClick: [id, campaign_id, link_id, subscriber_id, created_at]
+states:
+  Campaign: "draft -> scheduled -> running -> paused -> running | cancelled | finished"
+permissions:
+  admin: [create_campaign, edit_campaign, change_status, delete_campaign, preview]
+  subscriber: [view_message, open_tracking_pixel, click_tracked_link]
+  campaign_manager: [scan_due_campaigns, dispatch_messages, auto_pause_on_errors]
+rules:
+  CMP-R01: Campaign status is one of draft, scheduled, running, paused, cancelled or finished and defaults to draft.
+  CMP-R02: A campaign may move to draft only from scheduled, to scheduled only from draft or paused, to running only from draft or paused, to paused only from running, and to cancelled only from running or paused; violating transitions return a validation error.
+  CMP-R03: Scheduling requires a send_at timestamp; clearing send_at on a scheduled campaign drops it back to draft.
+  CMP-R04: Campaign content edits are allowed only while the campaign is draft, paused or scheduled.
+  CMP-R05: The scanner picks campaigns that are running or scheduled with send_at in the past and marks them running.
+  CMP-R06: Audience selection excludes blocklisted subscribers entirely; on double opt-in lists a regular campaign picks only confirmed subscriptions while single opt-in lists pick any status except unsubscribed, and opt-in campaigns target only unconfirmed subscriptions of double opt-in lists.
+  CMP-R07: Sending batches default to batch size 1000, one concurrent worker and message rate 1 per worker when configuration values are invalid.
+  CMP-R08: When the number of send errors in a campaign pipe reaches the configured maximum, the campaign is automatically paused.
+  CMP-R09: Campaign progress resumes through the last_subscriber_id cursor so a paused-and-resumed or restarted campaign does not resend to already-processed subscribers.
+  CMP-R10: Deleting a list detaches it from campaigns with list_id null while the copied list_name remains, so sent-campaign records keep their original audience labels.
+  CMP-R11: Open tracking inserts a campaign view row per pixel hit and click tracking records rows per link, both surviving subscriber deletion through null foreign keys.
+  CMP-R12: Tracking can be globally disabled or anonymized to non-individual counting, in which case per-subscriber tracking rows and unsubscribe signatures are omitted.
+  CMP-R13: Archived campaigns are publicly viewable by unique archive slug only when archive is enabled, type is regular and status is running, paused or finished.
+  CMP-R14: Messages carry the unsubscribe header when configured, and template compilation errors reject the campaign before sending.
+use_cases:
+  CMP-UC01:
+    priority: P1
+    story: Admin schedules and sends a campaign
+    rules: [CMP-R01, CMP-R02, CMP-R03, CMP-R05]
+    acceptance:
+      - "Given a draft campaign with a future send_at, when the admin schedules it, then status becomes scheduled"
+      - "Given a scheduled campaign whose send_at passed, when the scanner runs, then the campaign becomes running"
+      - "Given a running campaign, when the admin tries to revert it to draft, then the request is rejected"
+  CMP-UC02:
+    priority: P1
+    story: Campaign audience respects opt-in status
+    rules: [CMP-R06]
+    acceptance:
+      - "Given a double opt-in list with unconfirmed and confirmed subscriptions, when a regular campaign sends, then only confirmed subscribers receive it"
+      - "Given a blocklisted subscriber on a confirmed subscription, when audiences are selected, then they are excluded"
+  CMP-UC03:
+    priority: P1
+    story: Sending hits repeated errors
+    rules: [CMP-R07, CMP-R08, CMP-R09]
+    acceptance:
+      - "Given send errors reaching the configured maximum, when the pipe processes them, then the campaign is auto-paused and can resume from its cursor"
+  CMP-UC04:
+    priority: P2
+    story: Subscriber opens and clicks a tracked campaign
+    rules: [CMP-R11, CMP-R12]
+    acceptance:
+      - "Given tracking enabled, when the pixel loads, then a campaign view row is recorded"
+      - "Given tracking globally disabled, when the message renders, then no tracking pixel or click-wrapped links are embedded"
+edge_cases: []

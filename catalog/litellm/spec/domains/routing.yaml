@@ -1,0 +1,93 @@
+domain: routing
+prefix: RTE
+summary: Model routing across provider deployments with selectable strategies, retries, cooldowns, fallbacks and health checks.
+patterns: [strategy, state-machine]
+pattern_details:
+  strategy:
+    roles:
+      context: Router
+      strategy: routing_strategy selector
+      impls: [simple_shuffle, least_busy, lowest_cost, lowest_latency, usage_based, cost_based]
+    evidence: ["litellm/router.py", "litellm/router_strategy/base_routing_strategy.py", "litellm/router_strategy/"]
+    note: "routing_strategy name picks the deployment-selection algorithm; BaseRoutingStrategy shares Redis usage sync"
+  state-machine:
+    roles:
+      context: ModelDeployment
+      states: [healthy, cooling_down, removed]
+    evidence: ["litellm/redis/stores/router_cooldowns/", "litellm/router.py"]
+    note: "deployment enters cooldown after allowed_fails consecutive failures for cooldown_time"
+entities:
+  ModelDeployment:
+  - model_name
+  - litellm_params_model
+  - api_base
+  - timeout
+  - rpm_limit
+  - tpm_limit
+  ModelGroup:
+  - model_name
+  - deployments
+  - routing_strategy
+  FallbackChain:
+  - source_model
+  - fallback_models
+  CooldownEntry:
+  - deployment_id
+  - expires_at
+states:
+  ModelDeployment: "healthy -> cooling_down -> healthy | removed"
+permissions:
+  proxy_operator:
+  - configure_model_list
+  - configure_router_settings
+  - configure_fallbacks
+  api_consumer:
+  - call_allowed_models
+rules:
+  RTE-R01: Each model_list entry defines a deployment with a model_name group, a provider model, credentials or api_base, and optional per-deployment timeout, rpm and tpm limits.
+  RTE-R02: An inference request names a model group and the router selects one eligible deployment inside that group according to the configured routing_strategy.
+  RTE-R03: The default routing strategy is simple-shuffle; alternatives are least-busy, usage-based-routing, latency-based-routing and cost-based-routing.
+  RTE-R04: num_retries defaults to 2 and retryable failures are retried, honoring per-exception retry_policy and per-group model_group_retry_policy overrides.
+  RTE-R05: After allowed_fails consecutive failures a deployment enters cooldown for cooldown_time seconds, which defaults to 1 second; disable_cooldowns turns this off.
+  RTE-R06: When fallbacks are configured, a request that exhausts in-group retries is retried against fallback model groups in order.
+  RTE-R07: context_window_fallbacks and content_policy_fallbacks provide dedicated fallback chains for context-length and content-policy errors respectively.
+  RTE-R08: A caller may pass fallbacks, num_retries and routing strategy hints per request, overriding router defaults for that call.
+  RTE-R09: When a request hits a deployment that does not support a parameter and fallback_on_unsupported_params is enabled, the router retries on another eligible deployment.
+  RTE-R10: With deployment affinity enabled, a user key is pinned to a deployment for a TTL defaulting to 3600 seconds to keep sessions consistent.
+  RTE-R11: A streaming request that breaks after plain assistant text may continue on a fallback deployment only when mid-stream continuation is enabled and the target supports assistant prefill.
+  RTE-R12: Health-check routing can proactively verify deployments and ignore deployments whose health data is older than the configured staleness threshold.
+use_cases:
+  RTE-UC01:
+    priority: P1
+    story: Request is served by one of several deployments in a model group
+    rules:
+    - RTE-R02
+    - RTE-R03
+    - RTE-R05
+    acceptance:
+    - Given model group gpt-4o with three deployments, when a chat request arrives, then exactly one eligible deployment serves it
+    - Given a deployment failing allowed_fails times, when the next request arrives, then it is skipped until cooldown expires
+  RTE-UC02:
+    priority: P1
+    story: Primary deployment fails and the request falls back
+    rules:
+    - RTE-R04
+    - RTE-R06
+    - RTE-R07
+    acceptance:
+    - Given fallbacks configured from group A to group B, when all A deployments fail retryably, then the request is attempted on B
+    - Given a context-window error, when context_window_fallbacks exist, then the context-window chain is used instead of the general chain
+  RTE-UC03:
+    priority: P2
+    story: Operator tunes routing for cost or latency
+    rules:
+    - RTE-R03
+    - RTE-R12
+    acceptance:
+    - Given routing_strategy cost-based-routing, when requests arrive, then cheaper eligible deployments are preferred per strategy metrics
+    - Given stale health data beyond the threshold, when health-check routing is on, then that deployment is not preferred
+edge_cases:
+- All deployments in a group in cooldown simultaneously -> RTE-R05
+- Fallback target also fails -> RTE-R06
+- Stream breaks mid-response with tool calls already emitted -> RTE-R11
+- Request names a raw model spanning multiple groups with collision check on -> RTE-R02

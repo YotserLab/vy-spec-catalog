@@ -1,0 +1,89 @@
+domain: sessions
+prefix: SES
+summary: User-session expiration, per-client sessions, refresh monotonicity, offline sessions and coordinated logout.
+patterns: [state-machine, ports-and-adapters]
+pattern_details:
+  state-machine:
+    roles:
+      entity: org.keycloak.models.UserSessionModel
+      states: org.keycloak.models.UserSessionModel.State
+      client_actions: org.keycloak.sessions.CommonClientSessionModel.Action
+    evidence: ["server-spi/src/main/java/org/keycloak/models/UserSessionModel.java", "server-spi/src/main/java/org/keycloak/sessions/CommonClientSessionModel.java"]
+    note: "LOGGED_IN/LOGGING_OUT/LOGGED_OUT_UNCONFIRMED/LOGGED_OUT session states with per-client LOGGING_OUT/LOGGED_OUT actions"
+  ports-and-adapters:
+    roles:
+      port: org.keycloak.models.UserSessionProvider
+      adapters: [org.keycloak.models.sessions.infinispan.PersistentUserSessionProvider, org.keycloak.models.sessions.infinispan.remote.RemoteUserSessionProvider]
+    evidence: ["server-spi/src/main/java/org/keycloak/models/UserSessionProvider.java", "model/infinispan/src/main/java/org/keycloak/models/sessions/infinispan/"]
+    note: "session persistence behind the UserSessionProvider SPI with embedded and remote Infinispan implementations"
+entities:
+  UserSession: [id, realmId, userId, loginUsername, ipAddress, authMethod, rememberMe, started, lastSessionRefresh, offline, state, notes, brokerSessionId, brokerUserId]
+  AuthenticatedClientSession: [id, userSessionId, clientId, protocol, action, started, lastSessionRefresh, notes, refreshTokenIds, refreshTokenUseCounts]
+  RefreshTiming: [created, lastRefreshed, idleExpiresAt, maxLifespanExpiresAt, offline]
+states:
+  UserSession: "LOGGED_IN -> LOGGING_OUT -> LOGGED_OUT_UNCONFIRMED -> LOGGED_OUT | removed"
+  AuthenticatedClientSession: "active -> LOGGING_OUT -> LOGGED_OUT | detached"
+permissions:
+  end_user: [login, refresh, logout]
+  client_application: [create_client_session, refresh_client_session, logout_client_session]
+  realm_admin: [view, revoke]
+rules:
+  SES-R01: A user session has one of the states LOGGED_IN, LOGGING_OUT, LOGGED_OUT or LOGGED_OUT_UNCONFIRMED.
+  SES-R02: Updating lastSessionRefresh with a timestamp smaller than or equal to the current value is ignored.
+  SES-R03: Authenticated client sessions are keyed by the client UUID inside the user session, and direct mutation of that exposed map is unsupported.
+  SES-R04: When realm values are not positive, online sessions default to 1800 seconds idle timeout and 36000 seconds maximum lifespan.
+  SES-R05: When realm values are not positive, offline sessions default to 2592000 seconds idle timeout and 5184000 seconds maximum lifespan.
+  SES-R06: For remember-me sessions, client-session idle timeout and maximum lifespan use the larger of the normal and remember-me realm values before client overrides are considered.
+  SES-R07: A positive per-client idle or lifespan attribute overrides the realm client default for that client session, and a client session cannot outlive its containing user session.
+  SES-R08: Browser logout first marks the user session LOGGING_OUT, expires identity and remember-me cookies at completion, then marks it LOGGED_OUT_UNCONFIRMED if at least one client session remains LOGGING_OUT or LOGGED_OUT otherwise.
+  SES-R09: The user session is physically removed at the end of browser logout only when no client session remains in LOGGING_OUT action.
+  SES-R10: Backchannel logout iterates authenticated client sessions of the user session, while frontchannel clients are redirected through logout one at a time.
+  SES-R11: A transient user session is valid only for a single request and is not persisted; client-credentials-style protocol use can create such a session only for protocol mapping.
+  SES-R12: When a browser presents an identity-cookie session whose user is disabled, a fresh authentication session is created and the existing user session is backchannel-logged out.
+use_cases:
+  SES-UC01:
+    priority: P1
+    story: End user keeps an online SSO session active by refreshing before idle expiration
+    rules: [SES-R02, SES-R04, SES-R07]
+    acceptance:
+      - "Given default realm timeouts, when a session is idle for more than 1800 seconds, then it is expired by idle timeout"
+      - "Given a refresh timestamp older than the stored timestamp, when a refresh update is attempted, then the stored timestamp is unchanged"
+  SES-UC02:
+    priority: P1
+    story: End user logs out from all client applications
+    rules: [SES-R08, SES-R09, SES-R10]
+    acceptance:
+      - "Given a user session with several client sessions, when browser logout starts, then the user session becomes LOGGING_OUT"
+      - "Given no unconfirmed client sessions remain, when logout completes, then the user session becomes LOGGED_OUT and is removed"
+      - "Given one client session remains LOGGING_OUT, when logout completes, then the user session becomes LOGGED_OUT_UNCONFIRMED and is retained"
+  SES-UC03:
+    priority: P1
+    story: Client session receives a shorter lifespan than the realm default
+    rules: [SES-R06, SES-R07]
+    acceptance:
+      - "Given a positive per-client max lifespan lower than the realm default, when expiration is calculated, then the per-client value wins"
+      - "Given a user session expiring earlier than the client limit, when expiration is calculated, then the client session expires with the user session"
+  SES-UC04:
+    priority: P2
+    story: Offline token holder uses a long-lived offline session
+    rules: [SES-R05]
+    acceptance:
+      - "Given default offline settings, when an offline session is created, then it uses a 2592000 second idle timeout and 5184000 second maximum lifespan"
+  SES-UC05:
+    priority: P2
+    story: Disabled user returns with an old SSO cookie
+    rules: [SES-R12]
+    acceptance:
+      - "Given an identity cookie for a disabled user, when authorization starts, then a fresh authentication session is created and the old session is logged out"
+  SES-UC06:
+    priority: P3
+    story: Service client obtains a token without persisting a user session
+    rules: [SES-R11]
+    acceptance:
+      - "Given a transient protocol session, when the request ends, then no persistent user session remains in storage"
+edge_cases:
+  - "Concurrent refresh writes an older lastSessionRefresh after a newer one -> SES-R02"
+  - "Remember-me realm timeout is lower than normal timeout -> SES-R06"
+  - "One frontchannel client never confirms logout -> SES-R08, SES-R09"
+  - "Client-specific session max lifespan is positive but user session expires sooner -> SES-R07"
+  - "Client credentials grant must not create persistent SSO state -> SES-R11"

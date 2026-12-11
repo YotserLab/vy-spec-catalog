@@ -1,0 +1,81 @@
+domain: engine
+prefix: ENG
+summary: Engine core that accepts requests, tokenizes and validates inputs, drives the scheduler step loop, executes on workers and returns streamed outputs with finish reasons.
+entities:
+  EngineCore:
+  - scheduler
+  - input_processor
+  - output_processor
+  - executor
+  Request:
+  - request_id
+  - prompt_token_ids
+  - sampling_params
+  - status
+  - num_computed_tokens
+  - num_output_tokens
+  EngineOutput:
+  - request_id
+  - new_token_ids
+  - finish_reason
+  - detokenized
+states:
+  Request: waiting -> running -> preempted -> finished
+permissions:
+  api_client:
+  - submit_request
+  - abort_request
+  - stream_output
+  operator:
+  - configure_engine
+  - collect_metrics
+rules:
+  ENG-R01: A submitted request is tokenized (or accepts pre-tokenized ids/embeds), validated against model limits, wrapped with its sampling params and handed to the scheduler.
+  ENG-R02: Each engine step calls the scheduler, executes the scheduled batch on workers, samples tokens, updates request state and emits outputs to waiting clients.
+  ENG-R03: Request status progresses from waiting through running to a finished status; statuses after preempted are terminal.
+  ENG-R04: A prompt longer than max_model_len is rejected at input validation, or ignored with a length finish reason when the engine is configured to skip the check.
+  ENG-R05: An empty decoder prompt is rejected; encoder prompts are exempt when the skip flag applies to them.
+  ENG-R06: When max_tokens is unset, it defaults to max_model_len minus prompt length so generation can fill remaining context.
+  ENG-R07: abort_request marks running and waiting requests finished-aborted and their queued outputs are drained to clients.
+  ENG-R08: Every finished request produces a finish reason mapped from its terminal status (stop, length, abort, error, repetition).
+  ENG-R09: Outputs are detokenized incrementally by the output processor so streaming clients receive text deltas without re-detokenizing the full sequence.
+  ENG-R10: A request whose prompt exceeds the model length cap is finished-ignored and reported with finish reason length.
+  ENG-R11: The engine emits per-request metrics including token counts, timings and preemption counts for observability.
+  ENG-R12: Engine pause state stops scheduling entirely; new requests are rejected while paused.
+  ENG-R13: Requests carry priority and arrival time so the scheduler can order admission and account for queueing delay.
+  ENG-R14: Generation config fields from the model (eos token ids, bos handling) are merged into sampling params unless the request overrides them.
+  ENG-R15: Multi-modal inputs are expanded into prompt token ids plus media features before scheduling; encoder inputs get their own budget.
+use_cases:
+  ENG-UC01:
+    priority: P1
+    story: Client submits a generation request and streams tokens
+    rules: [ENG-R01, ENG-R02, ENG-R08, ENG-R09]
+    acceptance:
+      - "Given a valid prompt, when submitted, then the request is tokenized, scheduled and streamed token deltas until a finish reason arrives"
+      - "Given an aborted request, when abort is called, then the request finishes with reason abort and pending outputs are drained"
+  ENG-UC02:
+    priority: P1
+    story: Oversized prompt handling
+    rules: [ENG-R04, ENG-R05, ENG-R06, ENG-R10]
+    acceptance:
+      - "Given a prompt longer than max_model_len, when submitted, then it is rejected or finished-ignored with length reason"
+      - "Given max_tokens unset, when the request runs, then generation continues up to the remaining context length"
+      - "Given an empty decoder prompt, when submitted, then validation fails"
+  ENG-UC03:
+    priority: P2
+    story: Operator pauses and resumes the engine
+    rules: [ENG-R12]
+    acceptance:
+      - "Given a paused engine, when a request arrives, then it is rejected and nothing is scheduled"
+  ENG-UC04:
+    priority: P2
+    story: Client observes request metrics
+    rules: [ENG-R11, ENG-R13]
+    acceptance:
+      - "Given completed requests, when metrics are collected, then token counts, latencies and preemption counts per request are available"
+edge_cases:
+- Prompt exactly max_model_len with generate runner -> ENG-R04
+- max_tokens unset -> ENG-R06
+- Abort while preempted -> ENG-R07
+- Paused engine -> ENG-R12
+- Empty decoder prompt -> ENG-R05

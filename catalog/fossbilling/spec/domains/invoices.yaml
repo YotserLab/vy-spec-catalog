@@ -1,0 +1,178 @@
+domain: invoices
+prefix: INV
+summary: Invoice drafts, issuance with sequential numbering, payment and credit settlement, reminders, refunds as credit notes, void and reissue.
+patterns: [state-machine, observer, embedded-queue, repository]
+pattern_details:
+  state-machine:
+    roles:
+      entity: Invoice
+      states: [paid, unpaid, refunded, canceled]
+      constants: [STATUS_PAID, STATUS_UNPAID, STATUS_REFUNDED, STATUS_CANCELED]
+      guards: [LockMode\PESSIMISTIC_WRITE]
+    evidence: ["src/modules/Invoice/Entity/Invoice.php", "src/modules/Invoice/Service.php"]
+    note: "issue, pay, refund, cancel and reissue are row-locked transitions on the invoice"
+  observer:
+    roles:
+      subject: Invoice
+      listeners: ["#[AsEventListener] methods on module services"]
+    evidence: ["src/modules/Invoice/Event/", "src/modules/Invoice/Service.php"]
+    note: "di['event_dispatcher'] wraps every invoice operation in Before*/After* events (issue, payment, refund, cancel) on the Symfony dispatcher"
+  embedded-queue:
+    roles:
+      queue: FOSSBilling\Core\Jobs\JobQueue
+      jobs: [Box\Mod\Invoice\Job\ActivatePaidHostingOrder, GatewayChargeAttempts, GatewayRefundAttempt, PendingPayments]
+    evidence: ["src/core/Jobs/JobQueue.php", "src/modules/Invoice/Job/", "src/modules/Invoice/GatewayChargeAttempts.php"]
+    note: "payment recovery and post-payment provisioning run as queued in-app jobs"
+  repository:
+    roles:
+      repositories: [InvoiceRepository, InvoiceItemRepository, InvoiceCreditRepository, TransactionRepository, SubscriptionRepository]
+      storage: Doctrine ORM
+    evidence: ["src/modules/Invoice/Repository/"]
+    note: "invoice persistence is accessed through generated Doctrine repositories"
+entities:
+  Invoice:
+  - id
+  - client_id
+  - serie
+  - nr
+  - hash
+  - currency
+  - currency_rate
+  - credit
+  - base_income
+  - base_refund
+  - base_refund_tax
+  - refund
+  - status
+  - issued
+  - subscription_payment_draft
+  - credit_note_for_invoice_id
+  - debit_note_for_invoice_id
+  - replaces_invoice_id
+  - replaced_by_invoice_id
+  - gateway_id
+  - taxname
+  - taxrate
+  - due_at
+  - reminded_at
+  - paid_at
+  - hash_expires_at
+  InvoiceItem:
+  - id
+  - invoice_id
+  - rel_id
+  - type
+  - task
+  - status
+  - title
+  - price
+  - quantity
+  - unit
+  - taxed
+  InvoiceEvent:
+  - id
+  - invoice_id
+  - type
+  - extra
+  Transaction:
+  - id
+  - invoice_id
+  - client_id
+  - gateway_id
+  - txn_id
+  - type
+  - status
+  - txn_status
+  - amount
+  InvoiceCredit:
+  - id
+  - client_id
+  - invoice_id
+  - amount
+states:
+  Invoice: unpaid -> paid | refunded | canceled | unpaid -> canceled | paid -> refunded
+  InvoiceItem: pending_payment -> pending_setup -> queued -> executed | failed
+  Transaction: received -> approved -> processing -> processed | error
+permissions:
+  admin:
+  - create
+  - update_draft
+  - issue
+  - mark_paid
+  - refund
+  - cancel
+  - reissue
+  - delete
+  - send_reminder
+  client:
+  - view_own
+  - pay
+  - download_pdf
+  guest:
+  - view_by_hash
+  - pay_by_hash
+  cron:
+  - generate_renewals
+  - send_reminders
+rules:
+  INV-R01: Invoice statuses are unpaid, paid, refunded and canceled; the issued flag distinguishes a draft from an issued document.
+  INV-R02: Only issued or unpaid invoices can be issued; first issuance requires the unpaid status while re-issuing an issued invoice is idempotent.
+  INV-R03: The invoice number is claimed at issuance from the system invoice_starting_number counter with the configured series and zero padding, inside the issuance transaction.
+  INV-R04: Issuance freezes the seller and buyer party snapshot onto the invoice and records an issued journal event atomically.
+  INV-R05: A recorded payment must be at least the expected total minus 0.01; overpayments above 1.00 are accepted but logged as possibly misdirected.
+  INV-R06: Marking an invoice paid executes its pending item tasks such as activate, renew and void through the linked order.
+  INV-R07: Client account credit can settle an issued unpaid invoice automatically but never pays deposit-type invoices.
+  INV-R08: Only paid invoices can be refunded, and a refund creates a linked credit-note invoice; money returns via gateway or to client credit, never both.
+  INV-R09: Canceling voids only issued unpaid invoices, detaches their transactions without deleting them, and releases reserved promo redemptions and stock.
+  INV-R10: Reissue cancels an issued unpaid invoice and creates a replacement with a new number; credit and debit notes cannot be reissued and an invoice can be reissued only once.
+  INV-R11: Invoice item tasks progress pending_payment to pending_setup to queued to executed or failed, driving order provisioning after payment.
+  INV-R12: Unpaid issued invoices receive reminders before and after the due date at configured day intervals, claimed atomically via reminded_at at most once per day and skipped while a bank debit is clearing.
+  INV-R13: Cron generates renewal invoices for soon-expiring active orders and issues them with client credits applied.
+  INV-R14: Invoice access for guests uses a unique hash with a computed expiration that can be extended; the hash also gates PDF download and payment.
+  INV-R15: Deleting an invoice is refused when it is issued, paid-linked or referenced by live orders unless admin override rules pass.
+use_cases:
+  INV-UC01:
+    priority: P1
+    story: System issues a draft invoice and the client pays it
+    rules:
+    - INV-R02
+    - INV-R03
+    - INV-R04
+    - INV-R05
+    - INV-R06
+    acceptance:
+    - Given an unpaid draft invoice, when it is issued, then it receives the next sequential number, a party snapshot and an issued journal event
+    - Given an issued unpaid invoice, when a payment covering the balance arrives, then the invoice becomes paid and pending item tasks execute
+    - Given a payment short by more than 0.01, when it is recorded, then it is rejected
+  INV-UC02:
+    priority: P1
+    story: Admin refunds a paid invoice to client credit
+    rules:
+    - INV-R08
+    - INV-R10
+    acceptance:
+    - Given a paid invoice, when admin refunds it to credit, then a credit-note invoice is created and the amount lands in the client's balance
+    - Given an unpaid issued invoice, when admin tries to refund it, then it is rejected; cancel or reissue applies instead
+  INV-UC03:
+    priority: P1
+    story: Cron sends payment reminders for due invoices
+    rules:
+    - INV-R12
+    acceptance:
+    - Given an unpaid issued invoice 5 days before due, when the reminder batch runs at the configured interval, then one reminder email is sent and reminded_at is set
+    - Given the same invoice reminded today already, when the batch runs again, then no duplicate reminder is sent
+    - Given a bank debit still clearing for the invoice, when the batch runs, then no reminder is sent
+  INV-UC04:
+    priority: P2
+    story: Admin reissues an unpaid invoice with corrections
+    rules:
+    - INV-R09
+    - INV-R10
+    acceptance:
+    - Given an issued unpaid invoice, when admin reissues it, then the original is canceled and a replacement with a new number carries the corrected lines
+    - Given a credit note invoice, when reissue is attempted, then it is rejected
+edge_cases:
+- Two invoices issued concurrently -> INV-R03
+- Payment arrives while reminder claim is in flight -> INV-R12
+- Refund replayed from gateway -> gateways domain GAT-R05
+- Invoice deleted while linked order is pending -> INV-R15

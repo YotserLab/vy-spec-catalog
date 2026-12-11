@@ -1,0 +1,100 @@
+domain: builds
+prefix: BLD
+summary: Build order lifecycle, output creation and completion, component allocation, child-build constraints and asynchronous cleanup.
+patterns: [state-machine, observer, embedded-queue, plugin-architecture]
+pattern_details:
+  state-machine:
+    roles:
+      entities: [Build]
+      transitions: "@inventree_transition methods on Build (issue, hold, cancel, complete)"
+      states: BuildStatus
+      mixin: StateTransitionMixin
+    evidence: ["src/backend/InvenTree/build/models.py", "src/backend/InvenTree/generic/states/transition.py", "src/backend/InvenTree/build/status_codes.py"]
+    note: "django-fsm guarded transitions; DEFERRABLE targets offload the transition to a worker"
+  observer:
+    roles:
+      subject: BuildEvents
+      listeners: "EventMixin plugins via trigger_event"
+    evidence: ["src/backend/InvenTree/build/events.py", "src/backend/InvenTree/plugin/base/event/mixins.py"]
+    note: "transitions fire build.issued/completed/cancelled events to interested plugins"
+  embedded-queue:
+    roles:
+      jobs: "build.tasks cleanup workers"
+      queue: [offload_task, schedule_task, batch_offload_tasks]
+    evidence: ["src/backend/InvenTree/InvenTree/tasks.py", "src/backend/InvenTree/build/tasks.py"]
+    note: "completion/cancellation side effects run as offloaded tasks"
+  plugin-architecture:
+    roles:
+      registry: PluginsRegistry
+      plugins: "EventMixin plugins and transition handlers"
+      hook: _run_plugin_transition_handlers
+    evidence: ["src/backend/InvenTree/plugin/_internal/registry.py", "src/backend/InvenTree/generic/states/transition.py"]
+    note: "plugin transition handlers run before the FSM transition and can take over"
+entities:
+  Build: [id, reference, part_id, quantity, completed, status, parent_id, sales_order_id, batch, destination_id]
+  BuildLine: [id, build_id, bom_item_id, quantity]
+  BuildItem: [id, build_line_id, stock_item_id, quantity, install_into_id]
+  StockItem: [id, build_id, is_building, quantity, serial, batch, location_id, status]
+states:
+  Build: "pending -> production | on hold | cancelled; production -> on hold | cancelled | complete; on hold -> production | cancelled"
+permissions:
+  worker: [issue, allocate, create_output, complete_output, scrap_output]
+  manager: [issue, hold, cancel, complete, allocate]
+  integration: [read, allocate]
+  system: [complete_cleanup, cancel_cleanup, check_stock]
+rules:
+  BLD-R01: "Build status codes are pending, production, on hold, cancelled and complete."
+  BLD-R02: "Pending, production and on-hold builds are active; complete and cancelled builds are not active."
+  BLD-R03: "A build may move from pending or on hold to production, and issuing it schedules an asynchronous stock-availability check."
+  BLD-R04: "A build may move from pending or production to on hold."
+  BLD-R05: "A build may be cancelled from pending, production or on hold, with expensive deallocation and incomplete-output cleanup delegated to a background task."
+  BLD-R06: "Build reference is required and unique; the next suggested reference increments the latest reference while skipping references already used."
+  BLD-R07: "A build cannot complete while any output remains incomplete."
+  BLD-R08: "When the require-closed-children setting is enabled, a build cannot complete while it has open child builds."
+  BLD-R09: "Build completion work is offloaded and consumes allocations, removes build-item allocation records and may trim excess allocated stock according to the completion option."
+  BLD-R10: "A build output created for a part with trackable components requires serial numbers."
+  BLD-R11: "Output creation defaults location to the build destination or the built part default location and can auto-allocate matching serialized components."
+  BLD-R12: "Completing an output validates required tests and may split the output when only a partial quantity is completed."
+  BLD-R13: "Completing an output consumes its allocated component stock, deletes allocation rows, clears is_building, assigns destination and status, records a build-output-completed stock event and triggers an output-completed event."
+  BLD-R14: "Completed build quantity is incremented with a database-level F expression so concurrently completed outputs cannot overwrite one another."
+  BLD-R15: "Automatic allocation can target untracked lines, tracked lines or all lines, respects substitute and optional-item options, and excludes expired stock unless expired stock is allowed for building."
+use_cases:
+  BLD-UC01:
+    priority: P1
+    story: Manager issues a pending build
+    rules: [BLD-R02, BLD-R03]
+    acceptance:
+      - "Given pending status, when issue is requested, then status becomes production and stock check is scheduled"
+      - "Given complete status, when issue is requested, then transition is not legal"
+  BLD-UC02:
+    priority: P1
+    story: Worker creates serialized build outputs
+    rules: [BLD-R10, BLD-R11]
+    acceptance:
+      - "Given the built part has trackable BOM components and no serials, when output creation runs, then validation fails"
+      - "Given valid serials, when output creation succeeds, then output stock items are created in destination or default location"
+  BLD-UC03:
+    priority: P1
+    story: Worker completes an output
+    rules: [BLD-R12, BLD-R13, BLD-R14]
+    acceptance:
+      - "Given required tests pass and allocations exist, when output completion succeeds, then components are consumed and output is no longer building"
+      - "Given two outputs complete concurrently, when both finish, then completed quantity includes both quantities"
+  BLD-UC04:
+    priority: P1
+    story: Manager completes the entire build
+    rules: [BLD-R07, BLD-R08, BLD-R09]
+    acceptance:
+      - "Given one incomplete output, when completion is requested, then validation fails"
+      - "Given open child builds and the strict setting enabled, when completion is requested, then validation fails"
+  BLD-UC05:
+    priority: P2
+    story: Manager cancels a production build
+    rules: [BLD-R05]
+    acceptance:
+      - "Given production status, when cancellation is requested, then cancellation cleanup is delegated and allocations can be removed according to options"
+edge_cases:
+  - "Partial output completion requires split -> BLD-R12"
+  - "Output completion without required test results -> BLD-R12"
+  - "Auto-allocation finds expired stock -> BLD-R15"
+  - "Reference increment collides repeatedly -> BLD-R06"

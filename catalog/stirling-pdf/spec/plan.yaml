@@ -1,0 +1,131 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Spring Boot 4 REST API in Java (app/core + app/common), stateless request handling"
+  frontend: "Vite + React + TypeScript SPA with Mantine UI, served as static assets"
+  ai_engine: "Python FastAPI reasoning service (engine/) that plans and calls back into the REST API"
+  persistence: "Embedded H2 file database in PostgreSQL mode; optional custom JDBC database"
+  pdf_tooling: "External CLI binaries invoked per request: LibreOffice, Ghostscript, qpdf, ffmpeg, OCR engines"
+  async_jobs: "In-process job executor with task-manager progress tracking and exponential back-off retry"
+  deployment: "Single Docker container (fat/ultra-lite/embedded images) or docker compose stack"
+decisions:
+  D01:
+    decision: "Keep tool execution stateless: every call uploads its inputs and intermediates live only in managed temp files (NF01)"
+    because: "Self-hosted single-instance deployment under constraints.infra_forbidden forbids extra stateful infrastructure; statelessness makes retries and multi-instance scaling trivial"
+    rejected: "Persistent per-request document store; broker-backed pipeline engine"
+    accepted_loss: "No resume of interrupted tool calls; inputs re-uploaded per step"
+    revisit_when: "Cluster mode (CFG-R10) demands shared job state across instances"
+  D02:
+    decision: "Single JVM Spring Boot monolith exposing one REST surface instead of per-family services"
+    because: "constraints.team is a volunteer community; one deployable artifact minimizes operations burden"
+    rejected: "Microservices per tool family; service mesh"
+    accepted_loss: "All tool families share one process and one failure domain"
+    revisit_when: "A tool family needs isolated scaling or a different runtime"
+  D03:
+    decision: "Delegate heavy document work to external CLI binaries (LibreOffice, Ghostscript, qpdf, ffmpeg, OCR engines) instead of pure-Java libraries"
+    because: "Conversion fidelity and OCR quality of the reference tools; allowed by constraints.infra_allowed which lists these binaries"
+    rejected: "Pure-Java PDF and office engines; in-process converter rewrites"
+    accepted_loss: "Larger container image and per-request process spawn cost"
+    revisit_when: "Ultra-lite image size constraints make the bundled binaries prohibitive"
+  D04:
+    decision: "Run async jobs in an in-process executor polled over REST instead of a queue broker"
+    because: "Progress is polled, not pushed, and constraints.infra_forbidden rules out a mandatory broker for the default deployment"
+    rejected: "Kafka or RabbitMQ backed job queues"
+    accepted_loss: "Jobs do not survive a process restart"
+    revisit_when: "Multi-instance cluster deployments need durable job hand-off"
+data_model:
+  Job:
+    fields: ["id: uuid", "tool: string", "owner: string", "status: enum(queued,running,completed,failed)", "progress: int 0-100", "result: file ref", "error: string", "createdAt: timestamp"]
+    relations: []
+  InputFile:
+    fields: ["filename: string", "size: bytes", "contentType: mime", "storagePath: managed temp path"]
+    relations: []
+  AppSettings:
+    fields: ["fileUploadLimit: bytes", "tempFileManagement: object", "security: object", "endpoints: map", "policies: object", "ui: object"]
+    relations: []
+  UiData:
+    fields: ["footerInfo: object", "homeData: object", "licenses: list", "toolForms: map", "pipelineConfig: object"]
+    relations: []
+  ConversionRequest:
+    fields: ["inputFile: InputFile ref", "sourceFormat: string", "targetFormat: string", "options: map"]
+    relations:
+      - {to: InputFile, kind: one-to-one, via: inputFile}
+  ConversionOutput:
+    fields: ["filename: string", "format: string", "size: bytes"]
+    relations: []
+  PdfDocument:
+    fields: ["pageCount: int", "metadata: map", "outlines: list", "acroForm: object", "signatures: list", "permissions: PermissionSet ref"]
+    relations:
+      - {to: PermissionSet, kind: one-to-one, via: permissions}
+  PageRange:
+    fields: ["start: int", "end: int"]
+    relations: []
+  OutputFile:
+    fields: ["filename: string", "pageCount: int", "size: bytes"]
+    relations: []
+  PipelineConfig:
+    fields: ["operations: ordered list of PipelineOperation"]
+    relations:
+      - {to: PipelineOperation, kind: one-to-many, via: operations}
+  PipelineOperation:
+    fields: ["operation: string tool id", "parameters: map"]
+    relations: []
+  PipelineResult:
+    fields: ["outputFiles: list of OutputFile", "tempFiles: list", "errors: list", "filtersApplied: bool"]
+    relations:
+      - {to: OutputFile, kind: one-to-many, via: outputFiles}
+  PdfSignature:
+    fields: ["signerName: string", "signingTime: timestamp", "isValid: bool", "reason: string", "coverage: string", "digestAlgorithm: string"]
+    relations: []
+  RedactionArea:
+    fields: ["page: int", "coordinates: rect", "matchedText: string"]
+    relations: []
+  PermissionSet:
+    fields: ["canPrint: bool", "canCopy: bool", "canModify: bool", "canAnnotate: bool"]
+    relations: []
+contracts:
+  pdf_tool_api:
+    kind: http
+    producer: api
+    consumers: ["Stirling-PDF API clients"]
+    idempotency: "na: stateless file transforms; the same upload yields the same output"
+    rules: "API-R01 API-R04 API-R05 API-R09 API-R10"
+  async_job_polling:
+    kind: http
+    producer: api
+    consumers: ["Stirling-PDF API clients"]
+    idempotency: "Job status polling via GET /api/v1/general/job/{id} is read-only"
+    rules: "API-R02 API-R03"
+  watched_folder_pipeline:
+    kind: job
+    producer: pipeline
+    consumers: ["api"]
+    idempotency: "Each detected file maps to one automation run id so steps group under a single run (PIPE-R07)"
+    on_failure: "Step failures are recorded in PipelineResult.errors; filter-empty outputs drop the file and mark filtersApplied (PIPE-R03, PIPE-R05)"
+    rules: "PIPE-R01 PIPE-R02 PIPE-R07 PIPE-R09"
+  document_toolchain:
+    kind: job
+    producer: conversion
+    consumers: ["LibreOffice", "Ghostscript", "qpdf", "ffmpeg", "Tesseract OCR"]
+    idempotency: "Each invocation converts one uploaded input into output files; reruns produce equivalent output"
+    on_failure: "Missing binary returns HTTP 503 ProblemDetail; conversion failure returns a ProblemDetail error (API-R06, CONV-R03, OPS-R11)"
+    rules: "API-R06 CONV-R03 CONV-R07 OPS-R06 OPS-R11"
+  hardware_signing:
+    kind: http
+    producer: security
+    consumers: ["PKCS#11 hardware token"]
+    idempotency: "na: signing produces a new signature each call; validation is read-only"
+    rules: "SEC-R04 SEC-R12"
+external:
+  - "Stirling-PDF API clients"
+  - "LibreOffice"
+  - "Ghostscript"
+  - "qpdf"
+  - "ffmpeg"
+  - "Tesseract OCR"
+  - "PKCS#11 hardware token"
+  - "S3-compatible object storage"
+structure:
+  - "app/core + app/common: Spring Boot REST API and services"
+  - "frontend: Vite React SPA"
+  - "engine: Python FastAPI AI reasoning service"
+  - "docker: container images and compose stacks"

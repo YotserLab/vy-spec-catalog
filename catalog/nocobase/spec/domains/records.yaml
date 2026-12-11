@@ -1,0 +1,81 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: records
+prefix: REC
+summary: Record data operations exposed through repository endpoints with filtering, pagination, optimistic locking and idempotency.
+patterns: [repository, observer]
+pattern_details:
+  repository:
+    roles:
+      repo: libs\db\repository DefaultRepository
+      store: libs\db DatabaseConnection / knex adapter
+    evidence: ["libs/db/src/repository/repository.ts", "libs/db/src/repository/internal/knex-execution-adapter.ts"]
+    note: "all record CRUD flows through DefaultRepository enforcing kind, locking and write policy"
+  observer:
+    roles:
+      subject: libs\db\repository\events RepositoryMutationRegistry
+      listeners: [mutation event subscribers, outbox-style event emission]
+    evidence: ["libs/db/src/repository/events/types.ts", "libs/db/src/repository/internal/events/registry.ts"]
+    note: "every write reports row changes (created/updated/deleted) to registered subscribers"
+entities:
+  Collection: [name, kind, optimistic_lock]
+  Record: [id, fields, version]
+  MutationReceipt: [key, principal, operation, input_digest, result]
+states:
+  Record: "created -> updated -> deleted"
+  MutationReceipt: "stored -> replayed_within_window"
+permissions:
+  admin: [all_record_actions]
+  member: [subject_to_record_policy]
+  api_key_holder: [subject_to_key_scope]
+  anonymous: [read_public_exposures]
+rules:
+  REC-R01: Data endpoints are POST requests to /api/{collection}/{action} where the action is one of findMany, findOne, count, aggregate, groupBy, exists, createOne, updateOne or deleteOne.
+  REC-R02: List endpoints default to a maximum page size of 100 records unless the exposure configures a different limit.
+  REC-R03: findMany supports filter trees, sort definitions, field selection, distinct, offset and cursor-based pagination.
+  REC-R04: findOne requires a filter or a non-empty sort so a single record is always deterministically chosen.
+  REC-R05: createOne validates incoming values against field definitions and the effective write policy before inserting.
+  REC-R06: updateOne accepts an ifVersion value that is only honored when the collection declares an optimistic-lock field; a stale version rejects the update.
+  REC-R07: deleteOne removes records matching a filter and returns the affected selection.
+  REC-R08: View and materialized-view collections reject createOne, updateOne and deleteOne as read-only.
+  REC-R09: Mutations accept an idempotency key scoped to the authenticated principal; a retry within 24 hours replays the stored result.
+  REC-R10: A replayed idempotent mutation still re-checks current permissions before returning the stored result.
+  REC-R11: Bulk mutations that return records require the collection to have a primary key.
+  REC-R12: Relation fields may be written through nested mutation inputs that connect, create, update or upsert related records.
+  REC-R13: aggregate and groupBy expose read-side computations over collections without materializing records.
+  REC-R14: A per-call write policy input can restrict which fields a mutation may touch; an explicit false denies the mutation.
+  REC-R15: API failures are raised as structured errors carrying an HTTP status, a machine-readable reason and a domain.
+use_cases:
+  REC-UC01:
+    priority: P1
+    story: Member lists records with filter and pagination
+    rules: [REC-R01, REC-R02, REC-R03]
+    acceptance:
+      - "Given a collection exposure, when findMany is called with a filter, then matching records are returned up to the page limit"
+      - "Given more records than the limit, when a cursor is supplied, then the next page is returned"
+  REC-UC02:
+    priority: P1
+    story: Member updates a record with optimistic locking
+    rules: [REC-R05, REC-R06]
+    acceptance:
+      - "Given a collection with an optimistic-lock field, when updateOne sends a stale ifVersion, then the update is rejected"
+      - "Given the current version, when updateOne runs, then the record is updated and the version increments"
+  REC-UC03:
+    priority: P1
+    story: Client retries a create after a network failure
+    rules: [REC-R09, REC-R10]
+    acceptance:
+      - "Given the same idempotency key and input, when the request is retried within the window, then the stored result is replayed without duplicating the record"
+      - "Given the caller lost permission since the first attempt, when the retry arrives, then it is denied"
+  REC-UC04:
+    priority: P2
+    story: Member deletes records by filter
+    rules: [REC-R07, REC-R08]
+    acceptance:
+      - "Given a table collection, when deleteOne runs with a filter, then matching records are removed"
+      - "Given a view collection, when deleteOne is attempted, then it is rejected as read-only"
+edge_cases:
+  - "Two updates race with the same ifVersion -> REC-R06"
+  - "Idempotency key reused with different input -> REC-R09"
+  - "findMany on a view collection with a huge result -> REC-R02"
+  - "Nested relation mutation targets a record outside the caller's scope -> REC-R12"

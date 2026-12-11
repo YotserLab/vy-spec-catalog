@@ -1,0 +1,102 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: accounting
+prefix: ACC
+summary: Chart of accounts hierarchy, double-entry journal entries, payment entries with invoice allocation, and frozen-account and credit-limit guards.
+patterns: [category-tree, polymorphic-relation, template-method, observer]
+pattern_details:
+  category-tree:
+    roles:
+      node: Account
+      parent: parent_account
+      machinery: NestedSet
+    evidence: ["erpnext/accounts/doctype/account/account.py"]
+    note: "chart of accounts is a nested-set tree (lft/rgt, get_ancestors_of/get_descendants_of); is_group nodes own leaf accounts"
+  polymorphic-relation:
+    roles:
+      owner: GLEntry
+      targets: [JournalEntry, SalesInvoice, PurchaseInvoice, PaymentEntry]
+      discriminator: voucher_type
+    evidence: ["erpnext/accounts/doctype/gl_entry/gl_entry.py"]
+    note: "GL entries point at the originating voucher via (voucher_type, voucher_no DynamicLink) and at the party via (party_type, party)"
+  template-method:
+    roles:
+      abstract: [TransactionBase, AccountsController]
+      concrete: [JournalEntry, PaymentEntry]
+    evidence: ["erpnext/controllers/accounts_controller.py"]
+    note: "shared validate/submit skeleton in AccountsController; voucher doctypes override specific steps"
+  observer:
+    roles:
+      subject: ["*", period_closing_doctypes]
+      listeners: [service_level_agreement.apply, validate_transaction_company, validate_accounting_period_on_doc_save]
+    evidence: ["erpnext/hooks.py"]
+    note: "hooks.doc_events registers cross-module handlers on doctype lifecycle events"
+entities:                   # Entity: [fields]
+  Account: [name, account_name, account_number, parent_account, is_group, root_type, account_type, account_currency, freeze_account, disabled, company]
+  JournalEntry: [name, voucher_type, posting_date, company, total_debit, total_credit, accounts, user_remark]
+  JournalEntryAccount: [account, party_type, party, debit, debit_in_account_currency, credit, credit_in_account_currency, cost_center]
+  PaymentEntry: [name, payment_type, party_type, party, paid_from, paid_to, paid_amount, source_exchange_rate, target_exchange_rate, references, company]
+  PaymentEntryReference: [reference_doctype, reference_name, total_amount, outstanding_amount, allocated_amount]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  JournalEntry: "Draft -> Submitted | Cancelled"
+  PaymentEntry: "Draft -> Submitted | Cancelled"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  accounts_user: [create, read, update, submit, cancel, reconcile]
+  admin: [configure_accounts, set_frozen]
+  system: [post_gl_entries]
+rules:
+  ACC-R01: "Accounts form a tree rooted at one immutable root per company; a group account cannot be converted to a ledger while it has children or transactions, and a ledger with transactions cannot become a group."
+  ACC-R02: "Only ledger accounts accept transactions, the root account cannot be edited, and disabling an account requires that it is not referenced as a default account in company settings."
+  ACC-R03: "Each account carries an account_type such as Receivable, Payable, Bank, Cash, Tax, Cost of Goods Sold or Stock that drives party validation and report grouping."
+  ACC-R04: "A frozen account rejects new GL postings unless the acting user holds the company-configured role_allowed_for_frozen_entries role."
+  ACC-R05: "Every financial voucher posts balanced GL Entry rows on submit and reversal entries on cancel; entries are never edited, only marked is_cancelled, and store debit, credit and their account-currency equivalents."
+  ACC-R06: "Journal Entry rows must balance: total debit must equal total credit before submit, each row names an account and either a debit or a credit amount, and party_type must be a valid party kind with an existing party."
+  ACC-R07: "Journal Entry voucher_type is restricted to a fixed list including Journal Entry, Bank Entry, Cash Entry, Credit Note, Debit Note, Contra Entry, Opening Entry, Exchange Gain Or Loss and Deferred Revenue or Expense."
+  ACC-R08: "A journal entry that debits a customer's receivable account runs the same credit-limit check as sales documents."
+  ACC-R09: "Payment Entry type Receive books party money in: paid_from is the receivable account and paid_to the bank or cash account; Pay reverses the direction; Internal Transfer requires no party and moves money between two own accounts."
+  ACC-R10: "Payment Entry references allocate the paid amount against outstanding sales or purchase invoices; allocation beyond the invoice outstanding amount is rejected and the invoice outstanding and status are updated."
+  ACC-R11: "Payment Entry submit posts GL entries and payment ledger entries, and reconciliation of invoice payments may create or cancel an exchange gain/loss journal for foreign-currency differences."
+  ACC-R12: "Multi-currency documents capture source and target exchange rates on the payment entry and store both transaction-currency and company-currency amounts on every GL row."
+  ACC-R13: "Advance payments are tracked in an advance payment ledger and only convert into invoice allocation when explicitly applied through references."
+  ACC-R14: "Duplicate payment entries for the same party, amount and period are rejected when the duplicate-entry check applies."
+  ACC-R15: "Inter-company journal entries must mirror the linked counterpart entry so that debits equal the counterpart credits within currency precision."
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  ACC-UC01:
+    priority: P1
+    story: Accounts user posts a balanced journal entry
+    rules: [ACC-R05, ACC-R06, ACC-R07]
+    acceptance:
+      - "Given a journal entry whose total debit differs from total credit, when submitted, then submission is rejected"
+      - "Given a submitted journal entry, when cancelled, then reversal GL entries are posted and the original entries are marked cancelled"
+  ACC-UC02:
+    priority: P1
+    story: Accounts user receives customer payment against invoices
+    rules: [ACC-R09, ACC-R10, ACC-R11]
+    acceptance:
+      - "Given an unpaid sales invoice, when a Receive payment entry allocates the full outstanding amount, then the invoice becomes Paid and GL rows are posted"
+      - "Given an allocation exceeding the invoice outstanding amount, when validated, then the entry is rejected"
+  ACC-UC03:
+    priority: P1
+    story: Accounts user moves money between own accounts
+    rules: [ACC-R09]
+    acceptance:
+      - "Given a Payment Entry of type Internal Transfer with paid_from bank A and paid_to bank B, when submitted, then balanced GL rows post without a party"
+  ACC-UC04:
+    priority: P2
+    story: Admin freezes an account for period close
+    rules: [ACC-R01, ACC-R04]
+    acceptance:
+      - "Given an account frozen by admin, when a journal entry posts to it as a regular user, then posting is rejected"
+      - "Given a user with the allowed frozen-entries role, when posting to the frozen account, then the entry is accepted"
+  ACC-UC05:
+    priority: P2
+    story: Accounts user handles foreign-currency settlement
+    rules: [ACC-R11, ACC-R12]
+    acceptance:
+      - "Given an invoice paid at a different exchange rate, when payments are reconciled, then an exchange gain or loss journal is generated"
+edge_cases:                 # "situation -> ACC-R01" (each one points to a rule)
+  - "Journal entry with unbalanced totals -> ACC-R06"
+  - "Payment allocation beyond outstanding -> ACC-R10"
+  - "Posting to frozen account without role -> ACC-R04"
+  - "Group account with children converted to ledger -> ACC-R01"
+  - "Internal transfer with party set -> ACC-R09"

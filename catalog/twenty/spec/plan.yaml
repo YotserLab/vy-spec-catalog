@@ -1,0 +1,99 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "NestJS (TypeScript) modular monolith exposing a GraphQL API, TypeORM entities and a workspace-scoped ORM context"
+  frontend: "React 18 SPA built with Vite, Jotai state and Linaria styling"
+  database: "PostgreSQL 16 with one schema per workspace plus shared metadata tables"
+  queue: "Redis-backed workers executing workspace migrations and async timeline jobs"
+  hosting: "Docker Compose self-hosted images published as twentycrm/twenty"
+decisions:
+  D01:
+    decision: "Objects and fields are described by metadata rows (ObjectMetadata, FieldMetadata) and applied through per-workspace migrations instead of static SQL per object"
+    because: "Custom objects are user-defined at runtime; metadata plus workspace migrations keep validation centralized (COB-R01, COB-R04) and avoid per-object DDL on the request path"
+    rejected: "One physical table per custom object created by raw DDL"
+    accepted_loss: "Every query pays metadata indirection and migrations fan out per workspace"
+    revisit_when: "Workspace count or field-type complexity makes per-workspace migrations a bottleneck"
+  D02:
+    decision: "Workspace isolation is enforced by a dedicated schema and ORM context per workspace"
+    because: "Tenant isolation must hold for every record read and write (PIPE-R10, NF01); schema-per-workspace makes cross-workspace leaks structurally impossible"
+    rejected: "Shared tables with workspace_id filters enforced only in application code"
+    accepted_loss: "Instance commands and migrations must run once per workspace"
+    revisit_when: "Workspace count makes schema fan-out or backup cost unacceptable"
+  D03:
+    decision: "Timeline activities and cascades run as async listeners outside the request path on Redis-backed workers"
+    because: "Record mutations must stay fast and timeline generation is skipped for objects without rules (ACT-R07, NF03)"
+    rejected: "Synchronous timeline writes inside the record mutation transaction"
+    accepted_loss: "Timeline rows are eventually consistent and listener failures are only logged"
+    revisit_when: "Downstream features need read-your-writes timeline guarantees"
+data_model:
+  Task:
+    fields: [id, workspace_id, title, bodyV2, status, position, dueAt, created_at, deleted_at]
+    relations:
+      - {to: TaskTarget, kind: one-to-many, via: taskId}
+  Note:
+    fields: [id, workspace_id, title, bodyV2, position, created_at, deleted_at]
+    relations:
+      - {to: NoteTarget, kind: one-to-many, via: noteId}
+  TaskTarget:
+    fields: [id, taskId, targetPersonId, targetCompanyId, targetOpportunityId, custom, created_at, deleted_at]
+    relations:
+      - {to: Task, kind: many-to-one, via: taskId}
+      - {to: Person, kind: many-to-one, via: targetPersonId}
+      - {to: Company, kind: many-to-one, via: targetCompanyId}
+      - {to: Opportunity, kind: many-to-one, via: targetOpportunityId}
+  NoteTarget:
+    fields: [id, noteId, targetPersonId, targetCompanyId, targetOpportunityId, custom, created_at, deleted_at]
+    relations:
+      - {to: Note, kind: many-to-one, via: noteId}
+      - {to: Person, kind: many-to-one, via: targetPersonId}
+      - {to: Company, kind: many-to-one, via: targetCompanyId}
+      - {to: Opportunity, kind: many-to-one, via: targetOpportunityId}
+  TimelineActivity:
+    fields: [id, happensAt, timelineActivityTypeId, objectSingularName, recordId, linkedRecordId, properties]
+    relations: []
+  ObjectMetadata:
+    fields: [universalIdentifier, workspace_id, nameSingular, namePlural, labelSingular, labelPlural, isSystem, isRemote, isActive, isLabelSyncedWithName, labelIdentifierFieldMetadataUniversalIdentifier]
+    relations:
+      - {to: FieldMetadata, kind: many-to-one, via: labelIdentifierFieldMetadataUniversalIdentifier}
+  FieldMetadata:
+    fields: [universalIdentifier, objectMetadataUniversalIdentifier, name, type, label, isSystem, isActive, isNullable, defaultValue, options]
+    relations:
+      - {to: ObjectMetadata, kind: many-to-one, via: objectMetadataUniversalIdentifier}
+  WorkspaceMigration:
+    fields: [workspace_id, actions, status, created_at]
+    relations: []
+  Opportunity:
+    fields: [id, workspace_id, name, amount, closeDate, stage, position, companyId, pointOfContactId, createdBy, created_at, updated_at, deleted_at]
+    relations:
+      - {to: Company, kind: many-to-one, via: companyId}
+      - {to: Person, kind: many-to-one, via: pointOfContactId}
+  Company:
+    fields: [id, workspace_id, name]
+    relations: []
+  Person:
+    fields: [id, workspace_id, name, emails]
+    relations: []
+contracts:
+  graphql_api:
+    kind: http
+    producer: Twenty Frontend
+    consumers: [custom_objects, pipelines, activities]
+    idempotency: "Queries are read-only and idempotent; mutations carry updatedAt-style optimistic checks and are not retried blindly"
+    on_failure: "na: synchronous http; failed mutations surface GraphQL errors to the caller"
+    rules: "Metadata validation gates every object and field change -> COB-R01, COB-R02; record access stays inside the workspace ORM context -> PIPE-R10"
+  workspace_migration_job:
+    kind: job
+    producer: custom_objects
+    consumers: [custom_objects]
+    idempotency: "Migration actions are recorded on the WorkspaceMigration row and resume from recorded status"
+    on_failure: "A failed migration leaves the WorkspaceMigration status failed; no partial schema change is committed (NF02)"
+    rules: "Duplicate object identifiers are rejected before migration -> COB-R04; system objects cannot be deleted by migrations -> COB-R07"
+  timeline_activity_events:
+    kind: event
+    producer: pipelines
+    consumers: [activities]
+    idempotency: "Timeline rows deduplicate per record event and keep only the event diff (ACT-R08)"
+    on_failure: "Listener failures are logged after the mutation completes; timeline generation is skipped for objects without routing rules (NF03)"
+    rules: "Timeline activities are generated only when routing rules exist -> ACT-R07; junction cascades run as post-query hooks -> ACT-R06"
+external:
+  - Twenty Frontend
+structure: "Nx/Yarn monorepo: packages/twenty-server (NestJS backend), packages/twenty-front (React SPA), packages/twenty-docker (compose)"

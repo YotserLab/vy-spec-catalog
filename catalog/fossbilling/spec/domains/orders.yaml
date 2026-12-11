@@ -1,0 +1,179 @@
+domain: orders
+prefix: ORD
+summary: Order lifecycle from cart checkout through provisioning, renewal, suspension, cancellation and scheduled batch jobs.
+patterns: [state-machine, polymorphic-relation, plugin-architecture, observer, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      entity: ClientOrder
+      states: [pending_setup, failed_setup, failed_renew, active, canceled, suspended]
+      enum: Box\Mod\Order\Enum\Status
+      guards: [LockMode\PESSIMISTIC_WRITE]
+    evidence: ["src/modules/Order/Enum/Status.php", "src/modules/Order/Service.php"]
+    note: "status transitions run under row-level pessimistic locks on the order"
+  polymorphic-relation:
+    roles:
+      owner: ClientOrder
+      discriminator: service_type
+      targets: ["service_<type> rows"]
+    evidence: ["src/modules/Order/Service.php"]
+    note: "service_id + service_type point at the concrete service_<type> table row"
+  plugin-architecture:
+    roles:
+      dispatcher: "di['mod_service']"
+      plugins: [Servicehosting, Servicedomain, Servicedownloadable, Servicelicense, Servicecustom, Serviceapikey]
+      selector: product.type
+    evidence: ["src/modules/Order/Service.php", "src/modules/"]
+    note: "activation/renewal/suspension actions are dispatched to the service module named service<type>"
+  observer:
+    roles:
+      subject: ClientOrder
+      listeners: ["#[AsEventListener] methods on module services"]
+    evidence: ["src/modules/Order/Event/", "src/modules/Order/Service.php"]
+    note: "di['event_dispatcher'] dispatches Before*/After* order events (activate, suspend, cancel, create) on the Symfony dispatcher"
+  embedded-queue:
+    roles:
+      queue: FOSSBilling\Core\Jobs\JobQueue
+      transport: Symfony Messenger Doctrine transport
+      jobs: [Box\Mod\Order\Job\ActivateHostingOrder, Box\Mod\Invoice\Job\ActivatePaidHostingOrder]
+    evidence: ["src/core/Jobs/JobQueue.php", "src/modules/Order/Job/", "src/modules/Invoice/Job/"]
+    note: "background jobs are stored in the database and processed by an in-app worker"
+entities:
+  Order:
+  - id
+  - client_id
+  - product_id
+  - form_id
+  - promo_id
+  - promo_recurring
+  - promo_used
+  - group_id
+  - group_master
+  - invoice_option
+  - title
+  - currency
+  - unpaid_invoice_id
+  - service_id
+  - service_type
+  - period
+  - quantity
+  - unit
+  - price
+  - discount
+  - status
+  - config
+  - expires_at
+  - suspended_at
+  OrderMeta:
+  - id
+  - order_id
+  - name
+  - value
+  OrderStatus:
+  - id
+  - order_id
+  - status
+  - notes
+  ClientOrderCancelRequest:
+  - id
+  - order_id
+  - client_id
+  - type
+  - reason
+  - status
+  Cart:
+  - id
+  - session_id
+  - currency_id
+  - promo_id
+  CartProduct:
+  - id
+  - cart_id
+  - product_id
+  - config
+  - price
+states:
+  Order: pending_setup -> active | failed_setup | failed_renew | active -> suspended -> active | active -> canceled | suspended -> canceled | pending_setup -> canceled
+  ClientOrderCancelRequest: pending -> accepted | stopped | withdrawn
+permissions:
+  admin:
+  - create
+  - update
+  - activate
+  - suspend
+  - unsuspend
+  - cancel
+  - uncancel
+  - renew
+  - delete
+  - review_cancel_requests
+  client:
+  - create_via_checkout
+  - view_own
+  - request_cancel
+  - withdraw_cancel_request
+  cron:
+  - suspend_expired
+  - cancel_suspended
+  - delete_stale_unpaid
+rules:
+  ORD-R01: Order statuses are pending_setup, failed_setup, failed_renew, active, canceled and suspended.
+  ORD-R02: A new order starts as pending_setup with a unique group_id; the first order of a group is marked group_master and addons join the master's group.
+  ORD-R03: Addon products require a group_id that resolves to an existing master order of the same client.
+  ORD-R04: Order currency resolves from explicit data, then the client profile currency, then the default currency, and the price converts through the configured rate unless overridden.
+  ORD-R05: Checkout validates promo eligibility, stock availability and enabled products inside one transaction before creating orders and the invoice.
+  ORD-R06: Activation delegates to the service module for the product's service type and is a no-op for already active orders unless forced.
+  ORD-R07: Suspension, unsuspension, cancellation and uncancellation are lifecycle actions dispatched to the order's service module under a per-order lock.
+  ORD-R08: A client cancel request is pending until staff accepts it; type immediate cancels now while end_of_period requires the order to have an expiry date.
+  ORD-R09: The cron batch suspends active orders whose expires_at passed, skipping orders with pending payments or scheduled cancellations.
+  ORD-R10: When enabled, the cron batch cancels suspended orders older than the configured grace days and deletes stale unpaid pending_setup orders with their draft invoices.
+  ORD-R11: Scheduled cancellations marked for period end are finalized when expires_at passes regardless of suspension grace periods.
+  ORD-R12: Renewing an order generates a renewal invoice; a merge-renewals setting can combine several orders of one client into a single invoice.
+  ORD-R13: Abandoned carts older than 7 days are deleted by cron; staff baskets are exempt.
+use_cases:
+  ORD-UC01:
+    priority: P1
+    story: Client checks out a cart and receives orders plus an invoice
+    rules:
+    - ORD-R04
+    - ORD-R05
+    - ORD-R02
+    acceptance:
+    - Given a cart with one recurrent product and a valid promo, when the client checks out, then orders are created as pending_setup and an unpaid invoice is issued
+    - Given an empty cart, when checkout runs, then it is rejected
+    - Given insufficient stock for the requested quantity, when checkout runs, then it fails inside the transaction and nothing is created
+  ORD-UC02:
+    priority: P1
+    story: Cron suspends expired orders and later cancels long-suspended ones
+    rules:
+    - ORD-R09
+    - ORD-R10
+    - ORD-R11
+    acceptance:
+    - Given an active order past expires_at with no pending payment, when the suspend batch runs, then the order becomes suspended with a reason
+    - Given a suspended order older than the configured days, when the cancel batch runs with the option enabled, then the order is canceled
+    - Given an order marked cancel-at-period-end, when expires_at passes, then it is canceled even inside the suspension grace window
+  ORD-UC03:
+    priority: P1
+    story: Client requests cancellation and staff reviews it
+    rules:
+    - ORD-R08
+    - ORD-R07
+    acceptance:
+    - Given an active order, when the client creates an end_of_period cancel request, then it stays pending until staff accepts
+    - Given a pending request, when the client withdraws it, then its status becomes withdrawn
+    - Given staff accepts an immediate request, when the action runs, then the order is canceled through its service module
+  ORD-UC04:
+    priority: P2
+    story: Admin activates an order and its addons
+    rules:
+    - ORD-R06
+    - ORD-R03
+    acceptance:
+    - Given a pending_setup order paid via invoice, when activation runs, then the service module provisions it and status becomes active
+    - Given an addon order whose parent is not yet active, when activation is attempted, then it is deferred until the parent activates
+edge_cases:
+- Concurrent cron runs suspending the same expired order -> ORD-R09
+- Order paid while suspension batch is running -> ORD-R09
+- Cancel request accepted after order already canceled -> ORD-R08
+- Addon activated before parent -> ORD-R03

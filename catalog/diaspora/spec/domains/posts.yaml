@@ -1,0 +1,138 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: posts
+prefix: PST
+summary: Post lifecycle - status messages, comments, likes, reshares, mentions, attachments, polls and visibility.
+patterns: [polymorphic-relation, observer, embedded-queue]
+pattern_details:
+  polymorphic-relation:
+    roles:
+      relations: [Comment.commentable, Mention.mentions_container, ShareVisibility.shareable]
+      targets: [Post, StatusMessage, Comment]
+    evidence: ["app/models/comment.rb", "app/models/mention.rb", "app/models/share_visibility.rb"]
+    note: "comments, mentions and share visibilities reference mixed target types through type/id pairs"
+  observer:
+    roles:
+      subject: [Comment, StatusMessage]
+      listeners: [update_comments_counter, queue_gather_oembed_data, queue_gather_open_graph_data]
+    evidence: ["app/models/comment.rb", "app/models/status_message.rb"]
+    note: "after_commit callbacks refresh parent counters, touch interaction timestamps and queue embed fetching"
+  embedded-queue:
+    roles:
+      jobs: [GatherOEmbedDataWorker, GatherOpenGraphDataWorker, PostToServiceWorker, DeletePostFromServiceWorker]
+      producer: [queue_gather_oembed_data, queue_gather_open_graph_data]
+    evidence: ["app/workers/", "app/models/status_message.rb"]
+    note: "oEmbed/OpenGraph enrichment and cross-posting run as background workers"
+entities:
+  Post:
+  - guid
+  - author_id
+  - public
+  - text
+  - created_at
+  - comments_count
+  - likes_count
+  - reshares_count
+  - hidden
+  StatusMessage:
+  - guid
+  - text
+  - public
+  - nsfw
+  Comment:
+  - id
+  - commentable_type
+  - commentable_id
+  - text
+  - author_id
+  Like:
+  - id
+  - target_type
+  - target_id
+  - author_id
+  Reshare:
+  - id
+  - root_guid
+  - author_id
+  - text
+  Poll:
+  - id
+  - status_message_guid
+  - question
+  PollAnswer:
+  - id
+  - poll_id
+  - answer
+  - vote_count
+  PollParticipation:
+  - id
+  - poll_id
+  - poll_answer_id
+  - author_id
+  Mention:
+  - id
+  - post_id
+  - person_id
+states:
+  Post: published -> deleted
+  Comment: published -> deleted
+  Reshare: published -> deleted
+  PollParticipation: voted -> counted
+permissions:
+  guest: [read_public_posts]
+  member: [create_post, comment_on_visible_post, like_unlike, reshare_public_post, mention_contacts, create_poll, delete_own_content]
+  podmin: [review_reports, delete_any_content]
+rules:
+  PST-R01: A status message has text up to a configured maximum length and may carry photos, a location and tags; an empty message with no attachments is rejected.
+  PST-R02: A post is either public, visible to every visitor, or restricted to the aspects the author selected; non-public posts require at least one aspect.
+  PST-R03: Only the author can delete their own post, comment, like, reshare or poll participation; deletion is permanent for the local copy.
+  PST-R04: Comments can be attached to posts (status messages and reshares); each comment has an author and text and increments the post's comment counter.
+  PST-R05: Likes can target posts and comments; a user can like a target at most once and removing the like deletes the like record.
+  PST-R06: A reshare references a public root post by guid, may add optional text, and is invalid when the root is not public.
+  PST-R07: Resharing notifies the root author and adds the reshare to the resharer's contacts who can see the root.
+  PST-R08: Mentions of the form name@pod inside post or comment text create mention records for contacts allowed to be mentioned and generate notifications.
+  PST-R09: A poll attached to a post requires a question and at least two answers; each user may participate at most once per poll and the chosen answer's vote count increments.
+  PST-R10: A non-public post can only mention people who are contacts inside the post's selected aspects.
+  PST-R11: Posts can be flagged nsfw; the flag travels with the post to remote pods.
+  PST-R12: Deleting a post cascades to its comments, likes, mentions and reshares' local visibility per federation rules.
+use_cases:
+  PST-UC01:
+    priority: P1
+    story: Member publishes a post to selected aspects
+    rules: [PST-R02, PST-R01]
+    acceptance:
+    - "Given a member with two aspects, when they post text restricted to aspect A, then only contacts in aspect A receive it"
+    - "Given a member submits empty text with no photos, when they try to publish, then the post is rejected"
+  PST-UC02:
+    priority: P1
+    story: Contacts comment and like a post
+    rules: [PST-R04, PST-R05]
+    acceptance:
+    - "Given a visible post, when a member comments, then the comment appears and the post's comment counter increments"
+    - "Given a member already liked a post, when they like it again, then no duplicate like exists"
+  PST-UC03:
+    priority: P2
+    story: Member reshares a public post
+    rules: [PST-R06, PST-R07]
+    acceptance:
+    - "Given a public post by another author, when a member reshares it, then a reshare appears in their stream and the root author is notified"
+    - "Given a non-public post, when a member tries to reshare it, then the reshare is rejected"
+  PST-UC04:
+    priority: P2
+    story: Member creates and votes in a poll
+    rules: [PST-R09]
+    acceptance:
+    - "Given a post with a poll of three answers, when a member votes for one answer, then that answer's vote count increases by one"
+    - "Given a member already voted, when they vote again, then the second participation is rejected"
+  PST-UC05:
+    priority: P3
+    story: Member mentions a contact
+    rules: [PST-R08, PST-R10]
+    acceptance:
+    - "Given a private post to aspect A, when the author mentions a contact outside aspect A, then the mention is filtered out"
+edge_cases:
+  - "Reshare of a non-public post -> PST-R06"
+  - "Double like on same target -> PST-R05"
+  - "Second vote on same poll -> PST-R09"
+  - "Mention outside post's aspects -> PST-R10"
+  - "Empty post with only whitespace -> PST-R01"

@@ -1,0 +1,98 @@
+domain: events
+prefix: EVT
+summary: Event payloads, expiration, watermark-based propagation to receivers and re-emission.
+patterns: [observer, embedded-queue, cache]
+pattern_details:
+  observer:
+    roles:
+      subject: Event
+      listeners: ["receiving agents via links_as_receiver", AgentPropagateJob]
+    evidence: ["app/models/event.rb", "app/models/link.rb", "app/jobs/agent_propagate_job.rb"]
+    note: "after_create_commit :possibly_propagate queues delivery to receivers subscribed through Link records"
+  embedded-queue:
+    roles:
+      jobs: [AgentPropagateJob, AgentReceiveJob, AgentReemitJob]
+      backend: delayed_job
+    evidence: ["app/jobs/agent_propagate_job.rb", "app/jobs/agent_receive_job.rb"]
+    note: "propagation and per-receiver delivery are deferred to background jobs with watermark updates in one transaction"
+  cache:
+    roles:
+      cache: "agents.events_count"
+      source: "Event belongs_to :agent, counter_cache: true"
+    evidence: ["app/models/event.rb", "app/models/agent.rb"]
+    note: "counter cache memoizes per-agent event counts and is recomputed when expirations delete events"
+entities:
+  Event:
+  - id
+  - agent_id
+  - user_id
+  - payload
+  - lat
+  - lng
+  - expires_at
+  - created_at
+  LinkWatermark:
+  - link_id
+  - event_id_at_creation
+states:
+  Event: created -> propagated -> expired -> deleted | reemitted
+permissions:
+  owner:
+  - create_events_via_agents
+  - view_events
+  - reemit_event
+  - configure_event_expiration
+rules:
+  EVT-R01: An event belongs to an agent and copies that agent's user; its payload is a serialized JSON object.
+  EVT-R02: Creating an event sets expires_at from the agent's keep_events_for; 0 means expires_at stays nil (forever).
+  EVT-R03: Each link stores event_id_at_creation equal to the source's newest event id (or 0) at link creation time.
+  EVT-R04: Propagation delivers only events with id greater than both the link watermark and the receiver's last_checked_event_id.
+  EVT-R05: Propagation skips disabled and deactivated receivers and receivers whose agent type no longer exists.
+  EVT-R06: After propagation, each receiver's last_checked_event_id is set to the maximum delivered event id in the same transaction.
+  EVT-R07: Agents flagged no_bulk_receive get one job per event id; all others get a single job with the full id list.
+  EVT-R08: Receivers with propagate_immediately=true are enqueued for receive! immediately when the event is created.
+  EVT-R09: The periodic receive! scan runs under a global advisory lock and updates watermarks inside one transaction.
+  EVT-R10: An expired event (expires_at in the past) is deleted by cleanup; affected agents' events_count caches are recomputed.
+  EVT-R11: On MySQL the newest event id is always excluded from expiration deletion to protect the AUTO_INCREMENT counter.
+  EVT-R12: reemit! creates a brand-new event on the same agent with the same payload and location.
+  EVT-R13: Events may carry optional lat/lng location; a radius is derived from horizontal/vertical accuracy or accuracy payload fields.
+use_cases:
+  EVT-UC01:
+    priority: P1
+    story: Source agent emits an event that reaches receivers
+    rules: [EVT-R01, EVT-R04, EVT-R06, EVT-R09]
+    acceptance:
+    - "Given a link from source to receiver, when the source creates an event, then the periodic scan queues the receiver with that event id"
+    - "Given events older than the link watermark, when propagation runs, then they are never delivered"
+    - "Given delivery completes, when the transaction commits, then the receiver's last_checked_event_id equals the max event id"
+  EVT-UC02:
+    priority: P1
+    story: Owner links agents expecting no history replay
+    rules: [EVT-R03, EVT-R04]
+    acceptance:
+    - "Given a source with 50 existing events, when a new link is created, then only events after the watermark propagate"
+    - "Given an agent created fresh, when it is linked, then last_checked_event_id starts at the global max event id"
+  EVT-UC03:
+    priority: P2
+    story: Receiver needs events immediately
+    rules: [EVT-R08, EVT-R07]
+    acceptance:
+    - "Given a receiver with propagate_immediately, when a source creates an event, then receive! is enqueued right away"
+    - "Given a receiver flagged no_bulk_receive, when three events arrive, then three separate receive jobs run"
+  EVT-UC04:
+    priority: P2
+    story: Old events are cleaned up
+    rules: [EVT-R02, EVT-R10, EVT-R11]
+    acceptance:
+    - "Given events past expires_at, when cleanup runs, then they are deleted and events_count is recomputed"
+    - "Given keep_events_for is 0, when events are created, then expires_at is nil and they never expire"
+  EVT-UC05:
+    priority: P3
+    story: Owner re-emits an event
+    rules: [EVT-R12]
+    acceptance:
+    - "Given an existing event, when reemit! is called, then a new event with the same payload and location is created"
+edge_cases:
+- Events created between link creation and first propagation are included -> EVT-R03
+- Deleted agent types are skipped during propagation -> EVT-R05
+- MySQL keeps the newest event even when expired -> EVT-R11

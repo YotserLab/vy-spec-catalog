@@ -1,0 +1,140 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP 8.5 with Symfony 8 components (http-kernel, dependency-injection, event-dispatcher) and a custom Drupal kernel"
+  database: "MySQL/MariaDB, PostgreSQL or SQLite through the Drupal database abstraction layer"
+  templating: "Twig for rendering; Claro/Gin admin themes (out of scope)"
+  config: "active config stored in the database and exported as YAML to a sync directory (PLT-R05)"
+  extensions: "hook/alter/plugin system discovered from enabled modules' .info.yml and annotated classes (PLT-R03, PLT-R04)"
+decisions:
+  D01:
+    decision: "Content types, vocabularies, workflows, roles and settings are config entities composed by site builders instead of bespoke tables per feature"
+    because: "site construction must not require code changes; fields and bundles are data (NOD-R01, TRM-R01, USR-R04)"
+    rejected: "a fixed schema with one table per business concept"
+    accepted_loss: "the entity/field/plugin APIs carry significant abstraction complexity"
+    revisit_when: "dynamic schemas become a measurable performance bottleneck"
+  D02:
+    decision: "Extensions run in-process through hooks, alters and plugins rather than external plugin processes"
+    because: "the contrib ecosystem depends on synchronous in-request interception of every layer"
+    rejected: "out-of-process plugins behind message queues or service boundaries"
+    accepted_loss: "a faulty module shares the request process and can break the whole site"
+    revisit_when: "multi-tenant or untrusted-module hosting demands sandboxing"
+  D03:
+    decision: "Configuration lives as active config in the database with YAML export/import for review"
+    because: "config changes need staging, review and deployment across environments (PLT-R05, NF03)"
+    rejected: "file-only configuration without a database copy"
+    accepted_loss: "sync drift between database and YAML files must be managed"
+    revisit_when: "config-as-code pipelines make YAML the single source"
+  D04:
+    decision: "Every content entity is revisionable with exactly one default revision driving canonical views"
+    because: "editorial workflows need drafts that never expose unfinished content (NOD-R03, NOD-R04, NF02)"
+    rejected: "single-version content with separate draft copies"
+    accepted_loss: "storage and query cost grow with revision count"
+    revisit_when: "revision pruning or archival becomes a performance requirement"
+data_model:
+  Node:
+    fields: [nid, vid, type, title, status, promote, sticky, uid, created, changed, revision_log]
+    relations:
+    - {to: NodeType, kind: many-to-one, via: type}
+    - {to: User, kind: many-to-one, via: uid}
+    - {to: ContentModerationState, kind: one-to-many, via: nid}
+    - {to: PathAlias, kind: one-to-many, via: nid}
+  NodeType:
+    fields: [type, name, new_revision, preview_mode, display_submitted]
+    relations:
+    - {to: Node, kind: one-to-many, via: type}
+  PathAlias:
+    fields: [source, alias, langcode]
+    relations:
+    - {to: Node, kind: many-to-one, via: source}
+  Workflow:
+    fields: [id, label, type, states, transitions, default_moderation_state]
+    relations:
+    - {to: WorkflowState, kind: many-to-many, via: states}
+    - {to: WorkflowTransition, kind: many-to-many, via: transitions}
+    - {to: WorkflowState, kind: many-to-one, via: default_moderation_state}
+    - {to: ContentModerationState, kind: one-to-many, via: workflow}
+  WorkflowState:
+    fields: [id, label, published, default_revision, weight]
+    relations:
+    - {to: Workflow, kind: many-to-one, via: id}
+    - {to: WorkflowTransition, kind: one-to-many, via: to_state}
+  WorkflowTransition:
+    fields: [id, label, from_states, to_state, weight]
+    relations:
+    - {to: Workflow, kind: many-to-one, via: id}
+    - {to: WorkflowState, kind: many-to-one, via: to_state}
+  ContentModerationState:
+    fields: [content_entity_type, content_entity_id, content_entity_revision_id, moderation_state, workflow]
+    relations:
+    - {to: Workflow, kind: many-to-one, via: workflow}
+    - {to: WorkflowState, kind: many-to-one, via: moderation_state}
+  Module:
+    fields: [name, info_yml, dependencies, status, weight]
+    relations:
+    - {to: Module, kind: many-to-many, via: dependencies}
+    - {to: HookImplementation, kind: one-to-many, via: module}
+  Theme:
+    fields: [name, status, default]
+    relations: []
+  ConfigEntity:
+    fields: [id, entity_type, data, sync_status]
+    relations:
+    - {to: Module, kind: many-to-one, via: entity_type}
+  HookImplementation:
+    fields: [hook, module, weight]
+    relations:
+    - {to: Module, kind: many-to-one, via: module}
+  CronJob:
+    fields: [hook, scheduled]
+    relations:
+    - {to: Module, kind: many-to-one, via: hook}
+  Vocabulary:
+    fields: [vid, name, description, weight, hierarchy]
+    relations:
+    - {to: Term, kind: one-to-many, via: vid}
+  Term:
+    fields: [tid, vid, name, description, parent, weight]
+    relations:
+    - {to: Vocabulary, kind: many-to-one, via: vid}
+    - {to: Term, kind: many-to-one, via: parent}
+  User:
+    fields: [uid, name, mail, status, timezone, langcode, roles, init]
+    relations:
+    - {to: Role, kind: many-to-many, via: roles}
+    - {to: Node, kind: one-to-many, via: uid}
+  Role:
+    fields: [id, label, is_admin, permissions]
+    relations:
+    - {to: User, kind: many-to-many, via: roles}
+  UserSettings:
+    fields: [register, verify_mail, cancel_method, anonymous_name]
+    relations: []
+contracts:
+  request_access_check:
+    kind: http
+    producer: users
+    consumers: [content, moderation, taxonomy]
+    idempotency: "access decisions are cached per user and permissions hash (NOD-R12, USR-R12); repeated checks converge"
+    rules: [USR-R04, USR-R05, NOD-R05, MOD-R07, TRM-R08]
+  cron_dispatch:
+    kind: job
+    producer: platform
+    consumers: [content, moderation, taxonomy, users]
+    idempotency: "hook_cron implementations are re-entrant; each scheduled run re-derives pending work (PLT-R08)"
+    on_failure: "a failing hook_cron is logged and the remaining implementations still run"
+    rules: [PLT-R08, PLT-R11]
+  config_sync:
+    kind: http
+    producer: platform
+    consumers: [content, moderation, taxonomy, users]
+    idempotency: "config import is declarative: re-importing the same YAML converges to the same active config (PLT-R05)"
+    rules: [PLT-R05, PLT-R06, MOD-R01]
+  moderation_state_persistence:
+    kind: event
+    producer: moderation
+    consumers: [content]
+    idempotency: "ContentModerationState rows are keyed by entity type, entity id and revision id, so re-application is idempotent (MOD-R04)"
+    on_failure: "state writes happen inside the entity save transaction; a failure aborts the transition"
+    rules: [MOD-R04, MOD-R07, MOD-R08, NOD-R03]
+external: []
+structure: "core/ (kernel, entity, config, plugin APIs), core/modules/, sites/ for settings.php and files"

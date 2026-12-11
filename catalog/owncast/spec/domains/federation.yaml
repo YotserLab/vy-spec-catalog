@@ -1,0 +1,75 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+domain: federation
+prefix: FED
+summary: ActivityPub federation as a single stream actor, follower management, directory listing and remote engagement.
+patterns: [outbox, embedded-queue]
+pattern_details:
+  outbox:
+    roles:
+      outbox: services/activitypub/outbox + persistence outbox store
+      dispatcher: services/activitypub/workerpool outbound deliveries
+    evidence: ["services/activitypub/outbox/outbox.go", "services/activitypub/persistence/persistence.go", "services/activitypub/workerpool/outbound.go", "services/activitypub/controllers/outbox.go"]
+    note: "outbound activities persisted to an outbox table and delivered asynchronously to follower inboxes"
+  embedded-queue:
+    roles:
+      queue: services/activitypub inbox job queue
+      workers: [inbox.Service workers, follower validation jobs]
+    evidence: ["services/activitypub/inbox/service.go", "services/activitypub/inbox/worker.go", "services/activitypub/jobs/followervalidation.go"]
+    note: "inbound inbox requests and follower revalidation run on in-process worker queues, no external broker"
+entities:
+  Follower: [actor_iri, inbox, shared_inbox, name, username, image, timestamp, disabled_at, first_validation_failure_at]
+  FederatedServer: [host, priority, disabled_at]
+  APActivity: [type, actor, object, signature, delivery_status]
+states:
+  Follower: "requested -> accepted -> disabled | removed"
+permissions:
+  admin: [manage_federated_servers, accept_reject_followers, enable_federation]
+  federated_server: [deliver_activities, resolve_actor]
+  viewer: [follow_remote_stream]
+rules:
+  FED-R01: Each Owncast instance federates as a single actor representing its live stream; it does not present a social timeline and does not follow individual fediverse accounts.
+  FED-R02: When federation is enabled and a stream goes live, an immediate stream-status ping is sent to followers and a periodic ticker keeps the listing fresh until the stream ends.
+  FED-R03: On stream end, a stream-going-offline activity is sent so followers drop the stream from live listings immediately.
+  FED-R04: Inbound inbox activities are verified via HTTP signatures before asynchronous processing; unsigned or invalid deliveries are rejected.
+  FED-R05: Follow requests create Follower records; admins can accept or reject them, and rejected followers are stored disabled.
+  FED-R06: A scheduled validation job re-resolves follower actor IRIs in small batches; a follower unreachable for 7 consecutive days of failures is removed.
+  FED-R07: Successful validation refreshes the follower's inbox, shared inbox, name, username and avatar; failures clear on the next success.
+  FED-R08: Remote engagement (follow, like, repost, quote, mention, reply) is rendered into chat as fediverse action events and dispatched to chat and webhook subscribers.
+  FED-R09: Outbound activities target each follower's inbox or shared inbox, with per-server priority ordering delivery attempts.
+  FED-R10: When directory registration is enabled, the instance advertises its live stream status to the owncast directory service.
+  FED-R11: Remote follow of a stream from another Owncast server is supported via dedicated remote-follow endpoints.
+use_cases:
+  FED-UC01:
+    priority: P1
+    story: Stream goes live to fediverse followers
+    rules: [FED-R01, FED-R02, FED-R03]
+    acceptance:
+      - "Given federation enabled and followers present, when the stream goes live, then a stream ping is sent immediately and repeated on a ticker"
+      - "Given a live federated stream, when it ends, then a going-offline activity is delivered so followers update listings"
+      - "Given federation disabled, when the stream cycles, then no federation traffic is emitted"
+  FED-UC02:
+    priority: P2
+    story: Remote server follows the stream
+    rules: [FED-R04, FED-R05, FED-R09]
+    acceptance:
+      - "Given a signed Follow activity, when it arrives at the inbox, then a pending follower record is created"
+      - "Given an unsigned activity, when it arrives, then it is rejected before processing"
+      - "Given an accepted follower, when a stream event occurs, then the activity is delivered to their inbox or shared inbox"
+  FED-UC03:
+    priority: P2
+    story: Dead followers are pruned automatically
+    rules: [FED-R06, FED-R07]
+    acceptance:
+      - "Given a follower whose actor IRI fails resolution repeatedly, when failures span 7 days, then the follower is removed"
+      - "Given a follower that resolves again, when validation succeeds, then stored actor data refreshes and the failure clock clears"
+  FED-UC04:
+    priority: P3
+    story: Fediverse engagement appears in chat
+    rules: [FED-R08, FED-R11]
+    acceptance:
+      - "Given a remote like or follow, when the activity is processed, then a fediverse chat action event is broadcast and webhooks fire"
+      - "Given a remote Owncast server, when it follows this stream remotely, then the follow is recorded through the remote-follow flow"
+edge_cases:
+  - "inbox flood of invalid signatures -> FED-R04"
+  - "follower server permanently down -> FED-R06"
+  - "federation toggled off mid-stream -> FED-R02"

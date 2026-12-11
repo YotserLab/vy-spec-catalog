@@ -1,0 +1,165 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go"
+  consensus: "HashiCorp Raft over raft-boltdb/bbolt replicated log"
+  membership: "Serf SWIM gossip for LAN and WAN rings"
+  state_store: "go-memdb in-memory state machine plus Raft log"
+  api: "HTTP API, gRPC and DNS interface"
+  agent_model: "Consul agent per host; servers form the Raft cluster"
+decisions:
+  D01:
+    decision: "Raft consensus for all catalog and KV mutations"
+    because: "NF01 and CLU-R01 give a single-writer leader replicating to followers; rejected multi-master stores; accepted_loss: write throughput bounded by Raft; revisit_when: single-datacenter Raft limits are hit"
+    rejected: "multi-master or leaderless replication"
+    accepted_loss: "all writes serialize through the Raft leader"
+    revisit_when: "write volume outgrows Raft in one datacenter"
+  D02:
+    decision: "Serf gossip for membership and WAN federation"
+    because: "CLU-R02 and CLU-R03 join LAN and WAN rings dynamically; rejected static member lists; accepted_loss: gossip churn edge cases; revisit_when: membership scale grows"
+    rejected: "static cluster membership configuration"
+    accepted_loss: "membership depends on gossip convergence"
+    revisit_when: "cluster sizes make gossip convergence slow"
+  D03:
+    decision: "Anti-entropy sync between each agent and the catalog"
+    because: "NF02 and CAT-R09 periodically reconcile local state with the catalog; rejected push-only state propagation; accepted_loss: drift persists until the next sync; revisit_when: sync interval becomes a bottleneck"
+    rejected: "push-only state propagation without reconciliation"
+    accepted_loss: "agent drift is corrected only periodically"
+    revisit_when: "reconciliation lag becomes unacceptable"
+  D04:
+    decision: "ACL tokens compiled into a chained authorizer"
+    because: "ACL-R04 unions token policies and roles into one authorizer evaluated per request; rejected per-request policy evaluation; accepted_loss: token revocation propagates asynchronously; revisit_when: the auth model changes"
+    rejected: "evaluating raw policy rules on every request"
+    accepted_loss: "revocations take time to propagate"
+    revisit_when: "finer-grained or instant revocation is required"
+data_model:
+  ACLToken:
+    fields: ["accessor_id: string", "secret_id: string", "policies: string[]", "roles: string[]", "local: bool", "type: enum"]
+    relations:
+      - {to: ACLPolicy, kind: many-to-many, via: policies}
+      - {to: ACLRole, kind: many-to-many, via: roles}
+  ACLPolicy:
+    fields: ["name: string", "description: string", "rules: map"]
+  ACLRole:
+    fields: ["name: string", "policies: string[]"]
+    relations:
+      - {to: ACLPolicy, kind: many-to-many, via: policies}
+  Node:
+    fields: ["id: string", "node: string", "address: string", "datacenter: string", "meta: map", "tagged_addresses: map"]
+    relations:
+      - {to: Datacenter, kind: many-to-one, via: datacenter}
+      - {to: Service, kind: one-to-many, via: node}
+      - {to: CheckDefinition, kind: one-to-many, via: node}
+      - {to: Session, kind: one-to-many, via: node}
+  Service:
+    fields: ["id: string", "service: string", "tags: string[]", "meta: map", "port: int", "address: string", "kind: enum", "enable_tag_override: bool"]
+    relations:
+      - {to: Node, kind: many-to-one, via: node}
+      - {to: Intention, kind: one-to-many, via: destination_name}
+  KVEntry:
+    fields: ["key: string", "value: bytes", "flags: int", "session: string", "lock_index: uint64", "modify_index: uint64", "create_index: uint64"]
+    relations:
+      - {to: Session, kind: many-to-one, via: session}
+      - {to: KVLock, kind: one-to-many, via: key}
+  Server:
+    fields: ["name: string", "address: string", "datacenter: string", "role: enum", "raft_state: enum", "serf_status: enum"]
+    relations:
+      - {to: Datacenter, kind: many-to-one, via: datacenter}
+  Client:
+    fields: ["node_id: string", "node: string", "address: string", "datacenter: string", "serf_status: enum"]
+    relations:
+      - {to: Node, kind: many-to-one, via: node_id}
+      - {to: Datacenter, kind: many-to-one, via: datacenter}
+  Datacenter:
+    fields: ["name: string", "leader: string", "servers: string[]", "clients: string[]"]
+    relations:
+      - {to: Server, kind: one-to-many, via: datacenter}
+      - {to: Client, kind: one-to-many, via: datacenter}
+      - {to: AutopilotState, kind: one-to-one, via: name}
+  AutopilotState:
+    fields: ["healthy: bool", "failure_tolerance: int", "leader: string"]
+    relations:
+      - {to: Datacenter, kind: many-to-one, via: leader}
+  CheckDefinition:
+    fields: ["id: string", "name: string", "node: string", "service_id: string", "check_type: enum", "interval: duration", "timeout: duration", "ttl: duration", "success_before_passing: int", "failures_before_warning: int", "failures_before_critical: int", "notes: string"]
+    relations:
+      - {to: Node, kind: many-to-one, via: node}
+      - {to: Service, kind: many-to-one, via: service_id}
+  CheckStatus:
+    fields: ["status: enum", "output: string", "notes: string"]
+    relations:
+      - {to: CheckDefinition, kind: one-to-one, via: name}
+  Intention:
+    fields: ["source_name: string", "source_type: enum", "source_namespace: string", "source_peer: string", "destination_name: string", "destination_type: enum", "destination_namespace: string", "destination_partition: string", "action: enum", "description: string", "precedence: int", "permissions: map"]
+    relations:
+      - {to: Service, kind: many-to-one, via: destination_name}
+      - {to: ConfigEntry, kind: many-to-one, via: destination_name}
+  ConfigEntry:
+    fields: ["kind: string", "name: string", "namespace: string"]
+  Session:
+    fields: ["id: string", "name: string", "node: string", "behavior: enum", "ttl: duration", "lock_delay: duration", "node_checks: string[]", "service_checks: string[]"]
+    relations:
+      - {to: Node, kind: many-to-one, via: node}
+      - {to: KVEntry, kind: one-to-many, via: session}
+      - {to: KVLock, kind: one-to-many, via: session}
+  KVLock:
+    fields: ["key: string", "session: string", "lock_index: uint64"]
+    relations:
+      - {to: Session, kind: many-to-one, via: session}
+      - {to: KVEntry, kind: many-to-one, via: key}
+contracts:
+  http-api:
+    kind: http
+    producer: catalog
+    consumers: [acl, health, intentions, sessions, cluster, consul-clients, consul-cli]
+    idempotency: "KV CAS on modify index prevents lost updates (CAT-R06)"
+    rules: "CAT-R01, CAT-R05, CAT-R06, CAT-R08, ACL-R05"
+  raft-replication:
+    kind: event
+    producer: cluster
+    consumers: [catalog, health, intentions, sessions, acl]
+    idempotency: "only committed Raft entries apply on followers (CLU-R01)"
+    on_failure: "writes on followers forward to the leader; leader failover via Raft election (CLU-R04, CLU-R06)"
+    rules: "CLU-R01, CLU-R04, CLU-R06"
+  agent-anti-entropy:
+    kind: job
+    producer: catalog
+    consumers: [consul-agents]
+    idempotency: "reconciliation is idempotent; drift corrected each sync (CAT-R09)"
+    on_failure: "next sync interval retries; local state remains until reconciled"
+    rules: "CAT-R09, CLU-R04"
+  health-checks:
+    kind: job
+    producer: health
+    consumers: [catalog]
+    idempotency: "check statuses are monotonic per check with threshold gating (NF03, HLT-R06)"
+    on_failure: "TTL expiry and failure thresholds mark checks critical; aggregate is worst-of (HLT-R03)"
+    rules: "HLT-R02, HLT-R03, HLT-R04, HLT-R05, HLT-R06"
+  intention-distribution:
+    kind: event
+    producer: intentions
+    consumers: [connect-proxies, connect-gateways]
+    idempotency: "intentions replicate through Raft to all servers and datacenters (INT-R06)"
+    on_failure: "proxies keep last known intentions until replication delivers the update; default allow when unmatched (INT-R02)"
+    rules: "INT-R02, INT-R06, INT-R08"
+  session-locks:
+    kind: http
+    producer: sessions
+    consumers: [catalog, consul-clients]
+    idempotency: "lock acquisition bound to session; lock delay prevents immediate re-acquire (SES-R04)"
+    rules: "SES-R01, SES-R03, SES-R05, SES-R07, CAT-R07"
+  kv-transaction:
+    kind: http
+    producer: catalog
+    consumers: [consul-clients]
+    idempotency: "multi-key ops apply atomically through the transaction endpoint (CAT-R08)"
+    rules: "CAT-R07, CAT-R08"
+  serf-membership:
+    kind: event
+    producer: cluster
+    consumers: [catalog, consul-agents]
+    idempotency: "member status alive/leaving/left/failed drives catalog membership (CLU-R09)"
+    on_failure: "failed members are reaped by Serf failure detection and autopilot (CLU-R06, CLU-R09)"
+    rules: "CLU-R02, CLU-R03, CLU-R09"
+external: ["consul-agents", "consul-clients", "consul-cli", "connect-proxies", "connect-gateways", "dns-servers", "raft-peers", "serf-peers"]
+structure:
+  - "catalog/consul/spec/"

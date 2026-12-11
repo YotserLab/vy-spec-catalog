@@ -1,0 +1,159 @@
+domain: responses
+prefix: RSP
+summary: Public response ingest - creation and update of partial and finished responses, dedup folding, gates, the ingest contract, quotas, outcome and pipeline events.
+patterns: [embedded-queue, observer]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: "@formbricks/jobs pipeline jobs"
+      workers: [process-response-pipeline-job, process-webhook-delivery-job]
+    evidence: ["apps/web/modules/response-pipeline/lib/process-response-pipeline-job.ts", "apps/web/modules/response-pipeline/lib/process-webhook-delivery-job.ts", "packages/jobs/src/queue.ts"]
+    note: "finished responses enqueue pipeline and webhook-delivery jobs processed by the app job runtime"
+  observer:
+    roles:
+      subject: responseFinished pipeline trigger
+      listeners: [handleIntegrations, enqueueWebhookDeliveryJobs, workflow runner, follow-ups, audit log]
+    evidence: ["apps/web/modules/response-pipeline/lib/process-response-pipeline-job.ts", "apps/web/modules/response-pipeline/lib/handle-integrations.ts"]
+    note: "one finished response fans out to integrations, webhooks, workflows and email follow-ups"
+entities:
+  Response:
+  - id
+  - surveyId
+  - contactId
+  - finished
+  - data
+  - variables
+  - ttc
+  - meta
+  - ingestFlags
+  - calBookings
+  - outcome
+  - notShown
+  - contactAttributes
+  - singleUseId
+  - language
+  - displayId
+  - endingId
+  - createdAt
+  Tag:
+  - id
+  - name
+  - workspaceId
+  SurveyQuota:
+  - id
+  - surveyId
+  - name
+  - limit
+  - logic
+  - action
+  - endingCardId
+  - countPartialSubmissions
+  ResponseQuotaLink:
+  - responseId
+  - quotaId
+  - status
+states:
+  Response: partial -> finished
+  ResponseQuotaLink: evaluated -> screenedIn | screenedOut
+permissions:
+  respondent:
+  - create_response
+  - update_response
+  member:
+  - read_response
+  - tag_response
+  - set_response_outcome
+  - delete_response
+  api_client:
+  - create_response
+  - read_response
+rules:
+  RSP-R01: A response is created only for an inProgress survey that belongs to the addressed workspace; a survey in any other
+    status rejects with not-accepting-submissions.
+  RSP-R02: Response updates merge new answers into stored data until finished is true; a finished response refuses every further
+    update with a stable already-finished error, rechecked under a row lock inside the write transaction.
+  RSP-R03: A single-use link survey requires the submission to carry the canonical single-use id derived from the URL suId and
+    suToken, and the survey plus singleUseId pair is unique.
+  RSP-R04: A finished link-survey submission identical to a finished response the same contact created within 60 seconds folds
+    into it, returning the existing id without a new row or event; only identified contacts and link surveys fold.
+  RSP-R05: PIN-protected surveys verify a server-issued PIN token on create and update; verified-email surveys ignore a
+    client-supplied verifiedEmail on update because the address was stamped at create.
+  RSP-R06: 'The ingest contract runs server-side on every write: undeclared or locked embedded-data values are dropped or
+    defaulted, failed coercions and oversize values produce ingestFlags, and Cal booking records are split out of data into
+    calBookings.'
+  RSP-R07: Answers to elements listed in the stored not-shown record are removed before the write; an update that sends no
+    not-shown record reuses the stored one.
+  RSP-R08: Meta keys are whitelisted server-side; the IP address is stored only when isCaptureIpEnabled is on and anonymize is
+    off, and anonymize mode drops or redacts reserved fields per their declared privacy.
+  RSP-R09: File-upload answers are validated against the survey blocks and a multiple-choice other text above the character
+    limit is rejected.
+  RSP-R10: 'Every create and update evaluates the survey quotas inside the write transaction: a matched quota already full
+    screens the response out, links it as screenedOut and answers quotaFull, while the quota action ends or continues the
+    survey.'
+  RSP-R11: Pipeline events responseCreated, responseUpdated and responseFinished enqueue after the write commits, and
+    responseFinished fires exactly once per response at its own false-to-true transition.
+  RSP-R12: A reviewer lowQuality outcome hides the response from analysis exports and feedback records but is never deleted and
+    stays in every count, list, webhook and integration.
+  RSP-R13: Linking a contactId is refused when the contacts feature is not enabled for the organization.
+  RSP-R14: Response data is validated against the survey questions and blocks; the survey for an update is always resolved from
+    the stored response, never from the request body.
+  RSP-R15: Only a finished response computes the total time-to-completion across question timings; partial updates keep their
+    per-question ttc.
+use_cases:
+  RSP-UC01:
+    priority: P1
+    story: Respondent submits a partial then finished response
+    rules:
+    - RSP-R01
+    - RSP-R02
+    - RSP-R14
+    - RSP-R15
+    acceptance:
+    - Given an inProgress survey, when the respondent posts first answers, then a partial response is created
+    - Given the same response id, when the respondent puts more answers plus finished true, then data is merged and the
+      response is finished
+    - Given a finished response, when another update arrives, then it is rejected as already finished
+  RSP-UC02:
+    priority: P1
+    story: Mail scanner and recipient submit identical answers
+    rules:
+    - RSP-R04
+    acceptance:
+    - Given a contact with a finished response from 30 seconds ago with identical data, when the same finished submission
+      repeats, then the existing id is returned and nothing new is stored
+    - Given a different answer set, when the submission repeats, then a new response is created
+  RSP-UC03:
+    priority: P1
+    story: Gated link survey enforces its protections at ingest
+    rules:
+    - RSP-R03
+    - RSP-R05
+    acceptance:
+    - Given a single-use survey, when the submission carries a mismatched singleUseId, then it is rejected
+    - Given a PIN survey and no valid token, when the respondent submits, then it is rejected as PIN protected
+    - Given a verified-email survey, when an update carries a forged verifiedEmail, then the value is dropped
+  RSP-UC04:
+    priority: P2
+    story: Quota screens a response out when full
+    rules:
+    - RSP-R10
+    acceptance:
+    - Given a quota whose limit is reached, when a matching response is written, then it is linked screenedOut and the caller
+      sees quotaFull
+    - Given a quota configured to end the survey, when it fills, then the respondent is sent to the quota ending or the
+      survey ends
+  RSP-UC05:
+    priority: P2
+    story: Anonymized survey strips identifying metadata
+    rules:
+    - RSP-R06
+    - RSP-R08
+    acceptance:
+    - Given anonymize enabled, when a response is created, then no IP is stored and reserved fields are dropped or redacted
+      per their privacy
+    - Given a submission with extra meta keys, when it is stored, then only whitelisted meta survives
+edge_cases:
+- A finished response raced by two final updates lets exactly one commit the finished transition -> RSP-R02
+- A retry of an unfinished response never folds, even with identical answers -> RSP-R04
+- A crafted PUT writing an undeclared data key is sanitized by the ingest contract -> RSP-R06
+- The update endpoint trusts the stored response's surveyId, so a forged body survey id cannot move data -> RSP-R14

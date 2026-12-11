@@ -1,0 +1,135 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  runtime: "Rust single binary (kanidmd) serving HTTPS on port 443"
+  storage: "embedded SQLite via rusqlite inside the kanidmd data volume (server/lib be/idl_sqlite)"
+  protocols: "OIDC/OAuth2, LDAP, Kerberos and SCIM endpoints inside one process"
+  ui: "server-rendered admin console and account pages (askama templates in server/core)"
+  crypto: "argon2 password hashing, JWT access tokens with published JWKS, WebAuthn/TOTP/backup-code credentials"
+  config: "server.toml plus kanidmd CLI for bootstrap, recover-account and online backup"
+decisions:
+  D01:
+    decision: "Store the whole directory in embedded SQLite inside the kanidmd process"
+    because: "kanidm is a single-node identity server; an embedded store removes an external database from the deployment (constraints.infra_allowed)"
+    rejected: "external PostgreSQL/MySQL backend requiring a second service"
+    accepted_loss: "no multi-node write scaling; horizontal scaling needs future replication work"
+    revisit_when: "clustering or write throughput beyond single-node SQLite is required"
+  D02:
+    decision: "Persist OAuth2 authorization state and auth sessions server-side"
+    because: "authorize flows, device polling and consent must survive client restarts within their validity windows (NF04)"
+    rejected: "fully stateless JWT-only authorization requests"
+    accepted_loss: "extra stored state and cleanup for every in-flight flow"
+    revisit_when: "deployments need stateless authorize endpoints across many nodes"
+  D03:
+    decision: "Ship directory, protocols, crypto and web UI in one Rust binary"
+    because: "minimal deployment surface for self-hosted operators (constraints.infra_allowed)"
+    rejected: "JVM or scripting-language multi-service stack"
+    accepted_loss: "slower iteration on protocol edge cases than managed runtimes"
+    revisit_when: "protocol surface outgrows single-process throughput"
+  D04:
+    decision: "Move deleted entries through tombstone to recycle bin before purge"
+    because: "referential integrity and group membership must survive accidental deletes during the recycle window (NF02)"
+    rejected: "hard delete with immediate referential cascade"
+    accepted_loss: "storage growth and a scheduled purge interval to operate"
+    revisit_when: "compliance requires guaranteed immediate erasure of deleted entries"
+data_model:
+  Person:
+    fields: ["uuid: uuid", "name: string", "spn: string", "displayname: string", "mail: string", "accountvalidfrom: timestamp", "accountexpire: timestamp", "recycled_ts: timestamp"]
+    relations:
+      - {to: Group, kind: many-to-many, via: member}
+      - {to: Group, kind: many-to-many, via: memberof}
+  Credential:
+    fields: ["uuid: uuid", "type: string", "password: string", "totp: map", "webauthn: map", "backup_codes: list", "primary: boolean", "totp_map: map", "webauthn_map: map", "timestamp: timestamp"]
+    relations:
+      - {to: Person, kind: many-to-one, via: entry}
+  SessionToken:
+    fields: ["uuid: uuid", "target: uuid", "issued: timestamp", "expires: timestamp", "purpose: string"]
+    relations:
+      - {to: Person, kind: many-to-one, via: target}
+  AppPassword:
+    fields: ["uuid: uuid", "name: string", "secret: string", "expiry: timestamp"]
+    relations:
+      - {to: Person, kind: many-to-one}
+  AuthSession:
+    fields: ["uuid: uuid", "mech: string", "target: uuid", "credential_uuid: uuid", "state: string", "expires: timestamp"]
+    relations:
+      - {to: Person, kind: many-to-one, via: target}
+      - {to: Credential, kind: many-to-one, via: credential_uuid}
+  AuthState:
+    fields: ["choose: boolean", "continue: boolean", "external: boolean", "denied: boolean", "success: boolean"]
+  UserAuthToken:
+    fields: ["jws: string", "purpose: string", "scope: string", "target: uuid", "expires: timestamp"]
+    relations:
+      - {to: Person, kind: many-to-one, via: target}
+  SessionRecord:
+    fields: ["uuid: uuid", "target: uuid", "issued: timestamp", "expires: timestamp"]
+    relations:
+      - {to: Person, kind: many-to-one, via: target}
+  SoftLockState:
+    fields: ["count: int", "unlock_at: timestamp", "reset_at: timestamp", "policy: string"]
+    relations:
+      - {to: Credential, kind: one-to-one}
+  ReauthSession:
+    fields: ["uuid: uuid", "target: uuid", "mechs: list", "expires: timestamp"]
+    relations:
+      - {to: Person, kind: many-to-one, via: target}
+  Group:
+    fields: ["uuid: uuid", "name: string", "spn: string", "member: list", "memberof: list", "directmemberof: list", "description: string"]
+    relations:
+      - {to: MemberEntry, kind: many-to-many, via: member}
+      - {to: MemberEntry, kind: many-to-many, via: memberof}
+  MemberEntry:
+    fields: ["uuid: uuid", "name: string", "class: string", "memberof: list", "directmemberof: list"]
+    relations:
+      - {to: Group, kind: many-to-many, via: memberof}
+  OAuth2Client:
+    fields: ["uuid: uuid", "origin: string", "redirect_uris: list", "client_type: string", "pkce: string", "consent_prompt: string", "scope_maps: map"]
+  AuthorizationRequest:
+    fields: ["client: uuid", "redirect_uri: string", "scopes: list", "state: string", "nonce: string", "pkce_challenge: string"]
+    relations:
+      - {to: OAuth2Client, kind: many-to-one, via: client}
+  OAuth2Session:
+    fields: ["uuid: uuid", "account: uuid", "client: uuid", "scopes: list", "access_expires_at: timestamp", "refresh_token: string"]
+    relations:
+      - {to: Person, kind: many-to-one, via: account}
+      - {to: OAuth2Client, kind: many-to-one, via: client}
+  AccessToken:
+    fields: ["jwt: string", "iss: string", "aud: string", "sub: string", "scope: string", "exp: int"]
+    relations:
+      - {to: Person, kind: many-to-one, via: sub}
+contracts:
+  oidc-authorize-endpoint:
+    kind: http
+    producer: oauth2
+    consumers: ["OIDC client application"]
+    idempotency: "authorization codes are single-use and bound to client, redirect_uri and scopes (OAU-R06)"
+    rules: [OAU-R01, OAU-R02, OAU-R03, OAU-R04, OAU-R05, OAU-R06, OAU-R14, OAU-R15]
+  oidc-token-userinfo-discovery:
+    kind: http
+    producer: oauth2
+    consumers: ["OIDC client application"]
+    idempotency: "refresh tokens rotate on use; reuse is detected and revoked (OAU-R08)"
+    rules: [OAU-R07, OAU-R08, OAU-R09, OAU-R10, OAU-R11, OAU-R12, OAU-R13]
+  authentication-api:
+    kind: http
+    producer: auth-sessions
+    consumers: ["Browser user"]
+    idempotency: "sessions and tokens are rejected once expired regardless of signature validity (SES-R05)"
+    rules: [SES-R01, SES-R02, SES-R03, SES-R04, SES-R05, SES-R07, SES-R09]
+  credential-management:
+    kind: http
+    producer: credentials
+    consumers: ["Browser user"]
+    idempotency: "password changes generate a fresh hashed credential and update the primary pointer atomically (ACC-R08)"
+    rules: [CRE-R01, CRE-R02, CRE-R04, CRE-R07, CRE-R08, CRE-R09, CRE-R11]
+  entry-purge-job:
+    kind: job
+    producer: accounts
+    consumers: []
+    idempotency: "purge events are idempotent sweeps over tombstone, recycled and delete-after states (ACC-R11)"
+    on_failure: "the interval actor retries the purge sweep on the next PURGE_FREQUENCY tick and logs failures"
+    rules: [ACC-R11, GRP-R07]
+external:
+  - "OIDC client application"
+  - "LDAP client"
+  - "Browser user"
+structure: "server/{core,daemon,lib} Rust crates; book/ documentation; docker image kanidm/server"

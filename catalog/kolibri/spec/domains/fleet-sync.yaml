@@ -1,0 +1,113 @@
+domain: fleet-sync
+prefix: FLT
+summary: Offline-first device fleet — device settings singleton, network discovery of peer Kolibri devices, pinned devices, sync queue scheduling and morango-based data synchronization.
+patterns: [singleton, cache, state-machine, plugin-architecture]
+pattern_details:
+  singleton:
+    roles:
+      instance: DeviceSettings
+      accessor: DeviceSettingsManager
+    evidence: ["kolibri/core/device/models.py"]
+    note: "DeviceSettings.objects.get() returns the single settings row, memoized per process"
+  cache:
+    roles:
+      cache: DeviceSettingsManager
+      source: DeviceSettings
+      key: DEVICE_SETTINGS_CACHE_KEY
+    evidence: ["kolibri/core/device/models.py"]
+    note: "settings memoized in _device_settings_memo and Django cache, invalidated on delete"
+  state-machine:
+    roles:
+      entity: SyncQueue
+      states: [Pending, Queued, Ready, Syncing, Stale, Ineligible, Unavailable]
+      guards: [clean_stale, find_next_id_in_queue, increment_and_backoff_next_attempt]
+    evidence: ["kolibri/core/device/models.py"]
+    note: "SyncQueueStatus transitions driven by keep-alive windows, score annotation and backoff"
+  plugin-architecture:
+    roles:
+      hook_point: FacilityDataSyncHook
+      plugins: [LessonsSyncHook, ExamsSyncHook]
+      registry: [define_hook, register_hook]
+      operations: [KolibriSyncOperations, SingleUserLessonSerializeOperation, SingleUserLessonCleanupOperation]
+    evidence: ["kolibri/core/auth/hooks.py", "kolibri/core/auth/sync_operations.py", "kolibri/plugins/hooks.py", "kolibri/core/lessons/kolibri_plugin.py", "kolibri/core/exams/kolibri_plugin.py"]
+    note: "KolibriSyncOperations proxy delegates sync serialization/cleanup to operations registered on FacilityDataSyncHook"
+entities:
+  DeviceSettings:
+  - id
+  - default_facility_id
+  - landing_page
+  - allow_guest_access
+  - allow_peer_unlisted_channel_import
+  - allow_learner_unassigned_resource_access
+  - subset_of_users_device
+  - name
+  NetworkLocation:
+  - id
+  - type
+  - base_url
+  - connection_status
+  - last_checked
+  PinnedDevice:
+  - id
+  - network_location_id
+  SyncQueue:
+  - id
+  - status
+  - keep_alive
+  - last_sync
+  - next_attempt
+  - attempt_count
+  - time_to_attempt
+  UserSyncStatus:
+  - user_id
+  - status
+  - sync_session_id
+states:
+  SyncQueue: queued -> available -> stale -> unavailable
+  NetworkLocation: unknown -> available | unavailable
+  UserSyncStatus: pending -> syncing -> completed | failed
+permissions:
+  facility_admin:
+  - configure_device
+  - discover_peers
+  - pin_device
+  - trigger_sync
+  device:
+  - advertise_location
+  - serve_content_files
+rules:
+  FLT-R01: "DeviceSettings is a singleton row (pk forced to 1) holding device-wide flags: default facility, landing page, guest access, peer channel import policy, learner unassigned-resource access and subset-of-users mode."
+  FLT-R02: NetworkLocation records discovered Kolibri instances as static (manually configured) or dynamic (found via local network discovery) with a base URL and connection status.
+  FLT-R03: PinnedDevice marks selected network locations for prioritized or persistent pairing.
+  FLT-R04: SyncQueue schedules peer devices by score computed from time since last successful sync minus time_to_attempt, implementing fair rendezvous scheduling.
+  FLT-R05: A queue entry becomes stale when the device misses its keep-alive plus the stale threshold; stale and unavailable devices are retried with incremental backoff.
+  FLT-R06: Sync sessions follow morango states from session creation through remote queueing, pulling, local queueing, pushing and dequeuing to completed, cancelled or failed.
+  FLT-R07: Facility data sync uses morango model names and dataset partitions so each facility's users, collections, progress and content metadata merge deterministically across devices.
+  FLT-R08: subset_of_users_device restricts which users sync to the device; UserSyncStatus reports per-user sync state aggregated by priority order.
+  FLT-R09: LearnerDeviceStatus tracks sync status for learners on devices operating under a learner-only filter.
+  FLT-R10: Content files themselves are fetched on demand through content requests rather than through the metadata sync session.
+use_cases:
+  FLT-UC01:
+    priority: P1
+    story: Device discovers and syncs with a peer
+    rules: [FLT-R02, FLT-R04, FLT-R06]
+    acceptance:
+    - "Given a peer Kolibri on the LAN, when discovery finds it, then a NetworkLocation is recorded and the sync queue schedules sessions by score"
+    - "Given a sync session starts, when it completes the morango phases, then facility data converges on both devices"
+  FLT-UC02:
+    priority: P1
+    story: Offline device catches up after reconnect
+    rules: [FLT-R05, FLT-R08]
+    acceptance:
+    - "Given a device was offline past its keep-alive, when it reconnects, then stale queue entries are retried with backoff and per-user sync statuses update"
+  FLT-UC03:
+    priority: P2
+    story: Admin configures guest and peer access
+    rules: [FLT-R01, FLT-R03]
+    acceptance:
+    - "Given an admin enables allow_guest_access, when an unauthenticated visitor opens the device, then they can browse permitted content"
+    - "Given allow_peer_unlisted_channel_import is disabled, when a peer requests a non-public channel, then the import is refused"
+edge_cases:
+  - "Device misses keep-alive window -> FLT-R05"
+  - "Sync session fails mid-push -> FLT-R06"
+  - "Subset-of-users device filtering learners -> FLT-R08, FLT-R09"

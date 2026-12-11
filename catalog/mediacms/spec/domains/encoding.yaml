@@ -1,0 +1,91 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+domain: encoding
+prefix: ENC
+summary: Transcoding profiles, chunked encoding pipeline, HLS packaging, previews, trimming and transcription.
+patterns: [state-machine, command, observer]
+pattern_details:
+  state-machine:
+    roles:
+      context: [Encoding, Media]
+      states: [pending, running, success, fail]
+      fields: [status, encoding_status]
+    evidence: ["files/models/encoding.py", "files/models/media.py", "files/models/utils.py"]
+    note: "encodings move pending -> running -> success/fail; chunks concatenate on success"
+  command:
+    roles:
+      invoker: Encoding admin/views
+      command: [chunkize_media, encode_media, create_hls, produce_preview, whisper_transcribe]
+      receiver: Encoding chunks and profiles
+    evidence: ["files/tasks.py", "cms/celery.py"]
+    note: "transcoding pipeline stages run as queued Celery tasks per encoding"
+  observer:
+    roles:
+      subject: Encoding
+      listeners: [post_save/post_delete receivers in files.models.encoding]
+    evidence: ["files/models/encoding.py"]
+    note: "post_save on successful chunks triggers concatenation into final encoding"
+entities:
+  EncodeProfile: [name, extension, resolution, codec, active, description]
+  Encoding: [media, profile, status, progress, retries, chunk, chunk_file_path, chunks_info, task_id, worker, commands, logs]
+  TranscriptionRequest: [media, status, translate_to_english, logs]
+  VideoTrimRequest: [media, status, video_action, trim_style, timestamps]
+  VideoChapterData: [media, data]
+states:
+  Encoding: "pending -> running -> success | fail"
+  TranscriptionRequest: "pending -> running -> success | fail"
+  VideoTrimRequest: "initial -> running -> success | fail"
+permissions:
+  admin: [manage_encode_profiles, force_reencode, manage_trim_requests]
+  uploader: [trigger_transcription]
+  editor: [manage_encode_profiles]
+rules:
+  ENC-R01: Encoding a video creates one Encoding per active EncodeProfile; profiles whose resolution exceeds the source height are skipped unless listed in the minimum-resolutions-to-encode setting.
+  ENC-R02: Videos longer than the chunkize threshold are first remuxed into fixed-length MKV segments, then each chunk is encoded per profile; the preview profile always encodes the whole file first.
+  ENC-R03: If chunking fails to produce segments, the media falls back to normal per-profile encoding.
+  ENC-R04: When force is false, duplicate encodings for the same media and profile (or chunk file) are discarded and only one proceeds.
+  ENC-R05: "Media encoding_status aggregates child encodings: success when any non-chunk mp4 or webm succeeded, running when any is running, otherwise fail or pending."
+  ENC-R06: "HLS packaging runs Bento4 mp4hls over successful non-chunk h264 mp4 encodings into a per-media uid directory with 4-second segments and a master.m3u8, whose path is stored on the media."
+  ENC-R07: The preview profile produces a short preview clip stored as the media preview_file_path; a delete action clears it.
+  ENC-R08: An encoding task failure marks the Encoding fail, kills the ffmpeg process and triggers post-encode actions that refresh media encoding_status.
+  ENC-R09: Minimum-resolution profiles are encoded even for shorter sources and are scheduled with a different queue priority than regular profiles.
+  ENC-R10: Changing whisper transcription flags on video or audio creates TranscriptionRequest rows and schedules transcription tasks, deduplicated per translate flag.
+  ENC-R11: A video trim request moves initial to running, and its post-trim action fires after the last successful h264 encoding completes.
+  ENC-R12: Subtitle files must be WebVTT; conversion to SRT is done on demand and subtitle text feeds the media search vector.
+  ENC-R13: Chapter data is stored as JSON per media and normalized to entries with startTime, endTime and chapterTitle on read.
+use_cases:
+  ENC-UC01:
+    priority: P1
+    story: Video upload fans out to encode profiles
+    rules: [ENC-R01, ENC-R04, ENC-R05]
+    acceptance:
+      - "Given three active profiles and a 1080p source, when encoding starts, then one Encoding row per eligible profile is created"
+      - "Given a 360p source, when a 1080p profile is evaluated, then it is skipped unless it is a minimum-resolution profile"
+      - "Given one mp4 encoding succeeds, when status is recomputed, then media encoding_status becomes success"
+  ENC-UC02:
+    priority: P1
+    story: Long video is chunked before encoding
+    rules: [ENC-R02, ENC-R03, ENC-R08]
+    acceptance:
+      - "Given a video over the chunkize threshold, when encoding starts, then the file is remuxed into segments and each chunk gets its own Encoding rows"
+      - "Given chunking produces no segments, when the fallback runs, then normal per-profile encoding is queued"
+      - "Given an encoding task crashes, when on_failure runs, then status is fail and ffmpeg is killed"
+  ENC-UC03:
+    priority: P2
+    story: HLS and preview artifacts are produced
+    rules: [ENC-R06, ENC-R07, ENC-R11]
+    acceptance:
+      - "Given successful h264 mp4 encodings, when create_hls runs, then a master.m3u8 and segments exist under the media uid directory"
+      - "Given the preview profile completes, when post actions run, then preview_file_path points at the preview clip"
+      - "Given a running trim request, when the last h264 encoding succeeds, then post_trim_action fires and the request becomes success"
+  ENC-UC04:
+    priority: P3
+    story: User requests transcription and subtitles
+    rules: [ENC-R10, ENC-R12, ENC-R13]
+    acceptance:
+      - "Given whisper flags enabled on a video, when saved, then TranscriptionRequest rows are created for each requested mode"
+      - "Given a VTT subtitle upload, when converted, then an SRT copy is produced on demand"
+      - "Given malformed chapter JSON, when read, then invalid entries are filtered out"
+edge_cases:
+  - "ffmpeg dies mid-encode -> ENC-R08"
+  - "re-encode requested while encodings exist -> ENC-R04"
+  - "mp4hls binary missing -> ENC-R06"

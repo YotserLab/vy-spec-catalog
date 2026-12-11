@@ -1,0 +1,100 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: elections
+prefix: ELE
+summary: "Election lifecycle: creation by authorized users, questions and schedule, trustee and voter prerequisites, atomic freeze, voting window adjustments, privacy, archive, soft delete and copy."
+patterns: [state-machine, soft-delete, observer]
+pattern_details:
+  state-machine:
+    roles:
+      entity: Election
+      guards: [issues_before_freeze, ready_for_tallying, ready_for_decryption_combination]
+      transitions: [freeze, compute_tally, release_result, archive, soft_delete]
+    evidence: ["helios/models.py"]
+    note: "freeze() raises when issues_before_freeze is non-empty; each transition stamps a *_at field and appends an ElectionLog entry"
+  soft-delete:
+    roles:
+      entity: Election
+      flag: deleted_at
+      manager: ElectionManager
+      methods: [soft_delete, undelete]
+    evidence: ["helios/models.py"]
+    note: "default queryset filters deleted_at__isnull; undelete clears the timestamp"
+  observer:
+    roles:
+      signals: [election_created, vote_cast, election_tallied]
+      listeners: [vote_cast_send_message, election_tallied]
+    evidence: ["helios/signals.py", "server_ui/glue.py", "helios/tasks.py"]
+    note: "django.dispatch signals fired on lifecycle events, connected in server_ui/glue.py"
+entities:
+  Election: [uuid, short_name, name, election_type, private_p, openreg, featured_p, use_voter_aliases, randomize_answer_order, questions, eligibility, voting_starts_at, voting_ends_at, voting_extended_until, frozen_at, archived_at, deleted_at, encrypted_tally, result, result_released_at]
+  ElectionLog: [election, log, at]
+  SiteAnnouncement: [text, updated_at]
+states:
+  Election: created -> frozen -> voting_open -> voting_closed -> tallied -> results_released | archived | soft_deleted
+permissions:
+  site_admin: [create_election_when_restricted, feature_election, undelete_election, set_announcement, view_stats]
+  election_admin: [create_election, edit_unfrozen, save_questions, set_openreg, freeze, extend_voting, archive, soft_delete, copy_election, manage_admins, manage_trustees, manage_voters, compute_tally, release_result]
+  voter: [view_public_election, register_when_open, cast_ballot]
+  trustee: [view_election, upload_key_before_freeze, decrypt_share]
+  public_visitor: [view_public_election, view_public_result_after_release, list_public_ballots]
+rules:
+  ELE-R01: Creating an election requires a logged-in user allowed to create elections; the short name must be URL-safe and unique, the creator becomes admin and a Helios trustee keypair is generated automatically.
+  ELE-R02: Only unfrozen elections can be edited; editable fields are short name, name, description, type, privacy, aliases, answer randomization, schedule and help email.
+  ELE-R03: Freezing requires at least one question, at least one trustee with a public key, and at least one voter unless registration is open; freeze runs atomically, sets frozen_at and stores the product of all trustee public keys as the election public key.
+  ELE-R04: Questions, trustee keys and the election public key become immutable once frozen_at is set; trustee key upload re-checks frozen state under the same row lock freeze uses.
+  ELE-R05: Voting has started when the election is frozen and the current time is past the scheduled or forced start; it has stopped when past the ended, extended or scheduled end, or once an encrypted tally exists.
+  ELE-R06: The effective voting end is the scheduled end extended by voting_extended_until and capped by any forced voting_ended_at.
+  ELE-R07: Open registration can only be toggled on non-private elections and only before freeze; it controls whether eligible users may self-register.
+  ELE-R08: Private elections are visible only to their admins, trustees and registered voters; everyone else is redirected to the voter login.
+  ELE-R09: Deleting an election is a soft delete that hides it from all default queries and lists; only a site admin can undelete it from the stats area.
+  ELE-R10: Archiving sets or clears archived_at reversibly; only site admins can mark an election as featured.
+  ELE-R11: Copying an election creates a new unfrozen election with the same questions, eligibility and options, a fresh uuid and short name, and a new Helios trustee; voters, votes and results are not copied.
+  ELE-R12: Election admins can add and remove other admins by user email; the creator cannot be removed and nobody can remove themselves; additions and removals are logged.
+  ELE-R13: Saving questions rejects any answer_url that is non-empty and not an http or https URL.
+  ELE-R14: The election description is sanitized on output with an allowlist of HTML tags and attributes and only http, https and mailto link schemes.
+  ELE-R15: A single site-wide announcement banner can be set only by a site admin and is shown on every page.
+use_cases:
+  ELE-UC01:
+    priority: P1
+    story: Authorized user creates and configures an election
+    rules: [ELE-R01, ELE-R02, ELE-R13]
+    acceptance:
+      - "Given a user allowed to create elections, when they submit the new election form with a unique URL-safe short name, then the election is created with the creator as admin and a Helios trustee"
+      - "Given an existing short name, when the form is submitted again, then creation fails with a duplicate-name error"
+      - "Given an answer_url that is not http or https, when questions are saved, then saving is rejected"
+  ELE-UC02:
+    priority: P1
+    story: Admin freezes the election once prerequisites are met
+    rules: [ELE-R03, ELE-R04]
+    acceptance:
+      - "Given an election with no questions, when the admin tries to freeze, then freeze is refused and the missing issues are listed"
+      - "Given questions, a keyed trustee and voters, when the admin freezes, then frozen_at is set and the election public key is the combined trustee keys"
+      - "Given a frozen election, when a trustee tries to upload a new public key, then the upload is forbidden"
+  ELE-UC03:
+    priority: P2
+    story: Admin manages the voting window and election visibility
+    rules: [ELE-R05, ELE-R06, ELE-R07, ELE-R08]
+    acceptance:
+      - "Given a frozen election before its scheduled start, when a voter opens the vote shortcut, then a not-started page is shown"
+      - "Given voting ended, when the admin sets a later extension, then the effective end moves to the extension"
+      - "Given a private election, when an anonymous visitor opens it, then they are redirected to voter login"
+  ELE-UC04:
+    priority: P2
+    story: Admin delegates administration and maintains the election after it ends
+    rules: [ELE-R09, ELE-R10, ELE-R11, ELE-R12]
+    acceptance:
+      - "Given an election admin, when they add a user by email who has logged in before, then that user gains equal admin rights and the event is logged"
+      - "Given an election admin, when they delete the election, then it disappears from all lists and only a site admin can undelete it"
+      - "Given any election, when an admin copies it, then a new unfrozen election exists with the same ballot but no voters or votes"
+  ELE-UC05:
+    priority: P3
+    story: Site admin curates featured elections and announcements
+    rules: [ELE-R10, ELE-R15]
+    acceptance:
+      - "Given a site admin, when they mark an election featured, then it appears in the featured list ordered by short name"
+      - "Given a site admin, when they set announcement text, then the banner is shown on every page until changed"
+edge_cases:
+- Freezing while a trustee key upload is in flight could interleave and produce a public key missing a trustee -> ELE-R04
+- Copying a private election copies private_p and eligibility but not the voter list, so the copy starts with zero voters -> ELE-R11
+- Election admins listed in admins have identical rights to the creator, including delete and copy -> ELE-R12

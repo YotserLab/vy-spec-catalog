@@ -1,0 +1,208 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go controllers using knative/pkg reconciler patterns"
+  api: "Kubernetes CRDs (Tasks, TaskRuns, Pipelines, PipelineRuns) with cluster-scoped variants (NF03)"
+  execution: "one Pod per TaskRun attempt; steps run sequentially inside it (NF01)"
+  state: "Kubernetes objects as desired state; reconcilers emit Events and status conditions (NF02)"
+  resolution: "ResolutionRequest resources claimed asynchronously by resolver binaries (NF04)"
+  results: "bounded result extraction from files and termination messages, max 4096 bytes (NF05)"
+  extensions: "StepAction snippets and CustomRun envelope delegating to external task controllers"
+decisions:
+  D01:
+    decision: "All Tekton resources are Kubernetes CRDs reconciled by controllers"
+    because: "declarative desired state gives retries, status conditions and events through the platform reconciler (NF02, NF03)"
+    rejected: "a custom scheduler and database for run state"
+    accepted_loss: "the whole system is bound to the Kubernetes API and its RBAC model"
+    revisit_when: "non-Kubernetes executors become a hard requirement"
+  D02:
+    decision: "Each TaskRun attempt runs in its own Pod with steps sequential inside it"
+    because: "container isolation per run matches CI trust boundaries and lets each step declare its own image (NF01)"
+    rejected: "shared long-lived worker pools executing steps in-process"
+    accepted_loss: "per-run Pod startup latency and cluster scheduling load"
+    revisit_when: "Pod-per-run overhead dominates small fast tasks"
+  D03:
+    decision: "Remote Task and Pipeline resolution is asynchronous via ResolutionRequest resources"
+    because: "git, OCI and HTTP fetches must not block reconciliation and each resolver is a feature-flagged extension (NF04)"
+    rejected: "synchronous remote fetch inside the reconciler"
+    accepted_loss: "an extra CRD and added latency for every remote reference"
+    revisit_when: "resolution latency or failure modes need a redesign"
+  D04:
+    decision: "Results are extracted from step output files and termination messages capped by max-result-size"
+    because: "a bounded contract keeps status objects small and interpolation predictable (NF05)"
+    rejected: "unbounded log streams as the result transport"
+    accepted_loss: "large artifacts must move through OCI references and workspaces instead"
+    revisit_when: "the size cap blocks legitimate result payloads"
+data_model:
+  Task:
+    fields: [name, namespace, spec]
+    relations:
+    - {to: TaskSpec, kind: one-to-one, via: spec}
+    - {to: TaskRun, kind: one-to-many, via: task_ref}
+  ClusterTask:
+    fields: [name, spec]
+    relations:
+    - {to: TaskSpec, kind: one-to-one, via: spec}
+    - {to: TaskRun, kind: one-to-many, via: task_ref}
+  TaskSpec:
+    fields: [steps, sidecars, params, results, workspaces, step_template, volumes, compute_resources]
+    relations:
+    - {to: Step, kind: one-to-many, via: steps}
+    - {to: TaskParam, kind: one-to-many, via: params}
+    - {to: TaskResult, kind: one-to-many, via: results}
+    - {to: WorkspaceDeclaration, kind: one-to-many, via: workspaces}
+  Step:
+    fields: [name, image, script, args, env, timeout]
+  TaskParam:
+    fields: [name, type, default, description]
+    relations:
+    - {to: TaskSpec, kind: many-to-one, via: params}
+  TaskResult:
+    fields: [name, type, description, properties]
+    relations:
+    - {to: TaskSpec, kind: many-to-one, via: results}
+  WorkspaceDeclaration:
+    fields: [name, description, optional, mount_path]
+    relations:
+    - {to: TaskSpec, kind: many-to-one, via: workspaces}
+    - {to: WorkspaceBinding, kind: one-to-many, via: name}
+  TaskRun:
+    fields: [name, namespace, task_ref, task_spec, params, workspaces, retries, timeout, pod_template, status]
+    relations:
+    - {to: Task, kind: many-to-one, via: task_ref}
+    - {to: ClusterTask, kind: many-to-one, via: task_ref}
+    - {to: TaskSpec, kind: many-to-one, via: task_spec}
+    - {to: WorkspaceBinding, kind: one-to-many, via: workspaces}
+    - {to: TaskRunStatus, kind: one-to-one, via: status}
+  TaskRunStatus:
+    fields: [conditions, task_spec, results, steps, sidecars, child_references]
+    relations:
+    - {to: RunResult, kind: one-to-many, via: results}
+  WorkspaceBinding:
+    fields: [name, empty_dir, persistent_volume_claim, config_map, secret, projected, csi]
+    relations:
+    - {to: WorkspaceDeclaration, kind: many-to-one, via: name}
+  Pipeline:
+    fields: [name, namespace, spec]
+    relations:
+    - {to: PipelineSpec, kind: one-to-one, via: spec}
+    - {to: PipelineRun, kind: one-to-many, via: pipeline_ref}
+  ClusterPipeline:
+    fields: [name, spec]
+    relations:
+    - {to: PipelineSpec, kind: one-to-one, via: spec}
+    - {to: PipelineRun, kind: one-to-many, via: pipeline_ref}
+  PipelineSpec:
+    fields: [tasks, params, workspaces, results, artifacts, finally]
+    relations:
+    - {to: PipelineTask, kind: one-to-many, via: tasks}
+    - {to: TaskParam, kind: one-to-many, via: params}
+    - {to: PipelineResult, kind: one-to-many, via: results}
+    - {to: WorkspaceDeclaration, kind: one-to-many, via: workspaces}
+  PipelineTask:
+    fields: [name, task_ref, task_spec, run_after, when, retries, timeout, matrix, params, workspaces, pipeline_ref, pipeline_spec]
+    relations:
+    - {to: TaskRef, kind: many-to-one, via: task_ref}
+    - {to: TaskSpec, kind: many-to-one, via: task_spec}
+    - {to: PipelineRef, kind: many-to-one, via: pipeline_ref}
+    - {to: PipelineSpec, kind: many-to-one, via: pipeline_spec}
+    - {to: TaskRun, kind: one-to-many, via: task_run_specs}
+  PipelineRun:
+    fields: [name, namespace, pipeline_ref, pipeline_spec, params, timeouts, task_run_template, task_run_specs, workspaces, artifacts, status]
+    relations:
+    - {to: Pipeline, kind: many-to-one, via: pipeline_ref}
+    - {to: ClusterPipeline, kind: many-to-one, via: pipeline_ref}
+    - {to: PipelineSpec, kind: many-to-one, via: pipeline_spec}
+    - {to: TimeoutFields, kind: one-to-one, via: timeouts}
+    - {to: PipelineRunStatus, kind: one-to-one, via: status}
+    - {to: TaskRun, kind: one-to-many, via: task_run_specs}
+  PipelineRunStatus:
+    fields: [conditions, pipeline_spec, task_runs, child_references, results, finally]
+    relations:
+    - {to: TaskRun, kind: one-to-many, via: task_runs}
+    - {to: RunResult, kind: one-to-many, via: results}
+  TimeoutFields:
+    fields: [pipeline, tasks, finally]
+    relations:
+    - {to: PipelineRun, kind: many-to-one, via: timeouts}
+  ResolutionRequest:
+    fields: [name, namespace, spec, status]
+    relations:
+    - {to: ResolutionRequestSpec, kind: one-to-one, via: spec}
+  ResolutionRequestSpec:
+    fields: [params, service_account, timeout]
+  TaskRef:
+    fields: [name, resolver, params, bundle]
+    relations:
+    - {to: Task, kind: many-to-one, via: name}
+    - {to: ClusterTask, kind: many-to-one, via: name}
+  PipelineRef:
+    fields: [name, resolver, params, bundle]
+    relations:
+    - {to: Pipeline, kind: many-to-one, via: name}
+    - {to: ClusterPipeline, kind: many-to-one, via: name}
+  PipelineResult:
+    fields: [name, type, description, value]
+    relations:
+    - {to: PipelineSpec, kind: many-to-one, via: results}
+  RunResult:
+    fields: [name, value, type]
+    relations:
+    - {to: PipelineResult, kind: many-to-one, via: name}
+  StepAction:
+    fields: [name, namespace, spec]
+    relations:
+    - {to: StepActionSpec, kind: one-to-one, via: spec}
+  StepActionSpec:
+    fields: [image, script, params, results, workspaces, env]
+  CustomRun:
+    fields: [name, namespace, spec, status]
+    relations:
+    - {to: CustomRunSpec, kind: one-to-one, via: spec}
+  CustomRunSpec:
+    fields: [custom_ref, custom_spec, params, workspaces, timeout]
+contracts:
+  run-submission:
+    kind: http
+    producer: Kubernetes API server
+    consumers: [pipelineruns, taskruns, resolution]
+    idempotency: "submitting the same PipelineRun or TaskRun spec twice creates distinct named objects; status updates are reconciler-owned and idempotent (PRN-R01, TRN-R01)"
+    rules: [TRN-R01, TRN-R02, PRN-R01, PRN-R02, RES-R03]
+  pod-execution:
+    kind: job
+    producer: taskruns
+    consumers: [pipelineruns]
+    idempotency: "each attempt runs in its own Pod; retry creates a new attempt and results/status converge on the final attempt (TRN-R03, TRN-R04)"
+    on_failure: "failed attempts retry per the retries field; timeout marks TaskRunTimeout; parent PipelineRuns still execute finally tasks (TRN-R04, TRN-R05, PRN-R04)"
+    rules: [TRN-R03, TRN-R04, TRN-R05, TRN-R06, TRN-R08, PRN-R06, PRN-R12]
+  resolution-queue:
+    kind: queue
+    producer: resolution
+    consumers: [remote resolver binaries]
+    idempotency: "a ResolutionRequest is claimed once via label selectors and resolved payloads are validated before use (RES-R03, RES-R04)"
+    on_failure: "unresolved or failed requests fail the parent TaskRun or PipelineRun after their own timeout (RES-R09, RES-R12)"
+    rules: [RES-R01, RES-R03, RES-R04, RES-R06, RES-R07, RES-R09, RES-R10]
+  results-propagation:
+    kind: event
+    producer: results
+    consumers: [pipelineruns]
+    idempotency: "result names are unique per Task and extraction is deterministic from step output and termination messages (RSL-R01, RSL-R06)"
+    on_failure: "results over max-result-size are rejected and mark the run failed; referencing results of failed tasks fails the run (RSL-R03, RSL-R07)"
+    rules: [RSL-R01, RSL-R02, RSL-R03, RSL-R04, RSL-R07, RSL-R08]
+  oci-artifact-fetch:
+    kind: http
+    producer: oci container registries
+    consumers: [resolution]
+    idempotency: "bundle resolution verifies against trusted-resources policy and the resolver cache deduplicates refetches (RES-R06, RES-R10)"
+    rules: [RES-R06, PLN-R10]
+external:
+- Kubernetes API server
+- kubectl and tkn CLI
+- git repositories
+- oci container registries
+- remote resolver binaries
+- tektoncd/chains, triggers and results controllers
+structure:
+- pkg/: Go controllers and reconcilers per CRD (taskrun, pipelinerun, resolution)
+- pkg/apis/: CRD type definitions and validation
+- tekton/ or config/: install manifests and feature-flag configuration
+- test/: conformance and integration test suites

@@ -1,0 +1,100 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: workflows
+prefix: WFX
+summary: Workflow execution identity, start policies, lifecycle statuses, timeouts, workflow tasks on task queues, continue-as-new, reset and child workflow parent-close behavior.
+patterns: [event-sourcing, state-machine, ports-and-adapters, embedded-queue]
+pattern_details:
+  event-sourcing:
+    roles:
+      store: "persistence execution store"
+      aggregate: MutableStateImpl
+      events: [HistoryEvent]
+    evidence: ["service/history/workflow/mutable_state_impl.go", "service/history/workflow/mutable_state_rebuilder.go", "common/persistence/data_interfaces.go"]
+    note: "workflow mutable state is rebuilt by replaying the append-only history event log"
+  state-machine:
+    roles:
+      context: WorkflowExecution
+      states: [WORKFLOW_EXECUTION_STATE_RUNNING, WORKFLOW_EXECUTION_STATE_COMPLETED, WORKFLOW_EXECUTION_STATE_FAILED, WORKFLOW_EXECUTION_STATE_CANCELED, WORKFLOW_EXECUTION_STATE_TERMINATED, WORKFLOW_EXECUTION_STATE_TIMED_OUT]
+    evidence: ["api/enums/v1/workflow.pb.go", "service/history/workflow/mutable_state_impl.go"]
+    note: "workflow execution lifecycle as named proto states with guarded transitions"
+  ports-and-adapters:
+    roles:
+      port: "persistence data interfaces"
+      adapters: [cassandra, "sql postgres", "sql mysql", "sql sqlite"]
+    evidence: ["common/persistence/data_interfaces.go", "common/persistence/cassandra/", "common/persistence/sql/"]
+    note: "metadata and execution persistence behind interfaces with per-database implementations"
+  embedded-queue:
+    roles:
+      queue: "task queue"
+      worker: "matching engine"
+      job: Task
+    evidence: ["service/matching/matching_engine.go", "service/matching/physical_task_queue_manager.go"]
+    note: "workflow and activity tasks dispatched through in-cluster matching queues"
+entities:                   # Entity: [fields]
+  WorkflowExecution: [namespace, workflow_id, run_id, status, start_time, close_time, history_length, search_attributes]
+  WorkflowTask: [task_queue, attempt, scheduled_time, start_to_close_timeout, schedule_to_start_timeout]
+  TaskQueue: [name, kind, normal_partition, sticky_partition]
+  HistoryEvent: [event_id, event_type, attributes]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  WorkflowExecution: "running -> completed | failed | canceled | terminated | timed_out | continued_as_new"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  workflow_developer: [start, describe, list, cancel, terminate, reset, signal, query, update]
+  worker: [poll, complete, fail, heartbeat]
+  cluster_operator: [terminate, list, admin_describe]
+rules:
+  WFX-R01: Every workflow execution is identified by namespace, workflow_id and run_id, and each run_id is unique within the namespace.
+  WFX-R02: WorkflowIdReusePolicy ALLOW_DUPLICATE always permits a new run, ALLOW_DUPLICATE_FAILED_ONLY only when the previous run closed failed, canceled, timed_out or terminated, and REJECT_DUPLICATE forbids any reuse.
+  WFX-R03: WorkflowIdConflictPolicy decides what happens when a run with the same workflow_id is still running; when left unspecified the default rejects the start.
+  WFX-R04: A workflow execution status is one of running, completed, failed, canceled, terminated, continued_as_new or timed_out, and closed statuses are terminal.
+  WFX-R05: Optional workflow_execution_timeout and workflow_run_timeout bound a run; exceeding them closes the execution as timed_out.
+  WFX-R06: Continue-as-new starts a new run carrying over workflow input and search attributes and records the previous run as continued_as_new.
+  WFX-R07: Workflow tasks are dispatched to a workflow task queue; each attempt has a start_to_close timeout defaulting to 10 seconds and is retried until the maximum attempts limit.
+  WFX-R08: A sticky task queue caches workflow state on a specific worker; when the sticky queue cannot be scheduled the server falls back to the normal task queue.
+  WFX-R09: Workflow history is an append-only event log; every command issued by workflow code (schedule activity, start timer, signal, continue-as-new) is persisted as history events before execution advances.
+  WFX-R10: ResetWorkflowExecution creates a new run that replays history from a chosen base event, optionally retaining pending children when enabled for the namespace.
+  WFX-R11: CancelWorkflowExecution delivers cooperative cancellation that the workflow must acknowledge; TerminateWorkflowExecution closes the run immediately as terminated without cleanup.
+  WFX-R12: Closing a workflow execution emits visibility upserts so list and count queries observe the terminal state.
+  WFX-R13: Child workflows are governed by a parent close policy that decides whether children are abandoned, canceled or terminated when the parent closes.
+  WFX-R14: Upserting search attributes on an execution only accepts attributes registered at cluster or namespace level.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  WFX-UC01:
+    priority: P1
+    story: Developer starts a workflow and a worker executes it to completion
+    rules: [WFX-R01, WFX-R04, WFX-R07, WFX-R09]
+    acceptance:
+      - "Given a new workflow_id, when StartWorkflowExecution is called, then a running execution with a unique run_id is created"
+      - "Given a workflow task is scheduled, when the worker responds before the timeout, then the next history events are appended and the workflow advances"
+      - "Given the workflow finishes, when the execution closes, then its status is completed and a visibility upsert is emitted"
+  WFX-UC02:
+    priority: P1
+    story: Developer controls workflow_id reuse across runs
+    rules: [WFX-R02, WFX-R03]
+    acceptance:
+      - "Given a completed workflow_id with ALLOW_DUPLICATE_FAILED_ONLY, when start is called, then the start is rejected"
+      - "Given a failed workflow_id with ALLOW_DUPLICATE_FAILED_ONLY, when start is called, then a new run begins"
+      - "Given a running workflow_id with a conflict policy of terminate-existing, when start is called, then the old run is terminated and the new run starts"
+  WFX-UC03:
+    priority: P2
+    story: Long-running workflow continues-as-new to bound history size
+    rules: [WFX-R05, WFX-R06]
+    acceptance:
+      - "Given a workflow approaching its history limits, when it calls continue-as-new, then the current run closes as continued_as_new and a new run starts with carried-over input"
+  WFX-UC04:
+    priority: P2
+    story: Operator or developer stops a running execution
+    rules: [WFX-R11]
+    acceptance:
+      - "Given a running execution, when CancelWorkflowExecution is called, then cancellation is delivered and the run closes as canceled once the workflow acknowledges it"
+      - "Given a running execution, when TerminateWorkflowExecution is called, then the run closes immediately as terminated"
+  WFX-UC05:
+    priority: P3
+    story: Developer resets a workflow to an earlier history point
+    rules: [WFX-R10]
+    acceptance:
+      - "Given a closed execution, when ResetWorkflowExecution targets a base event, then a new run replays history from that event"
+edge_cases:               # "situation -> WFX-R01" (each one points to a rule)
+- "Start with reuse policy on a still-running workflow_id -> WFX-R03"
+- "Workflow exceeds run timeout -> WFX-R05"
+- "Sticky worker is unavailable -> WFX-R08"
+- "Terminate instead of cooperative cancel -> WFX-R11"

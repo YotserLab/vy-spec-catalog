@@ -1,0 +1,138 @@
+domain: orders
+prefix: ORD
+summary: Order creation from session cart, checkout submission, payment gateway flow, paid marking, stock deduction and order administration.
+patterns: [observer, strategy]
+pattern_details:
+  observer:
+    roles:
+      subject: Order
+      listeners: [OrderCreatedListener, OrderWasPaidListener]
+    evidence: ["src/MicroweberPackages/Order/Events/", "src/MicroweberPackages/Order/Listeners/"]
+    note: "order lifecycle events notify listeners such as stock deduction and notifications"
+  strategy:
+    roles:
+      context: PaymentManager
+      strategy: AbstractPaymentProvider
+      impls: [PaypalPaymentProvider, StripePaymentProvider, MolliePaymentProvider, BankTransferPaymentProvider, PayOnDeliveryPaymentProvider]
+    evidence: ["src/MicroweberPackages/Payment/PaymentManager.php", "src/MicroweberPackages/Payment/Providers/AbstractPaymentProvider.php", "userfiles/modules/shop/payments/gateways/"]
+    note: "checkout selects a payment gateway provider per order"
+entities:
+  Order:
+  - id
+  - email
+  - first_name
+  - last_name
+  - country
+  - city
+  - state
+  - zip
+  - address
+  - address2
+  - phone
+  - amount
+  - payment_amount
+  - payment_shipping
+  - shipping
+  - taxes_amount
+  - discount_type
+  - discount_value
+  - currency
+  - payment_currency
+  - transaction_id
+  - payment_gw
+  - shipping_service
+  - order_status
+  - order_completed
+  - is_paid
+  - is_completed
+  - payment_verify_token
+  - user_ip
+  - created_by
+  Shipping:
+  - id
+  - order_id
+  - shipping_method
+  - cost
+states: 'na: orders carry order_status (new, completed, pending), order_completed and is_paid flags rather than a single state machine'
+permissions:
+  guest:
+  - place_order_from_own_session
+  - view_own_order_confirmation
+  customer:
+  - view_own_orders
+  admin:
+  - view_all_orders
+  - update_order_status
+  - delete_order
+  - export_orders
+rules:
+  ORD-R01: Placing an order requires an active user session id and stores contact, address, amount, shipping, tax, discount, currency and gateway fields on the order row.
+  ORD-R02: Order input is recursively trimmed, stripped of tags and passed through xss cleaning before persistence.
+  ORD-R03: Order creation and cart relinking run inside a database transaction that assigns every incomplete session cart row to the new order id.
+  ORD-R04: When order_completed is set, cart rows are flagged completed, cart and order caches are cleared and order events are published.
+  ORD-R05: Marking an order paid sets is_paid to 1, publishes an order paid event and deducts purchased quantities from product stock fields.
+  ORD-R06: Choosing payment gateway none completes the order immediately with is_paid equal to 0.
+  ORD-R07: A payment gateway that is not activated is rejected with a no such payment gateway error.
+  ORD-R08: Gateway return handling verifies the payment_verify_token and encrypted _vkey_url parameter before marking the order paid.
+  ORD-R09: The IPN endpoint locates an order by payment_verify_token plus order id or transaction id and delegates verification to the gateway notify script.
+  ORD-R10: Order status values are new, completed and pending while payment statuses are pending, completed and refunded.
+  ORD-R11: The count of new orders counts rows with order_status new and order_completed equal to 1.
+  ORD-R12: Deleting an order requires admin rights, removes the order row and its cart items, and publishes a delete event.
+  ORD-R13: Stock deduction decrements each product qty field by ordered quantity, floors at zero and notifies all admin users when stock reaches zero.
+  ORD-R14: Shipping cost is resolved through the configured shipping provider, defaulting to the default provider and falling back to zero when invalid.
+  ORD-R15: Order amount is the formatted cart total while payment_amount defaults to that amount and payment_shipping mirrors the shipping cost.
+use_cases:
+  ORD-UC01:
+    priority: P1
+    story: Guest checks out and places an order from the session cart
+    rules:
+    - ORD-R01
+    - ORD-R02
+    - ORD-R03
+    - ORD-R04
+    acceptance:
+    - Given a session cart with items, when checkout submits valid data, then an order row is created and all cart rows are linked to it
+    - Given malicious markup in fields, when the order is placed, then input is stripped and cleaned before saving
+    - Given no session id, when place_order runs, then it returns the falsy session id without creating an order
+  ORD-UC02:
+    priority: P1
+    story: Customer pays through a payment gateway and order is marked paid
+    rules:
+    - ORD-R05
+    - ORD-R08
+    - ORD-R13
+    acceptance:
+    - Given an order awaiting payment, when the gateway return confirms payment, then is_paid becomes 1 and product quantities are deducted
+    - Given a forged return URL without valid token, when handled, then the order is not marked paid
+    - Given a product whose stock reaches zero, when deduction runs, then all admin users receive an out-of-stock notification
+  ORD-UC03:
+    priority: P1
+    story: Customer chooses no-payment checkout
+    rules:
+    - ORD-R06
+    acceptance:
+    - Given payment gateway none, when checkout completes, then the order is created with order_completed set and is_paid equal to 0
+  ORD-UC04:
+    priority: P2
+    story: Payment gateway sends IPN notification
+    rules:
+    - ORD-R09
+    - ORD-R10
+    acceptance:
+    - Given a valid payment_verify_token and order id, when the IPN endpoint runs, then the matching order is updated by the gateway script
+    - Given an unknown token, when IPN runs, then it returns an order completed or expired error
+  ORD-UC05:
+    priority: P2
+    story: Admin reviews and deletes orders
+    rules:
+    - ORD-R10
+    - ORD-R11
+    - ORD-R12
+    acceptance:
+    - Given completed orders with status new, when the admin count runs, then only order_completed rows with status new are counted
+    - Given an admin request, when an order is deleted, then the order and its cart rows are removed
+    - Given a non-admin API call, when delete is attempted, then it returns a not logged in as admin error
+edge_cases:
+- Gateway return replay with already paid order -> ORD-R05 skips duplicate paid marking
+- IPN for missing transaction id -> ORD-R09 queries transaction_id null
+- Stock deduction below zero -> ORD-R13 floors qty at zero and notifies admins

@@ -1,0 +1,100 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: deployments
+prefix: DEP
+summary: "Deploy pipeline: image sources (tar, captain-definition, git), serialized build queue, version tracking, swarm service reconciliation, runtime status and registry credentials."
+patterns: [embedded-queue, observer, singleton, factory]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: ServiceManager.queuedBuilds
+      items: QueuedBuild
+      worker: ServiceManager
+    evidence: ["src/user/ServiceManager.ts"]
+    note: "one active build at a time; a queued build for the same app replaces its pending source, others run FIFO"
+  observer:
+    roles:
+      subjects: [ServiceManager, CaptainManager]
+      events: ICapRoverEvent
+      dispatcher: EventLogger
+      listeners: [AnalyticsLogger, ProEmitter]
+    evidence: ["src/user/events/EventLogger.ts", "src/user/events/emitter/AnalyticsLogger.ts", "src/user/events/emitter/ProEmitter.ts"]
+    note: "trackEvent fans CapRoverEventType build/login events out to applicable emitters"
+  singleton:
+    roles:
+      instances: [ServiceManager, DockerApi, EventLoggerFactory]
+    evidence: ["src/user/ServiceManager.ts", "src/docker/DockerApi.ts", "src/user/events/EventLogger.ts"]
+    note: "static get() providers cache one shared instance per namespace"
+  factory:
+    roles:
+      factory: CapRoverEventFactory
+      products: ICapRoverEvent
+    evidence: ["src/user/events/ICapRoverEvent.ts"]
+    note: "event objects built by CapRoverEventFactory.create per CapRoverEventType"
+entities:
+  AppVersion:
+    - version
+    - deployed_image_name
+    - git_hash
+    - timestamp
+  BuildQueueEntry:
+    - app_name
+    - source
+    - promise
+  AppRuntime:
+    - status
+    - desired_instances
+    - running_instances
+    - tasks
+    - latest_failure
+states:
+  AppVersion: "pending -> built -> deployed"
+  AppRuntime: "unavailable -> running | degraded | stopped"
+permissions:
+  admin: [deploy, read_runtime, read_logs, cleanup_images, manage_registries]
+  deploy_token: [trigger_build]
+  webhook: [trigger_build]
+rules:
+  DEP-R01: Deploy sources are an uploaded image tar, inline captain-definition JSON, or a git RepoInfo; one-click templates generate captain definitions consumed by the same pipeline.
+  DEP-R02: Each deploy creates a new app version; a failed build leaves the version without deployedImageName while previous versions remain deployable.
+  DEP-R03: Builds run one at a time globally; a queued build for the same app replaces its pending source, and queued builds for other apps run FIFO after the active build.
+  DEP-R04: After a successful build the image name is recorded on the version and the swarm service is reconciled via ensureServiceInitedAndUpdated.
+  DEP-R05: App runtime status is derived from swarm tasks as running, degraded, stopped or unavailable, reporting desired versus running instance counts and per-task states.
+  DEP-R06: instanceCount maps to swarm service replicas and nodeId pins the service to a specific swarm node validated against the cluster node list.
+  DEP-R07: preDeployFunction executes custom code before the service update and serviceUpdateOverride injects extra fields into the docker service update object.
+  DEP-R08: An app deploy token sent via the app token header authorizes build triggers for that app only when enabled in its config, bypassing user JWT auth.
+  DEP-R09: Push webhooks from GitHub, Bitbucket and Gitlab trigger a rebuild only when a pushed branch matches the configured repoInfo.branch; unrecognized payloads trigger unconditionally.
+  DEP-R10: The unusedImages endpoint lists images not referenced by any app version and deleteImages removes them for registry/storage cleanup.
+  DEP-R11: Docker registry credentials stored per registry provide auth for pulling private images and pushing built images; one registry may be designated the default push registry.
+  DEP-R12: RepoInfo passwords and SSH keys are encrypted at rest inside the app definition store and never returned in API responses.
+  DEP-R13: Per-app build logs are buffered in memory, streamed to API clients and cleared when a new deploy starts.
+  DEP-R14: The detached query flag returns from registration before the deploy completes, decoupling app creation from build time.
+  DEP-R15: App runtime details expose up to ten most recent historical tasks per app alongside current tasks.
+use_cases:
+  DEP-UC01:
+    priority: P1
+    story: Admin deploys an app from a git repo or uploaded source and watches the build
+    rules: [DEP-R01, DEP-R02, DEP-R03, DEP-R04, DEP-R13]
+    acceptance:
+      - "Given a git RepoInfo source, when deploy is scheduled, then a new version is created, the image is built and the swarm service is updated"
+      - "Given a build already running, when another app deploys, then it queues and starts after the active build finishes"
+  DEP-UC02:
+    priority: P1
+    story: CI triggers a rebuild via deploy token or git push webhook
+    rules: [DEP-R08, DEP-R09, DEP-R12]
+    acceptance:
+      - "Given an enabled deploy token, when a build request carries the token header without JWT, then only that app's build is triggered"
+      - "Given a GitHub push to a non-tracked branch, when the webhook fires, then no build is scheduled"
+  DEP-UC03:
+    priority: P2
+    story: Admin inspects runtime status and scales instances across cluster nodes
+    rules: [DEP-R05, DEP-R06, DEP-R15]
+    acceptance:
+      - "Given instanceCount 3 on a 2-node cluster, when runtime is queried, then desiredInstances is 3 and task states show placement per node"
+      - "Given a nodeId that is not in the swarm, when update sets it, then the request fails validation"
+edge_cases:
+  - "Build fails mid-pipeline -> DEP-R02"
+  - "Queued build replaced by newer source for same app -> DEP-R03"
+  - "Webhook from unsupported git provider or missing branch info -> DEP-R09"
+  - "Deploy token disabled or mismatched -> DEP-R08"
+  - "nodeId not part of swarm -> DEP-R06"

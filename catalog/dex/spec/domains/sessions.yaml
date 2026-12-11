@@ -1,0 +1,147 @@
+domain: sessions
+prefix: SES
+summary: Browser auth sessions, per-client SSO sharing, consent persistence, account locking, RP-initiated logout and back-channel logout notifications.
+patterns: [mediator, observer]
+pattern_details:
+  mediator:
+    roles:
+      mediator: authflow.Handler
+      colleagues: [login, password, sessionlogin, consent, mfa]
+    evidence: ["server/authflow/dispatch.go", "server/authflow/"]
+    note: "handleContinue/dispatch inspects the auth request and routes to the next step without steps knowing each other"
+  observer:
+    roles:
+      subject: AuthSession
+      listeners: [backchannel.Notifier]
+    evidence: ["server/backchannel/backchannel.go", "server/logout/logout.go"]
+    note: "on session end Notifier.deliverLogoutToken POSTs a signed logout token to every relying party's backchannel_logout_uri"
+entities:
+  AuthSession:
+  - id
+  - secret
+  - user_id
+  - connector_id
+  - client_states
+  - connector_data
+  - created_at
+  - last_activity
+  - ip_address
+  - user_agent
+  - absolute_expiry
+  - idle_expiry
+  - logout_state
+  ClientAuthState:
+  - authenticated_at
+  - last_activity
+  - last_token_issued_at
+  - via_sso
+  LogoutState:
+  - post_logout_redirect_uri
+  - state
+  - client_id
+  - connector_id
+  - connector_state
+  UserIdentity:
+  - user_id
+  - connector_id
+  - claims
+  - consents
+  - mfa_secrets
+  - webauthn_credentials
+  - created_at
+  - last_login
+  - blocked_until
+states:
+  AuthSession: issued -> active -> expired -> deleted
+  UserIdentity: created -> active -> locked -> deleted
+permissions:
+  end_user:
+  - login
+  - reuse_sso_session
+  - logout_self
+  connector_admin:
+  - list_auth_sessions
+  - get_auth_session
+  - delete_auth_session
+  - terminate_sessions_by_user
+  - terminate_sessions_by_connector
+  - get_user_identity
+  - list_user_identities
+  - delete_user_identity
+  - revoke_consent
+  - reset_mfa
+rules:
+  SES-R01: A session is one signed-in browser identified by a random ID plus a random secret; the cookie carries both encrypted, is HttpOnly, SameSite=Lax and Secure on https, and is scoped to the issuer path.
+  SES-R02: The cookie secret is compared in constant time; undecodable cookies, secret mismatches and unknown or expired sessions are cleared and treated as anonymous.
+  SES-R03: Sessions expire at an absolute lifetime from creation and an idle timeout from last activity; presenting an expired session deletes it immediately.
+  SES-R04: A login on a browser holding a session for the same user and connector updates that session; a session for a different user or connector is deleted and replaced.
+  SES-R05: Each client in a session records authenticatedAt, lastActivity and lastTokenIssuedAt, and token issuance refreshes the session idle expiry.
+  SES-R06: SSO reuse requires the source client's ssoSharedWith to name the target client or "*", or the server default "all" when unset; an explicit empty list shares with no one and SSO-derived states never act as sources, preventing transitive chains.
+  SES-R07: Tokens carry sid naming the issuing session; sid records origin and is carried unchanged across refreshes even after the session ends.
+  SES-R08: RP-initiated logout is authorized by the session cookie, not id_token_hint; a hint matching user, connector and sid skips confirmation while any other hint or a hint-less GET requires user confirmation.
+  SES-R09: post_logout_redirect_uri must exactly match the client's registered postLogoutRedirectURIs and requires id_token_hint; logout without a live session still honors a valid redirect.
+  SES-R10: Logout revokes refresh tokens only for clients whose refreshTokenLifetime is session; standalone clients keep their tokens working after logout.
+  SES-R11: Ending a session posts a signed logout token with a 2-minute lifetime and the backchannel-logout event to each participating client's registered URI; delivery is best-effort with a 5-second timeout, no retries and redirects refused.
+  SES-R12: Upstream logout runs through connectors implementing logout interfaces; stateful connectors validate the callback cryptographically and a failed validation keeps the session, while an upstream-reported failed logout still ends the local session.
+  SES-R13: LogoutState is one-shot - the callback consumes it only if it still equals the stored value, so a stale callback cannot complete a newer logout attempt.
+  SES-R14: Sessions, sid claims, persisted consent, MFA and account locking exist only when the sessions feature is enabled.
+  SES-R15: Administrative session deletion or termination notifies back-channel clients and revokes every refresh token the user holds on that connector, broader than RP-initiated logout.
+use_cases:
+  SES-UC01:
+    priority: P1
+    story: Browser login creates or continues a session
+    rules:
+    - SES-R01
+    - SES-R02
+    - SES-R03
+    - SES-R04
+    acceptance:
+    - Given no session cookie, when a user completes login, then a new AuthSession is stored and an encrypted cookie is set
+    - Given a live session for the same user and connector, when the user logs in again, then the same session is updated and the cookie renewed
+    - Given a cookie whose secret does not match storage, when any session-trusting path runs, then the cookie is cleared and the user is anonymous
+  SES-UC02:
+    priority: P1
+    story: User authenticated to one client is silently authorized for a sharing client
+    rules:
+    - SES-R06
+    - SES-R07
+    acceptance:
+    - Given client A shares with "*" and the user has a direct auth state on A, when the user authorizes client B on the same connector, then B is issued without re-authentication
+    - Given B's state was derived via SSO, when the user authorizes client C, then C is not covered by B's derived state
+    - Given client A has an explicit empty ssoSharedWith, when the user authorizes B, then full authentication is required
+  SES-UC03:
+    priority: P1
+    story: User logs out through an RP
+    rules:
+    - SES-R08
+    - SES-R09
+    - SES-R10
+    - SES-R12
+    - SES-R13
+    acceptance:
+    - Given a live session and an id_token_hint matching it, when the RP calls /logout with a registered post_logout_redirect_uri, then the session ends and the browser is redirected with state echoed
+    - Given a hint for a different session, when /logout is called, then the user must confirm before the session ends
+    - Given a session-bound client and a standalone client, when logout completes, then only the session-bound client's refresh tokens are revoked
+    - Given a SAML connector, when the upstream callback fails signature validation, then the Dex session is kept
+  SES-UC04:
+    priority: P2
+    story: Relying parties learn about session termination
+    rules:
+    - SES-R11
+    - SES-R15
+    acceptance:
+    - Given a session with two clients having backchannel_logout_uri, when the session is deleted via the admin API, then each client receives a signed logout token POST and all user refresh tokens on the connector are revoked
+    - Given a client without backchannel_logout_uri, when the session ends, then no notification is attempted for it
+  SES-UC05:
+    priority: P2
+    story: Locked account is refused at login and refresh
+    rules:
+    - SES-R14
+    acceptance:
+    - Given a stored identity whose blocked_until is in the future, when the user authenticates, then login is rejected with an account-locked error
+    - Given the same locked identity and a valid refresh token, when the client refreshes, then the grant returns invalid_grant naming the lock expiry
+edge_cases:
+- Sign out on phone leaves laptop session alive -> sessions are per browser cookie, not per user -> SES-R01, SES-R04
+- Logout callback replayed after a newer logout started -> LogoutState mismatch keeps the new attempt pending -> SES-R13
+- Token issued before its session ended still introspects active for standalone clients -> sid is origin, not a liveness check -> SES-R07, TOK-R15
+- Back-channel delivery to a wedged RP -> 5s timeout, fire-and-forget, no retry -> SES-R11

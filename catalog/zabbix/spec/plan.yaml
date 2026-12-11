@@ -1,0 +1,229 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "C server (src/zabbix_server) with poller, trapper, housekeeper, alerter and task manager processes sharing a DB cache"
+  frontend: "PHP web UI calling the server JSON-RPC API"
+  database: "MySQL, PostgreSQL or Oracle schema in database/"
+  agent: "C agent (active/passive checks) and C proxy for remote sites"
+  integrations: "JSON-RPC API (api_jsonrpc.php), trapper/sender data push, media types (email, SMS, webhook, script), LDAP/SAML SSO"
+decisions:
+  D01:
+    decision: "Monolithic C server split into cooperating processes (pollers, trappers, housekeeper, alerter) over a shared configuration cache"
+    because: "Configuration is cached once and reused by every process; NF01/NF02 require cached config and periodic expression evaluation without a message bus"
+    rejected: "Separate microservices per function; would duplicate the config cache and complicate transactional config writes"
+    accepted_loss: "Single-host scaling ceiling; remote sites need proxies instead of horizontal shards"
+    revisit_when: "A single server can no longer hold the item/trigger working set in memory"
+  D02:
+    decision: "Relational schema (MySQL/PostgreSQL/Oracle) as the single store for config, history and events"
+    because: "Triggers evaluate over item history and trends with retention periods (ITM-R04, EVT-R07); SQL retention and aggregation fit housekeeper jobs"
+    rejected: "Time-series database for history; upstream predates TSDB adoption and keeps one store for config and data"
+    accepted_loss: "High-cardinality history is expensive; trends mitigate but raw history still dominates storage"
+    revisit_when: "Retention workloads exceed what a relational housekeeper can prune in the maintenance window"
+  D03:
+    decision: "Proxies buffer collected data locally while offline and sync only their assigned configuration"
+    because: "Remote sites may lose connectivity; PRX-R03/PRX-R05 require scoped config and offline buffering"
+    rejected: "Agents pushing directly to the server over WAN; no buffering and no config scoping"
+    accepted_loss: "Proxy becomes a stateful component that must be upgraded and backed up separately"
+    revisit_when: "Encrypted offline buffering requirements outgrow the proxy's local store"
+data_model:
+  Action:
+    fields: [actionid, name, eventsource, status, esc_period, pause_suppress, pause_symptoms]
+    relations:
+      - {to: ActionOperation, kind: one-to-many, via: actionid}
+      - {to: ActionCondition, kind: one-to-many, via: actionid}
+      - {to: EscalationStep, kind: one-to-many, via: actionid}
+  ActionOperation:
+    fields: [operationid, actionid, operationtype, opmessage]
+    relations:
+      - {to: Action, kind: many-to-one, via: actionid}
+  ActionCondition:
+    fields: [conditionid, actionid, conditiontype, operator, value]
+    relations:
+      - {to: Action, kind: many-to-one, via: actionid}
+  EscalationStep:
+    fields: [stepid, actionid, delay, operationid]
+    relations:
+      - {to: Action, kind: many-to-one, via: actionid}
+      - {to: ActionOperation, kind: many-to-one, via: operationid}
+  DiscoveryRule:
+    fields: [druleid, iprange, port, checks, status, proxies]
+    relations:
+      - {to: Proxy, kind: many-to-many, via: proxies}
+      - {to: DiscoveryCheck, kind: one-to-many, via: druleid}
+  DiscoveryCheck:
+    fields: [type, ports, delay]
+    relations:
+      - {to: DiscoveryRule, kind: many-to-one, via: druleid}
+  LldRule:
+    fields: [itemid, name, delay, filter, overrides]
+    relations:
+      - {to: Item, kind: one-to-one, via: itemid}
+      - {to: Prototype, kind: one-to-many, via: itemid}
+  Prototype:
+    fields: [host_prototype, item_prototype, trigger_prototype, graph_prototype, discovery_prototype]
+    relations:
+      - {to: LldRule, kind: many-to-one, via: itemid}
+  Event:
+    fields: [eventid, source, object, objectid, clock, value, acknowledged, severity, tags]
+    relations:
+      - {to: Problem, kind: one-to-one, via: eventid}
+      - {to: EventTag, kind: one-to-many, via: eventid}
+  Problem:
+    fields: [eventid, triggerid, name, severity, acknowledged, close_reason, acknowledged_change]
+    relations:
+      - {to: Event, kind: one-to-one, via: eventid}
+      - {to: Trigger, kind: many-to-one, via: triggerid}
+  EventTag:
+    fields: [eventid, tag, value]
+    relations:
+      - {to: Event, kind: many-to-one, via: eventid}
+  Host:
+    fields: [hostid, host, name, status, flags, description, tls_connect, tls_accept, proxyid, maintenanceid, maintenance_status, inventory_mode]
+    relations:
+      - {to: HostGroup, kind: many-to-many, via: hostid}
+      - {to: Proxy, kind: many-to-one, via: proxyid}
+      - {to: Interface, kind: one-to-many, via: hostid}
+      - {to: Item, kind: one-to-many, via: hostid}
+      - {to: Template, kind: many-to-many, via: hostid}
+      - {to: Maintenance, kind: many-to-one, via: maintenanceid}
+  HostGroup:
+    fields: [groupid, name]
+    relations:
+      - {to: Host, kind: many-to-many, via: groupid}
+  Interface:
+    fields: [interfaceid, hostid, main, type, ip, dns, port, useip]
+    relations:
+      - {to: Host, kind: many-to-one, via: hostid}
+  Template:
+    fields: [hostid, host, name, status]
+    relations:
+      - {to: Host, kind: one-to-one, via: hostid}
+  Item:
+    fields: [itemid, hostid, name, key_, type, value_type, delay, history, trends, status, state, error, units, valuemapid, logtimefmt, preprocessing]
+    relations:
+      - {to: Host, kind: many-to-one, via: hostid}
+      - {to: ValueMap, kind: many-to-one, via: valuemapid}
+      - {to: PreprocessingStep, kind: one-to-many, via: itemid}
+      - {to: Trigger, kind: one-to-many, via: itemid}
+  ValueMap:
+    fields: [valuemapid, name, mappings]
+    relations:
+      - {to: Item, kind: one-to-many, via: valuemapid}
+  PreprocessingStep:
+    fields: [type, params, error_handler]
+    relations:
+      - {to: Item, kind: many-to-one, via: itemid}
+  Maintenance:
+    fields: [maintenanceid, name, description, active_since, active_till, status]
+    relations:
+      - {to: MaintenancePeriod, kind: one-to-many, via: maintenanceid}
+      - {to: MaintenanceTag, kind: one-to-many, via: maintenanceid}
+      - {to: Host, kind: one-to-many, via: maintenanceid}
+  MaintenancePeriod:
+    fields: [periodid, maintenanceid, timeperiodid]
+    relations:
+      - {to: Maintenance, kind: many-to-one, via: maintenanceid}
+  MaintenanceTag:
+    fields: [maintenanceid, tag, value]
+    relations:
+      - {to: Maintenance, kind: many-to-one, via: maintenanceid}
+  Proxy:
+    fields: [proxyid, name, operating_mode, address, port, allowed_addresses, custom_fp, tls_accept, proxy_groupid]
+    relations:
+      - {to: ProxyGroup, kind: many-to-one, via: proxy_groupid}
+      - {to: Host, kind: one-to-many, via: proxyid}
+      - {to: HostProxy, kind: one-to-many, via: proxyid}
+  ProxyGroup:
+    fields: [proxy_groupid, name]
+    relations:
+      - {to: Proxy, kind: one-to-many, via: proxy_groupid}
+  HostProxy:
+    fields: [hostid, proxyid]
+    relations:
+      - {to: Host, kind: many-to-one, via: hostid}
+      - {to: Proxy, kind: many-to-one, via: proxyid}
+  Trigger:
+    fields: [triggerid, description, expression, recovery_expression, priority, status, type, value, state, error, dependencies, tags, comments]
+    relations:
+      - {to: TriggerDependency, kind: one-to-many, via: triggerid}
+      - {to: Problem, kind: one-to-many, via: triggerid}
+      - {to: Item, kind: many-to-one, via: itemid}
+  TriggerDependency:
+    fields: [triggerid_down, triggerid_up]
+    relations:
+      - {to: Trigger, kind: many-to-one, via: triggerid_down}
+      - {to: Trigger, kind: many-to-one, via: triggerid_up}
+  User:
+    fields: [userid, username, name, surname, roleid, passwd, lang, theme, attempts, deniedip]
+    relations:
+      - {to: Role, kind: many-to-one, via: roleid}
+      - {to: UserMedia, kind: one-to-many, via: userid}
+      - {to: ApiToken, kind: one-to-many, via: userid}
+      - {to: UserGroup, kind: many-to-many, via: userid}
+  UserGroup:
+    fields: [usrgrpid, name, rights]
+    relations:
+      - {to: User, kind: many-to-many, via: usrgrpid}
+  Role:
+    fields: [roleid, name, type, rules]
+    relations:
+      - {to: User, kind: one-to-many, via: roleid}
+  UserMedia:
+    fields: [mediaid, mediatypeid, sendto, active, severity, user userid]
+    relations:
+      - {to: User, kind: many-to-one, via: userid}
+  ApiToken:
+    fields: [tokenid, name, userid, expires_at]
+    relations:
+      - {to: User, kind: many-to-one, via: userid}
+contracts:
+  agent_item_polling:
+    kind: job
+    producer: items
+    consumers: [hosts]
+    idempotency: "Poller processes each item independently; failed checks mark the item unknown/notsupported and retry at the next delay (ITM-R11)"
+    on_failure: "Item enters error state; value is not written and the error is visible on the item (ITM-R11)"
+    rules: [ITM-R01, ITM-R03, ITM-R11, HST-R07]
+  trapper_value_push:
+    kind: queue
+    producer: "Zabbix agent"
+    consumers: [items]
+    idempotency: "Trapper items accept pushed values idempotently by (host, key, clock); duplicates keep the newest value (ITM-R12)"
+    on_failure: "Rejected pushes leave the item state unchanged; sender retries on its own schedule"
+    rules: [ITM-R12, ITM-R01]
+  proxy_config_sync:
+    kind: event
+    producer: proxies
+    consumers: [hosts, items, triggers, discovery]
+    idempotency: "Configuration sync is incremental; each entity version is sent once per change (PRX-R04)"
+    on_failure: "Proxy keeps its last synced config and buffers collected data locally until reconnect (PRX-R05, PRX-R10)"
+    rules: [PRX-R01, PRX-R03, PRX-R04, PRX-R05]
+  jsonrpc_api:
+    kind: http
+    producer: "API client"
+    consumers: [users, hosts, items, triggers, events, actions, discovery, proxies, maintenance]
+    idempotency: "Read methods are idempotent; write methods apply config changes transactionally and are audited (USR-R10, NF04)"
+    on_failure: "na: synchronous HTTP; errors return JSON-RPC error codes to the caller"
+    rules: [USR-R06, USR-R10, HST-R08]
+  action_notifications:
+    kind: event
+    producer: events
+    consumers: ["media gateway", "webhook endpoint"]
+    idempotency: "Escalation steps repeat on configured delays; pause_suppress dampens storms (ACT-R09)"
+    on_failure: "Failed sends retry per media type; escalation continues on the next step (ACT-R05)"
+    rules: [ACT-R05, ACT-R08, ACT-R09, EVT-R06]
+  network_discovery:
+    kind: job
+    producer: discovery
+    consumers: [hosts, items, triggers]
+    idempotency: "Discovery events are emitted once per scan; LLD deduplicates prototypes by discovered macro values (DSC-R05, DSC-R06)"
+    on_failure: "Failed checks mark the discovery result unavailable; host prototypes are not created for failed checks"
+    rules: [DSC-R01, DSC-R02, DSC-R03, DSC-R04, ACT-R10]
+external:
+  - "Zabbix agent"
+  - "API client"
+  - "Zabbix proxy"
+  - "media gateway"
+  - "webhook endpoint"
+  - "LDAP server"
+  - "SAML identity provider"
+structure: "src/zabbix_server (C server), src/libs/zbx (shared libs), ui (PHP frontend), database (schema), include (headers)"

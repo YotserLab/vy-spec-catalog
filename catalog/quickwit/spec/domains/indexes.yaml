@@ -1,0 +1,67 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: indexes
+prefix: IDX
+summary: "Index lifecycle and configuration: creation, doc mapping modes and update restrictions, indexing/search settings, merge and retention policies, templates and partitioning."
+entities:                   # Entity: [fields]
+  IndexConfig: [index_id, doc_mapping, indexing_settings, search_settings, retention_policy, partition_key]
+  DocMapping: [mode, fields, tokenizers, timestamp_field, partition_key, doc_mapping_uid]
+  IndexTemplate: [template_id, index_pattern, index_config]
+  RetentionPolicy: [period, evaluation_schedule, jitter]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  IndexConfig: "created -> active -> deleted"
+  DocMapping: "v1 -> v2 -> vN"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  index_admin: [create_index, update_index, delete_index, manage_templates]
+  data_producer: [ingest_docs]
+  search_client: [search_index]
+rules:
+  IDX-R01: Creating an index registers its config in the metastore; creating an index whose ID already exists fails with an error.
+  IDX-R02: Doc mapping mode lenient ignores unmapped fields, strict rejects documents containing unmapped fields, and dynamic, the default, indexes unmapped fields per dynamic_mapping options.
+  IDX-R03: dynamic_mapping is only allowed with mode=dynamic; combining it with lenient or strict is rejected during config validation.
+  IDX-R04: A doc mapping update must keep the same timestamp_field; changing it is rejected because committed splits depend on it.
+  IDX-R05: Tokenizer updates are allowed only by adding new tokenizers; removing or renaming existing tokenizers is rejected.
+  IDX-R06: Every accepted doc mapping update assigns a fresh doc_mapping_uid so splits built under different mappings stay distinguishable.
+  IDX-R07: "commit_timeout_secs (default 60) and split_num_docs_target (default 10,000,000 docs) control when the indexing pipeline publishes a split."
+  IDX-R08: Doc store settings default to compression level 8 and block size 1,000,000 bytes.
+  IDX-R09: "Three merge policies exist: stable_log (default; merge_factor 10, max_merge_factor 12, maturation 48h, min_level_num_docs 100,000), limit_merge and no_merge."
+  IDX-R10: A retention policy declares a period, an evaluation schedule defaulting to hourly, and an optional jitter that spreads evaluation load across indexes.
+  IDX-R11: Index templates automatically create indexes for incoming document index IDs that match the template pattern, using a predefined index config.
+  IDX-R12: partition_key routes documents into at most max_num_partitions partitions (default 100) to spread indexing work across the cluster.
+  IDX-R13: Search settings define default_search_fields consulted when a query names no field, plus the fields eligible for sorting and aggregations.
+  IDX-R14: Deleting an index marks its config and splits for removal; physical cleanup is performed asynchronously by the janitor, not inline.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  IDX-UC01:
+    priority: P1
+    story: Admin creates an index and starts ingesting documents
+    rules: [IDX-R01, IDX-R02, IDX-R07]
+    acceptance:
+      - "Given no existing index, when a valid index config is posted, then the index is registered and accepts documents"
+      - "Given an existing index ID, when create is called again, then the request fails"
+      - "Given mode strict, when a document contains an unmapped field, then the document is rejected"
+  IDX-UC02:
+    priority: P1
+    story: Admin evolves the doc mapping without breaking committed data
+    rules: [IDX-R04, IDX-R05, IDX-R06]
+    acceptance:
+      - "Given an index with timestamp_field set, when an update changes it, then the update is rejected"
+      - "Given an update that only adds tokenizers, when applied, then it succeeds and old splits keep their original tokenizers"
+      - "Given an accepted update, when splits are indexed afterwards, then they record the new doc_mapping_uid"
+  IDX-UC03:
+    priority: P2
+    story: Admin bounds storage with retention and merge policies
+    rules: [IDX-R09, IDX-R10]
+    acceptance:
+      - "Given a retention policy of 7 days evaluated daily, when the schedule fires, then splits older than the period are marked for deletion"
+      - "Given the default stable_log merge policy, when immature splits accumulate, then the merge planner groups them toward the 10,000,000-doc target"
+  IDX-UC04:
+    priority: P3
+    story: Admin auto-provisions indexes from a template
+    rules: [IDX-R11, IDX-R12]
+    acceptance:
+      - "Given a template matching index IDs by pattern, when documents arrive for a new matching index, then the index is created automatically"
+      - "Given a partition_key configured, when documents are indexed, then they are routed into at most max_num_partitions partitions"
+edge_cases:
+  - "Updating the doc mapping is reversible: re-applying the previous mapping restores old behavior for uncommitted docs while committed splits stay as indexed -> IDX-R06"
+  - "Type changes in the doc mapping are applied to retrieved documents on a best-effort basis at query time; unconvertible fields are omitted -> IDX-R06"
+  - "A doc mapping update that removes tokenizers is rejected even though older splits would keep working -> IDX-R05"

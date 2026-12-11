@@ -1,0 +1,820 @@
+stack:
+  api: FastAPI + Strawberry GraphQL
+  database: SQLAlchemy over SQLite/PostgreSQL/MySQL
+  trace storage: OpenTelemetry span schema in relational DB
+  frontend: React + TypeScript SPA
+  ingestion: OTLP (gRPC/HTTP) endpoints
+  llm integrations: provider adapters (OpenAI, Anthropic, Bedrock, etc.)
+  background work: in-process job queue for experiments and retention
+decisions:
+  D01:
+    decision: Store traces as relational span rows keyed by trace_id rather than a dedicated TSDB
+    because: constraints.infra_allowed lists sqlite/postgresql/mysql only; self-hosted deployments must run without extra
+      infra
+    rejected: ClickHouse/Elasticsearch trace store — adds mandatory infra not in constraints
+    accepted_loss: Very high-volume trace retention needs partitioning/retention policies (PLT rules)
+    revisit_when: Trace volume exceeds single-DB comfort for a deployment
+  D02:
+    decision: 'Dual API surface: OTLP ingest for SDKs, GraphQL for the UI'
+    because: Observability SDKs already speak OTLP (TRC rules); UI needs rich nested queries GraphQL fits
+    rejected: REST-only API — forces UI to chatty multi-call workflows
+    accepted_loss: Two API contracts to version and secure
+    revisit_when: GraphQL tooling cost outweighs query flexibility
+  D03:
+    decision: Experiments run as claimable jobs with heartbeat and cooldown
+    because: ExperimentJob lifecycle (claiming, heartbeat, max_concurrency) survives worker restarts per EXP rules
+    rejected: Fire-and-forget async tasks — lost runs on restart
+    accepted_loss: Job polling latency vs push queues
+    revisit_when: Experiment fan-out demands external queue infra
+data_model:
+  User:
+    fields:
+    - 'id: uuid'
+    - 'username: number'
+    - 'email: number'
+    - 'password_hash: string'
+    - 'password_salt: string'
+    - 'user_role_id: uuid'
+    - 'reset_password: string'
+    relations:
+    - to: UserRole
+      kind: many-to-one
+      via: user_role_id
+    - to: ApiKey
+      kind: one-to-many
+      via: user_id
+    - to: Secret
+      kind: one-to-many
+      via: user_id
+    - to: Dataset
+      kind: one-to-many
+      via: user_id
+    - to: Evaluator
+      kind: one-to-many
+      via: user_id
+    - to: AgentSession
+      kind: one-to-many
+      via: user_id
+  UserRole:
+    fields:
+    - 'id: uuid'
+    - 'name: number'
+    relations:
+    - to: User
+      kind: one-to-many
+      via: user_role_id
+  ApiKey:
+    fields:
+    - 'id: uuid'
+    - 'user_id: uuid'
+    - 'name: number'
+    - 'token_hash: string'
+    - 'scopes: string'
+    - 'audience: string'
+    - 'expires_at: timestamp'
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+  Project:
+    fields:
+    - 'id: uuid'
+    - 'name: number'
+    - 'description: string'
+    - 'trace_retention_policy_id: uuid'
+    relations:
+    - to: ProjectAnnotationConfig
+      kind: one-to-many
+      via: project_id
+    - to: DatasetEvaluators
+      kind: one-to-many
+      via: project_id
+    - to: ProjectSession
+      kind: one-to-many
+      via: project_id
+  Secret:
+    fields:
+    - 'key: string'
+    - 'user_id: uuid'
+    - 'value: json'
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+  SpanAnnotation:
+    fields:
+    - 'id: uuid'
+    - 'span_rowid: uuid'
+    - 'name: number'
+    - 'label: string'
+    - 'score: number'
+    - 'explanation: string'
+    - 'annotator_kind: string'
+    - 'identifier: string'
+    - 'source: string'
+    relations: []
+  TraceAnnotation:
+    fields:
+    - 'id: uuid'
+    - 'trace_rowid: uuid'
+    - 'name: number'
+    - 'label: string'
+    - 'score: number'
+    - 'explanation: string'
+    - 'annotator_kind: string'
+    - 'identifier: string'
+    - 'source: string'
+    relations: []
+  DocumentAnnotation:
+    fields:
+    - 'id: uuid'
+    - 'span_rowid: uuid'
+    - 'document_position: number'
+    - 'name: number'
+    - 'label: string'
+    - 'score: number'
+    - 'explanation: string'
+    relations: []
+  ProjectSessionAnnotation:
+    fields:
+    - 'id: uuid'
+    - 'project_session_id: uuid'
+    - 'name: number'
+    - 'label: string'
+    - 'score: number'
+    - 'explanation: string'
+    relations:
+    - to: ProjectSession
+      kind: many-to-one
+      via: project_session_id
+  ExperimentRunAnnotation:
+    fields:
+    - 'id: uuid'
+    - 'experiment_run_id: uuid'
+    - 'name: number'
+    - 'annotator_kind: string'
+    - 'label: string'
+    - 'score: number'
+    - 'explanation: string'
+    relations:
+    - to: ExperimentRun
+      kind: many-to-one
+      via: experiment_run_id
+  AnnotationConfig:
+    fields:
+    - 'id: uuid'
+    - 'name: number'
+    - 'config: json'
+    relations:
+    - to: ProjectAnnotationConfig
+      kind: one-to-many
+      via: annotation_config_id
+  ProjectAnnotationConfig:
+    fields:
+    - 'id: uuid'
+    - 'project_id: uuid'
+    - 'annotation_config_id: uuid'
+    relations:
+    - to: Project
+      kind: many-to-one
+      via: project_id
+    - to: AnnotationConfig
+      kind: many-to-one
+      via: annotation_config_id
+  Dataset:
+    fields:
+    - 'id: uuid'
+    - 'name: number'
+    - 'description: string'
+    - 'metadata: json'
+    - 'user_id: uuid'
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: DatasetsDatasetLabel
+      kind: one-to-many
+      via: dataset_id
+    - to: DatasetVersion
+      kind: one-to-many
+      via: dataset_id
+    - to: DatasetExample
+      kind: one-to-many
+      via: dataset_id
+    - to: DatasetEvaluators
+      kind: one-to-many
+      via: dataset_id
+    - to: Experiment
+      kind: one-to-many
+      via: dataset_id
+    - to: ExperimentTag
+      kind: one-to-many
+      via: dataset_id
+  DatasetLabel:
+    fields:
+    - 'id: uuid'
+    - 'name: number'
+    - 'description: string'
+    - 'color: string'
+    relations:
+    - to: DatasetsDatasetLabel
+      kind: one-to-many
+      via: dataset_label_id
+  DatasetsDatasetLabel:
+    fields:
+    - 'dataset_id: uuid'
+    - 'dataset_label_id: uuid'
+    relations:
+    - to: Dataset
+      kind: many-to-one
+      via: dataset_id
+    - to: DatasetLabel
+      kind: many-to-one
+      via: dataset_label_id
+  DatasetVersion:
+    fields:
+    - 'id: uuid'
+    - 'dataset_id: uuid'
+    - 'description: string'
+    - 'metadata: json'
+    relations:
+    - to: Dataset
+      kind: many-to-one
+      via: dataset_id
+    - to: DatasetExampleRevision
+      kind: one-to-many
+      via: dataset_version_id
+    - to: Experiment
+      kind: one-to-many
+      via: dataset_version_id
+  DatasetExample:
+    fields:
+    - 'id: uuid'
+    - 'dataset_id: uuid'
+    - 'span_rowid: uuid'
+    - 'external_id: uuid'
+    relations:
+    - to: Dataset
+      kind: many-to-one
+      via: dataset_id
+    - to: DatasetExampleRevision
+      kind: one-to-many
+      via: dataset_example_id
+    - to: DatasetSplitDatasetExample
+      kind: one-to-many
+      via: dataset_example_id
+    - to: ExperimentDatasetExample
+      kind: one-to-many
+      via: dataset_example_id
+    - to: ExperimentRun
+      kind: one-to-many
+      via: dataset_example_id
+  DatasetExampleRevision:
+    fields:
+    - 'id: uuid'
+    - 'dataset_example_id: uuid'
+    - 'dataset_version_id: uuid'
+    - 'input: json'
+    - 'output: json'
+    - 'metadata: json'
+    - 'content_hash: string'
+    - 'revision_kind: string'
+    relations:
+    - to: DatasetExample
+      kind: many-to-one
+      via: dataset_example_id
+    - to: DatasetVersion
+      kind: many-to-one
+      via: dataset_version_id
+    - to: ExperimentDatasetExample
+      kind: one-to-many
+      via: dataset_example_revision_id
+  DatasetSplit:
+    fields:
+    - 'id: uuid'
+    - 'name: number'
+    - 'description: string'
+    - 'color: string'
+    - 'metadata: json'
+    relations:
+    - to: DatasetSplitDatasetExample
+      kind: one-to-many
+      via: dataset_split_id
+    - to: ExperimentDatasetSplit
+      kind: one-to-many
+      via: dataset_split_id
+  DatasetSplitDatasetExample:
+    fields:
+    - 'dataset_split_id: uuid'
+    - 'dataset_example_id: uuid'
+    relations:
+    - to: DatasetSplit
+      kind: many-to-one
+      via: dataset_split_id
+    - to: DatasetExample
+      kind: many-to-one
+      via: dataset_example_id
+  Evaluator:
+    fields:
+    - 'id: uuid'
+    - 'kind: string'
+    - 'name: number'
+    - 'description: string'
+    - 'metadata: json'
+    - 'user_id: uuid'
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: DatasetEvaluators
+      kind: one-to-many
+      via: evaluator_id
+  LLMEvaluator:
+    fields:
+    - 'id: uuid'
+    - 'prompt_id: uuid'
+    - 'prompt_version_tag_id: uuid'
+    - 'output_configs: string'
+    relations:
+    - to: Prompt
+      kind: many-to-one
+      via: prompt_id
+    - to: PromptVersionTag
+      kind: many-to-one
+      via: prompt_version_tag_id
+  CodeEvaluator:
+    fields:
+    - 'id: uuid'
+    - 'language: string'
+    - 'sandbox_config_id: uuid'
+    - 'input_mapping: number'
+    - 'output_configs: string'
+    relations:
+    - to: SandboxConfig
+      kind: many-to-one
+      via: sandbox_config_id
+    - to: CodeEvaluatorVersion
+      kind: one-to-many
+      via: code_evaluator_id
+  CodeEvaluatorVersion:
+    fields:
+    - 'id: uuid'
+    - 'code_evaluator_id: uuid'
+    - 'source_code: string'
+    relations:
+    - to: CodeEvaluator
+      kind: many-to-one
+      via: code_evaluator_id
+  BuiltinEvaluator:
+    fields:
+    - 'id: uuid'
+    - 'key: string'
+    - 'input_schema: number'
+    - 'output_configs: string'
+    - 'synced_at: timestamp'
+    relations: []
+  DatasetEvaluators:
+    fields:
+    - 'id: uuid'
+    - 'dataset_id: uuid'
+    - 'evaluator_id: uuid'
+    - 'name: number'
+    - 'input_mapping: number'
+    - 'project_id: uuid'
+    relations:
+    - to: Dataset
+      kind: many-to-one
+      via: dataset_id
+    - to: Evaluator
+      kind: many-to-one
+      via: evaluator_id
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  SandboxConfig:
+    fields:
+    - 'id: uuid'
+    - 'language: string'
+    - 'provider settings: string'
+    relations:
+    - to: CodeEvaluator
+      kind: one-to-many
+      via: sandbox_config_id
+  GenerativeModelCustomProvider:
+    fields:
+    - 'connection config: string'
+    - 'credentials: string'
+    - 'id: uuid'
+    - 'provider: string'
+    - 'provider config: string'
+    relations: []
+  Experiment:
+    fields:
+    - 'id: uuid'
+    - 'dataset_id: uuid'
+    - 'dataset_version_id: uuid'
+    - 'name: number'
+    - 'repetitions: number'
+    - 'is_ephemeral: bool'
+    - 'project_name: number'
+    relations:
+    - to: Dataset
+      kind: many-to-one
+      via: dataset_id
+    - to: DatasetVersion
+      kind: many-to-one
+      via: dataset_version_id
+    - to: ExperimentDatasetSplit
+      kind: one-to-many
+      via: experiment_id
+    - to: ExperimentDatasetExample
+      kind: one-to-many
+      via: experiment_id
+    - to: ExperimentRun
+      kind: one-to-many
+      via: experiment_id
+    - to: ExperimentTag
+      kind: one-to-many
+      via: experiment_id
+    - to: ExperimentLog
+      kind: one-to-many
+      via: experiment_id
+  ExperimentDatasetSplit:
+    fields:
+    - 'experiment_id: uuid'
+    - 'dataset_split_id: uuid'
+    relations:
+    - to: Experiment
+      kind: many-to-one
+      via: experiment_id
+    - to: DatasetSplit
+      kind: many-to-one
+      via: dataset_split_id
+  ExperimentDatasetExample:
+    fields:
+    - 'experiment_id: uuid'
+    - 'dataset_example_id: uuid'
+    - 'dataset_example_revision_id: uuid'
+    relations:
+    - to: Experiment
+      kind: many-to-one
+      via: experiment_id
+    - to: DatasetExample
+      kind: many-to-one
+      via: dataset_example_id
+    - to: DatasetExampleRevision
+      kind: many-to-one
+      via: dataset_example_revision_id
+  ExperimentRun:
+    fields:
+    - 'id: uuid'
+    - 'experiment_id: uuid'
+    - 'dataset_example_id: uuid'
+    - 'repetition_number: number'
+    - 'trace_id: uuid'
+    - 'output: json'
+    - 'start_time: timestamp'
+    - 'end_time: timestamp'
+    - 'error: string'
+    relations:
+    - to: ExperimentRunAnnotation
+      kind: one-to-many
+      via: experiment_run_id
+    - to: Experiment
+      kind: many-to-one
+      via: experiment_id
+    - to: DatasetExample
+      kind: many-to-one
+      via: dataset_example_id
+    - to: Trace
+      kind: many-to-one
+      via: trace_id
+  ExperimentJob:
+    fields:
+    - 'id: uuid'
+    - 'type: string'
+    - 'status: string'
+    - 'claimed_at: timestamp'
+    - 'claimed_by: number'
+    - 'cooldown_until: timestamp'
+    - 'max_concurrency: number'
+    relations: []
+  ExperimentPromptTask:
+    fields:
+    - 'id: uuid'
+    - 'model_provider: number'
+    - 'model_name: number'
+    - 'template: json'
+    - 'invocation_parameters: number'
+    - 'prompt_version_id: uuid'
+    - 'custom_provider_id: uuid'
+    relations:
+    - to: PromptVersion
+      kind: many-to-one
+      via: prompt_version_id
+  ExperimentEvalOnlyConfig:
+    fields:
+    - 'id: uuid'
+    relations: []
+  ExperimentTag:
+    fields:
+    - 'id: uuid'
+    - 'experiment_id: uuid'
+    - 'dataset_id: uuid'
+    - 'name: number'
+    relations:
+    - to: Experiment
+      kind: many-to-one
+      via: experiment_id
+    - to: Dataset
+      kind: many-to-one
+      via: dataset_id
+  ExperimentLog:
+    fields:
+    - 'id: uuid'
+    - 'experiment_id: uuid'
+    - 'category: string'
+    - 'occurred_at: timestamp'
+    - 'detail: string'
+    relations:
+    - to: Experiment
+      kind: many-to-one
+      via: experiment_id
+  GenerativeModel:
+    fields:
+    - 'id: uuid'
+    - 'name: number'
+    - 'provider: string'
+    - 'name_pattern: number'
+    - 'type: string'
+    - 'is_built_in: bool'
+    - 'start_time: timestamp'
+    relations: []
+  TokenPrice:
+    fields:
+    - 'id: uuid'
+    - 'model_id: uuid'
+    - 'token_type: number'
+    - 'is_prompt: bool'
+    - 'cost: number'
+    relations: []
+  SpanCostDetail:
+    fields:
+    - 'id: uuid'
+    - 'span_cost_id: uuid'
+    - 'token_type: number'
+    - 'is_prompt: bool'
+    - 'cost: number'
+    - 'tokens: number'
+    - 'cost_per_token: number'
+    relations:
+    - to: SpanCost
+      kind: many-to-one
+      via: span_cost_id
+  ProjectTraceRetentionPolicy:
+    fields:
+    - 'id: uuid'
+    - 'name: number'
+    - 'cron_expression: string'
+    - 'rule: string'
+    relations: []
+  AgentSession:
+    fields:
+    - 'id: uuid'
+    - 'project_name: number'
+    - 'user_id: uuid'
+    - 'title: string'
+    - 'model_provider: number'
+    - 'model_name: number'
+    - 'is_ephemeral: bool'
+    - 'heartbeat_at: timestamp'
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: AgentSessionMessage
+      kind: one-to-many
+      via: agent_session_id
+  AgentSessionMessage:
+    fields:
+    - 'id: uuid'
+    - 'agent_session_id: uuid'
+    - 'message: number'
+    - 'message_id: uuid'
+    relations:
+    - to: AgentSession
+      kind: many-to-one
+      via: agent_session_id
+  Prompt:
+    fields:
+    - 'id: uuid'
+    - 'name: number'
+    - 'description: string'
+    - 'metadata: json'
+    - 'source_prompt_id: uuid'
+    relations:
+    - to: LLMEvaluator
+      kind: one-to-many
+      via: prompt_id
+    - to: PromptVersion
+      kind: one-to-many
+      via: prompt_id
+    - to: PromptPromptLabel
+      kind: one-to-many
+      via: prompt_id
+    - to: PromptVersionTag
+      kind: one-to-many
+      via: prompt_id
+  PromptVersion:
+    fields:
+    - 'id: uuid'
+    - 'prompt_id: uuid'
+    - 'template_type: number'
+    - 'template_format: number'
+    - 'template: json'
+    - 'invocation_parameters: number'
+    - 'model_provider: number'
+    - 'model_name: number'
+    - 'tools: string'
+    - 'response_format: number'
+    relations:
+    - to: ExperimentPromptTask
+      kind: one-to-many
+      via: prompt_version_id
+    - to: Prompt
+      kind: many-to-one
+      via: prompt_id
+    - to: PromptVersionTag
+      kind: one-to-many
+      via: prompt_version_id
+  PromptLabel:
+    fields:
+    - 'id: uuid'
+    - 'name: number'
+    - 'description: string'
+    - 'color: string'
+    relations:
+    - to: PromptPromptLabel
+      kind: one-to-many
+      via: prompt_label_id
+  PromptPromptLabel:
+    fields:
+    - 'prompt_label_id: uuid'
+    - 'prompt_id: uuid'
+    relations:
+    - to: PromptLabel
+      kind: many-to-one
+      via: prompt_label_id
+    - to: Prompt
+      kind: many-to-one
+      via: prompt_id
+  PromptVersionTag:
+    fields:
+    - 'id: uuid'
+    - 'name: number'
+    - 'prompt_id: uuid'
+    - 'prompt_version_id: uuid'
+    relations:
+    - to: LLMEvaluator
+      kind: one-to-many
+      via: prompt_version_tag_id
+    - to: Prompt
+      kind: many-to-one
+      via: prompt_id
+    - to: PromptVersion
+      kind: many-to-one
+      via: prompt_version_id
+  Trace:
+    fields:
+    - 'id: uuid'
+    - 'trace_id: uuid'
+    - 'project_rowid: uuid'
+    - 'project_session_rowid: uuid'
+    - 'start_time: timestamp'
+    - 'end_time: timestamp'
+    - 'latency_ms: number'
+    relations:
+    - to: ExperimentRun
+      kind: one-to-many
+      via: trace_id
+  Span:
+    fields:
+    - 'id: uuid'
+    - 'span_id: uuid'
+    - 'trace_rowid: uuid'
+    - 'parent_id: uuid'
+    - 'name: number'
+    - 'span_kind: string'
+    - 'start_time: timestamp'
+    - 'end_time: timestamp'
+    - 'attributes: json'
+    - 'events: json'
+    - 'status_code: string'
+    - 'status_message: number'
+    - 'token counts: number'
+    relations: []
+  ProjectSession:
+    fields:
+    - 'id: uuid'
+    - 'session_id: uuid'
+    - 'project_id: uuid'
+    - 'start_time: timestamp'
+    - 'end_time: timestamp'
+    relations:
+    - to: ProjectSessionAnnotation
+      kind: one-to-many
+      via: project_session_id
+    - to: Project
+      kind: many-to-one
+      via: project_id
+  SpanCost:
+    fields:
+    - 'id: uuid'
+    - 'span_rowid: uuid'
+    - 'trace_rowid: uuid'
+    - 'model_id: uuid'
+    - 'total_cost: number'
+    - 'total_tokens: number'
+    relations:
+    - to: SpanCostDetail
+      kind: one-to-many
+      via: span_cost_id
+contracts:
+  otlp_ingest:
+    kind: http
+    producer:
+    - otel-exporters
+    - phoenix-sdk
+    consumers:
+    - traces
+    idempotency: span upsert by trace_id+span_id
+    rules:
+    - TRC-R01
+    - TRC-R02
+    - TRC-R04
+    - ACC-R02
+  graphql_api:
+    kind: http
+    producer:
+    - access
+    - traces
+    - annotations
+    - datasets
+    - evaluations
+    - experiments
+    - prompts
+    - platform
+    consumers:
+    - phoenix-ui
+    - api-clients
+    idempotency: mutations carry version/etag checks
+    rules:
+    - ACC-R05
+    - TRC-R06
+    - ANN-R02
+    - DST-R04
+    - EVL-R05
+    - EXP-R05
+    - PRM-R04
+    - PLT-R05
+  experiment_jobs:
+    kind: job
+    producer:
+    - experiments
+    consumers:
+    - evaluations
+    - traces
+    - prompts
+    idempotency: job claimed once via claimed_by+heartbeat
+    on_failure: job requeued after cooldown or marked failed per EXP rules
+    rules:
+    - EXP-R04
+    - EXP-R06
+    - EXP-R07
+    - EVL-R06
+  llm_provider_calls:
+    kind: http
+    producer:
+    - evaluations
+    - experiments
+    - prompts
+    - platform
+    consumers:
+    - llm-providers
+    idempotency: provider call ids recorded per request
+    on_failure: 'na: synchronous call; error recorded on run/span'
+    rules:
+    - EVL-R04
+    - EXP-R03
+    - PLT-R02
+    - PLT-R04
+external:
+- otel-exporters
+- phoenix-sdk
+- phoenix-ui
+- api-clients
+- llm-providers
+structure:
+- src/phoenix/ (FastAPI app)
+- src/phoenix/server/api/
+- ui/ (React app)

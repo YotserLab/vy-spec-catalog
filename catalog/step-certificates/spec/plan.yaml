@@ -1,0 +1,157 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go (step-ca binary or container)"
+  api: "REST sign/renew/revoke API, admin API and SSH CA endpoints"
+  protocol: "ACME directory with http-01, dns-01, tls-alpn-01 and device-attest-01 challenges"
+  database: "BadgerDB or BoltDB embedded store; PostgreSQL or MySQL backends optional"
+  cas: "Pluggable Certificate Authority Service: softcas default, cloud CAS, stepcas or vaultcas"
+  templates: "Go text templates with custom modifiers for X.509 and SSH certificates"
+  authn: "Provisioner tokens (JWK, OIDC, K8sSA, cloud identity, ACME, SCEP, Nebula) plus admin JWTs"
+decisions:
+  D01:
+    decision: "Delegate all cryptographic signing to a pluggable Certificate Authority Service with softcas as the default backend"
+    because: "Production CAs need HSM or cloud KMS custody without changing issuance logic (NF01, CAU-R05)."
+    rejected: "Keeping private keys only inside the step-ca process with no CAS abstraction"
+    accepted_loss: "Every sign operation pays a CAS round-trip and CAS availability gates issuance"
+    revisit_when: "A CAS backend cannot express required key operations"
+  D02:
+    decision: "Model every enrollment method as a named provisioner carrying its own claims, templates and options"
+    because: "One CA serves heterogeneous workloads - humans, VMs, pods, devices - each needing different auth and lifetime rules (PRV-R01, PRV-R02, PRV-R08)."
+    rejected: "A single global signing policy applied to all requesters"
+    accepted_loss: "Provisioner configuration surface grows and mis-scoped claims widen issuance"
+    revisit_when: "Provisioner types exceed what the options schema can express"
+  D03:
+    decision: "Implement ACME as a first-class protocol domain alongside the REST sign API"
+    because: "Standard clients (certbot, step CLI, ACME-aware ingress controllers) require RFC 8555 semantics including nonces, orders and challenges (ACM-R01, ACM-R03)."
+    rejected: "Forcing ACME clients through the proprietary sign API"
+    accepted_loss: "Two issuance front-ends must stay consistent on policy and templates"
+    revisit_when: "ACME protocol revisions require breaking changes"
+  D04:
+    decision: "Enforce an authority policy engine plus per-provisioner claims on every sign request"
+    because: "Names, IPs, durations and EKUs must be bounded centrally so a leaked provisioner token cannot mint unrestricted certificates (CAU-R12, PRV-R08, PRV-R12)."
+    rejected: "Trusting provisioner tokens to self-declare all certificate fields"
+    accepted_loss: "Legitimate edge-case certificates need explicit policy allow rules"
+    revisit_when: "Policy expressiveness blocks a valid enterprise pattern"
+data_model:
+  Root:
+    fields: [id, name, certificate, key, createdAt]
+    relations:
+      - {to: Intermediate, kind: one-to-many, via: issuerId}
+  Intermediate:
+    fields: [id, name, issuerId, certificate, key, createdAt]
+    relations:
+      - {to: Root, kind: many-to-one, via: issuerId}
+      - {to: IssuedCertificate, kind: one-to-many, via: issuerId}
+      - {to: CRL, kind: one-to-many, via: issuerId}
+  IssuedCertificate:
+    fields: [serial, certificate, issuerId, provisionerId, isCA, notBefore, notAfter, revoked, createdAt]
+    relations:
+      - {to: Intermediate, kind: many-to-one, via: issuerId}
+      - {to: Provisioner, kind: many-to-one, via: provisionerId}
+      - {to: RevocationRecord, kind: one-to-one, via: serial}
+  RevocationRecord:
+    fields: [serial, reasonCode, reason, tokenId, revokedAt]
+    relations:
+      - {to: IssuedCertificate, kind: many-to-one, via: serial}
+      - {to: Token, kind: many-to-one, via: tokenId}
+  CRL:
+    fields: [issuerId, thisUpdate, nextUpdate, revokedSerials]
+    relations:
+      - {to: Intermediate, kind: many-to-one, via: issuerId}
+  Provisioner:
+    fields: [id, type, name, claims, claimsEnabled, options, key, disabled, createdAt]
+    relations:
+      - {to: Token, kind: one-to-many, via: provisionerId}
+      - {to: IssuedCertificate, kind: one-to-many, via: provisionerId}
+      - {to: SSHCertificate, kind: one-to-many, via: claims}
+  Token:
+    fields: [jti, subject, audience, issuedAt, expiresAt, provisionerId]
+    relations:
+      - {to: Provisioner, kind: many-to-one, via: provisionerId}
+      - {to: RevocationRecord, kind: one-to-many, via: tokenId}
+  ACMEAccount:
+    fields: [id, jwkThumbprint, status, contact]
+    relations:
+      - {to: Order, kind: one-to-many, via: accountId}
+  Order:
+    fields: [id, accountId, status, expiresAt, identifiers]
+    relations:
+      - {to: ACMEAccount, kind: many-to-one, via: accountId}
+      - {to: Authorization, kind: one-to-many, via: id}
+  Authorization:
+    fields: [id, identifier, status, challenges]
+    relations:
+      - {to: Challenge, kind: one-to-many, via: challenges}
+      - {to: Order, kind: many-to-one, via: id}
+  Challenge:
+    fields: [id, type, token, value, status, validatedAt]
+    relations: []
+  SSHCertificate:
+    fields: [serial, keyId, principals, certType, validAfter, validBefore, extensions, publicKey, revoked]
+    relations: []
+  TrustedCAKey:
+    fields: [certificate, certType]
+    relations:
+      - {to: SSHCertificate, kind: one-to-many, via: keyId}
+  Admin:
+    fields: [id, subject, type, name, key, disabled, createdAt]
+    relations:
+      - {to: AdminToken, kind: one-to-many, via: adminId}
+  AdminToken:
+    fields: [jti, adminId, issuedAt, expiresAt]
+    relations:
+      - {to: Admin, kind: many-to-one, via: adminId}
+contracts:
+  x509-sign-api:
+    kind: http
+    producer: ca
+    consumers: [workload-clients]
+    idempotency: "Renew and rekey preserve all certificate attributes except validity; sign requires CSR signature verification plus provisioner authorization (CAU-R03, CAU-R08)"
+    rules: "issuance pipeline -> CAU-R01..CAU-R04; revocation authorization -> CAU-R07; policy enforcement -> CAU-R12"
+  acme-directory:
+    kind: http
+    producer: acme
+    consumers: [acme-clients]
+    idempotency: "Nonces are single-use; accounts keyed by JWK thumbprint; expired orders cannot be finalized (ACM-R02, ACM-R03, ACM-R11)"
+    rules: "directory metadata -> ACM-R01; order/authorization lifecycle -> ACM-R04, ACM-R05; finalization -> ACM-R09"
+  challenge-validation:
+    kind: http
+    producer: acme
+    consumers: [dns-resolver, workload-clients]
+    idempotency: "Each challenge validates once and records validatedAt; failed validation leaves the authorization pending (ACM-R06, ACM-R07, ACM-R08)"
+    rules: "http-01 fetch -> ACM-R06; tls-alpn-01 handshake -> ACM-R07; dns-01 TXT lookup -> ACM-R08"
+  admin-api:
+    kind: http
+    producer: admin
+    consumers: [admin-console]
+    idempotency: "Mutating operations require a valid unexpired admin JWT; disabled admins are rejected (ADM-R01, ADM-R07, ADM-R08)"
+    rules: "provisioner and policy configuration -> ADM-R03, ADM-R04; webhook registration -> ADM-R06"
+  cas-signing-backend:
+    kind: http
+    producer: ca
+    consumers: [cas-backend]
+    idempotency: "Signing is delegated per request; the CAS backend owns key custody and signature generation (CAU-R05)"
+    rules: "CAS delegation -> CAU-R05; chain assembly -> CAU-R09; CRL generation when supported -> CAU-R10"
+  certificate-webhooks:
+    kind: http
+    producer: ca
+    consumers: [webhook-endpoints]
+    idempotency: "Webhooks enrich sign requests and can authorize or reject before certificate creation; each sign request triggers them once (CAU-R11, ADM-R06)"
+    rules: "pre-issuance enrichment and authorization -> CAU-R11"
+  ssh-certificate-api:
+    kind: http
+    producer: ssh
+    consumers: [workload-clients]
+    idempotency: "RenewSSH and RekeySSH preserve principals, type, extensions and duration; revocation blocks future authorization by key id (SSH-R04, SSH-R05)"
+    rules: "user and host certificate binding -> SSH-R02, SSH-R03; SSH policy engines -> SSH-R10; claims-bounded validity -> SSH-R09"
+external:
+  - workload-clients
+  - acme-clients
+  - admin-console
+  - cas-backend
+  - oidc-issuer
+  - cloud-identity
+  - kubernetes-api-server
+  - dns-resolver
+  - webhook-endpoints
+structure: "authority (CA core), ca, cas (softcas/cloud/stepcas/vaultcas), acme, provisioner, db, api, cmd/step-ca"

@@ -1,0 +1,98 @@
+domain: bouncers
+prefix: BNC
+summary: 'Bouncer lifecycle: cscli registration with one-time API keys, SHA-512 hashed storage, auto-creation on first authenticated pull, TLS client-cert auth and pull tracking.'
+patterns: [chain-of-responsibility, cache]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      chain: Middlewares
+      handler: [TLSAuth, APIKey, JWT]
+    evidence: ["pkg/apiserver/middlewares/v1/tls_auth.go", "pkg/apiserver/middlewares/v1/api_key.go", "pkg/apiserver/middlewares/v1/jwt.go", "pkg/apiserver/apiserver.go"]
+    note: "bouncer requests pass TLS client-cert, API-key and JWT middleware layers in turn until one authenticates or rejects"
+  cache:
+    roles:
+      cache: RevocationCache
+      key: certificate_serial_issuer
+      source: crl_checks
+    evidence: ["pkg/apiserver/middlewares/v1/cache.go", "pkg/apiserver/middlewares/v1/tls_auth.go"]
+    note: "certificate revocation results are memoized per serial+issuer with timed purge"
+entities:
+  Bouncer:
+  - id
+  - name
+  - api_key_hash
+  - auth_type
+  - ip_address
+  - revoked
+  - auto_created
+  - last_pull
+  - stream_cursor
+  - bouncer_type
+  - version
+states:
+  Bouncer: registered -> active -> revoked
+permissions:
+  operator:
+  - manage_bouncers
+  - read_bouncers
+  bouncer:
+  - pull_decisions
+  - stream_decisions
+rules:
+  BNC-R01: Bouncers are registered through cscli with a generated or caller-supplied API key that is displayed once and stored only as a SHA-512 hash.
+  BNC-R02: An API-key request authenticates by hashing the presented key and matching it against stored hashes for the api-key auth type.
+  BNC-R03: When a valid key matches bouncers without a recorded IP, the first request binds the caller IP and auto-creates a per-IP bouncer entry.
+  BNC-R04: A bouncer registered manually with an empty IP is adopted by the first IP that authenticates with its key.
+  BNC-R05: With mTLS configured, a valid client certificate auto-creates a bouncer named CN@IP when absent and rejects bouncers whose auth type is not tls.
+  BNC-R06: HEAD requests on decision endpoints authenticate the key without creating bouncer entries or updating pull state.
+  BNC-R07: Every successful decisions pull updates the bouncer's last_pull timestamp at most once per minute.
+  BNC-R08: The decisions stream persists a cursor so the next pull resumes from the last delivered decision id.
+  BNC-R09: Bouncer names must be unique; duplicate registration fails with a constraint error.
+  BNC-R10: Bouncers can be deleted by name individually or in bulk; deleting a missing name reports not found.
+  BNC-R11: Bouncer IP, type and version are updated from authenticated requests so operators can see where each bouncer connects from.
+  BNC-R12: The API key header is X-Api-Key and requests without it are rejected before any bouncer lookup.
+use_cases:
+  BNC-UC01:
+    priority: P1
+    story: Operator registers a bouncer and it starts pulling decisions
+    rules:
+    - BNC-R01
+    - BNC-R02
+    - BNC-R03
+    - BNC-R12
+    acceptance:
+    - Given an operator running cscli bouncers add, when the command completes, then the plaintext key is shown once and only its SHA-512 hash is stored
+    - Given a bouncer presenting that key, when it queries decisions from a new IP, then a per-IP auto-created entry is bound and decisions are served
+    - Given a request without the X-Api-Key header, when it hits a bouncer route, then it is rejected
+  BNC-UC02:
+    priority: P1
+    story: Bouncer uses mutual TLS instead of an API key
+    rules:
+    - BNC-R05
+    - BNC-R06
+    acceptance:
+    - Given TLS configured with allowed bouncer OUs, when a bouncer connects with a valid certificate, then a CN@IP bouncer is auto-created and decisions are served
+    - Given an existing bouncer whose auth type is api-key, when it connects with a certificate, then authentication fails
+  BNC-UC03:
+    priority: P2
+    story: Bouncer resumes decision sync after reconnect
+    rules:
+    - BNC-R07
+    - BNC-R08
+    acceptance:
+    - Given a bouncer that pulled decisions earlier, when it reconnects to the stream, then it receives only decisions after its stored cursor plus newly expired ones
+    - Given repeated pulls within a minute, when last_pull updates, then it is written at most once per minute
+  BNC-UC04:
+    priority: P3
+    story: Operator prunes inactive or unwanted bouncers
+    rules:
+    - BNC-R10
+    - BNC-R11
+    acceptance:
+    - Given registered bouncers, when the operator deletes one by name, then it can no longer authenticate
+    - Given bouncer traffic, when requests arrive, then the stored IP, type and version reflect the latest connection
+edge_cases:
+- Two bouncers sharing one key from different IPs become separate auto-created entries keyed by IP -> BNC-R03
+- A HEAD request validates the key without side effects, used by appsec-style checks -> BNC-R06
+- Concurrent first requests with the same key and IP race on creation; the loser re-reads the winner's entry -> BNC-R03
+- The plaintext API key cannot be retrieved after creation, so loss requires re-registration -> BNC-R01

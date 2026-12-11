@@ -1,0 +1,163 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Java multi-module Maven build; per-domain modules (catalog, subscription, entitlement, invoice, payment, overdue, junction) wired with Google Guice"
+  api: "JAX-RS REST API exposed by the killbill server profile for accounts, bundles, subscriptions, invoices, payments and usage"
+  persistence: "per-module SQL DAOs over MySQL/MariaDB or PostgreSQL; tenant and account record ids scope every row"
+  events: "in-JVM or DB-backed persistent event bus carrying bus events between billing modules and OSGi plugins"
+  plugins: "OSGi plugin runtime for payment gateways, invoice rendering, catalog and payment-control extensions"
+decisions:
+  D01:
+    decision: "Version the plan catalog and resolve the applicable version by effective date at subscription and invoice time"
+    because: "CAT-R01 and NF01 require historical billing to keep using the catalog version effective when the event occurred"
+    rejected: "a single mutable catalog where price changes rewrite history"
+    accepted_loss: "catalog uploads must be complete immutable versions; partial edits are not supported"
+    revisit_when: "a catalog diff/patch format replaces full version uploads"
+  D02:
+    decision: "Model subscriptions as bundles containing a base subscription plus add-ons, with transitions recorded as explicit effective-dated events"
+    because: "SUB-R rules require creation, change, cancel and uncancel to be auditable and re-evaluable at any date"
+    rejected: "mutable subscription rows updated in place without a transition log"
+    accepted_loss: "subscription state is derived by replaying transitions, which costs extra reads"
+    revisit_when: "transition replay cost exceeds acceptable API latency at scale"
+  D03:
+    decision: "Route cross-module reactions through the event bus instead of direct synchronous calls"
+    because: "entitlement blocking, invoice generation and overdue evaluation react to subscription and payment events asynchronously (ENT, INV, ODU rules)"
+    rejected: "synchronous in-process calls between billing modules on every mutation"
+    accepted_loss: "eventual consistency between modules; ordering relies on bus_event_uuid and effective dates"
+    revisit_when: "a deployment needs strictly synchronous cross-module effects"
+  D04:
+    decision: "Keep payment gateway specifics behind payment-control and payment plugins over the OSGi runtime"
+    because: "PAY rules define state machines and retry scheduling while gateway calls are delegated to plugins"
+    rejected: "hard-coding a single payment provider inside the payment module"
+    accepted_loss: "core cannot guarantee gateway behavior; correctness depends on plugin conformance"
+    revisit_when: "a gateway contract change breaks plugin isolation assumptions"
+data_model:
+  CatalogVersion:
+    fields: [id, catalog_name, effective_date, supported_currencies, recurring_billing_mode]
+  Product:
+    fields: [name, category]
+  Plan:
+    fields: [name, product_name, recurring_billing_period, recurring_billing_mode, plans_allowed_in_bundle]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_name}
+  PlanPhase:
+    fields: [name, phase_type, duration, billing_period]
+  Price:
+    fields: [currency, amount, price_type]
+  PriceList:
+    fields: [name]
+  PriceOverride:
+    fields: [plan_name, phase_name, scope]
+    relations:
+      - {to: Plan, kind: many-to-one, via: plan_name}
+      - {to: PlanPhase, kind: many-to-one, via: phase_name}
+  Entitlement:
+    fields: [id, subscription_id, account_id, effective_date, entitlement_state]
+    relations:
+      - {to: SubscriptionBase, kind: many-to-one, via: subscription_id}
+  BlockingState:
+    fields: [id, blocked_id, blocking_type, state_name, service, block_change, block_entitlement, block_billing, effective_date, total_ordering]
+    relations:
+      - {to: Entitlement, kind: many-to-one, via: blocked_id}
+  Invoice:
+    fields: [id, account_id, invoice_date, target_date, currency, status, parent_invoice_id]
+    relations:
+      - {to: Invoice, kind: many-to-one, via: parent_invoice_id}
+      - {to: InvoiceItem, kind: one-to-many, via: id}
+      - {to: InvoicePayment, kind: one-to-many, via: id}
+  InvoiceItem:
+    fields: [id, invoice_id, item_type, amount, currency, service_period_start, service_period_end]
+    relations:
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+  InvoicePayment:
+    fields: [id, invoice_id, payment_id, amount]
+    relations:
+      - {to: Invoice, kind: many-to-one, via: invoice_id}
+      - {to: Payment, kind: many-to-one, via: payment_id}
+  UsageRecord:
+    fields: [subscription_id, unit_type, date, amount, tracking_id]
+    relations:
+      - {to: SubscriptionBase, kind: many-to-one, via: subscription_id}
+  OverdueStateSet:
+    fields: [name, initial_reevaluation_interval, states, clear_state]
+    relations:
+      - {to: OverdueState, kind: one-to-many, via: states}
+      - {to: OverdueState, kind: many-to-one, via: clear_state}
+  OverdueState:
+    fields: [name, condition, auto_reevaluation_interval, block_changes, disable_entitlement_and_changes_blocked, subscription_cancellation_policy, is_clear_state]
+  BillingState:
+    fields: [account_id, number_of_unpaid_invoices, balance_of_unpaid_invoices, date_of_earliest_unpaid_invoice, response_for_last_failed_payment, tags]
+  Payment:
+    fields: [id, account_id, payment_method_id, amount, currency, state]
+    relations:
+      - {to: PaymentMethod, kind: many-to-one, via: payment_method_id}
+      - {to: PaymentAttempt, kind: one-to-many, via: id}
+      - {to: PaymentTransaction, kind: one-to-many, via: id}
+      - {to: InvoicePayment, kind: one-to-many, via: id}
+  PaymentAttempt:
+    fields: [id, payment_id, state, retries]
+    relations:
+      - {to: Payment, kind: many-to-one, via: payment_id}
+  PaymentTransaction:
+    fields: [id, payment_id, transaction_type, state, amount, currency]
+    relations:
+      - {to: Payment, kind: many-to-one, via: payment_id}
+  PaymentMethod:
+    fields: [id, account_id, plugin_name, is_default]
+  Bundle:
+    fields: [id, account_id, external_key, start_date, migrated]
+    relations:
+      - {to: SubscriptionBase, kind: one-to-many, via: id}
+  SubscriptionBase:
+    fields: [id, bundle_id, plan_name, product_category, start_date, end_date, bill_cycle_day_local, quantity, charged_through_date]
+    relations:
+      - {to: Bundle, kind: many-to-one, via: bundle_id}
+      - {to: Plan, kind: many-to-one, via: plan_name}
+      - {to: Entitlement, kind: one-to-many, via: id}
+      - {to: UsageRecord, kind: one-to-many, via: id}
+      - {to: AddOn, kind: one-to-many, via: id}
+  SubscriptionTransition:
+    fields: [type, effective_date, plan_name, requested_date]
+    relations:
+      - {to: Plan, kind: many-to-one, via: plan_name}
+  AddOn:
+    fields: [subscription_id, base_subscription_id, plan_name]
+    relations:
+      - {to: SubscriptionBase, kind: many-to-one, via: subscription_id}
+      - {to: SubscriptionBase, kind: many-to-one, via: base_subscription_id}
+      - {to: Plan, kind: many-to-one, via: plan_name}
+contracts:
+  killbill-rest-api:
+    kind: http
+    producer: catalog
+    consumers: ["Kill Bill API clients"]
+    idempotency: "na: resource APIs are caller-driven; catalog uploads replace a whole version atomically"
+    rules: "CAT-R01 CAT-R03 CAT-R04 SUB-R01 INV-R01 PAY-R01 ODU-R01"
+  subscription-bus-events:
+    kind: event
+    producer: subscriptions
+    consumers: [invoices, entitlements, overdue]
+    idempotency: "bus events carry a uuid; consumers deduplicate by event id and effective date"
+    on_failure: "the persistent queue retries failed handlers; poison events are parked for operator inspection"
+    rules: "SUB-R07 SUB-R10 INV-R02 ENT-R01 ODU-R02"
+  payment-settlement-events:
+    kind: event
+    producer: payments
+    consumers: [invoices]
+    idempotency: "payment transaction uuids deduplicate settlement notifications"
+    on_failure: "failed invoice notifications are retried by the notification queue until acknowledged"
+    rules: "PAY-R04 PAY-R07 INV-R08 INV-R09"
+  overdue-control-events:
+    kind: event
+    producer: overdue
+    consumers: [entitlements, subscriptions]
+    idempotency: "overdue state transitions are effective-dated and idempotent per account"
+    on_failure: "missed reevaluation is rescheduled by the overdue job's next interval"
+    rules: "ODU-R04 ODU-R06 ODU-R08 ENT-R04 SUB-R12"
+  payment-gateway-plugin:
+    kind: http
+    producer: payments
+    consumers: ["payment gateway plugins"]
+    idempotency: "gateway calls use payment/transaction ids as idempotency keys where the plugin supports it"
+    rules: "PAY-R02 PAY-R05 PAY-R08 PAY-R10"
+external: ["Kill Bill API clients", "payment gateway plugins", "catalog XML feeds"]
+structure: "Maven modules per billing domain (account, catalog, subscription, entitlement, invoice, payment, overdue, junction, tenant) plus profiles/killbill server assembly"

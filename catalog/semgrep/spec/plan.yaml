@@ -1,0 +1,112 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  cli: "Python CLI (cli/, uv-managed) orchestrating scans, config resolution and platform upload"
+  engine: "OCaml semgrep-core invoked over RPC: tree-sitter parsing to Generic AST, then pattern/taint matching"
+  rules: "YAML/JSON rule files resolved from registry IDs, URLs or local paths"
+  targets: "filesystem/git target discovery honoring .semgrepignore and .gitignore"
+  output: "terminal text plus JSON, SARIF, JUnit XML, Vim, Emacs and GitLab formatter backends"
+decisions:
+  D01:
+    decision: "Split the product into a Python CLI orchestrator and an OCaml semgrep-core engine communicating over RPC"
+    because: "Upstream architecture: the Python CLI handles orchestration and platform communication while OCaml owns parsing and matching performance (NF01)"
+    rejected: "A single-language implementation in Python or OCaml only"
+    accepted_loss: "Two language toolchains must be built and versioned together"
+    revisit_when: "Upstream completes the Python-to-OCaml migration and drops the RPC boundary"
+  D02:
+    decision: "Run rules across multiple worker jobs by default with configurable parallelism"
+    because: "NF03 and OUT-R10: scans execute rules across multiple jobs by default; OUT-R09 bounds per-target matching time"
+    rejected: "Single-process sequential rule evaluation"
+    accepted_loss: "Job scheduling overhead and memory footprint grow with job count"
+    revisit_when: "Upstream makes single-process the default or changes the job model"
+  D03:
+    decision: "Send metrics telemetry by default with an opt-out flag and environment variable"
+    because: "NF02 and OUT-R04: metrics are collected by default and can be disabled via the metrics option or SEMGREP_SEND_METRICS"
+    rejected: "Opt-in telemetry only"
+    accepted_loss: "Users who do not opt out share usage metrics"
+    revisit_when: "Upstream changes the telemetry default or removes metrics"
+  D04:
+    decision: "Resolve configs from registry, URL and local sources, then de-duplicate rules with rewritten unique IDs"
+    because: "CFG-R01 defines the source precedence and CFG-R05/FND-R07 keep findings attributable after ID rewriting"
+    rejected: "Requiring a single config source per scan"
+    accepted_loss: "Rule ID rewriting means reported IDs differ from source files"
+    revisit_when: "Upstream changes config merging or ID attribution"
+data_model:
+  ConfigSource:
+    fields: [kind, location, rules]
+    relations:
+      - {to: ResolvedConfig, kind: one-to-many, via: config_id}
+  ResolvedConfig:
+    fields: [config_id, rules, errors]
+    relations:
+      - {to: ConfigSource, kind: many-to-one, via: config_id}
+      - {to: Rule, kind: one-to-many, via: rules}
+  Rule:
+    fields: [id, message, severity, languages, paths, mode, pattern, metavariables, options, fix]
+    relations:
+      - {to: RuleFile, kind: many-to-one, via: source}
+      - {to: Finding, kind: one-to-many, via: rule_id}
+  RuleFile:
+    fields: [rules, source]
+    relations:
+      - {to: Rule, kind: one-to-many, via: rules}
+  ScanningRoot:
+    fields: [path, kind]
+    relations:
+      - {to: Target, kind: one-to-many, via: path}
+  Target:
+    fields: [path, language, size, skipped_reason]
+    relations:
+      - {to: ScanningRoot, kind: many-to-one, via: path}
+  TargetingLog:
+    fields: [scanned, skipped]
+  Finding:
+    fields: [rule_id, path, start, end, metavars, severity, is_ignored, fingerprint]
+    relations:
+      - {to: Rule, kind: many-to-one, via: rule_id}
+      - {to: Autofix, kind: one-to-one, via: fix}
+  Autofix:
+    fields: [fix_pattern, replacement]
+  ScanReport:
+    fields: [results, errors, paths, time]
+    relations:
+      - {to: Finding, kind: one-to-many, via: results}
+  OutputSettings:
+    fields: [format, output_path, error_on_findings, strict]
+contracts:
+  config_resolution:
+    kind: http
+    producer: configuration
+    consumers: [semgrep_registry, local_filesystem]
+    idempotency: "Config resolution is deterministic per source set; duplicate rules are de-duplicated with rewritten unique IDs (CFG-R03, CFG-R05)"
+    rules: [CFG-R01, CFG-R03, CFG-R04, CFG-R05, CFG-R09, CFG-R12, RUL-R01, RUL-R04]
+  scan_execution:
+    kind: job
+    producer: targets
+    consumers: [rules, findings]
+    idempotency: "Each target is scanned once per resolved rule set; nosemgrep suppression and severity filters make reporting deterministic (FND-R02, FND-R03)"
+    on_failure: "Per-target timeouts bound pathological rules (OUT-R09); config and rule errors are collected while unsupported-language rules degrade per rule (CFG-R10); exit codes classify failures (OUT-R06)"
+    rules: [TGT-R01, TGT-R02, TGT-R03, TGT-R06, TGT-R09, RUL-R06, RUL-R10, FND-R01, FND-R06, OUT-R06, OUT-R09, OUT-R10]
+  findings_report:
+    kind: screen
+    producer: findings
+    consumers: [output]
+    idempotency: "Findings carry rule ID, path, positions, metavars, severity and fingerprint so every formatter reconstructs the same locations (FND-R01, FND-R10)"
+    rules: [FND-R01, FND-R02, FND-R03, FND-R04, FND-R05, FND-R07, FND-R08, FND-R09, FND-R10, OUT-R01, OUT-R02, OUT-R03]
+  platform_upload:
+    kind: http
+    producer: output
+    consumers: [semgrep_platform]
+    idempotency: "semgrep ci exits based on blocking findings; login/token auth gates the upload (OUT-R05, OUT-R11)"
+    rules: [OUT-R04, OUT-R05, OUT-R06, OUT-R11, FND-R08, FND-R10]
+  metrics_telemetry:
+    kind: http
+    producer: output
+    consumers: [metrics_endpoint]
+    idempotency: "Metrics are opt-out via flag or SEMGREP_SEND_METRICS; disabling does not change scan behavior (OUT-R04)"
+    rules: [OUT-R04, OUT-R08]
+external:
+  - semgrep_registry
+  - semgrep_platform
+  - metrics_endpoint
+  - local_filesystem
+structure: "cli/ (Python CLI + uv env), src/ (OCaml RPC layer), libs/ (semgrep-core, parsers, taint), languages/ (per-language grammar bindings), perf/ and tests/"

@@ -1,0 +1,115 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Ruby on Rails 8.0 monolith (app/) with MVC controllers and service objects"
+  datastore: "PostgreSQL via pg and pg_search"
+  queue: "Redis with Sidekiq ~> 7.3 and sidekiq-cron for scheduled jobs"
+  realtime: "ActionCable websockets for dashboard updates"
+  frontend: "Vue 3.5 single-page dashboard built with Vite 6"
+  api: "REST JSON APIs under /api plus inbound channel webhooks"
+decisions:
+  D01:
+    decision: "Ship inboxes, conversations, SLAs and bots as one Rails monolith"
+    because: "Upstream is a single Rails 8 app; docker-compose runs one app plus Postgres and Redis services"
+    rejected: "Splitting support domains into independently deployed services"
+    accepted_loss: "All domains share one deployable and one release cadence"
+    revisit_when: "Upstream extracts a domain into a separate service"
+  D02:
+    decision: "Run SLA evaluation, auto-assignment and webhook delivery as Sidekiq jobs"
+    because: "Upstream Gemfile pins sidekiq ~> 7.3 with sidekiq-cron; NF02 re-checks the sla feature inside scheduler, account and per-SLA jobs"
+    rejected: "Evaluating SLAs synchronously inside web requests"
+    accepted_loss: "SLA timing depends on worker throughput and scheduling latency"
+    revisit_when: "Upstream replaces Sidekiq or moves SLA evaluation inline"
+  D03:
+    decision: "Scope all support data to an account with per-account display_id and global uuid"
+    because: "NF01: every inbox, conversation, SLA policy and applied SLA carries account_id; display_id is unique per account and uuid globally"
+    rejected: "A separate database per account or workspace"
+    accepted_loss: "Every table carries an account_id column and scoped queries"
+    revisit_when: "Upstream introduces per-account schemas or sharding"
+  D04:
+    decision: "Serve the dashboard as a Vue 3 SPA over Rails JSON APIs"
+    because: "Upstream package.json pins vue ^3.5 and vite 6 with separate app/javascript entrypoints"
+    rejected: "Server-rendered Rails views for the agent dashboard"
+    accepted_loss: "Frontend and API versions must be released together"
+    revisit_when: "Upstream replaces the Vue dashboard or adopts a different frontend stack"
+data_model:
+  AgentBot:
+    fields: [id, account_id, name, description, bot_type, outgoing_url, secret, bot_config, created_at, updated_at]
+  AgentBotInbox:
+    fields: [id, account_id, agent_bot_id, inbox_id, status, created_at, updated_at]
+    relations:
+      - {to: AgentBot, kind: many-to-one, via: agent_bot_id}
+      - {to: Inbox, kind: many-to-one, via: inbox_id}
+  WebhookDelivery:
+    fields: [url, payload, event, delivery_id, timestamp, signature]
+  Conversation:
+    fields: [id, uuid, display_id, account_id, inbox_id, contact_id, contact_inbox_id, status, priority, assignee_id, assignee_agent_bot_id, ai_assignee_type, team_id, first_reply_created_at, waiting_since, snoozed_until, last_activity_at, last_message_at, status_changed_at, created_at, updated_at]
+    relations:
+      - {to: Inbox, kind: many-to-one, via: inbox_id}
+      - {to: AgentBot, kind: many-to-one, via: assignee_agent_bot_id}
+  Message:
+    fields: [id, account_id, inbox_id, conversation_id, message_type, content_type, content, processed_message_content, private, sender_type, sender_id, created_at, updated_at]
+    relations:
+      - {to: Conversation, kind: many-to-one, via: conversation_id}
+      - {to: Inbox, kind: many-to-one, via: inbox_id}
+  Inbox:
+    fields: [id, account_id, channel_id, channel_type, name, enable_auto_assignment, greeting_enabled, greeting_message, working_hours_enabled, out_of_office_message, timezone, enable_email_collect, allow_messages_after_resolved, lock_to_single_conversation, created_at, updated_at]
+  WorkingHour:
+    fields: [id, inbox_id, day_of_week, closed_all_day, open_all_day, open_hour, open_minutes, close_hour, close_minutes]
+    relations:
+      - {to: Inbox, kind: many-to-one, via: inbox_id}
+  InboxMember:
+    fields: [id, inbox_id, user_id, created_at, updated_at]
+    relations:
+      - {to: Inbox, kind: many-to-one, via: inbox_id}
+  SlaPolicy:
+    fields: [id, account_id, name, description, first_response_time_threshold, next_response_time_threshold, resolution_time_threshold, only_during_business_hours, created_at, updated_at]
+  AppliedSla:
+    fields: [id, account_id, conversation_id, sla_policy_id, sla_status, completed_at, created_at, updated_at]
+    relations:
+      - {to: Conversation, kind: many-to-one, via: conversation_id}
+      - {to: SlaPolicy, kind: many-to-one, via: sla_policy_id}
+  SlaEvent:
+    fields: [id, applied_sla_id, conversation_id, account_id, sla_policy_id, inbox_id, event_type, meta, created_at, updated_at]
+    relations:
+      - {to: AppliedSla, kind: many-to-one, via: applied_sla_id}
+      - {to: Conversation, kind: many-to-one, via: conversation_id}
+      - {to: SlaPolicy, kind: many-to-one, via: sla_policy_id}
+      - {to: Inbox, kind: many-to-one, via: inbox_id}
+contracts:
+  channel-inbound-webhook:
+    kind: http
+    producer: "channel providers"
+    consumers: [inboxes]
+    idempotency: "Provider retries are deduplicated by channel message identifiers before creating conversations"
+    rules: [INB-R01, INB-R02, INB-R03, INB-R04, INB-R05]
+  conversation-event-dispatch:
+    kind: event
+    producer: conversations
+    consumers: [bots, "agent bot webhook endpoints", "dashboard websocket clients"]
+    idempotency: "Each event carries a delivery id so consumers and retries are idempotent"
+    on_failure: "Failed deliveries are retried with backoff, then handed off to an agent per bot rules"
+    rules: [CNV-R01, CNV-R02, CNV-R03, BOT-R05, BOT-R06]
+  webhook-delivery-job:
+    kind: job
+    producer: bots
+    consumers: ["agent bot webhook endpoints"]
+    idempotency: "delivery_id plus HMAC signature let the receiver detect duplicates"
+    on_failure: "Sidekiq retries with backoff; after max attempts the conversation is reassigned to a human agent"
+    rules: [BOT-R07, BOT-R08, BOT-R09, BOT-R10]
+  sla-evaluation-job:
+    kind: job
+    producer: slas
+    consumers: [conversations]
+    idempotency: "AppliedSla rows are evaluated once per due threshold; missed events are recorded idempotently"
+    on_failure: "The account sla feature is re-checked before every run (NF02); failures reschedule the job"
+    rules: [SLA-R01, SLA-R02, SLA-R03, SLA-R04, SLA-R05]
+external:
+  - "channel providers"
+  - "agent bot webhook endpoints"
+  - "dashboard websocket clients"
+  - "SMTP mail server"
+structure:
+  - "app/controllers and app/services domain logic"
+  - "app/jobs Sidekiq workers for SLA, assignment and webhooks"
+  - "app/javascript Vue 3 dashboard"
+  - "enterprise/ SLA implementation extracted per A02"

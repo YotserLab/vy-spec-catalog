@@ -1,0 +1,158 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Node.js monolith (app.js + src/) on Express with socket.io for realtime; plugin system via hook/loader"
+  database: "MongoDB as primary datastore; PostgreSQL supported as alternative"
+  cache_queue: "Redis for pub/sub fan-out, session and cache data"
+  frontend: "webpack-built public and admin bundles served by the same Node.js process"
+  api: "Express routes plus socket.io events; plugin hooks extend every domain"
+decisions:
+  D01:
+    decision: "Content is stored as per-entity hashes plus sorted-set indexes, with counters recomputed on every mutation"
+    because: "MongoDB offers no joins or transactions across collections; derived aggregates stay consistent by recomputation (NF01)"
+    rejected: "incremental counter updates trusting write order"
+    accepted_loss: "every mutation pays a recompute cost proportional to the entity"
+    revisit_when: "write volume makes counter recomputation a measured bottleneck"
+  D02:
+    decision: "Authorization is resolved through group membership with per-category privilege grants and default privilege assignment"
+    because: "moderators and members share the same content model; privileges must be auditable per category (CAT-R05, USR-R05)"
+    rejected: "per-user permission flags scattered across entities"
+    accepted_loss: "privilege changes require group edits and cache invalidation"
+    revisit_when: "fine-grained per-user grants beyond group membership are demanded"
+  D03:
+    decision: "Realtime updates travel over socket.io rooms on the same Node.js process, backed by Redis pub/sub across nodes"
+    because: "a forum needs live topic/post updates without a separate message broker in single-node installs (constraints.infra_allowed)"
+    rejected: "external message broker as a hard dependency"
+    accepted_loss: "multi-node deployments must run Redis for cross-node fan-out"
+    revisit_when: "deployments without Redis need degraded realtime"
+  D04:
+    decision: "Moderation is a flag -> report -> queue -> resolve state machine with bans, mutes and reputation-gated posting"
+    because: "community content needs graduated enforcement; queue items aggregate reports before moderator action (MOD-R01, MOD-R07)"
+    rejected: "immediate auto-deletion on first flag"
+    accepted_loss: "abusive content stays visible until a moderator drains the queue"
+    revisit_when: "trust-and-safety policy demands automated pre-moderation"
+data_model:
+  Category:
+    fields: [cid, name, handle, slug, description, parentCid, order, disabled, link, topic_count, post_count, numRecentReplies, subCategoriesPerPage, minTags, maxTags, postQueue]
+    relations:
+      - {to: Category, kind: many-to-one, via: parentCid}
+      - {to: CategoryPrivilege, kind: one-to-many, via: cid}
+      - {to: Topic, kind: one-to-many, via: cid}
+      - {to: Post, kind: one-to-many, via: cid}
+  CategoryPrivilege:
+    fields: [cid, groupName, privilege]
+    relations:
+      - {to: Category, kind: many-to-one, via: cid}
+  Topic:
+    fields: [tid, uid, cid, mainPid, title, slug, timestamp, lastposttime, postcount, viewcount, upvotes, downvotes, locked, pinned, pinExpiry, deleted, scheduled, tags, thumbs]
+    relations:
+      - {to: User, kind: many-to-one, via: uid}
+      - {to: Category, kind: many-to-one, via: cid}
+      - {to: Post, kind: many-to-one, via: mainPid}
+      - {to: Tag, kind: many-to-many, via: tags}
+      - {to: TopicEvent, kind: one-to-many, via: tid}
+  TopicEvent:
+    fields: [tid, type, uid, timestamp, fromCid]
+    relations:
+      - {to: Topic, kind: many-to-one, via: tid}
+      - {to: User, kind: many-to-one, via: uid}
+  Tag:
+    fields: [name, topic_count]
+    relations:
+      - {to: Topic, kind: many-to-many, via: tags}
+  Post:
+    fields: [pid, uid, tid, cid, content, sourceContent, timestamp, edited, deleted, deleterUid, toPid, upvotes, downvotes, votes, replies, uploads]
+    relations:
+      - {to: User, kind: many-to-one, via: uid}
+      - {to: Topic, kind: many-to-one, via: tid}
+      - {to: Category, kind: many-to-one, via: cid}
+      - {to: Post, kind: many-to-one, via: toPid}
+      - {to: PostVote, kind: one-to-many, via: pid}
+      - {to: PostDiff, kind: one-to-many, via: pid}
+      - {to: PostUpload, kind: one-to-many, via: pid}
+  PostVote:
+    fields: [pid, uid, type, timestamp]
+    relations:
+      - {to: Post, kind: many-to-one, via: pid}
+      - {to: User, kind: many-to-one, via: uid}
+  PostDiff:
+    fields: [pid, uid, oldContent, newContent, edited, timestamp]
+    relations:
+      - {to: Post, kind: many-to-one, via: pid}
+      - {to: User, kind: many-to-one, via: uid}
+  Upload:
+    fields: [path, md5, size, timestamp]
+    relations:
+      - {to: PostUpload, kind: one-to-many, via: path}
+  PostUpload:
+    fields: [pid, path]
+    relations:
+      - {to: Post, kind: many-to-one, via: pid}
+      - {to: Upload, kind: many-to-one, via: path}
+  User:
+    fields: [uid, username, userslug, reputation, postcount, topiccount, flags, banned, banned:expire, joindate, lastposttime, lastqueuetime, email:confirmed]
+    relations:
+      - {to: GroupMembership, kind: one-to-many, via: uid}
+      - {to: Post, kind: one-to-many, via: uid}
+      - {to: Topic, kind: one-to-many, via: uid}
+      - {to: BanRecord, kind: one-to-many, via: uid}
+      - {to: QueueItem, kind: one-to-many, via: uid}
+  GroupMembership:
+    fields: [uid, groupName]
+    relations:
+      - {to: User, kind: many-to-one, via: uid}
+  Flag:
+    fields: [flagId, type, targetId, targetUid, cid, state, assignee, datetime, reports]
+    relations:
+      - {to: FlagReport, kind: one-to-many, via: flagId}
+      - {to: User, kind: many-to-one, via: targetUid}
+  FlagReport:
+    fields: [flagId, uid, reason, timestamp]
+    relations:
+      - {to: Flag, kind: many-to-one, via: flagId}
+      - {to: User, kind: many-to-one, via: uid}
+  BanRecord:
+    fields: [key, uid, type, timestamp, expire, reason]
+    relations:
+      - {to: User, kind: many-to-one, via: uid}
+  QueueItem:
+    fields: [id, uid, type, data, timestamp]
+    relations:
+      - {to: User, kind: many-to-one, via: uid}
+contracts:
+  content_api:
+    kind: http
+    producer: topics
+    consumers: [posts, categories, browser_client, api_client]
+    idempotency: "topic and post reads are side-effect free; writes validate category state and privilege before commit (TOP-R02, POST-R02)"
+    rules: [TOP-R02, TOP-R05, POST-R02, POST-R04, CAT-R04]
+  reputation_pipeline:
+    kind: event
+    producer: posts
+    consumers: [users, moderation]
+    idempotency: "each vote is keyed by (pid, uid); duplicate votes are rejected and reputation deltas recompute atomically (POST-R09, USR-R03)"
+    on_failure: "vote or reputation write failures roll back the mutation; no partial vote state is persisted (POST-R10, USR-R04)"
+    rules: [POST-R09, POST-R10, POST-R12, USR-R03, USR-R04]
+  moderation_flow:
+    kind: event
+    producer: moderation
+    consumers: [posts, topics, users]
+    idempotency: "flag state transitions are guarded; reports accumulate on the same flagId until resolution (MOD-R02, MOD-R05)"
+    on_failure: "failed flag writes leave content untouched; bans expire automatically by timestamp (MOD-R10, MOD-R12)"
+    rules: [MOD-R01, MOD-R02, MOD-R05, MOD-R07, MOD-R10, MOD-R12]
+  upload_pipeline:
+    kind: job
+    producer: uploads
+    consumers: [posts]
+    idempotency: "uploads are content-addressed by md5 path; re-uploading the same file reuses the record (UPL-R02, UPL-R04)"
+    on_failure: "failed or orphaned uploads are removed by lifecycle cleanup; posts only reference persisted paths (UPL-R05, UPL-R06)"
+    rules: [UPL-R01, UPL-R02, UPL-R04, UPL-R05, UPL-R06]
+external:
+  - browser_client
+  - api_client
+  - plugin
+  - smtp_server
+  - redis_pubsub
+structure:
+  - "src/: controllers, services and domain logic"
+  - "public/ and build/: webpack-built client and admin assets"
+  - "src/upgrades and install/: migrations and setup"

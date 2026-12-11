@@ -1,0 +1,103 @@
+domain: stages
+prefix: STG
+summary: Concrete identification, password, user-write, login, email and consent stage behavior within flows.
+patterns: [chain-of-responsibility, strategy, state-machine, value-object]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      chain: PasswordStage.backends
+      handlers: BaseBackend subclasses
+      fallback: none
+    evidence: ["authentik/stages/password/stage.py", "authentik/stages/password/models.py"]
+    note: "authenticate() tries configured backends in order and returns the first successful user; backend path recorded in plan"
+  strategy:
+    roles:
+      context: [Stage, AuthenticatorValidationStage]
+      strategies: [stage view/component per subclass, DeviceClasses]
+      impls: [TOTP, WebAuthn, Duo, SMS, Static, Email devices]
+    evidence: ["authentik/flows/models.py", "authentik/stages/authenticator_validate/stage.py", "authentik/stages/authenticator_validate/challenge.py"]
+    note: "each stage subclass supplies its view and UI component; validation stage dispatches per device_class"
+  state-machine:
+    roles:
+      subject: PasswordDevice
+      states: [unlocked, locked]
+      guards: [PasswordLockout, failed_attempts_before_lockout, locked_at check in authenticate()]
+    evidence: ["authentik/stages/password/models.py", "authentik/stages/password/lockout.py", "authentik/stages/password/stage.py"]
+    note: "locked device refuses authentication before backends run, still performing dummy hashing work"
+  value-object:
+    roles:
+      types: PasswordLockoutResult
+      attributes: frozen dataclass
+    evidence: ["authentik/stages/password/lockout.py"]
+    note: "frozen dataclass carries lockout outcome"
+entities:
+  Stage: [stageUuid, name, view, component]
+  IdentificationStage: [userFields, passwordStage, captchaStage, webauthnStage, caseInsensitiveMatching, showMatchedUser, pretendUserExists, enableRememberMe, enrollmentFlow, recoveryFlow, passwordlessFlow, sources]
+  PasswordStage: [backends, failedAttemptsBeforeCancel, failedAttemptsBeforeLockout, lastAttemptWarningMessage, lockoutMessage, allowShowPassword]
+  PasswordDevice: [user, password, passwordChangeDate, failedAttempts, lockedAt]
+  User: [username, email, attributes, path, type, isActive]
+  EmailStage: [useGlobalSettings, tokenExpiry, activateUserOnSuccess, recoveryMaxAttempts, recoveryCacheTimeout, template]
+  ConsentChallenge: [token, permissions, additionalPermissions]
+states:
+  PasswordDevice: "unlocked -> locked | password_replaced"
+  User: "inactive -> active | inactive"
+permissions:
+  end_user: [identify, submit_password, complete_mfa, write_profile, confirm_consent]
+  administrator: [configure_stage, set_lockout_policy, configure_email_template]
+rules:
+  STG-R01: Stage names are globally unique, and each concrete stage type supplies the view and UI component used to execute and edit it.
+  STG-R02: Identification searches configured user fields among email, username and the upn attribute, using case-insensitive exact matching by default or case-sensitive exact matching when disabled.
+  STG-R03: An unknown identifier triggers password-hash-like work, logs an invalid identifier without creating an audit event and stores an unsaved pending user for policy context.
+  STG-R04: pretend_user_exists defaults to true, but an unknown identifier only continues automatically when no password stage is embedded; otherwise identification fails with a generic authentication error.
+  STG-R05: An identification stage can embed one password stage, one captcha stage and one WebAuthn validation stage; passkey success stores auth_webauthn_pwl method data and updates the device's last_used time.
+  STG-R06: Password validation requires a pending user, tries the configured authentication backends in order, returns the first successful user and records the successful backend path in the plan.
+  STG-R07: A locked password device refuses authentication before any backend runs, while still performing dummy hashing work; service-account lock rows do not trigger this refusal.
+  STG-R08: Password-stage defaults allow 5 failed attempts before flow cancellation and use 0 failed attempts before lockout, meaning password lockout is disabled by default.
+  STG-R09: User-write requires prompt data in the flow context, discards unknown or disallowed keys such as groups, id and pk, rejects replacing the entire attributes object with a non-dictionary and refuses a blank username.
+  STG-R10: User-write creates a pending user when creation mode permits it, normalizes an internal-service-account type to service_account, applies create_users_as_inactive and skips the database save when nothing changed and no password is written.
+  STG-R11: User login requires a saved active pending user and otherwise invalidates the stage; it also refuses adding non-internal users to account switching.
+  STG-R12: When remember-me is enabled, the session duration is extended by remember_me_offset; when the effective session duration is zero the session expires at browser close.
+  STG-R13: Email-stage flow tokens default to a 30-minute configured lifetime plus one minute for display rounding, and token restore succeeds only for the same pending user.
+  STG-R14: Email-stage sending does not create a token or send mail for an unsaved pending user or a user without an email address, while still showing the generic sent-email challenge.
+  STG-R15: Email recovery attempts are rate-limited per lowercase SHA-256-hashed email to 5 attempts in a 5-minute window by default, and retry resubmission sends another email without completing the stage.
+use_cases:
+  STG-UC01:
+    priority: P1
+    story: Existing user identifies and authenticates with a password
+    rules: [STG-R02, STG-R06, STG-R11]
+    acceptance:
+      - "Given username as a configured user field, when the exact username is submitted, then the matching user becomes pending"
+      - "Given valid credentials for the first backend that accepts them, when password validation succeeds, then the backend path is stored and login can complete"
+  STG-UC02:
+    priority: P1
+    story: Unknown account identification does not enumerate users
+    rules: [STG-R03, STG-R04, STG-R14]
+    acceptance:
+      - "Given no matching user and no embedded password stage, when pretend_user_exists is true, then the stage continues with an unsaved pending user"
+      - "Given that unsaved pending user reaches email sending, when the email stage runs, then no token is created and no email is sent"
+  STG-UC03:
+    priority: P1
+    story: Locked or repeatedly failing password access is stopped
+    rules: [STG-R07, STG-R08]
+    acceptance:
+      - "Given a password device with locked_at set, when credentials are submitted, then no configured backend is tried"
+      - "Given default configuration, when failed attempts reach the cancellation threshold, then the flow is invalidated"
+  STG-UC04:
+    priority: P2
+    story: Enrollment data is safely written to a user
+    rules: [STG-R09, STG-R10]
+    acceptance:
+      - "Given prompt data containing id and attributes.foo, when user-write runs, then id is discarded and attributes.foo is written nested under attributes"
+      - "Given no effective field changes and no password, when user-write runs, then no user save or downstream update is triggered"
+  STG-UC05:
+    priority: P2
+    story: User verifies email through a flow token
+    rules: [STG-R13, STG-R15]
+    acceptance:
+      - "Given a token created for the same pending user, when the link restores the flow, then the email stage succeeds"
+      - "Given six recovery attempts within five minutes using default settings, when the sixth is attempted, then a rate-limit message is shown"
+edge_cases:
+  - "Identifier differs only by case -> STG-R02"
+  - "Passkey used as first factor from identification -> STG-R05"
+  - "Prompt includes password for the currently logged-in user -> STG-R09"
+  - "Email token user differs from pending user -> STG-R13"

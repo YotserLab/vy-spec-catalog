@@ -1,0 +1,150 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:                      # layer: choice (only what is decided)
+  language: "Kotlin/Java for the CDK and protocol model, Python for the Python CDK"
+  build: "Gradle multi-module build (airbyte-cdk, airbyte-integrations)"
+  connector_boundary: "separate OS processes exchanging line-delimited JSON AirbyteMessage envelopes on stdin/stdout (NF01)"
+  cdc: "Debezium embedded inside connectors for database change-data-capture"
+  catalog_model: "AirbyteStream, AirbyteCatalog and ConfiguredAirbyteCatalog value objects exchanged per operation"
+  framework: "Source/Destination base classes with spec-modifying wrappers and failure-tracking consumers"
+decisions:                  # D01: "decision (why)" string, or dict (spec_version 2):
+  D01:
+    decision: "Connectors are separate processes speaking line-delimited JSON over stdin/stdout"
+    because: "NF01 fixes the transport; process isolation lets connectors run any language runtime and crash without taking down the platform"
+    rejected: "in-process plugin calls or a shared native library interface"
+    accepted_loss: "no compile-time type safety across the boundary; every message is validated JSON"
+    revisit_when: "per-message JSON overhead or throughput becomes a measured bottleneck"
+  D02:
+    decision: "A STATE message must be the last message emitted by a read and acts as the checkpoint"
+    because: "NF01 requires checkpoint semantics the platform can persist atomically per sync"
+    rejected: "per-record acknowledgements or interleaved state commits"
+    accepted_loss: "a crash mid-read loses progress since the last completed read"
+    revisit_when: "very large streams need finer-grained mid-read checkpoints"
+  D03:
+    decision: "Destination state advances through pending, flushed and committed before returning to the platform"
+    because: "NF02 guarantees checkpoints never run ahead of committed data"
+    rejected: "emitting state on arrival regardless of record commit outcome"
+    accepted_loss: "state delivery waits for the data commit, adding a small delay"
+    revisit_when: "destinations with cheap commits adopt the immediate-emit path of STC-R07"
+  D04:
+    decision: "CDC connectors stream database changes through Debezium instead of polling tables"
+    because: "log-based capture avoids table scans and captures deletes and schema history"
+    rejected: "timestamp or keyset polling over source tables"
+    accepted_loss: "replication slots retain WAL on the source and need operational monitoring (CDC-R05)"
+    revisit_when: "sources without logical replication or managed Debezium support need a polling fallback"
+data_model:                 # Entity (from domains): {fields: [...], relations: [{to, kind, via}]}
+  ConnectorSpecification:
+    fields: [connection_specification, config_spec, advanced_auth, oauth]
+  AirbyteMessage:
+    fields: [type, record, state, log, spec, catalog, connection_status, trace, control]
+    relations:
+    - {to: AirbyteConnectionStatus, kind: one-to-one, via: connection_status}
+    - {to: AirbyteLogMessage, kind: one-to-one, via: log}
+    - {to: AirbyteTraceMessage, kind: one-to-one, via: trace}
+  AirbyteConnectionStatus:
+    fields: [status, message]
+  AirbyteLogMessage:
+    fields: [level, message, stack_trace]
+  AirbyteTraceMessage:
+    fields: [type, emitted_at]
+  AirbyteStream:
+    fields: [name, namespace, json_schema, supported_sync_modes, cursor_field, default_cursor_field, source_defined_cursor, source_defined_primary_key, is_resumable, is_file_based]
+    relations:
+    - {to: AirbyteCatalog, kind: many-to-one, via: streams}
+  AirbyteCatalog:
+    fields: [streams]
+    relations:
+    - {to: AirbyteStream, kind: one-to-many, via: streams}
+  ConfiguredAirbyteCatalog:
+    fields: [stream, sync_mode, destination_sync_mode, cursor_field, primary_key, generation_id, minimum_generation_id, sync_id, include_files]
+    relations:
+    - {to: AirbyteStream, kind: many-to-one, via: stream}
+    - {to: SyncMode, kind: many-to-one, via: sync_mode}
+    - {to: DestinationSyncMode, kind: many-to-one, via: destination_sync_mode}
+  CdcStream:
+    fields: [stream, cursor, replication_slot, offset]
+    relations:
+    - {to: AirbyteStream, kind: many-to-one, via: stream}
+    - {to: DebeziumState, kind: many-to-one, via: offset}
+  DebeziumState:
+    fields: [offset, transaction, schema_history]
+  SnapshotMode:
+    fields: [initial, schema_only, when_needed, never]
+  Source:
+    fields: [spec, check, discover, read]
+  Destination:
+    fields: [spec, check, discover, write]
+  FailureTrackingConsumer:
+    fields: [has_failed, start_tracked, accept_tracked, close]
+  SshTunnel:
+    fields: [host, port, credentials]
+  AirbyteStateMessage:
+    fields: [type, global, stream, data, source_stats, destination_stats]
+    relations:
+    - {to: AirbyteStreamState, kind: one-to-one, via: stream}
+    - {to: AirbyteGlobalState, kind: one-to-one, via: global}
+  AirbyteStreamState:
+    fields: [stream_descriptor, stream_state]
+    relations:
+    - {to: AirbyteStream, kind: many-to-one, via: stream_descriptor}
+  AirbyteGlobalState:
+    fields: [shared_state, stream_state]
+    relations:
+    - {to: AirbyteStreamState, kind: one-to-many, via: stream_state}
+  DestStateLifecycleManager:
+    fields: [pending, flushed, committed]
+  SyncMode:
+    fields: [full_refresh, incremental]
+  DestinationSyncMode:
+    fields: [append, overwrite, append_dedup, update, soft_delete]
+  SyncOperation:
+    fields: [object_name, sync_mode, json_schema, matching_keys]
+    relations:
+    - {to: SyncMode, kind: many-to-one, via: sync_mode}
+contracts:                  # "name": "text -> RULE" or dict {kind, producer, consumers, ...}
+  connector_spec_command:
+    kind: http
+    producer: protocol
+    consumers: [connector-framework]
+    idempotency: "spec is a pure function of the connector implementation; repeated calls return the same ConnectorSpecification"
+    rules: [PRT-R03, PRT-R04, FRM-R06, FRM-R10]
+  connection_check:
+    kind: http
+    producer: protocol
+    consumers: [connector-framework]
+    idempotency: "check is side-effect free; it validates config and returns succeeded or failed"
+    rules: [PRT-R05, PRT-R06, PRT-R11, FRM-R02, FRM-R09]
+  catalog_discovery:
+    kind: http
+    producer: protocol
+    consumers: [catalog]
+    idempotency: "discover reads metadata only and returns the same catalog while schemas are unchanged"
+    rules: [PRT-R07, CAT-R01, CAT-R02, CAT-R10]
+  record_sync_stream:
+    kind: queue
+    producer: protocol
+    consumers: [state, sync-modes]
+    idempotency: "records carry stream identity and state checkpoints advance only after records commit"
+    on_failure: "failed reads emit no STATE advancement; exceptions are classified config/connection/transient so the platform decides retry vs fail"
+    rules: [PRT-R08, PRT-R09, PRT-R10, STC-R04, STC-R05, STC-R06, SYM-R01]
+  cdc_replication:
+    kind: queue
+    producer: change-data-capture
+    consumers: [state]
+    idempotency: "the persisted Debezium offset lets a restarted sync resume without re-reading history"
+    on_failure: "degraded replication configurations are rejected as config errors instead of silently reading wrong data"
+    rules: [CDC-R01, CDC-R02, CDC-R05, CDC-R07, CDC-R08]
+  ssh_tunnel_routing:
+    kind: http
+    producer: connector-framework
+    consumers: [protocol]
+    idempotency: "the tunnel is per-connection setup and is torn down with the connector process"
+    rules: [FRM-R07, FRM-R08]
+external:
+- "Airbyte platform orchestrator that spawns connector processes and persists state"
+- "source and destination systems (databases, warehouses, APIs, files) reached by connectors"
+- "Debezium embedded engine used by CDC connectors"
+- "SSH bastion hosts for tunneled database connections"
+structure:                   # main folders/files (optional)
+- "airbyte-cdk/java: CDK framework and protocol models"
+- "airbyte-cdk/python: Python CDK"
+- "airbyte-integrations/connectors: per-connector source/destination implementations"

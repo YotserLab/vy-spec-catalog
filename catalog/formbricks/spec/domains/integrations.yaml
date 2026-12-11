@@ -1,0 +1,130 @@
+domain: integrations
+prefix: INT
+summary: Outbound data plumbing - webhook subscriptions, signed and re-validated delivery with SSRF protections, pipeline consumers and third-party integrations.
+patterns: [strategy, embedded-queue, adapter]
+pattern_details:
+  strategy:
+    roles:
+      context: handleIntegrations
+      strategy: integration.type
+      impls: [airtable writeData, googleSheet writeData, notion writeData, slack writeDataToSlack]
+    evidence: ["apps/web/modules/response-pipeline/lib/handle-integrations.ts", "apps/web/lib/airtable/service.ts", "apps/web/lib/googleSheet/service.ts", "apps/web/lib/notion/service.ts", "apps/web/lib/slack/service.ts"]
+    note: "each integration type has its own writer invoked from the response pipeline"
+  embedded-queue:
+    roles:
+      queue: webhook delivery jobs
+      worker: process-webhook-delivery-job
+    evidence: ["apps/web/modules/response-pipeline/lib/process-webhook-delivery-job.ts", "packages/jobs/src/queue.ts"]
+    note: "webhook deliveries are enqueued per subscription and retried by the job runtime"
+  adapter:
+    roles:
+      adapter: sendSignedWebhookRequest
+      adaptee: webhook receiver URL
+      target: Standard Webhooks signed HTTP POST
+    evidence: ["apps/web/modules/integrations/webhooks/lib/send-signed-webhook.ts", "apps/web/lib/utils/validate-webhook-url.ts"]
+    note: "delivery re-validates the URL against CIDR blocks and pins DNS resolution at send time; consumers and third-party integrations."
+entities:
+  Webhook:
+  - id
+  - name
+  - url
+  - source
+  - triggers
+  - surveyIds
+  - secret
+  - createdAt
+  Integration:
+  - id
+  - type
+  - config
+  - workspaceId
+  Pipeline:
+  - id
+  - workspaceId
+  - type
+  - channelId
+  - channelName
+  - enabled
+  - events
+  - config
+  - campaigns
+  - createdBy
+states: 'na: webhooks and integrations are configuration resources without a status lifecycle; delivery retries are
+  transient'
+permissions:
+  manager:
+  - manage_webhook
+  - manage_integration
+  - manage_pipeline
+  member:
+  - read_integrations_in_granted_workspace
+  api_client:
+  - manage_webhook
+  - manage_integration
+rules:
+  INT-R01: A webhook subscribes to triggers responseCreated, responseUpdated or responseFinished, may filter to a set of
+    surveys, and a test trigger validates connectivity on demand.
+  INT-R02: Webhook delivery fetches only http or https URLs; credentials or userinfo in the URL are rejected at delivery time.
+  INT-R03: The delivery request re-validates the URL against a CIDR block list covering private, link-local, reserved, NAT64,
+    Teredo and 6to4 ranges plus IPv4-mapped forms, and allows no redirects.
+  INT-R04: Delivery resolves DNS once and pins a dispatcher to the resolved public addresses so a second resolution cannot
+    rebind to an internal IP, with the hostname kept for TLS.
+  INT-R05: Deliveries follow the Standard Webhooks scheme with an id, timestamp and secret-computed signature the consumer
+    verifies.
+  INT-R06: Pipeline consumers process responseCreated and responseFinished events per workspace; an enabled pipeline posts to
+    its configured channel, and the outbox is processed by at least one worker.
+  INT-R07: An integration type is one of googleSheets, notion, airtable or slack, holds OAuth config and is unique per
+    workspace and type.
+  INT-R08: A finishing response creates or completes a feedback record so downstream integrations see one record per finished
+    response.
+  INT-R09: The response pipeline is a durable five-step sequence - persist, notify, contact enrichment, integrations and final
+    completion - so an interrupted run resumes from its last step.
+  INT-R10: Delivery failures, DNS blocks and unknown-host errors are surfaced as typed delivery errors so a consumer can tell a
+    refused endpoint from a transient failure.
+use_cases:
+  INT-UC01:
+    priority: P1
+    story: Member subscribes a webhook to finished responses
+    rules:
+    - INT-R01
+    - INT-R05
+    acceptance:
+    - Given a webhook for responseFinished on survey S, when a response on S finishes, then a signed delivery is attempted
+    - Given a webhook filtered to survey S, when a response on another survey finishes, then no delivery is attempted
+  INT-UC02:
+    priority: P1
+    story: Malicious webhook targets are refused
+    rules:
+    - INT-R02
+    - INT-R03
+    - INT-R04
+    acceptance:
+    - Given a URL embedding user:pass credentials, when delivery runs, then it is refused before any request
+    - Given a URL resolving to 169.254.169.254, when delivery runs, then the metadata address is blocked
+    - Given a hostname resolving once to a public IP then to 127.0.0.1, when delivery runs, then the pinned dispatcher still
+      reaches only the first resolution's public address
+  INT-UC03:
+    priority: P2
+    story: Pipeline delivers a finished response to a channel
+    rules:
+    - INT-R06
+    - INT-R08
+    - INT-R09
+    acceptance:
+    - Given an enabled pipeline on responseFinished, when a response finishes, then the event reaches the channel
+    - Given a pipeline run interrupted mid-way, when the worker resumes, then it continues from the persisted step without
+      repeating finished ones
+  INT-UC04:
+    priority: P2
+    story: Member connects a spreadsheet integration
+    rules:
+    - INT-R07
+    acceptance:
+    - Given a googleSheets integration configured, when a response finishes, then the mapped questions are appended
+    - Given an existing slack integration, when a second slack integration is created, then the uniqueness on workspace and
+      type rejects it
+edge_cases:
+- A webhook secret rotation takes effect for signatures from the next delivery -> INT-R05
+- A redirect from an allowed URL to a blocked host never fires because redirects are disabled -> INT-R03
+- A DNS name with multiple answers is pinned to only the public answers -> INT-R04
+- An integration row already deleted between check and write is ignored idempotently -> INT-R07

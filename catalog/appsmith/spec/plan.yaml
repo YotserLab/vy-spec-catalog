@@ -1,0 +1,199 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: Java Spring Boot server (appsmith-server) with MongoDB or PostgreSQL via APPSMITH_DB_URL
+  client: React frontend (app/client) with generated API bindings
+  cache_queue: Redis for caching and background work
+  plugins: isolated plugin-executor JVM processes per plugin type
+  storage: MongoDB document store; optional object storage for assets
+decisions:
+  D01:
+    decision: "Every entity is soft-deleted via deletedAt or archived documents (NF01)."
+    because: "Internal tools need auditability and accidental-delete recovery without backup restores."
+    rejected: "Hard deletes with periodic backups only."
+    accepted_loss: "Storage grows with archived data; queries must filter deletedAt everywhere."
+    revisit_when: "Storage cost of archived entities becomes material."
+  D02:
+    decision: "Unpublished/published dual copies per application, page and action; view mode serves only published state (APP-R01, APP-R06)."
+    because: "Editing must never break running apps; publish is an atomic snapshot copy."
+    rejected: "Single live state with versioned rollback."
+    accepted_loss: "Storage doubles for app definitions and publish must copy consistently."
+    revisit_when: "Publish latency or storage overhead becomes a bottleneck."
+  D03:
+    decision: "Datasource plugins run in isolated executor processes, not in the server JVM (DS-R02, DS-R08)."
+    because: "Untrusted connector code (JDBC drivers, scripts) must not compromise the platform."
+    rejected: "In-process plugin execution for lower latency."
+    accepted_loss: "Extra process lifecycle management and IPC serialization cost."
+    revisit_when: "Plugin startup latency dominates user-perceived test-connection time."
+  D04:
+    decision: "Optimistic concurrency on page saves via stored updatedAt (NF04)."
+    because: "Concurrent editors get a conflict instead of silent overwrite."
+    rejected: "Last-write-wins or distributed locking per page."
+    accepted_loss: "Users must retry on conflict; merge UX is manual."
+    revisit_when: "Real-time collaborative editing is added to the roadmap."
+data_model:
+  Workspace:
+    fields: [name, organizationId, defaultPermissionGroups, hasEnvironments, deletedAt]
+    relations:
+      - {to: PermissionGroup, kind: one-to-many, via: defaultPermissionGroups}
+      - {to: Membership, kind: one-to-many, via: id}
+      - {to: Application, kind: one-to-many, via: id}
+      - {to: Datasource, kind: one-to-many, via: id}
+  PermissionGroup:
+    fields: [name, defaultDomainId, defaultDomainType, permissions, organizationId]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: defaultDomainId}
+      - {to: Membership, kind: one-to-many, via: id}
+      - {to: PermissionGroupAssignment, kind: one-to-many, via: id}
+  Membership:
+    fields: [userId, permissionGroupId, workspaceId]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+      - {to: PermissionGroup, kind: many-to-one, via: permissionGroupId}
+      - {to: User, kind: many-to-one, via: userId}
+  Application:
+    fields: [name, workspaceId, unpublishedApplicationDetail, publishedApplicationDetail, unpublishedAppLayout, publishedAppLayout, publishedPages, unpublishedCustomJSLibs, publishedCustomJSLibs, lastDeployedAt, deletedAt]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+      - {to: ApplicationPage, kind: one-to-many, via: publishedPages}
+      - {to: ApplicationDetail, kind: one-to-one, via: unpublishedApplicationDetail}
+      - {to: Theme, kind: one-to-one, via: unpublishedApplicationDetail}
+      - {to: Action, kind: one-to-many, via: id}
+  ApplicationPage:
+    fields: [id, name, isHidden]
+    relations:
+      - {to: Application, kind: many-to-one, via: publishedPages}
+  ApplicationDetail:
+    fields: [navigationSetting, themeSetting, appPositioning, htmlLang]
+    relations:
+      - {to: Application, kind: one-to-one, via: unpublishedApplicationDetail}
+      - {to: Theme, kind: one-to-one, via: themeSetting}
+  Theme:
+    fields: [name, colors, typography, isSystemTheme]
+    relations:
+      - {to: ApplicationDetail, kind: many-to-one, via: themeSetting}
+  Page:
+    fields: [applicationId, unpublishedPage, publishedPage]
+    relations:
+      - {to: Application, kind: many-to-one, via: applicationId}
+      - {to: PageDTO, kind: one-to-one, via: unpublishedPage}
+      - {to: Action, kind: one-to-many, via: applicationId}
+  PageDTO:
+    fields: [name, slug, customSlug, uniqueSlug, isHidden, layouts, deletedAt, dependencyMap, icon]
+    relations:
+      - {to: ExecutableDependencyEdge, kind: one-to-many, via: dependencyMap}
+      - {to: ActionDTO, kind: one-to-many, via: layouts}
+  Action:
+    fields: [applicationId, workspaceId, pluginType, pluginId, unpublishedAction, publishedAction]
+    relations:
+      - {to: Application, kind: many-to-one, via: applicationId}
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+      - {to: Plugin, kind: many-to-one, via: pluginId}
+      - {to: ActionDTO, kind: one-to-one, via: unpublishedAction}
+      - {to: ActionCollection, kind: one-to-many, via: unpublishedAction}
+  ActionDTO:
+    fields: [name, pageId, datasource, actionConfiguration, collectionId, runBehaviour, executeOnLoad, userSetOnLoad, deletedAt, fullyQualifiedName]
+    relations:
+      - {to: Action, kind: many-to-one, via: unpublishedAction}
+      - {to: Page, kind: many-to-one, via: pageId}
+      - {to: Datasource, kind: many-to-one, via: datasource}
+      - {to: ActionCollection, kind: many-to-one, via: collectionId}
+  ActionCollection:
+    fields: [name, unpublishedCollection, publishedCollection, actions]
+    relations:
+      - {to: ActionDTO, kind: one-to-many, via: actions}
+  ExecutableDependencyEdge:
+    fields: [fromId, toId, type]
+    relations:
+      - {to: PageDTO, kind: many-to-many, via: fromId}
+      - {to: ActionDTO, kind: many-to-many, via: toId}
+  Datasource:
+    fields: [name, workspaceId, pluginId, pluginName, deletedAt]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+      - {to: Plugin, kind: many-to-one, via: pluginId}
+      - {to: DatasourceStorage, kind: one-to-many, via: id}
+      - {to: DatasourceStructure, kind: one-to-many, via: datasourceId}
+      - {to: ActionDTO, kind: one-to-many, via: datasource}
+  DatasourceStorage:
+    fields: [datasourceId, environmentId, datasourceConfiguration, isValid, invalids, messages]
+    relations:
+      - {to: Datasource, kind: many-to-one, via: datasourceId}
+  Plugin:
+    fields: [id, name, type, installed, deprecated, documentation]
+    relations:
+      - {to: Datasource, kind: one-to-many, via: pluginId}
+      - {to: Action, kind: one-to-many, via: pluginId}
+  DatasourceStructure:
+    fields: [datasourceId, environmentId, structure]
+    relations:
+      - {to: Datasource, kind: many-to-one, via: datasourceId}
+  User:
+    fields: [email, username, name, state, organizationId, source, deletedAt]
+    relations:
+      - {to: Membership, kind: one-to-many, via: userId}
+      - {to: PasswordResetToken, kind: one-to-many, via: userId}
+      - {to: EmailVerificationToken, kind: one-to-many, via: userId}
+      - {to: PermissionGroupAssignment, kind: one-to-many, via: userId}
+  PasswordResetToken:
+    fields: [userId, token, expiresAt]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  EmailVerificationToken:
+    fields: [userId, token]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+  PermissionGroupAssignment:
+    fields: [userId, permissionGroupId]
+    relations:
+      - {to: User, kind: many-to-one, via: userId}
+      - {to: PermissionGroup, kind: many-to-one, via: permissionGroupId}
+contracts:
+  app_publish:
+    kind: job
+    producer: applications
+    consumers: [pages, actions]
+    idempotency: "Publish copies unpublished detail/layout/pages into published copies atomically; archived pages stay out (APP-R03, APP-R04)."
+    on_failure: "Failed publish leaves the previous published snapshot intact; view mode keeps serving it (APP-R03, PAGE-R09)."
+    rules: [APP-R03, APP-R04, APP-R05, APP-R06, PAGE-R08, ACT-R01]
+  action_execute:
+    kind: http
+    producer: actions
+    consumers: ["plugin-executor JVM processes"]
+    idempotency: "runBehaviour decides when actions run; view mode executes only publishedAction (ACT-R01, ACT-R03, ACT-R04)."
+    rules: [ACT-R03, ACT-R04, ACT-R09, ACT-R12, DS-R08]
+  datasource_lifecycle:
+    kind: http
+    producer: datasources
+    consumers: ["plugin-executor JVM processes", actions]
+    idempotency: "Delete is blocked while actions reference the datasource; test-connection results are cached per environment (DS-R05, DS-R10)."
+    rules: [DS-R03, DS-R05, DS-R08, DS-R09, DS-R10, DS-R11]
+  acl_enforcement:
+    kind: screen
+    producer: users-access
+    consumers: [workspaces, applications]
+    idempotency: "Every mutating read checks the caller permission group before touching data (WS-R03, USR-R08, NF02)."
+    rules: [WS-R03, WS-R04, WS-R05, WS-R07, USR-R07, USR-R08]
+  workspace_invite:
+    kind: http
+    producer: workspaces
+    consumers: [users-access, "SMTP email provider"]
+    idempotency: "Invitation assigns a permission group matching the chosen role; last admin cannot leave (WS-R06, WS-R07, USR-R07)."
+    rules: [WS-R06, WS-R07, USR-R07]
+  optimistic_page_save:
+    kind: http
+    producer: pages
+    consumers: [applications]
+    idempotency: "Unpublished save succeeds only when stored updatedAt matches the client expectation (PAGE-R07, NF04)."
+    rules: [PAGE-R01, PAGE-R05, PAGE-R07, PAGE-R09]
+external:
+  - "MongoDB or PostgreSQL document store (APPSMITH_DB_URL)"
+  - "Redis cache and queue"
+  - "plugin-executor JVM processes"
+  - "SMTP email provider"
+  - "OAuth/OIDC identity providers"
+  - "S3-compatible object storage for assets"
+  - "Git repositories for app git-sync"
+structure:
+  app/server: "Spring Boot server modules: appsmith-server, appsmith-git, appsmith-plugins, appsmith-interfaces"
+  app/client: "React frontend for the builder and published apps"
+  app/server/mongo-seed: "Mongo seed data for default plugins and themes"

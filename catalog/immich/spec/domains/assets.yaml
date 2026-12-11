@@ -1,0 +1,103 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+domain: assets
+prefix: AST
+summary: "Asset lifecycle: upload, metadata extraction, checksums/deduplication, trash and restore, permanent deletion and file organization."
+patterns: [state-machine, soft-delete, repository]
+pattern_details:
+  state-machine:
+    roles:
+      context: Asset
+      states: [active, trashed, deleted]
+      guard: deletedAt
+    evidence: ["server/src/enum.ts", "server/src/schema/tables/asset.table.ts", "server/src/services/trash.service.ts"]
+    note: "AssetStatus tri-state drives trash retention; permanent deletion is a separate queued job"
+  soft-delete:
+    roles:
+      flag: deletedAt
+      entities: [Asset, AssetFile]
+    evidence: ["server/src/schema/tables/asset.table.ts", "server/src/repositories/trash.repository.ts"]
+    note: "trash keeps rows with deletedAt set; queries filter live assets"
+  repository:
+    roles:
+      repository: [AssetRepository, TrashRepository, AssetFileRepository]
+      base: Kysely<DB>
+    evidence: ["server/src/repositories/asset.repository.ts", "server/src/repositories/trash.repository.ts", "server/src/repositories/asset-file.repository.ts"]
+    note: "asset, trash and file persistence go through dedicated Kysely repositories"
+
+entities:
+  Asset:
+    - owner_id
+    - type
+    - status
+    - device_id
+    - device_asset_id
+    - file_created_at
+    - local_date_time
+    - duration
+    - checksum
+    - original_path
+    - resized_path
+  AssetFile:
+    - type
+    - path
+    - size
+  AssetJobStatus:
+    - smart_search
+    - ocr
+    - duplicate_detection
+    - faces
+states:
+  Asset: "absent -> active -> trashed -> deleted"
+permissions:
+  user: [create, read_own, update_own, trash_own, restore_own, delete_own, share]
+  admin: [read_all, delete_any]
+  partner: [read_shared, download_shared]
+  shared_guest: [read_linked, upload_linked, download_linked]
+rules:
+  AST-R01: An asset has type image or video and is owned by exactly one user; only the owner (or admin) may mutate or delete it.
+  AST-R02: Upload creates the asset in a pending state with file bytes stored under the upload storage folder; metadata jobs enrich it asynchronously.
+  AST-R03: Each file is identified by checksum and file type (original, resized, preview, thumbnail); duplicate checksums may coexist as separate assets.
+  AST-R04: Device-scoped upload uses deviceId plus deviceAssetId for idempotency so retried mobile uploads do not create duplicates.
+  AST-R05: Moving an asset to trash sets status trashed and records deletedAt; trashed assets are excluded from normal listings.
+  AST-R06: Restore returns a trashed asset to active status and clears the trash timestamp.
+  AST-R07: Trashed assets older than the configured trash retention window are automatically queued for permanent deletion.
+  AST-R08: "Permanent deletion is asynchronous: the asset status becomes deleted, files are removed from storage by a background job and audit rows remain."
+  AST-R09: Batch operations (trash, restore, delete) apply atomically per asset and report per-item results for large requests.
+  AST-R10: Asset metadata such as EXIF, location, duration and embedded preview is extracted by background jobs, never synchronously during upload.
+  AST-R11: Asset visibility to non-owners comes only through albums, partners or shared links; there is no public asset URL.
+  AST-R12: Download of original or resized files requires the asset.download permission resolved through the same ACL as viewing.
+  AST-R13: Asset edit history (non-destructive edits like rotation or crop) is stored as separate edit records with generated preview files.
+  AST-R14: Usage statistics such as asset count, storage size and timeline counts are computed per user for quota display.
+  AST-R15: Stack and album membership are separate associations; removing an asset from an album never changes its ownership or status.
+use_cases:
+  AST-UC01:
+    priority: P1
+    story: User uploads a photo and it becomes searchable after background processing
+    rules: [AST-R02, AST-R10]
+    acceptance:
+      - "Given an upload request with file bytes, when accepted, then the asset exists pending and a processing job is queued"
+      - "Given processing completes, when the user lists assets, then metadata such as date and dimensions is populated"
+  AST-UC02:
+    priority: P1
+    story: User trashes and restores an asset within the retention window
+    rules: [AST-R05, AST-R06, AST-R07]
+    acceptance:
+      - "Given an active asset, when trashed then restored before expiry, then it returns to active and remains listed"
+      - "Given an asset trashed longer than the configured window, when the cleanup job runs, then it is permanently deleted"
+  AST-UC03:
+    priority: P2
+    story: Mobile client retries an interrupted upload idempotently
+    rules: [AST-R04]
+    acceptance:
+      - "Given a deviceAssetId already uploaded, when the client retries with the same id, then the existing asset is returned without duplication"
+  AST-UC04:
+    priority: P2
+    story: User deletes assets permanently
+    rules: [AST-R08, AST-R09]
+    acceptance:
+      - "Given trashed assets, when the user confirms permanent deletion, then each asset transitions to deleted and files are cleaned asynchronously"
+edge_cases:
+  - "Upload interrupted midway -> AST-R04"
+  - "Trash window configured to zero days -> AST-R07"
+  - "Batch delete mixes owned and non-owned ids -> AST-R01"
+  - "Checksum collision across different users -> AST-R03"

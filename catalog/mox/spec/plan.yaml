@@ -1,0 +1,136 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language_runtime: Go
+  datastore: SQLite config database plus per-account storage directories
+  protocols: SMTP, IMAP, webmail and admin web UI on one listener set
+  delivery: in-process outbound queue with retries, DSN and suppression list
+  deployment: single binary via systemd unit or Docker container
+decisions:
+  D01:
+    decision: single Go binary serves SMTP, IMAP, webmail and admin UI
+    because: upstream mox is designed as one self-contained server on a single host, matching the constraints.infra_allowed single-VPS model
+    rejected: split per-protocol services behind a load balancer
+    accepted_loss: one instance cannot horizontally scale beyond account sharding
+    revisit_when: deployment must span multiple nodes or exceed single-host throughput
+  D02:
+    decision: per-account isolated directories each with its own database and message files
+    because: NF01 requires account isolation and makes quota, scanning and backup boundaries trivial
+    rejected: shared schema with account_id columns on every table
+    accepted_loss: higher disk overhead and no cross-account queries
+    revisit_when: account counts or IO patterns make per-account directories a bottleneck
+  D03:
+    decision: in-process outbound queue with retry classification, DSN and suppression list
+    because: reliability must not depend on an external broker, which constraints.infra_forbidden rules out
+    rejected: delegating delivery to an external message broker
+    accepted_loss: queued state lives only on the host disk
+    revisit_when: multi-node outbound delivery or broker-grade durability is required
+  D04:
+    decision: DKIM signing inside the submission path with per-domain selectors
+    because: DKM-R01 to DKM-R08 require signing at SMTP submission with DNS-facing parameters per domain
+    rejected: a separate signing service or milter
+    accepted_loss: signing failures degrade to logged errors instead of rejects
+    revisit_when: DMARC enforcement demands stricter failure handling
+
+data_model:
+  Domain:
+    fields: [name, disabled, localpart_catchall_separator, localpart_case_sensitive, dkim, dmarc, routes]
+    relations:
+      - {to: DKIMConfig, kind: one-to-one, via: dkim}
+  Account:
+    fields: [name, domain, full_name, description, destinations, login_disabled, quota_message_size, no_custom_password, max_outgoing_messages_per_day, max_first_time_recipients_per_day]
+    relations:
+      - {to: Domain, kind: many-to-one, via: domain}
+      - {to: Destination, kind: one-to-many, via: destinations}
+  Destination:
+    fields: [address, mailbox, rulesets, smtp_error, full_name, message_auth_required_smtp_error]
+    relations:
+      - {to: Mailbox, kind: many-to-one, via: mailbox}
+      - {to: Ruleset, kind: one-to-many, via: rulesets}
+  LoginSession:
+    fields: [account_name, login_address, expires]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_name}
+  Alias:
+    fields: [address, member_addresses, post_public, list_members, allow_msg_from, domain]
+    relations:
+      - {to: Domain, kind: many-to-one, via: domain}
+      - {to: Account, kind: many-to-many, via: member_addresses}
+  DKIMConfig:
+    fields: [selectors, sign]
+    relations:
+      - {to: Selector, kind: one-to-many, via: selectors}
+  Selector:
+    fields: [name, hash, canonicalization, headers, expiration, private_key_file, algorithm]
+  QueueMessage:
+    fields: [id, sender_account, recipients, next_attempt, attempts, base_id]
+    relations:
+      - {to: Account, kind: many-to-one, via: sender_account}
+      - {to: Destination, kind: many-to-many, via: recipients}
+  RetiredMessage:
+    fields: [event, delivered, keep_until]
+  Suppression:
+    fields: [address, account]
+    relations:
+      - {to: Account, kind: many-to-one, via: account}
+  OutgoingWebhook:
+    fields: [url, events, authorization]
+  Ruleset:
+    fields: [smtp_mail_from_regexp, msg_from_regexp, verified_domain, headers_regexp, is_forward, list_allow_domain, accept_rejects_to_mailbox, mailbox]
+    relations:
+      - {to: Mailbox, kind: many-to-one, via: mailbox}
+  Mailbox:
+    fields: [id, name, parent_id, uid_validity, uid_next, special_use, keywords, counts]
+    relations:
+      - {to: Mailbox, kind: many-to-one, via: parent_id}
+  Message:
+    fields: [id, mailbox_id, uid, flags, size, parse_version, expunged]
+    relations:
+      - {to: Mailbox, kind: many-to-one, via: mailbox_id}
+  Annotation:
+    fields: [mailbox_id, key, value]
+    relations:
+      - {to: Mailbox, kind: many-to-one, via: mailbox_id}
+  DiskUsage:
+    fields: [message_size]
+
+contracts:
+  submission_api:
+    kind: http
+    producer: api_client
+    consumers: [accounts, queue]
+    idempotency: "na: SMTP submission has no idempotency key; duplicates are detected by content and queue BaseID grouping"
+    rules: [ACC-R05, ACC-R11, QUE-R02]
+  inbound_delivery:
+    kind: event
+    producer: remote_mta
+    consumers: [rulesets, storage]
+    idempotency: deliveries are idempotent per message and mailbox UID
+    on_failure: temporary SMTP errors ask the sending server to retry later per RUL-R04
+    rules: [RUL-R01, RUL-R02, RUL-R04, RUL-R05, ACC-R02]
+  outbound_queue:
+    kind: queue
+    producer: queue
+    consumers: [remote_mta]
+    idempotency: BaseID groups one logical message across recipients in a single transaction per QUE-R10
+    on_failure: permanent failures generate a DSN to the sender and repeated failures populate the suppression list per QUE-R05 and QUE-R09
+    rules: [QUE-R01, QUE-R02, QUE-R03, QUE-R04, QUE-R05, QUE-R08, QUE-R10]
+  webhook_events:
+    kind: event
+    producer: queue
+    consumers: [api_client]
+    idempotency: each event is emitted once per queue state transition per QUE-R07
+    on_failure: failed webhook calls are retried by the queue delivery machinery
+    rules: [QUE-R07, QUE-R08]
+  webmail_screen:
+    kind: screen
+    producer: accounts
+    consumers: [account_user]
+    rules: [ACC-R04, ACC-R05, ACC-R09]
+
+external: [remote_mta, api_client, mail_admin, account_user]
+structure:
+  - config/ (mox.conf TOML, domains, accounts, DKIM keys)
+  - smtp/, imap/, http/ (protocol servers and webmail/admin UI)
+  - queue/ (delivery queue, routing, DSN, suppression, webhooks)
+  - dkim/, dmarc/ (signing and verification)
+  - storage/ (per-account mailbox and message store)

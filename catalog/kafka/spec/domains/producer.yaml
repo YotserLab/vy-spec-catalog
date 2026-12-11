@@ -1,0 +1,117 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: producer
+prefix: PROD
+summary: "Producer client behavior: record batching and partitioning, acknowledgements, idempotent and transactional writes, retries and buffering."
+patterns: [strategy, state-machine, embedded-queue, observer]
+pattern_details:
+  strategy:
+    roles:
+      context: KafkaProducer
+      strategy: Partitioner
+      impls: [BuiltInPartitioner, RoundRobinPartitioner]
+    evidence: ["clients/src/main/java/org/apache/kafka/clients/producer/Partitioner.java", "clients/src/main/java/org/apache/kafka/clients/producer/internals/BuiltInPartitioner.java"]
+    note: "partitioner implementation plugged via partitioner.class; BuiltInPartitioner does sticky partitioning for keyless records"
+  state-machine:
+    roles:
+      entity: TransactionManager
+      states: [UNINITIALIZED, INITIALIZING, READY, IN_TRANSACTION, COMMITTING_TRANSACTION, ABORTING_TRANSACTION, ABORTABLE_ERROR, FATAL_ERROR]
+      guards: [isTransitionValid]
+    evidence: ["clients/src/main/java/org/apache/kafka/clients/producer/internals/TransactionManager.java"]
+    note: "idempotent and transactional producer lifecycle is an enum state machine where invalid transitions throw IllegalStateException"
+  embedded-queue:
+    roles:
+      queue: RecordAccumulator
+      worker: Sender
+      jobs: [ProducerBatch]
+    evidence: ["clients/src/main/java/org/apache/kafka/clients/producer/internals/RecordAccumulator.java", "clients/src/main/java/org/apache/kafka/clients/producer/internals/Sender.java"]
+    note: "send() buffers records into per-partition batches drained by the background Sender io thread"
+  observer:
+    roles:
+      subject: [KafkaProducer, Sender]
+      listeners: [ProducerInterceptor, ProducerInterceptors, Callback]
+    evidence: ["clients/src/main/java/org/apache/kafka/clients/producer/ProducerInterceptor.java", "clients/src/main/java/org/apache/kafka/clients/producer/internals/ProducerInterceptors.java"]
+    note: "interceptors run onSend/onAcknowledgement hooks and send completion fires registered Callbacks"
+entities:                   # Entity: [fields]
+  ProducerRecord:
+  - topic
+  - partition
+  - key
+  - value
+  - headers
+  - timestamp
+  RecordBatch:
+  - partition
+  - base_sequence
+  - records
+  ProducerState:
+  - producer_id
+  - epoch
+  - in_flight
+  DeliveryResult:
+  - offset
+  - timestamp
+  - exception
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  ProducerRecord: "buffered -> sending -> acknowledged | failed | expired"
+  ProducerState: "active -> fenced | closed"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  producer_app:
+  - produce
+  - idempotent_write
+  - transactional_write
+rules:
+  PROD-R01: Records are grouped by topic-partition and batched up to batch.size default 16384 bytes before being sent.
+  PROD-R02: linger.ms default 5 waits briefly to accumulate a fuller batch, trading latency for throughput.
+  PROD-R03: Without a key the default partitioner uses sticky partitioning so consecutive records prefer the same partition within a batch window.
+  PROD-R04: With a key the partition is chosen by hashing the key, giving per-key ordering and spread across partitions.
+  PROD-R05: acks defaults to all, so the broker waits for the full ISR before acknowledging the produce request.
+  PROD-R06: Idempotence is enabled by default, assigning each producer a unique producer id and epoch plus per-partition sequence numbers for deduplication.
+  PROD-R07: Idempotent production requires max.in.flight.requests.per.connection of at most 5 so the broker can retain enough batches to dedupe retries.
+  PROD-R08: Failed sends are retried up to retries default Integer.MAX_VALUE bounded by delivery.timeout.ms default 120000 ms; expired records fail with a timeout.
+  PROD-R09: Records exceeding the broker message.max.bytes limit are rejected and the failure is reported to the producer callback.
+  PROD-R10: A transactional producer binds writes to a transactional.id; commit publishes records atomically while abort discards them.
+  PROD-R11: The producer buffer holds at most buffer.memory default 33554432 bytes; when full, send blocks up to max.block.ms before timing out.
+  PROD-R12: Metadata refresh failures retry with backoff starting at retry.backoff.ms and capped at retry.backoff.max.ms.
+  PROD-R13: send returns before broker acknowledgment; delivery outcome arrives asynchronously via callback or future.
+  PROD-R14: compression.type (default none) selects the codec applied per record batch before transmission.
+  PROD-R15: max.request.size default 1048576 bytes bounds the size of a single produce request.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  PROD-UC01:
+    priority: P1
+    story: Application publishes records to a topic reliably
+    rules: [PROD-R01, PROD-R02, PROD-R05, PROD-R13]
+    acceptance:
+    - "Given records sent in quick succession, when linger.ms elapses or batch.size fills, then one produce request carries the batch"
+    - "Given acks all, when only the leader has the record, then the send is not acknowledged until the ISR replicates it"
+  PROD-UC02:
+    priority: P1
+    story: Keyed records keep per-key ordering on one partition
+    rules: [PROD-R03, PROD-R04]
+    acceptance:
+    - "Given the same key produced twice, when metadata shows N partitions, then both records land on the same partition"
+    - "Given records without keys, when sent within one batch window, then they prefer a sticky partition before spreading"
+  PROD-UC03:
+    priority: P1
+    story: Retried delivery does not duplicate records
+    rules: [PROD-R06, PROD-R07, PROD-R08]
+    acceptance:
+    - "Given a retried batch with the same producer id and sequence, when the broker already stored it, then the duplicate is dropped"
+    - "Given delivery.timeout.ms exceeded, when retries remain, then the record fails with a timeout error"
+  PROD-UC04:
+    priority: P2
+    story: Transactional producer commits or aborts atomically
+    rules: [PROD-R10]
+    acceptance:
+    - "Given records sent inside a transaction, when commit is called, then all records become visible atomically"
+    - "Given abort, when the transaction ends, then its records are never visible to consumers"
+  PROD-UC05:
+    priority: P3
+    story: Producer survives broker metadata churn
+    rules: [PROD-R12]
+    acceptance:
+    - "Given a stale metadata cache, when a produce hits an unknown leader, then the producer refreshes metadata with backoff and retries"
+edge_cases:
+- "Record larger than message.max.bytes -> PROD-R09"
+- "Buffer full under sustained load -> PROD-R11"
+- "Two producers sharing a transactional.id -> PROD-R10"

@@ -1,0 +1,89 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: buckets
+prefix: BKT
+summary: Bucket lifecycle and bucket-level configuration (versioning, lifecycle, quotas, replication, notifications) in an S3-compatible object store.
+patterns: [composite]
+pattern_details:
+  composite:
+    roles:
+      component: lifecycle.Filter
+      composite: lifecycle.And
+      leaf: [lifecycle.Prefix, lifecycle.Tag]
+    evidence: ["internal/bucket/lifecycle/filter.go", "internal/bucket/lifecycle/and.go", "internal/bucket/lifecycle/rule.go", "internal/bucket/lifecycle/evaluator.go"]
+    note: "lifecycle rules nest Filter/And/Prefix/Tag nodes recursively to match objects before applying actions"
+entities:                   # Entity: [fields]
+  Bucket: [name, region, createdAt, versioning, objectLock, quota]
+  BucketVersioning: [bucket, status, prefixRules]
+  LifecycleRule: [id, prefix, enabled, expiration, noncurrentVersionExpiration, transitions, deleteMarkerExpiration]
+  ReplicationRule: [id, prefix, destination, status, existingObjectReplication]
+  BucketNotification: [bucket, targetType, targetEndpoint, events]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Bucket: "active -> deleted"
+  BucketVersioning: "Suspended -> Enabled ; Enabled -> Suspended"
+  ReplicationRule: "Enabled -> Disabled | Paused"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  root_admin: [create_bucket, delete_bucket, put_bucket_policy, put_versioning, put_lifecycle, put_replication, put_quota, put_notification]
+  iam_user: [create_bucket, delete_bucket, put_bucket_policy, put_versioning, put_lifecycle, put_replication, put_quota, put_notification]
+  service_account: [create_bucket, delete_bucket, put_bucket_policy, put_versioning, put_lifecycle, put_replication, put_quota, put_notification]
+  anonymous: [list_buckets, get_bucket_location]
+rules:
+  BKT-R01: Bucket names must be 3-63 characters of lowercase letters, digits, dots and hyphens split into labels that never start or end with a hyphen, and must not look like an IPv4 address.
+  BKT-R02: The bucket namespace is shared across the whole deployment, so a taken name is rejected for every other principal regardless of ownership.
+  BKT-R03: DeleteBucket succeeds only when the bucket contains no objects and no versions or delete markers; a non-empty bucket is rejected with BucketNotEmpty.
+  BKT-R04: Creating an already-existing bucket owned by the same deployment is idempotent (success without change) while names reserved elsewhere are rejected.
+  BKT-R05: Bucket configuration documents (policy, versioning, lifecycle, notification, replication) are stored as per-bucket metadata and rejected when the bucket does not exist.
+  BKT-R06: A bucket policy document is limited to 20 KiB, requires a non-empty Version field, and malformed content is rejected with 400 MalformedPolicy or PolicyInvalidVersion.
+  BKT-R07: Versioning configuration accepts only Enabled or Suspended status and its payload is capped at 1 MiB.
+  BKT-R08: Suspending bucket versioning is rejected with InvalidBucketState when site replication is enabled on the site, when object lock is configured on the bucket, or when a replication configuration exists.
+  BKT-R09: Lifecycle rules expire current objects after N days, expire noncurrent versions separately, transition objects to colder storage tiers, and optionally remove delete markers once all versions expired.
+  BKT-R10: Lifecycle ExpiredObjectAllVersions deletes every version of matching objects, while ExpiredObjectDeleteMarker removes only the delete marker when no current version remains.
+  BKT-R11: A bucket quota caps total stored bytes and rejects writes that would exceed it.
+  BKT-R12: Bucket-level notification rules subscribe a target (Kafka, NATS, webhook, AMQP, MQTT) to selected object event types such as created, removed and tagging.
+  BKT-R13: Bucket metadata changes made through the S3 API (policy, versioning) are propagated to peer sites when site replication is enabled.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  BKT-UC01:
+    priority: P1
+    story: Admin creates a bucket and stores objects in it
+    rules: [BKT-R01, BKT-R02, BKT-R04, BKT-R05]
+    acceptance:
+      - "Given a valid unused name, when CreateBucket is called, then the bucket is created and objects can be PUT into it"
+      - "Given a name already used by another tenant, when CreateBucket is called, then it is rejected because the namespace is shared"
+  BKT-UC02:
+    priority: P1
+    story: Admin deletes an empty bucket
+    rules: [BKT-R03]
+    acceptance:
+      - "Given a bucket containing one object version, when DeleteBucket is called, then it fails with BucketNotEmpty"
+  BKT-UC03:
+    priority: P1
+    story: Admin enables versioning then suspends it under allowed conditions
+    rules: [BKT-R07, BKT-R08]
+    acceptance:
+      - "Given a plain bucket, when versioning is set to Suspended, then the change succeeds"
+      - "Given object lock enabled on the bucket, when versioning is suspended, then InvalidBucketState is returned"
+  BKT-UC04:
+    priority: P2
+    story: Admin configures a lifecycle rule expiring old objects and noncurrent versions
+    rules: [BKT-R09, BKT-R10]
+    acceptance:
+      - "Given a lifecycle rule with expiration of 30 days, when objects age past 30 days, then they are expired by the ILM service"
+      - "Given ExpiredObjectAllVersions set, when the rule fires, then every version of matching objects is removed"
+  BKT-UC05:
+    priority: P2
+    story: Admin attaches a bucket policy under size and schema constraints
+    rules: [BKT-R05, BKT-R06]
+    acceptance:
+      - "Given a policy of 25 KiB, when PutBucketPolicy is called, then it is rejected with PolicyTooLarge"
+      - "Given a policy missing Version, when PutBucketPolicy is called, then it is rejected with PolicyInvalidVersion"
+  BKT-UC06:
+    priority: P3
+    story: Admin sets a bucket quota and a notification target
+    rules: [BKT-R11, BKT-R12]
+    acceptance:
+      - "Given quota of 1 GiB and 900 MiB stored, when a 200 MiB object is PUT, then it is rejected"
+edge_cases:                 # "situation -> BKT-R01" (each one points to a rule)
+  - "DeleteBucket called on bucket holding only delete markers -> BKT-R03"
+  - "Suspend versioning on bucket with replication config present -> BKT-R08"
+  - "Bucket name resembling an IPv4 address like 192.168.0.1 -> BKT-R01"
+  - "Bucket config written before bucket exists -> BKT-R05"

@@ -1,0 +1,75 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+domain: ingest
+prefix: ING
+summary: Public GraphQL ingestion pipeline that receives telemetry from SDKs, enqueues it on Kafka and persists sessions, errors, logs, metrics and traces.
+patterns: [ports-and-adapters]
+pattern_details:
+  ports-and-adapters:
+    roles:
+      port: kafka_queue.MessageQueue
+      adapter: KafkaMessageQueue
+      test_adapter: MockMessageQueue
+    evidence: ["backend/kafka-queue/kafkaqueue.go", "backend/kafka-queue/types.go"]
+    note: "ingestion and workers talk to a message-queue port; Kafka is one adapter, a mock serves tests"
+entities:
+  TelemetryPayload: [id, projectId, sessionSecureId, type, compressed, storageKey, processedAt]
+  ReplayEvent: [id, sessionId, type, timestamp, data]
+  ErrorObject: [id, projectId, sessionSecureId, event, type, url, source, stackTrace, timestamp, environment, serviceName, fingerprint]
+  MetricPoint: [id, projectId, sessionSecureId, name, value, timestamp, tags, traceId]
+  LogRecord: [id, projectId, sessionSecureId, body, level, timestamp, traceId]
+states:
+  TelemetryPayload: "received -> queued -> processed | dropped"
+  ErrorObject: "received -> grouped -> stored"
+permissions:
+  sdk_client: [initialize_session, push_events, push_errors, push_logs, push_metrics, identify_session, add_feedback]
+rules:
+  ING-R01: Session initialization submits an async job and marks the session pending until a worker creates it.
+  ING-R02: When the workspace session quota is exceeded, session initialization returns a billing quota error to the SDK.
+  ING-R03: Replay events and resources arrive compressed and are queued for a worker to decompress and store.
+  ING-R04: Payloads that exceed a size threshold are moved to object storage and only a reference is kept.
+  ING-R05: Backend errors submitted without a session are still ingested and associated to the project by service and environment.
+  ING-R06: Metrics carry optional trace and span identifiers so they can be correlated with traces.
+  ING-R07: A beacon payload indicates the page is unloading; a subsequent non-beacon payload clears the beacon marker.
+  ING-R08: Session data resumed after worker processing is tracked so replays can stitch pre- and post-processing events.
+  ING-R09: Privacy flags sent at initialization (strict privacy, privacy setting, network recording domains) are stored on the session before events are recorded.
+  ING-R10: Identify session links an anonymous session to a user identifier and user object, optionally backfilling earlier events.
+  ING-R11: Client-side sampling configuration fetched at initialization is returned to the SDK in the initialize response.
+  ING-R12: Payloads matching project exclusion queries, sampling decisions or rate limits are dropped before persistence.
+  ING-R13: Errors that match project error filters or excluded JSON paths are discarded at ingestion.
+  ING-R14: Rage click events are derived from replay click events using the project's window, radius and count thresholds.
+use_cases:
+  ING-UC01:
+    priority: P1
+    story: SDK initializes a session and receives sampling config
+    rules: [ING-R01, ING-R11, ING-R02]
+    acceptance:
+      - "Given a valid project verbose id, when initializeSession is called, then a pending session is created and sampling config is returned"
+      - "Given the workspace exceeded its session quota, when initializeSession is called, then a BillingQuotaExceeded error is returned"
+  ING-UC02:
+    priority: P1
+    story: SDK pushes compressed replay events for a session
+    rules: [ING-R03, ING-R04]
+    acceptance:
+      - "Given an initialized session, when pushSessionEvents sends compressed data, then events are queued and later stored against the session"
+  ING-UC03:
+    priority: P1
+    story: Backend service submits errors without browser session
+    rules: [ING-R05, ING-R13]
+    acceptance:
+      - "Given a backend error payload with service name and environment, when pushBackendPayload is called, then the error is stored under the project"
+  ING-UC04:
+    priority: P2
+    story: End user is identified mid-session
+    rules: [ING-R10]
+    acceptance:
+      - "Given an anonymous session, when identifySession provides a user identifier, then the session is linked to that user"
+  ING-UC05:
+    priority: P2
+    story: Session unloads via beacon and later resumes
+    rules: [ING-R07, ING-R08]
+    acceptance:
+      - "Given a beacon payload received, when a normal payload arrives later, then the beacon marker is cleared and events continue"
+edge_cases:
+  - "workspace over session quota -> ING-R02"
+  - "payload too large for inline storage -> ING-R04"
+  - "error matching project exclusion filter -> ING-R13"

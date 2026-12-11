@@ -1,0 +1,106 @@
+domain: evaluation
+prefix: EVL
+summary: 'Deterministic flag evaluation engine: flag resolution, ordered segment matching, constraint evaluation, CRC32 bucketing and batch evaluation.'
+patterns: [strategy]
+pattern_details:
+  strategy:
+    roles:
+      context: Constraint
+      strategy: conditions.Expr
+      impls: [EQ, NEQ, LT, LTE, GT, GTE, EREG, NEREG, IN, NOTIN, CONTAINS, NOTCONTAINS]
+    evidence: ["pkg/entity/constraint.go", "pkg/handler/eval.go"]
+    note: "OperatorToExprMap maps operator names to expression syntax parsed into interchangeable conditions.Expr trees evaluated per segment via conditions.Evaluate"
+entities:
+  EvalContext:
+  - entity_id
+  - entity_type
+  - entity_context
+  - enable_debug
+  - flag_id
+  - flag_key
+  - flag_tags
+  - flag_tags_operator
+  EvalResult:
+  - flag_id
+  - flag_key
+  - flag_snapshot_id
+  - segment_id
+  - variant_id
+  - variant_key
+  - variant_attachment
+  - flag_tags
+  - timestamp
+  - record_source
+  - data_records_enabled
+  - eval_debug_log
+states:
+  EvalResult: evaluated -> variant_assigned | blank_assigned -> recorded
+permissions:
+  api_client:
+  - evaluate_flag
+  - evaluate_batch
+  - evaluate_by_tags
+  operator:
+  - evaluate_with_debug
+rules:
+  EVL-R01: Evaluation resolves the flag by numeric flagID first and falls back to flagKey against the eval cache; a missing or deleted flag returns a blank result with a not-found debug message and no recorded row.
+  EVL-R02: A disabled flag or a flag with zero segments returns HTTP 200 with an empty variantKey without evaluating segments.
+  EVL-R03: Segments are tried in rank order; the first segment whose constraints match, or that has no constraints, claims the entity and stops evaluation.
+  EVL-R04: When a segment has constraints but entityContext is absent or not a map, when constraint evaluation errors, or when constraints do not match, evaluation proceeds to the next segment.
+  EVL-R05: A matched segment whose rollout or distribution yields no variant returns an empty variantKey and evaluation stops; later segments are never tried.
+  EVL-R06: An empty entityID is replaced by a randomly generated randomly_generated_* identifier before bucketing, making that evaluation non-sticky.
+  EVL-R07: Variant selection buckets entityID with CRC32 over 1000 buckets salted by the flag ID, so the same entity always lands on the same variant for a given flag.
+  EVL-R08: Within a matched segment, rollout_percent first decides whether the entity enters the rollout; survivors are then assigned by walking the accumulated distribution percents.
+  EVL-R09: flagTags with operator ANY (the default) evaluates every flag carrying at least one listed tag; operator ALL requires flags carrying every listed tag.
+  EVL-R10: Batch evaluation accepts flagIDs, flagKeys and flagTags, deduplicates repeated flag IDs and keys, and rejects the request when entities times flags exceeds the configured batch size limit.
+  EVL-R11: Per-segment debug logs are returned only when the server enables eval debug and the request sets enableDebug; otherwise debug output is skipped on the hot path.
+  EVL-R12: Every non-early-return evaluation emits metrics labeled by entity type, flag and variant, and is offered to the data recorder when the flag opts in and recorder gates pass.
+  EVL-R13: The evaluation result always echoes flagSnapshotID, variantKey, variantAttachment, segmentID and a server timestamp, even for blank assignments.
+  EVL-R14: GET evaluation endpoints accept the same payloads as POST via a JSON query parameter and reject overlong queries.
+use_cases:
+  EVL-UC01:
+    priority: P1
+    story: Application evaluates a flag for an entity
+    rules:
+    - EVL-R01
+    - EVL-R02
+    - EVL-R03
+    - EVL-R07
+    - EVL-R13
+    acceptance:
+    - Given an enabled flag with one unconstrained segment distributing 100 percent to variant on, when the app evaluates with a stable entityID, then variantKey on is returned with the current flagSnapshotID
+    - Given the same entityID evaluated twice, when the flag is unchanged, then the same variantKey is returned both times
+    - Given a flagID that does not exist, when the app evaluates, then the result is blank with a not-found debug message
+  EVL-UC02:
+    priority: P1
+    story: Operator relies on segment priority for overlapping audiences
+    rules:
+    - EVL-R03
+    - EVL-R04
+    - EVL-R05
+    acceptance:
+    - Given a rank-0 segment matching country US and a rank-999 catch-all, when an entity with country US is evaluated, then only the rank-0 segment runs
+    - Given the rank-0 segment matched but rolled the entity out of the variant, when evaluation completes, then variantKey is empty and the catch-all is not tried
+  EVL-UC03:
+    priority: P1
+    story: Client sends a batch of entities across several flags
+    rules:
+    - EVL-R09
+    - EVL-R10
+    acceptance:
+    - Given 3 entities and flagKeys [a, a, b], when the batch is evaluated, then each entity produces results for flags a and b exactly once
+    - Given flagTags [beta] with operator ALL, when flags carry only some of the tags, then only flags carrying all tags are evaluated
+  EVL-UC04:
+    priority: P2
+    story: Debugger inspects why a segment did or did not match
+    rules:
+    - EVL-R04
+    - EVL-R11
+    acceptance:
+    - Given eval debug enabled server-side, when a request sets enableDebug and a constraint misses, then the response includes a segment debug log explaining the miss
+    - Given eval debug disabled server-side, when the same request is sent, then no segment debug logs are produced
+edge_cases:
+- Missing entityID generates random id -> non-sticky evaluation (EVL-R06)
+- Constraints present but entityContext invalid -> next segment, not an error (EVL-R04)
+- Rollout miss on matched segment does not fall through (EVL-R05)
+- Disabled flag returns 200 blank, not 404 (EVL-R02)

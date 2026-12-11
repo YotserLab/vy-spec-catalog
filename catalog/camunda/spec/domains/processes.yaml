@@ -1,0 +1,93 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: processes
+prefix: PRC
+summary: BPMN process definitions, deployments and versioning, process instance lifecycle, element state transitions, variables and cancellation in Zeebe.
+patterns: [event-sourcing, state-machine, strategy, repository]
+pattern_details:
+  event-sourcing:
+    roles:
+      stream: StreamProcessor
+      replay: ReplayStateMachine
+      appliers: EventApplier
+    evidence: ["zeebe/stream-platform/src/main/java/io/camunda/zeebe/stream/impl/StreamProcessor.java", "zeebe/stream-platform/src/main/java/io/camunda/zeebe/stream/impl/ReplayStateMachine.java", "zeebe/engine/src/main/java/io/camunda/zeebe/engine/state/appliers/"]
+    note: "state is rebuilt by replaying the record log; each record type has a TypedEventApplier"
+  state-machine:
+    roles:
+      context: ProcessInstanceLifecycle
+      states: [ProcessInstanceIntent]
+    evidence: ["zeebe/engine/src/main/java/io/camunda/zeebe/engine/processing/bpmn/ProcessInstanceLifecycle.java", "zeebe/engine/src/main/java/io/camunda/zeebe/engine/processing/bpmn/ProcessInstanceStateTransitionGuard.java"]
+    note: "element lifecycle transitions guarded by TRANSITION_RULES: activating -> activated -> completing -> completed | terminating -> terminated"
+  strategy:
+    roles:
+      context: BpmnElementProcessors
+      strategy: BpmnElementProcessor
+      impls: [ExclusiveGatewayProcessor, ParallelGatewayProcessor, EventBasedGatewayProcessor, UserTaskProcessor, JobWorkerTaskProcessor, ProcessProcessor, SubProcessProcessor]
+    evidence: ["zeebe/engine/src/main/java/io/camunda/zeebe/engine/processing/bpmn/BpmnElementProcessors.java", "zeebe/engine/src/main/java/io/camunda/zeebe/engine/processing/bpmn/BpmnElementProcessor.java"]
+    note: "one processor per BPMN element type registered in a map keyed by BpmnElementType"
+  repository:
+    roles:
+      process: DbProcessState
+      deployment: DbDeploymentState
+      element: DbElementInstanceState
+    evidence: ["zeebe/engine/src/main/java/io/camunda/zeebe/engine/state/deployment/", "zeebe/engine/src/main/java/io/camunda/zeebe/engine/state/instance/"]
+    note: "engine state kept in RocksDB column families behind Db*State classes"
+entities:                   # Entity: [fields]
+  ProcessDefinition: [bpmn_process_id, version, resource_name, checksum, tenant_id]
+  Deployment: [deployment_key, resources, distributions, tenant_id]
+  ProcessInstance: [process_instance_key, bpmn_process_id, version, business_key, status, tenant_id, variables]
+  ElementInstance: [element_instance_key, element_id, element_type, flow_scope_key, state]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  ProcessInstance: "activating -> activated -> completing -> completed | terminated | canceled"
+  ElementInstance: "activating -> activated -> completing -> completed | terminating -> terminated"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  process_developer: [deploy, create_instance, cancel_instance, update_variables, migrate_instance]
+  tenant_api_token: [deploy, create_instance, cancel_instance, publish_message, complete_job]
+  cluster_operator: [rebalance, scale_partitions, snapshot]
+rules:
+  PRC-R01: A deployment packages one or more BPMN process or DMN decision resources with checksums, is distributed to every partition, and becomes available once distribution completes on all of them.
+  PRC-R02: Each deployment of the same BPMN process id produces a new version; version tags can label versions for lookup.
+  PRC-R03: A process instance is created against a BPMN process id, optionally pinned to a specific process definition key and version, or resolved to the latest version.
+  PRC-R04: Instance creation accepts variables, fetch-variable references, start instructions, tags, a business key, a root process instance key and a tenant id.
+  PRC-R05: A process instance walks its BPMN elements through activating, activated, completing and completed states, with sequence flows connecting elements.
+  PRC-R06: Cancellation terminates a process instance and all of its child BPMN elements; a separate CANCELING record is written for audit purposes.
+  PRC-R07: Suspension buffers commands for the instance, suspends its jobs and subscriptions, then resumes them in order before the instance is fully resumed.
+  PRC-R08: Process variables form a document scoped to the process instance; child scopes can hold local variables that merge into the process instance document.
+  PRC-R09: Expressions in the process model are evaluated with the FEEL expression language against process variables.
+  PRC-R10: Execution listeners run as jobs before element activation or completion finishes; the element pauses until listener jobs complete.
+  PRC-R11: Boundary and event-subprocess elements are activated by events such as timers, messages, signals or errors correlated to the instance.
+  PRC-R12: Every state transition is written as an append-only log record processed by stream processors, so instances can be replayed and recovered after failure.
+  PRC-R13: Process instance migration moves an instance to a different process definition version at specified element mapping points.
+  PRC-R14: An element that fails evaluation or has no retries left raises an incident instead of silently failing.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  PRC-UC01:
+    priority: P1
+    story: Developer deploys a BPMN process and starts an instance that runs to completion
+    rules: [PRC-R01, PRC-R02, PRC-R03, PRC-R05]
+    acceptance:
+      - "Given a valid BPMN resource, when it is deployed, then a new process definition version is created and distributed to all partitions"
+      - "Given a deployed process, when an instance is created with variables, then the instance activates its start event and progresses through sequence flows to completion"
+  PRC-UC02:
+    priority: P1
+    story: Operator cancels a running instance including children
+    rules: [PRC-R06]
+    acceptance:
+      - "Given a running instance with active child elements, when cancel is called, then the instance and all children transition to terminated and a canceling record is logged"
+  PRC-UC03:
+    priority: P2
+    story: Operator suspends and resumes an instance without losing buffered commands
+    rules: [PRC-R07]
+    acceptance:
+      - "Given a running instance, when suspend is called, then jobs and subscriptions are suspended and incoming commands are buffered"
+      - "Given a suspended instance, when resume is called, then buffered commands drain and jobs resume before the instance reports resumed"
+  PRC-UC04:
+    priority: P3
+    story: Developer migrates a long-running instance to a new process version
+    rules: [PRC-R13]
+    acceptance:
+      - "Given an active instance on an old version, when migration maps its current elements to the new version, then the instance continues on the new definition"
+edge_cases:               # "situation -> PRC-R01" (each one points to a rule)
+- "Deployment partition is scaling up during redistribution -> PRC-R01"
+- "Expression evaluation fails on an element -> PRC-R14"
+- "Instance targeted at a version tag that does not exist -> PRC-R02"
+- "Suspend while commands arrive -> PRC-R07"

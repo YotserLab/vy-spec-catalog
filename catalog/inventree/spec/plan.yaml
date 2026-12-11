@@ -1,0 +1,132 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Python 3 + Django 5 + Django REST Framework"
+  database: "PostgreSQL (production) or SQLite (default) via Django ORM"
+  background_jobs: "django-q worker with Redis or database broker"
+  frontend: "Vue 3 single-page application"
+  deployment: "Docker Compose: gunicorn web, django-q worker, PostgreSQL, optional Redis, Caddy reverse proxy"
+decisions:
+  D01:
+    decision: "Serialize stock quantity mutations with database row locks and atomic F() updates"
+    because: "Concurrent stocktake, removal, receipt and shipment paths must never lose updates or drive quantities negative (NF01, NF02, STK-R07, ORD-R08)"
+    rejected: "Application-level locking or a message queue between stock operations"
+    accepted_loss: "Higher database contention under heavy concurrent stock traffic"
+    revisit_when: "Lock-wait metrics show stock endpoints as a throughput bottleneck"
+  D02:
+    decision: "Offload expensive build-output completion, build cancellation and shipment completion to django-q background tasks"
+    because: "Component consumption, allocation cleanup and per-line shipment removal are long-running and must not block the request path (BLD-R09, BLD-R13, ORD-R15, NF02)"
+    rejected: "Synchronous completion inside the HTTP request"
+    accepted_loss: "Completion is eventually consistent; clients must poll or handle task status"
+    revisit_when: "Task latency or failure rates exceed acceptable levels for operators"
+  D03:
+    decision: "Keep stock, build and order state machines server-side in Django models with explicit status transition methods"
+    because: "Legal transitions, terminal states and side effects are concentrated rules that must be enforced in one place (BLD-R01..R05, ORD-R01..R05, ORD-R11..R13)"
+    rejected: "Client-side state management or event-sourced aggregates"
+    accepted_loss: "State rules live in Python code rather than declarative schema"
+    revisit_when: "New order types require duplicating transition logic across domains"
+data_model:
+  StockItem:
+    fields: ["id: uuid", "part_id: fk part", "quantity: decimal", "serial: string", "batch: string", "status: enum", "location_id: fk StockLocation", "parent_id: fk StockItem", "build_id: fk Build", "purchase_order_id: fk PurchaseOrder", "customer_id: fk", "serialized: bool", "stocktake_date: datetime"]
+    relations:
+      - {to: StockLocation, kind: many-to-one, via: location_id}
+      - {to: StockItem, kind: many-to-one, via: parent_id}
+      - {to: Build, kind: many-to-one, via: build_id}
+      - {to: PurchaseOrder, kind: many-to-one, via: purchase_order_id}
+  StockLocation:
+    fields: ["id: uuid", "name: string", "parent_id: fk StockLocation"]
+    relations:
+      - {to: StockLocation, kind: many-to-one, via: parent_id}
+      - {to: StockItem, kind: one-to-many, via: location_id}
+  StockItemTracking:
+    fields: ["id: uuid", "item_id: fk StockItem", "tracking_type: enum", "date: datetime", "user_id: fk", "notes: text", "deltas: json"]
+    relations:
+      - {to: StockItem, kind: many-to-one, via: item_id}
+  Build:
+    fields: ["id: uuid", "reference: string unique", "part_id: fk part", "quantity: decimal", "completed: decimal", "status: enum", "parent_id: fk Build", "sales_order_id: fk SalesOrder", "batch: string", "destination_id: fk StockLocation"]
+    relations:
+      - {to: Build, kind: many-to-one, via: parent_id}
+      - {to: SalesOrder, kind: many-to-one, via: sales_order_id}
+      - {to: StockLocation, kind: many-to-one, via: destination_id}
+      - {to: BuildLine, kind: one-to-many, via: build_id}
+  BuildLine:
+    fields: ["id: uuid", "build_id: fk Build", "bom_item_id: fk", "quantity: decimal"]
+    relations:
+      - {to: Build, kind: many-to-one, via: build_id}
+      - {to: BuildItem, kind: one-to-many, via: build_line_id}
+  BuildItem:
+    fields: ["id: uuid", "build_line_id: fk BuildLine", "stock_item_id: fk StockItem", "quantity: decimal", "install_into_id: fk StockItem"]
+    relations:
+      - {to: BuildLine, kind: many-to-one, via: build_line_id}
+      - {to: StockItem, kind: many-to-one, via: stock_item_id}
+      - {to: StockItem, kind: many-to-one, via: install_into_id}
+  PurchaseOrder:
+    fields: ["id: uuid", "reference: string", "supplier_id: fk", "status: enum", "issue_date: date", "complete_date: date"]
+    relations:
+      - {to: PurchaseOrderLineItem, kind: one-to-many, via: order_id}
+      - {to: StockItem, kind: one-to-many, via: purchase_order_id}
+  PurchaseOrderLineItem:
+    fields: ["id: uuid", "order_id: fk PurchaseOrder", "part_id: fk", "quantity: decimal", "received: decimal"]
+    relations:
+      - {to: PurchaseOrder, kind: many-to-one, via: order_id}
+  SalesOrder:
+    fields: ["id: uuid", "reference: string", "customer_id: fk", "status: enum", "shipment_date: date"]
+    relations:
+      - {to: SalesOrderLineItem, kind: one-to-many, via: order_id}
+      - {to: SalesOrderShipment, kind: one-to-many, via: order_id}
+      - {to: SalesOrderAllocation, kind: one-to-many, via: line_id}
+      - {to: Build, kind: one-to-many, via: sales_order_id}
+  SalesOrderLineItem:
+    fields: ["id: uuid", "order_id: fk SalesOrder", "part_id: fk", "quantity: decimal", "shipped: decimal"]
+    relations:
+      - {to: SalesOrder, kind: many-to-one, via: order_id}
+      - {to: SalesOrderAllocation, kind: one-to-many, via: line_id}
+  SalesOrderShipment:
+    fields: ["id: uuid", "order_id: fk SalesOrder", "shipment_date: date", "tracking_number: string", "invoice_number: string"]
+    relations:
+      - {to: SalesOrder, kind: many-to-one, via: order_id}
+      - {to: SalesOrderAllocation, kind: one-to-many, via: shipment_id}
+  SalesOrderAllocation:
+    fields: ["id: uuid", "line_id: fk SalesOrderLineItem", "shipment_id: fk SalesOrderShipment", "item_id: fk StockItem", "quantity: decimal"]
+    relations:
+      - {to: SalesOrderLineItem, kind: many-to-one, via: line_id}
+      - {to: SalesOrderShipment, kind: many-to-one, via: shipment_id}
+      - {to: StockItem, kind: many-to-one, via: item_id}
+contracts:
+  stock_rest_api:
+    kind: http
+    producer: [stock]
+    consumers: ["REST API clients"]
+    idempotency: "na: each request is validated and applied once; quantity guards reject invalid deltas (STK-R03, STK-R05, STK-R06)"
+    rules: "Stock count, add, remove, move and merge endpoints enforce row locks and tracking rules -> STK-R03, STK-R07, STK-R11"
+  purchase_receipt_api:
+    kind: http
+    producer: [orders]
+    consumers: [stock, "REST API clients"]
+    idempotency: "na: receipt increments received quantities under row locks; repeated receipts are separate validated operations (ORD-R08, ORD-R10)"
+    rules: "Receipt against placed purchase orders creates stock items and tracking entries -> ORD-R07, ORD-R08, ORD-R10"
+  build_completion_job:
+    kind: job
+    producer: [builds]
+    consumers: [stock]
+    idempotency: "Completion uses atomic F() increments on build completed quantity so retried outputs cannot double-count (BLD-R14)"
+    on_failure: "Task failure leaves the output incomplete; the build cannot complete while outputs remain incomplete (BLD-R07)"
+    rules: "Output completion consumes allocated components and records build events -> BLD-R12, BLD-R13, BLD-R14"
+  shipment_completion_job:
+    kind: job
+    producer: [orders]
+    consumers: [stock]
+    idempotency: "Shipment completion is offloaded once shipment metadata is stored; duplicate completion is guarded by shipment validation (ORD-R15)"
+    on_failure: "Failed completion leaves the shipment pending; the sales order does not reach shipped state until the task succeeds"
+    rules: "Shipment completion removes stock per line and updates shipped quantities -> ORD-R14, ORD-R15"
+  webhook_events:
+    kind: event
+    producer: [stock, builds, orders]
+    consumers: ["webhook subscribers"]
+    idempotency: "na: plugin webhooks fire after committed stock-history entries are written (STK-R04)"
+    on_failure: "na: webhook delivery is plugin-managed and does not roll back stock mutations"
+    rules: "Stock tracking entries and build output completion emit events to subscribers -> STK-R04, STK-R08, BLD-R13"
+external: ["REST API clients", "webhook subscribers", "notification providers"]
+structure:
+  backend: "src/backend/InvenTree (Django apps: stock, build, order, part, company)"
+  frontend: "src/frontend (Vue 3 SPA)"
+  deployment: "contrib/container (docker-compose with PostgreSQL, django-q worker, Caddy)"

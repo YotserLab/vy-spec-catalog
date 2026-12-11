@@ -1,0 +1,93 @@
+domain: members
+prefix: MEM
+summary: Tenant members with visitor/collaborator/administrator roles, email-code and OAuth sign-in, invitations, trust and blocking.
+patterns: [rbac-matrix, ports-and-adapters]
+pattern_details:
+  rbac-matrix:
+    roles:
+      actors: [visitor, collaborator, administrator]
+      resolver: middlewares.IsAuthorized
+      matrix: [enum.Role, action.CreateUser.IsAuthorized, action.ChangeUserRole.IsAuthorized]
+    evidence: ["app/models/enum/user_role.go", "app/middlewares/auth.go", "app/actions/user.go", "app/cmd/routes.go"]
+    note: "route groups gate by role and each action re-checks authorization per operation"
+  ports-and-adapters:
+    roles:
+      ports: [bus.Service]
+      adapters: [awsses.Service, mailgun.Service, smtp.Service, oauth.Service]
+      registry: bus.Register
+    evidence: ["app/pkg/bus/bus.go", "app/services/email/awsses/awsses.go", "app/services/email/mailgun/service.go", "app/services/email/smtp/smtp.go", "app/services/oauth/oauth.go"]
+    note: "mail, OAuth and other integrations register interchangeable services on the bus"
+entities:
+  User: [id, name, email, role, status, is_trusted, avatar_type, avatar_bkey, api_key, api_key_date, security_stamp, tenant_id]
+  UserProvider: [user_id, provider, provider_uid, tenant_id]
+  EmailVerification: [id, email, name, key, code, kind, user_id, attempts, created_at, expires_at, verified_at, tenant_id]
+  Invitation: [id, email, tenant_id, invited_by_id]
+states:
+  User: "active -> blocked (staff) -> active ; active -> deleted (self, personal data erased)"
+permissions:
+  anonymous: [sign_in, sign_up_when_allowed]
+  visitor: [read, create_post, vote, comment, edit_own, manage_own_settings]
+  collaborator: [read, moderate, respond_to_posts, invite, list_users]
+  administrator: [read, moderate, respond_to_posts, invite, list_users, manage_roles, block_users, trust_users, manage_settings, manage_webhooks]
+rules:
+  MEM-R01: Every authenticated account has exactly one role per tenant; visitor is the default and collaborator and administrator are staff levels.
+  MEM-R02: Sign-in by email sends a 6-digit code plus a link key valid for 15 minutes; each verification allows at most 5 attempts counted atomically.
+  MEM-R03: On the 5th failed attempt the verification code is invalidated and the user must request a new one.
+  MEM-R04: At most 10 sign-in codes may be sent to the same email per hour; requesting a new code invalidates all previous active codes of that kind.
+  MEM-R05: The plain sign-in endpoint only sends codes to existing users; new accounts require the named sign-up flow or an invitation.
+  MEM-R06: Email account creation requires tenant email auth allowed plus sign-ups not disabled and the site not private; invitations bypass these restrictions.
+  MEM-R07: OAuth sign-in links accounts by provider and UID; accounts from trusted provider configs may be created even when sign-ups are disabled.
+  MEM-R08: Staff (collaborator and administrator) can send invitations by email; verifying an invitation creates or signs in the invited account.
+  MEM-R09: Administrators can change member roles, block and unblock users, and mark users as trusted; blocking sets status blocked and rotates the security stamp to invalidate sessions.
+  MEM-R10: Trusted users and staff never require moderation; only visitors who are not trusted produce unapproved content on moderated sites.
+  MEM-R11: Users can delete their own account, which erases name, email and API key, resets role to visitor and removes votes, subscriptions, notifications, providers and settings.
+  MEM-R12: Users can regenerate their personal API key used to authenticate public API calls; changing email requires a verification flow.
+  MEM-R13: User settings store per-user notification channel preferences as a bitmask of web and email per event, with role-based defaults applied when unset.
+  MEM-R14: User avatars are letter, gravatar or custom uploaded image; the default for new accounts is gravatar.
+use_cases:
+  MEM-UC01:
+    priority: P1
+    story: Visitor signs in with email code
+    rules: [MEM-R02, MEM-R03, MEM-R04]
+    acceptance:
+      - "Given an existing user email, when requesting sign-in, then a 6-digit code and link are emailed valid for 15 minutes"
+      - "Given a wrong code submitted 5 times, when verifying, then the code is invalidated and further attempts fail"
+      - "Given 10 codes already sent in the last hour, when requesting another, then it is rejected"
+  MEM-UC02:
+    priority: P1
+    story: New user creates account via named sign-up on open site
+    rules: [MEM-R05, MEM-R06]
+    acceptance:
+      - "Given a public site with email auth and sign-ups enabled, when a new email verifies with a name, then a visitor account is created"
+      - "Given a private site, when verifying sign-up, then account creation is forbidden"
+  MEM-UC03:
+    priority: P1
+    story: Administrator invites a collaborator
+    rules: [MEM-R08, MEM-R09]
+    acceptance:
+      - "Given a collaborator, when sending invitations by email, then invite emails are queued"
+      - "Given an administrator, when changing a member role to collaborator, then the role and security stamp update"
+  MEM-UC04:
+    priority: P2
+    story: Administrator blocks a spammer
+    rules: [MEM-R09, MEM-R10]
+    acceptance:
+      - "Given an administrator, when blocking a user, then status becomes blocked and existing sessions are invalidated"
+      - "Given a trusted user, when moderation is enabled, then their posts are auto-approved"
+  MEM-UC05:
+    priority: P2
+    story: User deletes own account
+    rules: [MEM-R11]
+    acceptance:
+      - "Given an authenticated user, when deleting the account, then personal data is erased, role resets to visitor and the session cookie is removed"
+  MEM-UC06:
+    priority: P3
+    story: User customizes notification channels
+    rules: [MEM-R13]
+    acceptance:
+      - "Given a user disabling email for status changes, when saving settings, then the bitmask stores web-only for that event"
+edge_cases:
+  - "Concurrent code guesses cannot exceed 5 attempts because increment and check are one atomic statement -> MEM-R02"
+  - "Requesting a fresh code invalidates the previous one so only the newest code works -> MEM-R04"
+  - "A blocked user's security stamp changes, invalidating previously issued sessions -> MEM-R09"
+  - "Deleting an account keeps posts and comments but anonymizes the author record -> MEM-R11"

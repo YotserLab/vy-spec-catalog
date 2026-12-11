@@ -1,0 +1,149 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: enrollments
+prefix: ENR
+summary: Enrollment records per user and course run, course modes with pricing and expiration, enrollment
+  attributes, activation toggling, refunds and enrollment API authorization.
+patterns: [observer, cache]
+pattern_details:
+  observer:
+    roles:
+      subject: [CourseEnrollment]
+      listeners: [UNENROLL_DONE, ENROLL_STATUS_CHANGE, ENROLLMENT_TRACK_UPDATED, COURSE_ENROLLMENT_CREATED, COURSE_ENROLLMENT_CHANGED, COURSE_UNENROLLMENT_COMPLETED]
+    evidence: ["common/djangoapps/student/models/course_enrollment.py", "common/djangoapps/student/signals.py"]
+    note: "deactivation sends UNENROLL_DONE carrying skip_refund; lifecycle changes emit openedx events"
+  cache:
+    roles:
+      cache: RequestCache
+      source: CourseEnrollment
+      key: COURSE_ENROLLMENT_CACHE_KEY
+    evidence: ["common/djangoapps/student/models/course_enrollment.py"]
+    note: "enrollment lookups memoized per request; enrollment mode cached under MODE_CACHE_NAMESPACE, cleared on save"
+entities:                   # Entity: [fields]
+  CourseEnrollment:
+  - id
+  - user_id
+  - course_id
+  - mode
+  - is_active
+  - created
+  - enterprise_uuid
+  CourseMode:
+  - id
+  - course_id
+  - mode_slug
+  - min_price
+  - expiration_datetime
+  CourseEnrollmentAllowed:
+  - id
+  - email
+  - course_id
+  - user_id
+  - source
+  EnrollmentAttribute:
+  - id
+  - username
+  - course_id
+  - namespace
+  - name
+  - value
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  CourseEnrollment: "enrolled(active) -> unenrolled(is_active=false) -> re-enrolled"
+  CourseMode: "available -> expired (expiration_datetime reached) | renewed"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  learner: [enroll_self, unenroll_self, view_own]
+  course_staff: [enroll_self, unenroll_self, view_own]
+  staff: [enroll_any, unenroll_any, change_mode_any, force_enroll]
+  api_client: [enroll, unenroll, list, update]
+rules:
+  ENR-R01: A learner has at most one CourseEnrollment per course run, identified by the pair user and course key.
+  ENR-R02: is_active false means the learner is not enrolled; deactivation keeps the row so history and mode are
+    preserved.
+  ENR-R03: An enrollment carries a mode string; when none is given the course default mode applies, which is
+    normally the audit mode.
+  ENR-R04: Enrolling with access checks raises EnrollmentClosedError when the enrollment window is closed, CourseFullError
+    when the cap is reached and AlreadyEnrolledError when an active enrollment exists.
+  ENR-R05: Unenrolling sets is_active to false and emits a signal that may trigger a payment refund unless
+    skip_refund is requested.
+  ENR-R06: An enrollment is refundable only when no non-refundable certificate exists, the refund cutoff has not
+    passed and a verified course mode exists; a manual can_refund flag overrides the checks.
+  ENR-R07: The refund cutoff is the later of the order placement date and the course start, plus the configured
+    refund window; without an order there is no cutoff and no refund.
+  ENR-R08: Through the enrollment API, non-privileged callers may only enroll with audit, honor or the default
+    mode; other modes require an API key or global staff.
+  ENR-R09: Enrolling or updating another user, looked up by username or email, requires an API key or global
+    staff privileges.
+  ENR-R10: Changing the enrollment mode and deactivating it in the same API call is rejected with a validation
+    error for non-privileged callers.
+  ENR-R11: force_enrollment is honored only for staff or API-key callers and bypasses the enrollment end date.
+  ENR-R12: A credit-mode enrollment requires the enrollment attribute credit:provider_id; missing attributes are
+    rejected on mode change by privileged callers.
+  ENR-R13: Course modes expire at expiration_datetime; expired modes are unavailable unless the caller explicitly
+    includes expired modes.
+  ENR-R14: Mode changes and activations emit enrollment lifecycle events, and every API-key-driven change is
+    written to the audit log.
+  ENR-R15: Email opt-in for course communications is stored per user per organization and updated through the
+    same enrollment request.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  ENR-UC01:
+    priority: P1
+    story: Learner enrolls in a course run
+    rules:
+    - ENR-R01
+    - ENR-R03
+    - ENR-R04
+    acceptance:
+    - Given an open course and a learner without an enrollment, when the learner enrolls, then an active
+      enrollment with the default mode is created
+    - Given an already enrolled learner, when the learner enrolls again, then an AlreadyEnrolledError is raised
+  ENR-UC02:
+    priority: P1
+    story: Learner unenrolls and may get a refund
+    rules:
+    - ENR-R02
+    - ENR-R05
+    - ENR-R06
+    - ENR-R07
+    acceptance:
+    - Given an active enrollment, when the learner unenrolls, then is_active becomes false and the refund signal
+      fires
+    - Given a downloadable certificate on the enrollment, when the learner unenrolls past the refund window,
+      then no refund is issued
+  ENR-UC03:
+    priority: P1
+    story: API client manages enrollments with an API key
+    rules:
+    - ENR-R08
+    - ENR-R09
+    - ENR-R13
+    - ENR-R14
+    acceptance:
+    - Given a valid API key, when the client enrolls a user in a verified mode, then the enrollment is created
+    - Given a session-authenticated learner, when they request a verified mode, then permission is denied
+  ENR-UC04:
+    priority: P2
+    story: Staff upgrades a learner to a paid mode
+    rules:
+    - ENR-R10
+    - ENR-R12
+    - ENR-R14
+    acceptance:
+    - Given an audit enrollment, when staff changes the mode to credit without the required attribute, then a
+      validation error is returned
+    - Given a mode change plus deactivation in one call, when a non-privileged caller submits it, then the
+      request is rejected
+  ENR-UC05:
+    priority: P2
+    story: Invited learner uses an enrollment invitation
+    rules:
+    - ENR-R04
+    acceptance:
+    - Given a course that is invitation_only, when an invited learner enrolls, then the enrollment is created
+    - Given the same invitation claimed by another user, when they enroll, then enrollment is refused
+edge_cases:
+- Mode change and deactivation submitted together by a regular caller -> ENR-R10
+- Enrollment in a mode whose expiration_datetime already passed -> ENR-R13
+- Unenroll requested for a user with no enrollment record -> ENR-R05
+- Credit mode requested without credit:provider_id attribute -> ENR-R12
+- Enrollment beyond max_student_enrollments_allowed -> ENR-R04
+- Refund attempted after certificate reached downloadable status -> ENR-R06

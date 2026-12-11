@@ -1,0 +1,83 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: ledgers
+prefix: LED
+summary: Ledger provisioning and lifecycle - create, read, list, soft-delete, promote and per-ledger typed metadata.
+patterns: [state-machine, soft-delete, repository]
+pattern_details:
+  state-machine:
+    roles:
+      context: Ledger
+      states: [normal active, mirror active, normal active, deleted]
+    evidence: ["internal/domain/processing/processor_ledger.go", "internal/domain/processing/processor_mirror.go"]
+    note: "mode normal|mirror transitions only via promote; deleted is terminal"
+  soft-delete:
+    roles:
+      entity: Ledger
+      flag: deleted_at
+    evidence: ["internal/domain/processing/processor_ledger.go", "internal/storage/readstore/delete_ledger.go"]
+    note: "deletion records deleted_at instead of removing the ledger"
+  repository:
+    roles:
+      repository: Accessor[LedgerKey]
+      source: attributes.DerivedKeyStore via FSM Scope
+    evidence: ["internal/domain/processing/accessor.go", "internal/domain/processing/processor_ledger.go"]
+    note: "ledger info and metadata are read/written through typed accessor facades"
+entities:                   # Entity: [fields]
+  Ledger: [name, mode, created_at, deleted_at, mirror_source, default_enforcement_mode, metadata_schema, metadata]
+  MetadataValue: [string, int, uint, datetime, bool, null]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Ledger: "normal|mirror active -> deleted; mirror active -> normal active on promote; deleted is terminal"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  api_client: [create, read, update_metadata, delete, promote, save_metadata_schema]
+  anonymous: [read]
+rules:
+  LED-R01: "Ledger creation requires a nonempty name that satisfies the shared ledger-name invariant; invalid characters or excessive length are rejected with a 400 validation error."
+  LED-R02: "Ledger creation commits the ledger row, initial metadata, metadata schema, account types, mode and mirror source in a single atomic proposal; invalid input leaves no observable ledger."
+  LED-R03: "Ledger mode defaults to NORMAL; MIRROR requires a mirror source and produces a read-only ledger synced from an external source, while NORMAL must omit the mirror source."
+  LED-R04: "Initial ledger metadata accepts typed scalar values (string, int, uint, datetime, bool, null); plain JSON null entries are omitted and explicit typed nulls are stored."
+  LED-R05: "Metadata writes are bounded by replicated cluster-policy ceilings, defaulting to 128 entries per entity, 256 bytes per key, 16384 bytes per value, 65536 bytes per entity and 1048576 bytes per request."
+  LED-R06: "When the committed metadata ceilings are absent or inconsistent, metadata validation rejects loudly instead of admitting unbounded metadata."
+  LED-R07: "Ledger creation requires the ledger:WriteLedger scope; subsequent ledger metadata save and delete require ledger:WriteMetadata."
+  LED-R08: "Deleting a ledger is a soft delete that records deleted_at; operations on a deleted ledger are rejected, including promote with LEDGER_DELETED."
+  LED-R09: "Promoting a mirror ledger switches it to NORMAL mode and stops its mirror sync worker; promoting a non-mirror ledger is rejected with LEDGER_NOT_IN_MIRROR_MODE."
+  LED-R10: "Saving ledger metadata merges typed key-value pairs onto the ledger; values may be read back with a typed-metadata media type that preserves explicit protobuf variants."
+  LED-R11: "Deleting ledger metadata removes a single key; keys containing slashes are addressed percent-encoded and keys containing percent characters are rejected on write."
+  LED-R12: "Listing ledgers returns a name-ordered page with cursor tokens; getting a ledger enriches it with its stored typed metadata."
+  LED-R13: "Initial schema declarations are stored verbatim as metadata type hints and never coerce stored values; creation accepts values whose type differs from the declared type."
+  LED-R14: "Ledger log listing exposes the committed per-ledger log entries in sequence order for audit and debugging."
+use_cases:
+  LED-UC01:
+    priority: P1
+    story: Operator creates a normal ledger with initial metadata and account types
+    rules: [LED-R01, LED-R02, LED-R04, LED-R05, LED-R07, LED-R13]
+    acceptance:
+      - "Given valid name, metadata and account types, when creation commits, then ledger, metadata, schema and types exist atomically"
+      - "Given metadata exceeding a cluster-policy ceiling, when creation is validated, then the whole creation is rejected and no ledger exists"
+  LED-UC02:
+    priority: P1
+    story: Client saves and deletes ledger metadata
+    rules: [LED-R07, LED-R10, LED-R11]
+    acceptance:
+      - "Given ledger:WriteLedger but not WriteMetadata, when saving metadata, then the request is forbidden"
+      - "Given a stored key containing a slash, when deleting it, then the percent-encoded path segment addresses it"
+  LED-UC03:
+    priority: P2
+    story: Operator provisions a mirror ledger and later promotes it
+    rules: [LED-R03, LED-R08, LED-R09]
+    acceptance:
+      - "Given mode MIRROR without mirror source, when creation validates, then it is rejected"
+      - "Given an active mirror ledger, when promote runs, then the ledger becomes NORMAL and direct writes are accepted"
+      - "Given a deleted ledger, when promote runs, then it fails with LEDGER_DELETED"
+  LED-UC04:
+    priority: P2
+    story: Client lists and reads ledgers
+    rules: [LED-R12]
+    acceptance:
+      - "Given more ledgers than one page, when listing with a cursor, then results continue in name order"
+      - "Given a ledger with stored metadata, when it is fetched, then the response includes the typed metadata"
+edge_cases:
+  - "Metadata ceiling policy missing -> LED-R06"
+  - "Creation with invalid UTF-8 or oversize body -> LED-R01, LED-R05"
+  - "Percent-encoded double-encoded metadata key -> LED-R11"
+  - "Promote on NORMAL ledger -> LED-R09"

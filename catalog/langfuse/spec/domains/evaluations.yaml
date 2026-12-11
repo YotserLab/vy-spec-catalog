@@ -1,0 +1,80 @@
+domain: evaluations
+prefix: EVL
+summary: "Evaluators (LLM-as-judge, code, decision model, topic facets), evaluation rules, assignments and job executions that produce EVAL scores."
+patterns: [strategy, embedded-queue, cache]
+pattern_details:
+  strategy:
+    roles:
+      context: evalService
+      strategy: CodeEvalDispatcher
+      impls: [llmEvaluatorExecution, codeEvalExecution, decisionModelEvaluatorExecution, awsLambdaCodeEvalDispatcher, localCodeEvalDispatcher, externalCodeEvalDispatcher]
+    evidence: ["packages/shared/src/server/evals/codeEvalDispatcherTypes.ts", "packages/shared/src/server/evals/", "worker/src/features/evaluation/evalService.ts"]
+    note: "evaluator type selects the executor; code evaluators dispatch through a CodeEvalDispatcher port to local, AWS Lambda or external runners"
+  embedded-queue:
+    roles:
+      queues: [EvaluationExecution, EvaluationExecutionSecondaryQueue, LLMAsJudgeExecution, CodeEvalExecution, CreateEvalQueue]
+      workers: [evalService]
+    evidence: ["packages/shared/src/server/queues.ts", "worker/src/features/evaluation/"]
+    note: "BullMQ jobs carry job executions; JobExecution rows record pending/delayed/completed/error lifecycle"
+  cache:
+    roles:
+      cache: evalJobConfigCache
+      source: job_configurations
+      invalidator: invalidateProjectEvalConfigCaches
+    evidence: ["packages/shared/src/server/evalJobConfigCache.ts", "packages/shared/src/server/evals/traceEvalsProcessingGate.ts"]
+    note: "absence of executable eval configs cached in Redis per project to skip DB lookups"
+entities:
+  Evaluator: [id, project_id, name, type, is_built_in, description, blocked_at, block_reason]
+  EvaluatorVersion: [id, evaluator_id, version, prompt, prompt_messages, model, provider, variable_mapping, output_definition, source_code, questions]
+  EvaluationRule: [id, project_id, name, status, target_object, filter, sampling, delay, time_scope]
+  EvaluationRuleEvaluatorAssignment: [id, evaluation_rule_id, evaluator_id, variable_mapping]
+  JobExecution: [id, project_id, job_configuration_id, status, started_at, finished_at, error]
+  TopicConfig: [id, project_id, map_size, cluster_distance_threshold]
+states:
+  JobExecution: "pending -> delayed -> completed | error | cancelled"
+  Evaluator: "active -> blocked (blockedAt + reason) | deleted"
+  EvaluationRule: "active -> inactive"
+permissions:
+  project_member: [create evaluators and versions, manage evaluation rules, retry executions]
+  project_admin: [manage evaluators, default eval model, job configurations]
+  project_viewer: [read evaluators, rules, executions and resulting scores]
+  api_client: [manage evaluators and rules via public v2 API]
+  worker: [execute eval jobs and write EVAL scores]
+rules:
+  EVL-R01: "Evaluator types are LLM_AS_JUDGE, CODE, DECISION_MODEL and FACET; each evaluator has immutable numbered versions with prompts, model config, variable mapping and output schema."
+  EVL-R02: "LLM-as-judge evaluators define a prompt with variables and a model/provider; code evaluators carry sourceCode in Python or TypeScript up to 256KB; decision-model evaluators store question definitions."
+  EVL-R03: "An evaluation rule binds a target object (trace, observation, session or dataset run item), a filter, a sampling ratio between 0 and 1, a delay in ms and a timeScope defaulting to NEW."
+  EVL-R04: "Rule-to-evaluator assignments carry an optional per-assignment variableMapping; one rule can fan out to multiple evaluators."
+  EVL-R05: "When a matching trace, observation or dataset run item becomes ready after its configured idle time, the worker enqueues an evaluation job that writes a score with source EVAL."
+  EVL-R06: "Each evaluation attempt is recorded as a JobExecution with status COMPLETED, ERROR, PENDING, CANCELLED or DELAYED; evaluator execution counts derive from these rows."
+  EVL-R07: "Evaluators and job configurations can be blocked with a reason (for example LLM_CONNECTION_AUTH_INVALID or EVAL_MODEL_UNAVAILABLE) plus a user-facing message; blocked evaluators stop producing scores."
+  EVL-R08: "Built-in evaluators (isBuiltIn) ship with the platform; custom evaluators are owned by a project and deletable by its admins."
+  EVL-R09: "FACET evaluators power topic clustering: a TopicConfig per project drives clustering runs that assign traces to topics summarized asynchronously."
+  EVL-R10: "Evaluation rules and evaluators are manageable through the public v2 API endpoints for programmatic setup."
+use_cases:
+  EVL-UC01:
+    priority: P1
+    story: Engineer creates an LLM-as-judge evaluator and rule
+    rules: [EVL-R01, EVL-R02, EVL-R03, EVL-R05]
+    acceptance:
+      - "Given an evaluator with a judge prompt, when a matching trace becomes idle, then a job executes and writes an EVAL score on the trace"
+      - "Given sampling 0.5, when 10 matching traces arrive, then roughly half are evaluated"
+  EVL-UC02:
+    priority: P1
+    story: Engineer runs a code evaluator over dataset run items
+    rules: [EVL-R02, EVL-R03, EVL-R04, EVL-R06]
+    acceptance:
+      - "Given a Python code evaluator assigned to a rule on dataset run items, when items complete, then executions are recorded per item"
+      - "Given a failing evaluator, when the job errors, then the JobExecution shows ERROR with the failure detail"
+  EVL-UC03:
+    priority: P2
+    story: Admin inspects why evaluations stopped
+    rules: [EVL-R07, EVL-R08]
+    acceptance:
+      - "Given an invalid LLM connection, when executions fail, then the evaluator is blocked with LLM_CONNECTION_AUTH_INVALID and a message"
+edge_cases:
+  - "Rule with sampling 0 -> EVL-R03"
+  - "Evaluator version deleted while rule references it -> EVL-R01"
+  - "Trace updated after evaluation -> EVL-R05"
+  - "Blocked evaluator still assigned -> EVL-R07"
+  - "Duplicate assignment of evaluator to rule -> EVL-R04"

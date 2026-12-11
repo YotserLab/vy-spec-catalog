@@ -1,0 +1,79 @@
+domain: workflows
+prefix: WFL
+summary: Visual workflow graphs that execute node pipelines for apps, with draft/publish separation and run tracking.
+patterns: [factory, repository, embedded-queue, observer]
+pattern_details:
+  factory:
+    roles:
+      factory: DifyNodeFactory
+      registry: [register_nodes, get_node_type_classes_mapping, resolve_workflow_node_class]
+      products: [DifyLLMNode, DifyAgentNode, HumanInputNode, KnowledgeRetrievalNode]
+    evidence: ["api/core/workflow/node_factory.py", "api/core/workflow/nodes/"]
+    note: "node classes resolved per NodeType and version from a lazily-imported node package mapping"
+  repository:
+    roles:
+      abstraction: [WorkflowExecutionRepository, WorkflowNodeExecutionRepository]
+      impls: [SQLAlchemyWorkflowExecutionRepository, CeleryWorkflowExecutionRepository, SQLAlchemyWorkflowNodeExecutionRepository, CeleryWorkflowNodeExecutionRepository]
+    evidence: ["api/services/workflow/persistence.py", "api/core/repositories/"]
+    note: "Protocol-typed repositories decouple run persistence from the workflow engine"
+  embedded-queue:
+    roles:
+      broker: Celery
+      jobs: [CeleryWorkflowExecutionRepository, CeleryWorkflowNodeExecutionRepository, async_workflow_tasks]
+    evidence: ["api/core/repositories/celery_workflow_execution_repository.py", "api/tasks/async_workflow_tasks.py"]
+    note: "execution saves are queued as Celery tasks so graph runs never hold a DB session"
+  observer:
+    roles:
+      signals: [app_published_workflow_was_updated, app_draft_workflow_was_synced]
+      listeners: [sync_workflow_schedule_when_app_published, update_app_triggers_when_app_published_workflow_updated, delete_tool_parameters_cache_when_sync_draft_workflow, sync_knowledge_fs_bindings_when_app_published_workflow_updated]
+    evidence: ["api/events/app_event.py", "api/events/event_handlers/"]
+    note: "publish and draft-sync signals trigger schedule, trigger and cache side effects"
+entities:
+  Workflow: [id, tenantId, appId, type, version, graph, features, createdBy, createdAt]
+  WorkflowRun: [id, workflowId, tenantId, status, elapsedTime, totalTokens, createdAt]
+  WorkflowNodeExecution: [id, nodeId, nodeType, status, inputs, outputs, elapsedTime]
+  WorkflowTrigger: [id, workflowId, nodeId, triggerType, config]
+states:
+  WorkflowRun: "running -> succeeded | failed | stopped"
+  WorkflowNodeExecution: "running -> succeeded | failed | stopped | paused"
+permissions:
+  owner: [create, update_draft, publish, run, delete]
+  admin: [create, update_draft, publish, run, delete]
+  editor: [create, update_own_draft]
+  normal: [run_published]
+rules:
+  WFL-R01: A workflow is a directed graph of typed nodes (LLM, knowledge retrieval, code, HTTP, condition, iteration, etc.) serialized as versioned JSON.
+  WFL-R02: Apps keep a draft workflow for editing and a published workflow for execution; only published versions serve production traffic.
+  WFL-R03: Workflow runs record a status of running, succeeded, failed or stopped plus elapsed time and token usage.
+  WFL-R04: Each node execution inside a run records its own status, inputs, outputs and elapsed time for observability.
+  WFL-R05: Runs can be paused for human input and resumed, or stopped manually before completion.
+  WFL-R06: Triggers (scheduled, webhook, plugin events) start workflow runs outside interactive sessions.
+  WFL-R07: Failed node executions mark the run failed and preserve partial outputs for debugging.
+  WFL-R08: Workflow versions are immutable once published; edits happen on the draft and are promoted by publishing.
+  WFL-R09: Draft autosaves are hash-checked so an empty or stale autosave cannot overwrite a populated draft.
+  WFL-R10: Workflow logs and statistics are exportable per app for analysis.
+use_cases:
+  WFL-UC01:
+    priority: P1
+    story: Builder edits draft and publishes workflow
+    rules: [WFL-R02, WFL-R08, WFL-R09]
+    acceptance:
+      - "Given a draft workflow, when the builder autosaves, then only valid non-empty payloads replace the draft"
+      - "Given a published workflow, when edits are made, then they affect only the draft until republished"
+  WFL-UC02:
+    priority: P1
+    story: End user triggers a run via an app
+    rules: [WFL-R02, WFL-R03, WFL-R04]
+    acceptance:
+      - "Given a published app workflow, when invoked, then a run record tracks node-level execution and final status"
+      - "Given a node failure, when it occurs, then the run ends failed with the failing node marked"
+  WFL-UC03:
+    priority: P2
+    story: Scheduled trigger fires a workflow automatically
+    rules: [WFL-R06]
+    acceptance:
+      - "Given a workflow with a schedule trigger, when the schedule fires, then a new run is created without user interaction"
+edge_cases:
+  - "Empty autosave overwriting draft -> WFL-R09"
+  - "Human-input pause with no response -> WFL-R05"
+  - "Trigger fires while previous run active -> WFL-R06"

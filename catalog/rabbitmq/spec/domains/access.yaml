@@ -1,0 +1,103 @@
+# Users, virtual hosts, tags and permission model (configure/write/read/topic).
+domain: access
+prefix: ACC
+summary: Virtual-host-scoped multi-tenancy with users carrying tags and per-vhost configure/write/read/topic
+  permission regexes enforced on every AMQP operation.
+patterns: [rbac-matrix, plugin-architecture]
+pattern_details:
+  rbac-matrix:
+    roles:
+      actors: [users, tags]
+      resolver: rabbit_access_control / authz backend
+      matrix: [vhost x resource x configure/write/read regex permissions]
+    evidence: ["deps/rabbit/src/rabbit_access_control.erl", "deps/rabbit/src/rabbit_authz_backend.erl", "deps/rabbit/src/rabbit_db_vhost.erl"]
+    note: "permissions are regex-scoped per virtual host and checked on every AMQP operation"
+  plugin-architecture:
+    roles:
+      hooks: [rabbit_authn_backend, rabbit_authz_backend behaviours]
+      plugins: [internal backend, rabbitmq_auth_backend_ldap, rabbitmq_auth_backend_oauth2, rabbitmq_auth_backend_http, rabbitmq_auth_backend_cache, rabbitmq_auth_mechanism_ssl]
+    evidence: ["deps/rabbit/src/rabbit_authn_backend.erl", "deps/rabbit/src/rabbit_authz_backend.erl", "deps/rabbitmq_auth_backend_ldap/", "deps/rabbitmq_auth_backend_oauth2/", "deps/rabbitmq_auth_backend_cache/", "deps/rabbitmq_auth_backend_http/"]
+    note: "authentication and authorization backends are pluggable modules behind shared behaviours"
+entities:
+  User:
+  - username
+  - password_hash
+  - tags
+  - authz_backends
+  VirtualHost:
+  - name
+  - default_permissions
+  Permission:
+  - vhost
+  - user
+  - configure
+  - write
+  - read
+  TopicPermission:
+  - vhost
+  - user
+  - exchange
+  - write_pattern
+  - read_pattern
+states:
+  User: "active -> disabled | deleted"
+  VirtualHost: "active -> deleted"
+  Permission: "active -> updated -> cleared"
+permissions:
+  operator: [manage_users, manage_vhosts, manage_permissions, manage_policies]
+  administrator: [bypass_permission_checks]
+  client: [declare, publish, consume]
+rules:
+  ACC-R01: Every connection authenticates a user against a virtual host; all topology objects the user
+    touches must live in that vhost.
+  ACC-R02: A user may carry tags such as administrator, management, policymaker, monitoring and
+    impersonator; the administrator tag bypasses configure/write/read checks.
+  ACC-R03: "Per-vhost permissions are three regex lists: configure (declare/delete topology),
+    write (publish) and read (consume); a resource name must match the corresponding pattern."
+  ACC-R04: Topic permissions further restrict publish and consume per exchange with separate write and read
+    topic patterns evaluated on the routing key.
+  ACC-R05: An operation on a resource outside the user's permission patterns fails with an access-refused
+    channel error.
+  ACC-R06: Passwords are stored hashed by the internal auth backend; credential validation rules (minimum
+    length, regexp) are enforced when set.
+  ACC-R07: The default virtual host "/" exists on a fresh node and grants new users full permissions on it
+    by default.
+  ACC-R08: Deleting a virtual host removes all of its exchanges, queues, bindings, users' permissions and
+    policies.
+  ACC-R09: A user authenticating with the impersonator tag may assert a different user_id on connections
+    and messages; other users are refused when the claimed id differs.
+  ACC-R10: Authentication can be delegated to configured auth backends; a user record refreshes tags from
+    the backends so a revoked tag stops applying.
+  ACC-R11: Clearing a user's permissions on a vhost removes all configure/write/read grants; there is no
+    partial clear per pattern.
+  ACC-R12: Connection and channel limits (frame size, heartbeat, max channels) are negotiated per connection
+    and enforced independently of permissions.
+use_cases:
+  ACC-UC01:
+    priority: P1
+    story: Operator creates a vhost and a restricted user for a tenant application
+    rules: [ACC-R01, ACC-R03]
+    acceptance:
+      - "Given a user with write permission only on 'orders.*', when it publishes to 'billing.*', then the
+        publish is refused"
+      - "Given the same user, when it declares a queue in the vhost, then the declare is refused without
+        configure permission"
+  ACC-UC02:
+    priority: P1
+    story: Administrator manages the broker without per-vhost grants
+    rules: [ACC-R02]
+    acceptance:
+      - "Given a user tagged administrator, when it performs any configure/write/read operation, then the
+        permission checks are bypassed"
+  ACC-UC03:
+    priority: P2
+    story: Tenant removes all access by clearing permissions
+    rules: [ACC-R11]
+    acceptance:
+      - "Given a user with permissions on vhost V, when the operator clears them, then every subsequent
+        operation on V is refused"
+edge_cases:
+- Permission regex matching empty resource name -> ACC-R03
+- User deleted while connections are open -> ACC-R01
+- Topic permission pattern narrower than vhost permission -> ACC-R04
+- Vhost deleted with active connections -> ACC-R08

@@ -1,0 +1,161 @@
+domain: pubsub
+prefix: PUB
+summary: Topics and message publish/subscribe flow, cache and expiry, priorities, scheduled delivery, sequence IDs, delete/clear actions, polling and filters.
+patterns: [ports-and-adapters, observer, cache]
+pattern_details:
+  ports-and-adapters:
+    roles:
+      port: [db.Querier, message.Cache]
+      adapters: [cache_sqlite, cache_postgres, store_sqlite, store_postgres]
+    evidence: ["db/types.go", "message/cache.go", "message/cache_sqlite.go", "message/cache_postgres.go", "topic/store_sqlite.go", "topic/store_postgres.go"]
+    note: "persistence behind Querier/Cache interfaces with SQLite and PostgreSQL adapters selected by config"
+  observer:
+    roles:
+      subject: topic
+      listeners: [subscriber]
+    evidence: ["server/topic.go"]
+    note: "topic.Subscribe registers a callback invoked by deliver/Publish for every new message"
+  cache:
+    roles:
+      cache: message.Cache
+      source: published messages
+      key: topic + message id
+    evidence: ["message/cache.go", "message/cache_sqlite.go", "message/cache_postgres.go"]
+    note: "published messages stored with expiry; delayed messages are rows whose timestamp is in the future"
+entities:
+  Topic:
+  - id
+  - subscribers
+  - last_access
+  - stale
+  Message:
+  - id
+  - sequence_id
+  - time
+  - expires
+  - event
+  - topic
+  - title
+  - message
+  - priority
+  - tags
+  - click
+  - icon
+  - actions
+  - attachment
+  - poll_id
+  - content_type
+  - encoding
+  Attachment:
+  - name
+  - type
+  - size
+  - expires
+  - url
+  Subscriber:
+  - id
+  - user_id
+  - topic_id
+  CachedMessage:
+  - id
+  - mid
+  - topic
+  - time
+  - expires
+  - published
+states:
+  Message: published -> cached -> expired | delivered_late | deleted
+  Topic: materialized -> active -> stale -> evicted
+  Subscriber: connected -> open -> streaming | polling -> closed
+permissions:
+  publisher:
+  - publish
+  - publish_delayed
+  - publish_delete
+  - publish_clear
+  - attach_file
+  subscriber:
+  - subscribe_stream
+  - poll_cache
+  - filter_messages
+  - fetch_scheduled
+  user:
+  - publish
+  - subscribe_stream
+  - reserve_topic
+rules:
+  PUB-R01: A topic name is 1 to 64 characters of letters, digits, dashes and underscores with no slashes; names on the server's disallowed list are rejected on publish and subscribe.
+  PUB-R02: A topic is created implicitly on first publish or subscribe; the server rejects new topics once the in-memory map reaches the total topic limit (15000 by default) or the visitor's topic-creation bucket is empty.
+  PUB-R03: A message is valid UTF-8 text or base64; the request body is truncated at the message size limit (4096 bytes default), and bodies larger than that or not valid UTF-8 are treated as attachment uploads instead.
+  PUB-R04: Title is capped at 1024 bytes and the total size of all tags at 512 bytes; publish fields may arrive as headers, query params or a JSON body.
+  PUB-R05: Priority is an integer 1 to 5 mapping to min, low, default, high and max; names and aliases parse to the same values and an absent priority defaults to 3.
+  PUB-R06: The delay parameter schedules delivery by setting the message time in the future, bounded by configured min (10 s default) and max (3 days default) windows; delayed messages require cache enabled and forbid email and call dispatch.
+  PUB-R07: 'A client-provided sequence ID replaces the message ID for scheduling: publishing with the same sequence ID deletes the pending scheduled message with that ID, and a delete action message removes it too.'
+  PUB-R08: A published message is cached with an expiry of publish time plus the visitor's message-expiry limit; expired rows and expired attachment files are pruned by the periodic manager.
+  PUB-R09: Subscribers receive an open event on connect, keepalive events every keepalive interval (45 s default), and only messages passing the server-side filters on ID, title, message text, priority and tags.
+  PUB-R10: The since parameter accepts a Unix timestamp, a duration, a message ID, or the keywords all, none and latest; polls replay cached messages and are charged against the visitor's daily bandwidth budget.
+  PUB-R11: The scheduled flag on a poll or subscription includes not-yet-published delayed messages in the replay.
+  PUB-R12: A poll request message is a control event carrying a poll ID that triggers upstream forwarding and is never cached or emailed.
+  PUB-R13: Delete and clear action messages carry a sequence ID, are dispatched like normal messages, and additionally delete the matching pending scheduled message plus its attachment files for the delete variant.
+  PUB-R14: Each visitor may hold a bounded number of concurrent subscriptions (30 by default); exceeding the limit returns 429.
+  PUB-R15: A delayed message whose attachment would expire before its delivery time is rejected, and attachment expiry is clamped to never outlive the message.
+use_cases:
+  PUB-UC01:
+    priority: P1
+    story: Publisher sends an immediate notification to a topic
+    rules:
+    - PUB-R01
+    - PUB-R03
+    - PUB-R04
+    - PUB-R05
+    acceptance:
+    - Given a valid topic name and UTF-8 body under the size limit, when the publisher POSTs, then the message is dispatched to subscribers and cached
+    - Given a priority of urgent, when the message is published, then it is stored as priority 5
+    - Given a disallowed topic name, when publish is attempted, then it is rejected
+    - Given a title over 1024 bytes, when publish is attempted, then it is rejected
+  PUB-UC02:
+    priority: P1
+    story: Subscriber streams topic messages
+    rules:
+    - PUB-R09
+    - PUB-R10
+    - PUB-R14
+    acceptance:
+    - Given a connected subscriber, when the stream opens, then an open event is sent before cached and live messages
+    - Given a since value of a message ID, when the subscriber connects, then only messages after that ID are replayed
+    - Given a visitor already at the subscription limit, when another subscribe is attempted, then it is rejected with 429
+  PUB-UC03:
+    priority: P1
+    story: Publisher schedules a delayed message
+    rules:
+    - PUB-R06
+    - PUB-R07
+    - PUB-R15
+    acceptance:
+    - Given a delay of 2 hours, when the message is published, then it is cached unpublished until the due time
+    - Given a delay below the minimum, when publish is attempted, then it is rejected as too small
+    - Given an existing pending message with sequence ID s, when a new message publishes with the same s, then the old pending message is deleted
+    - Given a delayed message with an attachment expiring before delivery, when publish is attempted, then it is rejected
+  PUB-UC04:
+    priority: P2
+    story: Subscriber polls missed messages after being offline
+    rules:
+    - PUB-R10
+    - PUB-R11
+    acceptance:
+    - Given cached messages, when the client polls with since all, then all unexpired cached messages are returned and bandwidth is charged
+    - Given the scheduled flag, when the client polls, then pending delayed messages are included in the response
+  PUB-UC05:
+    priority: P2
+    story: Publisher retracts a scheduled message
+    rules:
+    - PUB-R07
+    - PUB-R13
+    acceptance:
+    - Given a pending message with sequence ID s, when the publisher sends a delete action with s, then the pending message and its attachments are removed
+    - Given a delete action, when it is published, then a message_delete event reaches subscribers
+edge_cases:
+- A body that exceeds the message size limit silently becomes an attachment rather than an error -> PUB-R03
+- A delayed publish with cache disabled is rejected, because scheduled delivery depends on the cache -> PUB-R06
+- Publishing with a UnifiedPush flag on an abandoned topic returns 410 so app servers drop the subscription -> PUB-R12
+- Two sequential polls share the same bandwidth budget, so a big replay can exhaust the daily attachment allowance -> PUB-R10

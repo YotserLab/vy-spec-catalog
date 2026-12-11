@@ -1,0 +1,160 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP 8.1 monolith; legacy entry-point scripts plus BeanFactory, Slim 3 controllers for the V8 API"
+  database: "MySQL or MariaDB via mysqli; soft-delete flags on most tables"
+  frontend: "Server-rendered Smarty templates with legacy JavaScript; SuiteCRM 8 frontend consumes the V8 API"
+  scheduling: "cron.php entry point driving workflow scheduler runs and campaign tracker maintenance"
+  integrations: "PHPMailer/SMTP for email, optional Elasticsearch, OAuth2 and SAML libraries on the classpath"
+  deployment: "Traditional PHP hosting (Apache/nginx + PHP-FPM) or Docker image"
+decisions:
+  D01:
+    decision: "Keep the SugarCRM-derived module/Bean architecture with per-module controllers and metadata-driven lists"
+    because: "constraints.team includes community contributors maintaining a large legacy codebase; module conventions keep changes local"
+    rejected: "Rewrite into a modern MVC/framework migration; strangler-fig API-first rewrite"
+    accepted_loss: "Inconsistent patterns across modules and legacy global-state helpers"
+    revisit_when: "SuiteCRM 8 API coverage makes the legacy entry points obsolete"
+  D02:
+    decision: "Soft-delete records via a deleted flag and exclude them in queries instead of physical deletes (NF01)"
+    because: "CRM audit expectations and recycle-bin views require recoverable records; constraints forbid heavy infra so no temporal tables"
+    rejected: "Physical deletes with audit-log compensation; database-level temporal tables"
+    accepted_loss: "Every query must remember the deleted filter; storage grows over time"
+    revisit_when: "Storage or query performance degrades at high record volumes"
+  D03:
+    decision: "Compute effective access as the max level across a user's roles, cached per session (NF02, ACL-R05, ACL-R11)"
+    because: "Role and security-group checks run on every request; caching keeps the legacy PHP runtime fast under constraints.infra_allowed"
+    rejected: "Row-level security in MySQL; external authorization service"
+    accepted_loss: "Stale access decisions until session cache invalidation on assignment change"
+    revisit_when: "Real-time permission revocation becomes a compliance requirement"
+  D04:
+    decision: "Run workflow scheduler and tracker maintenance through cron.php invocations instead of a daemon or queue"
+    because: "constraints.infra_forbidden rules out mandatory brokers; cron is already the upstream scheduling mechanism"
+    rejected: "Persistent job queue (Redis/RabbitMQ); always-on worker daemon"
+    accepted_loss: "Scheduler granularity limited to cron frequency; no sub-minute execution"
+    revisit_when: "Workflows need near-real-time scheduled execution"
+data_model:
+  ACLRole:
+    fields: ["id: int", "name: string", "description: string", "deleted: bool", "date_modified: timestamp"]
+    relations:
+      - {to: ACLRoleUser, kind: one-to-many, via: users}
+  ACLRoleUser:
+    fields: ["role_id: int FK", "user_id: int FK"]
+    relations:
+      - {to: ACLRole, kind: many-to-one, via: role_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  SecurityGroup:
+    fields: ["id: int", "name: string", "deleted: bool"]
+    relations:
+      - {to: SecurityGroupUser, kind: one-to-many, via: users}
+  SecurityGroupUser:
+    fields: ["group_id: int FK", "user_id: int FK"]
+    relations:
+      - {to: SecurityGroup, kind: many-to-one, via: group_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  User:
+    fields: ["id: int", "user_name: string", "is_admin: bool", "user_type: string", "status: string"]
+    relations: []
+  ACLAction:
+    fields: ["id: int", "category: string", "acltype: string", "name: string", "aclexplicit: int", "aclaccess: int", "deleted: bool"]
+    relations: []
+  Campaign:
+    fields: ["id: int", "name: string", "campaign_type: enum", "status: enum(Planning,Active,Inactive,Complete)", "start_date: date", "end_date: date", "budget: decimal", "expected_revenue: decimal", "actual_cost: decimal", "currency_id: FK", "impressions: int", "description: text", "deleted: bool", "created_by: int FK"]
+    relations:
+      - {to: CampaignTracker, kind: one-to-many, via: trackers}
+      - {to: CampaignLog, kind: one-to-many, via: logs}
+      - {to: User, kind: many-to-one, via: created_by}
+  CampaignTracker:
+    fields: ["id: int", "campaign_id: int FK", "tracker_name: string", "tracker_url: url", "deleted: bool"]
+    relations:
+      - {to: Campaign, kind: many-to-one, via: campaign_id}
+  CampaignLog:
+    fields: ["id: int", "campaign_id: int FK", "target_tracker_key: string", "target_id: int", "target_type: string", "activity_type: enum", "activity_date: datetime", "related_id: int", "related_type: string", "archived: bool", "hits: int", "list_id: int", "deleted: bool"]
+    relations:
+      - {to: Campaign, kind: many-to-one, via: campaign_id}
+  Lead:
+    fields: ["id: int", "first_name: string", "last_name: string", "salutation: string", "title: string", "department: string", "account_name: string", "account_id: int FK", "lead_source: string", "status: enum(New,Assigned,In Process,Converted,Recycled,Dead)", "status_description: string", "converted: bool", "contact_id: int FK", "opportunity_id: int FK", "campaign_id: int FK", "email1: string", "phone_work: string", "phone_mobile: string", "phone_fax: string", "phone_other: string", "primary_address_street: string", "primary_address_city: string", "primary_address_state: string", "primary_address_postalcode: string", "primary_address_country: string", "deleted: bool", "created_by: int FK", "assigned_user_id: int FK"]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Contact, kind: many-to-one, via: contact_id}
+      - {to: Opportunity, kind: many-to-one, via: opportunity_id}
+      - {to: Campaign, kind: many-to-one, via: campaign_id}
+      - {to: User, kind: many-to-one, via: assigned_user_id}
+  Account:
+    fields: ["id: int", "name: string", "parent_id: int FK", "parent_name: string", "industry: string", "sic_code: string", "email_opt_out: bool", "invalid_email: bool", "email1: string", "phone_office: string", "website: string", "billing_address_street: string", "billing_address_city: string", "billing_address_state: string", "billing_address_postalcode: string", "billing_address_country: string", "shipping_address_street: string", "deleted: bool", "created_by: int FK"]
+    relations:
+      - {to: Account, kind: many-to-one, via: parent_id}
+      - {to: User, kind: many-to-one, via: created_by}
+  Contact:
+    fields: ["id: int", "first_name: string", "last_name: string", "salutation: string", "title: string", "department: string", "account_name: string", "account_id: int FK", "reports_to_id: int FK", "reports_to_name: string", "lead_source: string", "email1: string", "email_opt_out: bool", "invalid_email: bool", "phone_work: string", "phone_mobile: string", "phone_fax: string", "phone_other: string", "primary_address_street: string", "deleted: bool", "created_by: int FK"]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Contact, kind: many-to-one, via: reports_to_id}
+      - {to: User, kind: many-to-one, via: created_by}
+  Opportunity:
+    fields: ["id: int", "name: string", "opportunity_type: string", "account_name: string", "account_id: int FK", "campaign_id: int FK", "lead_source: string", "amount: decimal", "amount_usdollar: decimal", "currency_id: int FK", "date_closed: date", "next_step: string", "sales_stage: string", "probability: int", "deleted: bool", "created_by: int FK"]
+    relations:
+      - {to: Account, kind: many-to-one, via: account_id}
+      - {to: Campaign, kind: many-to-one, via: campaign_id}
+      - {to: User, kind: many-to-one, via: created_by}
+  AOW_WorkFlow:
+    fields: ["id: int", "name: string", "status: enum(Active,Inactive)", "flow_module: string", "run_when: enum(Always,On_Save,In_Scheduler)", "run_on: enum(All_Records,New_Records,Modified_Records)", "multiple_runs: bool", "deleted: bool", "created_by: int FK"]
+    relations:
+      - {to: AOW_Condition, kind: one-to-many, via: conditions}
+      - {to: AOW_Action, kind: one-to-many, via: actions}
+      - {to: AOW_Processed, kind: one-to-many, via: processed}
+  AOW_Condition:
+    fields: ["id: int", "aow_workflow_id: int FK", "condition_lines: json", "deleted: bool"]
+    relations:
+      - {to: AOW_WorkFlow, kind: many-to-one, via: aow_workflow_id}
+  AOW_Action:
+    fields: ["id: int", "aow_workflow_id: int FK", "name: string", "type: string", "action_lines: json", "deleted: bool"]
+    relations:
+      - {to: AOW_WorkFlow, kind: many-to-one, via: aow_workflow_id}
+  AOW_Processed:
+    fields: ["id: int", "aow_workflow_id: int FK", "parent_id: int", "parent_type: string", "status: enum(Pending,Running,Complete,Failed)", "deleted: bool"]
+    relations:
+      - {to: AOW_WorkFlow, kind: many-to-one, via: aow_workflow_id}
+contracts:
+  web_to_lead_capture:
+    kind: http
+    producer: "Web-to-Lead forms"
+    consumers: ["leads"]
+    idempotency: "Repeated submissions create separate lead rows; duplicate detection is advisory only"
+    rules: "LEAD-R11 LEAD-R13"
+  campaign_tracker_hit:
+    kind: http
+    producer: "Campaign email recipients"
+    consumers: ["campaigns"]
+    idempotency: "Each click increments hits on the matching campaign log row keyed by campaign_id + target_tracker_key + target"
+    rules: "CAMP-R04 CAMP-R06 CAMP-R08"
+  workflow_scheduler_run:
+    kind: job
+    producer: "SuiteCRM cron daemon"
+    consumers: ["workflow"]
+    idempotency: "Flows without multiple_runs skip records already holding a Complete AOW_Processed entry (WF-R08)"
+    on_failure: "Failed executions are journaled as AOW_Processed status Failed and retried on the next scheduler run"
+    rules: "WF-R02 WF-R07 WF-R08 WF-R11"
+  crm_web_ui:
+    kind: screen
+    producer: "SuiteCRM frontend"
+    consumers: ["leads", "sales", "campaigns", "access", "workflow"]
+    idempotency: "List and detail screens are read-only renders; writes go through module save handlers"
+    rules: "LEAD-R01 SALE-R01 CAMP-R01 ACL-R02 WF-R01"
+  v8_rest_api:
+    kind: http
+    producer: "SuiteCRM frontend"
+    consumers: ["sales"]
+    idempotency: "V8 JSON:API endpoints follow HTTP method semantics per record id"
+    rules: "SALE-R03 SALE-R07 SALE-R12"
+external:
+  - "Web-to-Lead forms"
+  - "Campaign email recipients"
+  - "SuiteCRM frontend"
+  - "SuiteCRM cron daemon"
+  - "REST API clients"
+  - "SMTP email server"
+  - "Elasticsearch"
+structure:
+  - "include/: SugarCRM-style module controllers and entry points"
+  - "Api/V8: Slim 3 JSON:API backend for SuiteCRM 8 frontend"
+  - "modules/: per-module vardefs, controllers and logic hooks"
+  - "cron.php: scheduled job entry point"

@@ -1,0 +1,58 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: approximate-indexes
+prefix: IDX
+summary: "IVFFlat and HNSW approximate nearest-neighbor indexes: per-metric operator classes, build parameters, query-time knobs, iterative scans and filtered search."
+entities:                   # Entity: [fields]
+  IvfflatIndex: [lists, probes, centroids]
+  HnswIndex: [m, ef_construction, ef_search, graph_layers]
+  IndexScan: [tuples_visited, memory_used, exact]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  IvfflatIndex: "built -> queried -> rebuilt"
+  HnswIndex: "built -> queried -> vacuumed"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  db_operator: [create_index, set_index_parameters, reindex]
+  sql_client: [order_by_distance, set_local_parameters]
+rules:
+  IDX-R01: Without an index every distance query computes exact distances over all matching rows; adding an approximate index changes which rows are visited and can change results.
+  IDX-R02: Each distance metric needs its own operator class, such as vector_l2_ops, vector_ip_ops, vector_cosine_ops, vector_l1_ops and the bit_hamming_ops/bit_jaccard_ops variants.
+  IDX-R03: An HNSW index builds a multi-layer graph that accepts incremental inserts, so it can be created on an empty table because there is no training step.
+  IDX-R04: HNSW build parameters are m (max connections per layer, default 16) and ef_construction (candidate list size, default 64, capped at 1000).
+  IDX-R05: The HNSW query parameter ef_search (default 40, capped at 1000) controls the candidate list size per scan; higher values improve recall at the cost of speed.
+  IDX-R06: hnsw.max_scan_tuples (default 20,000) caps tuples visited per scan and hnsw.scan_mem_multiplier (default 1) caps scan memory as a multiple of work_mem.
+  IDX-R07: hnsw.iterative_scan defaults to strict_order and supports off, relaxed_order and strict_order modes for continuing a scan after filters discard tuples.
+  IDX-R08: An IVFFlat index partitions vectors into lists via k-means trained at build time; the default lists value is 100 and the maximum is 32,768.
+  IDX-R09: Rows inserted into an existing IVFFlat index are assigned to the list whose centroid minimizes the index's distance function; centroids are not retrained on insert.
+  IDX-R10: ivfflat.probes controls how many lists each query visits; the default -1 resolves to round(sqrt(lists)) and setting probes equal to lists gives exact search.
+  IDX-R11: "Indexable dimensions are lower than storage limits: vector 2,000, halfvec 4,000, bit 64,000 and sparsevec 1,000 non-zero elements."
+  IDX-R12: Filtered nearest-neighbor queries combine the vector index with a btree or other index on the filter column; partial or partitioned indexes suit selective filters.
+  IDX-R13: NULL vectors are never indexed, and zero vectors are excluded from cosine-distance indexes because their similarity is undefined.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  IDX-UC01:
+    priority: P1
+    story: Operator adds approximate search to a vector column
+    rules: [IDX-R01, IDX-R02, IDX-R03, IDX-R08]
+    acceptance:
+      - "Given a table with embeddings, when CREATE INDEX ... USING hnsw is run, then ORDER BY distance LIMIT k queries use the index and return approximate neighbors"
+      - "Given an empty table, when an HNSW index is created, then the index builds successfully without data"
+      - "Given an IVFFlat index, when created before data is loaded, then recall suffers because centroids were trained on little data"
+  IDX-UC02:
+    priority: P1
+    story: Operator tunes recall versus speed per query
+    rules: [IDX-R04, IDX-R05, IDX-R06, IDX-R07, IDX-R10]
+    acceptance:
+      - "Given a running query, when SET LOCAL ivfflat.probes is raised, then more lists are scanned and recall improves within the transaction"
+      - "Given hnsw.ef_search set to 100, when a nearest-neighbor query runs, then the scan explores a larger candidate list than the default 40"
+      - "Given iterative scan strict_order, when a filtered query discards tuples, then the scan continues until enough matching tuples are found or scan limits hit"
+  IDX-UC03:
+    priority: P2
+    story: Client runs filtered nearest-neighbor search
+    rules: [IDX-R11, IDX-R12, IDX-R13]
+    acceptance:
+      - "Given a vector column over 2,000 dimensions, when an HNSW index is attempted, then index creation is rejected"
+      - "Given a WHERE clause on a category column, when the query runs, then the planner can combine the vector index with an index on the filter column"
+      - "Given rows with NULL embeddings, when the index is built, then those rows are skipped"
+edge_cases:
+  - "Setting ivfflat.probes equal to lists produces exact results but the planner may stop using the index entirely -> IDX-R10"
+  - "Inserting rows after an IVFFlat build assigns them to existing centroids without retraining, so recall degrades as data distribution shifts -> IDX-R09"
+  - "HNSW graphs that outgrow maintenance_work_mem during build emit a notice and continue with reduced parallelism -> IDX-R04"

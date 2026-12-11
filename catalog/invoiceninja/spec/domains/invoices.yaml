@@ -1,0 +1,96 @@
+domain: invoices
+prefix: INV
+summary: Invoice validation, calculation, numbering, state transitions, cancellation and reversal.
+patterns: [state-machine, repository, observer]
+pattern_details:
+  state-machine:
+    roles:
+      context: Invoice
+      states: [draft, sent, partial, paid, cancelled, reversed]
+      transitions: [send, mark_paid, cancel, reverse]
+    evidence: ["app/Models/Invoice.php", "app/Services/Invoice/", "app/Http/Controllers/InvoiceController.php"]
+    note: "draft-to-sent is claimed with a conditional update; payment application advances sent -> partial -> paid"
+  repository:
+    roles:
+      repository: InvoiceRepository
+      base: BaseRepository
+    evidence: ["app/Repositories/InvoiceRepository.php", "app/Repositories/BaseRepository.php"]
+    note: "invoice queries and writes go through the repository layer"
+  observer:
+    roles:
+      subject: Invoice model events
+      listeners: [InvoiceObserver, Invoice listeners]
+    evidence: ["app/Observers/InvoiceObserver.php", "app/Listeners/Invoice/", "app/Providers/EventServiceProvider.php"]
+    note: "invoice events fan out to listeners that send mail, sync gateways and update balances"
+
+entities:
+  Invoice: [id, client_id, company_id, user_id, status_id, number, discount, is_amount_discount, date, due_date, partial, partial_due_date, line_items, tax_name1, tax_rate1, tax_name2, tax_rate2, tax_name3, tax_rate3, uses_inclusive_taxes, custom_surcharge1, custom_surcharge2, custom_surcharge3, custom_surcharge4, amount, balance, paid_to_date, total_taxes, exchange_rate, auto_bill_enabled, is_deleted, deleted_at]
+  InvoiceInvitation: [id, invoice_id, client_contact_id, key, sent_date, viewed_date, opened_date, can_sign]
+states:
+  Invoice: "draft -> sent | partial | paid; sent or partial -> cancelled | reversed; paid -> reversed; cancelled may be reversed through cancellation unwind"
+permissions:
+  owner: [create, update, send, mark_paid, cancel, reverse, archive, delete, restore]
+  staff_user: [create, update, send, mark_paid, cancel, reverse]
+  api_client: [create, update, send, mark_paid]
+  client_contact: [view, pay]
+rules:
+  INV-R01: "Invoice creation requires a non-deleted client in the same company, and invoice number must be unique within the company when supplied."
+  INV-R02: "A create request with an identical payload hash is rejected as a duplicate request within a one-second atomic lock window."
+  INV-R03: "Invoice creation forces amount and balance to zero before recalculation; client-supplied totals do not directly persist as trusted totals."
+  INV-R04: "A normal line item totals cost times quantity; optional line items always contribute zero line total, tax amount and net cost."
+  INV-R05: "Line discount is subtracted as a fixed amount when the invoice uses amount discount, otherwise as a percentage of the line total."
+  INV-R06: "Invoice total calculation proceeds from line subtotal, subtracts invoice discount, calculates invoice-level taxes, adds custom surcharges and then adds total taxes."
+  INV-R07: "If the client is tax exempt, all three invoice tax names are cleared, all three rates become zero and total taxes become zero."
+  INV-R08: "Automatic tax calculation is skipped when the company setting is disabled, the hosted account is free, the invoice is tax-immutable, or the company country has no supported tax rule."
+  INV-R09: "Paid, cancelled, reversed and self-billed invoices are tax immutable, so automatic tax calculation cannot silently mutate them."
+  INV-R10: "A new invoice partial amount is clamped between zero and the calculated balance, rounded to two decimal places."
+  INV-R11: "Transitioning draft to sent is claimed atomically by updating only rows still in draft; a concurrent sender that loses the claim returns without double-applying balance, number, due date or invitations."
+  INV-R12: "Marking an invoice sent adds the invoice amount to invoice balance, client balance and ledger, then applies number, due date, reminders and invitation sent dates."
+  INV-R13: "Invoice balance status is calculated as paid when rounded balance is zero, partial when balance is positive but below amount, and sent otherwise."
+  INV-R14: "Only sent or partial invoices that are neither deleted nor soft-deleted can be cancelled; cancellation zeroes balance and stores enough prior adjustment and status data to reverse the cancellation."
+  INV-R15: "Sent, partial, paid or cancelled invoices can be reversed when not deleted; reversal unwinds unrefunded payment applications, zeroes invoice balance and paid_to_date, marks the invoice reversed, and restores paid value as client credit."
+use_cases:
+  INV-UC01:
+    priority: P1
+    story: Staff user creates and sends a valid invoice
+    rules: [INV-R01, INV-R02, INV-R03, INV-R04, INV-R05, INV-R06, INV-R11, INV-R12]
+    acceptance:
+      - "Given valid line items and a company client, when the invoice is created, then amount and balance are recalculated rather than trusted from input"
+      - "Given a draft invoice, when it is marked sent, then its amount becomes open balance and invitations are marked sent"
+      - "Given two concurrent send operations, when both run, then only one applies the draft-to-sent transition"
+  INV-UC02:
+    priority: P1
+    story: Client pays part or all of an invoice balance
+    rules: [INV-R13]
+    acceptance:
+      - "Given a payment smaller than balance, when it is applied, then the invoice becomes partial"
+      - "Given a payment equal to balance, when it is applied, then the invoice becomes paid"
+  INV-UC03:
+    priority: P1
+    story: System calculates invoice totals with discounts, taxes and surcharges
+    rules: [INV-R04, INV-R05, INV-R06, INV-R07, INV-R08, INV-R09, INV-R10]
+    acceptance:
+      - "Given optional line items, when totals are calculated, then they contribute zero"
+      - "Given a tax-exempt client, when totals are calculated, then invoice tax fields are cleared"
+      - "Given Swiss rounding enabled, when totals are persisted, then amount, balance and total taxes round to the nearest 0.05"
+  INV-UC04:
+    priority: P2
+    story: Staff user cancels a sent invoice and later reverses the cancellation
+    rules: [INV-R14]
+    acceptance:
+      - "Given a sent non-deleted invoice, when cancellation runs, then balance becomes zero and status becomes cancelled"
+      - "Given a draft or deleted invoice, when cancellation is requested, then the service leaves it unchanged"
+  INV-UC05:
+    priority: P2
+    story: Staff user reverses an incorrect invoice after payments
+    rules: [INV-R15]
+    acceptance:
+      - "Given a partially paid invoice, when reversal runs, then payment applications are unwound and invoice paid_to_date becomes zero"
+      - "Given a reversed invoice, when payment deletion later runs, then paid-to-date deletion logic treats it specially and does not reopen it"
+edge_cases:
+  - "Duplicate browser submit within one second -> INV-R02"
+  - "Client supplies amount inconsistent with line items -> INV-R03"
+  - "Partial due date exists but final due date missing -> INV-R01"
+  - "Automatic tax rule unsupported for company country -> INV-R08"
+  - "Paid invoice edited while automatic taxes enabled -> INV-R09"
+  - "Cancellation reversal requires original status -> INV-R14"

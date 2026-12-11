@@ -1,0 +1,79 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: runtime
+prefix: RTM
+summary: Runtime v2 shim architecture - how containerd delegates task execution to shim processes over ttRPC/gRPC, runtime handler configuration and shim lifecycle management.
+patterns: [proxy, factory, plugin-architecture]
+pattern_details:
+  proxy:
+    roles:
+      proxy: containerd-shim-runc-v2
+      real: OCI runtime (runc/crun)
+    evidence: ["core/runtime/v2/shim.go", "core/runtime/v2/shim_manager.go", "cmd/containerd-shim-runc-v2/", "api/runtime/task/v2/shim.proto"]
+    note: "each shim process proxies the TaskService API over ttrpc to the real OCI runtime"
+  factory:
+    roles:
+      factory: ShimManager
+      products: [shim binaries per runtime type]
+    evidence: ["core/runtime/v2/shim_manager.go", "core/runtime/v2/shim_load.go"]
+    note: "ShimManager resolves the runtime path and spawns/loads the matching shim binary per task"
+  plugin-architecture:
+    roles:
+      base: plugin.Registration
+      plugins: [shim manager, task service]
+    evidence: ["core/runtime/v2/shim_manager.go", "plugins/services/tasks/service.go"]
+    note: "shim manager and task service register as containerd plugins with declared dependencies"
+entities:
+  RuntimeHandler:
+  - type
+  - path
+  - options
+  - platforms
+  ShimProcess:
+  - id
+  - runtime_type
+  - socket
+  - task_ids
+  - pid
+states:
+  ShimProcess: spawned -> listening -> exited | killed
+permissions:
+  daemon_operator: [configure_runtime_handlers, select_runtime_per_container]
+  client_application: [choose_runtime_type]
+  runtime_shim: [serve_ttrpc, report_task_events]
+rules:
+  RTM-R01: containerd never launches containers directly; it creates filesystem state and delegates execution to a runtime shim over ttRPC on a Unix socket (named pipe on Windows).
+  RTM-R02: A shim is spawned per container or per group of containers (e.g. Kubernetes pods group by sandbox-id label) and outlives individual task restarts.
+  RTM-R03: The shim receives CreateTask options including the OCI spec, bundle path and runtime engine binary path, then invokes the engine (e.g. runc) to create/start/stop containers.
+  RTM-R04: "Runtime v2 API is minimal and scoped to container execution lifecycle - create, start, delete, kill, wait, pause, resume, exec, resize, stats and checkpoint/restore where supported."
+  RTM-R05: Runtimes are configured as named handlers (e.g. io.containerd.runc.v2) mapping to shim binaries with platform-specific options.
+  RTM-R06: A container selects its runtime via runtime type/label resolved to a configured handler; unknown runtime types fail task creation.
+  RTM-R07: The shim reports task state changes and exit events back to containerd, which forwards them as typed events.
+  RTM-R08: Shim processes are children of containerd (reparented appropriately) and are cleaned up when their last task exits, subject to shim-specific retention.
+  RTM-R09: Runtime v3 exists as a newer shim API alongside v2; the API version is negotiated per shim connection.
+  RTM-R10: Checkpoint/restore support is optional per runtime and advertised through shim capabilities; unsupported operations return an error.
+  RTM-R11: NRI (Node Resource Interface) plugins can observe and modify task create/update events inside containerd before shim invocation.
+use_cases:
+  RTM-UC01:
+    priority: P1
+    story: containerd runs a task through the runc shim
+    rules: [RTM-R01, RTM-R03, RTM-R04, RTM-R05]
+    acceptance:
+    - "Given a container with runtime io.containerd.runc.v2, when a task is created, then containerd spawns containerd-shim-runc-v2, sends CreateTask over ttRPC and the shim invokes runc with the bundle"
+  RTM-UC02:
+    priority: P2
+    story: Kubernetes pod containers share one shim
+    rules: [RTM-R02]
+    acceptance:
+    - "Given containers labeled with the same io.kubernetes.cri.sandbox-id, when tasks are created, then they are handled by a single shim instance"
+  RTM-UC03:
+    priority: P2
+    story: Client requests a runtime feature the shim lacks
+    rules: [RTM-R10]
+    acceptance:
+    - "Given a shim without checkpoint support, when checkpoint is requested, then the operation returns an unsupported error rather than partial state"
+edge_cases:
+- Shim crashes while task running -> RTM-R08
+- Unknown runtime type on container -> RTM-R06
+- Shim socket unavailable -> RTM-R01
+- Mixed v2/v3 shims in one daemon -> RTM-R09

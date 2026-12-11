@@ -1,0 +1,82 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+domain: projects
+prefix: PRJ
+summary: Projects are the unit of data isolation inside a workspace; each project owns its ingestion secret, sampling, filters and detection tuning.
+patterns: [repository, cache, strategy]
+pattern_details:
+  repository:
+    roles:
+      repository: Store
+      aggregates: [Project, ProjectFilterSettings, ProjectClientSamplingSettings, SetupEvent]
+    evidence: ["backend/store/projects.go", "backend/store/project_filter_settings.go", "backend/store/store.go"]
+    note: "project persistence goes through the GORM-backed Store"
+  cache:
+    roles:
+      cache: redis.CachedEval
+      key: "project-id-{id}"
+      source: Store.GetProject
+    evidence: ["backend/store/projects.go", "backend/redis/"]
+    note: "hot project lookups are memoized in Redis with short TTLs"
+  strategy:
+    roles:
+      context: ProjectFilterSettings
+      strategy: per-product sampling rates
+      impls: [session, error, log, trace, metric]
+    evidence: ["backend/model/model.go", "backend/public-graph/graph/resolver.go"]
+    note: "ingestion samples each telemetry product independently via per-project rates and IsWithinQuota checks"
+entities:
+  Project: [id, name, secret, workspaceId, freeTier, excludedUsers, errorFilters, errorJsonPaths, platforms, rageClickWindowSeconds, rageClickRadiusPixels, rageClickCount, filterChromeExtension]
+  ProjectFilterSettings: [id, projectId, sessionSamplingRate, errorSamplingRate, logSamplingRate, traceSamplingRate, metricSamplingRate, perMinuteRateLimits, exclusionQueries, autoResolveStaleErrorsDayInterval, filterSessionsWithoutError]
+  ProjectClientSamplingSettings: [id, projectId, spanSamplingConfigs, logSamplingConfigs]
+  SetupEvent: [id, projectId, type, createdAt]
+states: "na: projects, filter settings and setup events have no workflow lifecycle"
+permissions:
+  admin: [create, update, delete, configure_sampling, configure_filters, view]
+  member: [view]
+rules:
+  PRJ-R01: Every project belongs to exactly one workspace and authenticates ingestion through its project secret and verbose id.
+  PRJ-R02: A project can exclude end users by identifier or email so their sessions and telemetry are dropped at ingestion.
+  PRJ-R03: A project can define error filters and error JSON paths so matching backend errors are never stored.
+  PRJ-R04: Rage click detection thresholds are configurable per project with defaults of a 5 second window, 8 pixel radius and 5 clicks.
+  PRJ-R05: A project can enable filtering of sessions coming from browser extensions.
+  PRJ-R06: The first received payload of each data type (session, error, logs, traces, metrics) records a setup event for the project.
+  PRJ-R07: Sampling rates and per-minute rate limits per product can be configured per project, overriding workspace-level behavior.
+  PRJ-R08: Client-side span and log sampling configurations are stored per project and returned during session initialization.
+  PRJ-R09: A project marked as free tier bypasses some billing enforcement paths.
+  PRJ-R10: Per-product exclusion queries let a project drop telemetry matching a filter expression before persistence.
+  PRJ-R11: Stale errors can be auto-resolved after a configurable number of days without new occurrences.
+use_cases:
+  PRJ-UC01:
+    priority: P1
+    story: Admin creates a project inside a workspace and obtains its ingestion credentials
+    rules: [PRJ-R01]
+    acceptance:
+      - "Given an authenticated admin, when a project is created in a workspace, then it gets a secret and verbose id used for ingestion"
+  PRJ-UC02:
+    priority: P1
+    story: Admin configures sampling and rate limits to control telemetry volume
+    rules: [PRJ-R07, PRJ-R08]
+    acceptance:
+      - "Given a project with default settings, when admin sets session sampling rate to 0.5, then half of incoming sessions are sampled"
+      - "Given client sampling config saved for the project, when a session initializes, then the SDK receives the sampling configuration"
+  PRJ-UC03:
+    priority: P2
+    story: Admin excludes specific end users from recording
+    rules: [PRJ-R02]
+    acceptance:
+      - "Given a project with an excluded user email, when that user starts a session, then the session is not recorded"
+  PRJ-UC04:
+    priority: P2
+    story: Admin tunes rage click detection for their app
+    rules: [PRJ-R04]
+    acceptance:
+      - "Given a project with rage click count 3, when a user clicks 3 times within the window and radius, then a rage click event is recorded"
+  PRJ-UC05:
+    priority: P3
+    story: Admin filters noisy backend errors by JSON path
+    rules: [PRJ-R03]
+    acceptance:
+      - "Given an error JSON path filter configured, when an error matching the path arrives, then it is not stored"
+edge_cases:
+  - "first payload of a new data type -> PRJ-R06"
+  - "project marked free tier -> PRJ-R09"

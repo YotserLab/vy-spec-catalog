@@ -1,0 +1,156 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go single static binary (k3s) with no external runtime dependencies (NF01)"
+  control_plane: "Embedded Kubernetes API server, scheduler and controller-manager"
+  datastore: "Embedded etcd default for clusters; sqlite via kine for single-server; external MySQL/PostgreSQL via kine (NF02)"
+  runtime: "containerd CRI with Flannel CNI (VXLAN default, wireguard/host-gw/ipsec-vxlan optional)"
+  addons: "Manifest directory watch plus HelmChart CRDs (helm.cattle.io/v1) reconciled by a helm-controller add-on"
+  agent: "k3s agent nodes registering via kubelet over a websocket tunnel; kubelet API never exposed (NF03)"
+  security: "Secrets encryption at rest, certificate rotation, node-password Secrets and CIS hardening flags (NF04)"
+  upgrades: "Release channels plus system-upgrade-controller Plans for cordon/drain rolling upgrades"
+decisions:
+  D01:
+    decision: "Ship a full Kubernetes-compatible control plane as one binary instead of requiring an external distribution."
+    because: "k3s is a Kubernetes distribution; constraints.infra_forbidden lists proprietary_managed_control_plane and external_datastore_mandatory, so the control plane must be self-contained (NF01, NF02)."
+    rejected: "Requiring kubeadm plus separate etcd and add-on installation."
+    accepted_loss: "k3s must track and pin upstream Kubernetes, containerd and Flannel versions inside one release."
+    revisit_when: "Upstream Kubernetes changes outpace the single-binary packaging model."
+  D02:
+    decision: "Embedded etcd for clustered servers and sqlite via kine for single-server installs, with external SQL only via --datastore-endpoint."
+    because: "A working cluster must bootstrap with zero external services (NF02); constraints.infra_forbidden forbids external_datastore_mandatory."
+    rejected: "Mandating an external etcd cluster or managed database for every install."
+    accepted_loss: "sqlite via kine is not intended for multi-server clusters; operators must choose correctly at bootstrap."
+    revisit_when: "kine loses parity with etcd for workloads k3s targets."
+  D03:
+    decision: "Proxy kubelet traffic through a websocket tunnel to the server instead of exposing the kubelet API on agents."
+    because: "Agent nodes must not expose the kubelet API; tunneling keeps the attack surface on the control plane (NF03, AGT-R04)."
+    rejected: "Exposing kubelet on a node port reachable from the network."
+    accepted_loss: "All kubelet traffic transits the server, adding a hop and server load."
+    revisit_when: "mTLS kubelet serving on agents becomes the upstream default."
+  D04:
+    decision: "Apply add-ons by polling a manifests directory and reconciling HelmChart CRDs instead of a bundled installer."
+    because: "Operators can drop YAML or Helm charts into one directory and changes apply within ~15 seconds without restart (ADD-R11, NF05)."
+    rejected: "A package manager or imperative add-on install commands."
+    accepted_loss: "Per-file apply failures are retried blindly on the next poll and there is no dependency ordering across files."
+    revisit_when: "Add-on dependency ordering becomes a recurring operator problem."
+data_model:
+  ManifestFile:
+    fields: [path, content_hash, mod_time, apply_state]
+    relations:
+      - {to: Addon, kind: many-to-one, via: path}
+  Addon:
+    fields: [name, namespace, gvks, applied_at]
+    relations:
+      - {to: ManifestFile, kind: one-to-many, via: manifests}
+      - {to: HelmChart, kind: one-to-one, via: helm_chart}
+  HelmChart:
+    fields: [name, namespace, chart_url, values, failure_policy]
+    relations: []
+  AgentNode:
+    fields: [node_name, server_url, token, node_password, labels, taints, disabled_components, os_config]
+    relations:
+      - {to: NodePasswordSecret, kind: one-to-one, via: node_name}
+      - {to: AgentTunnel, kind: one-to-one, via: node_name}
+      - {to: NodePassword, kind: one-to-one, via: node_name}
+  NodePasswordSecret:
+    fields: [node_name, password_hash, owner_reference]
+    relations:
+      - {to: AgentNode, kind: many-to-one, via: node_name}
+  AgentTunnel:
+    fields: [server_endpoint, protocol, kubelet_api_proxy]
+    relations:
+      - {to: ServerNode, kind: many-to-one, via: server_endpoint}
+  ServerNode:
+    fields: [role, datastore_endpoint, cluster_url, token, tls_sans, server_args, node_name]
+    relations:
+      - {to: Datastore, kind: many-to-one, via: datastore_endpoint}
+      - {to: ClusterJoin, kind: one-to-many, via: cluster_url}
+  Datastore:
+    fields: [backend, endpoint, credentials, snapshot_path, retain_count]
+    relations: []
+  ClusterJoin:
+    fields: [cluster_url, token, server, label]
+    relations:
+      - {to: ServerNode, kind: many-to-one, via: server}
+  EncryptionConfig:
+    fields: [provider, active_key, previous_keys, secrets_count, reencrypt_state]
+    relations: []
+  CertificateSet:
+    fields: [ca, serving_cert, client_cert, sans, rotation_state]
+    relations: []
+  NodePassword:
+    fields: [node_name, password_hash, rotation]
+    relations:
+      - {to: AgentNode, kind: many-to-one, via: node_name}
+  ReleaseChannel:
+    fields: [name, latest_version, update_url]
+    relations:
+      - {to: Plan, kind: one-to-many, via: channel}
+  Plan:
+    fields: [name, version, schedule, concurrency, prepared_image]
+    relations:
+      - {to: ReleaseChannel, kind: many-to-one, via: channel}
+      - {to: AgentNode, kind: many-to-many, via: node_selector}
+      - {to: ServerNode, kind: many-to-many, via: node_selector}
+contracts:
+  manifest_apply:
+    kind: job
+    producer: addons
+    consumers: ["Kubernetes API server (kube-apiserver)"]
+    idempotency: "Each manifest file is content-hashed; unchanged files are skipped and per-GVK deletes are tracked so re-apply is safe (ADD-R02, ADD-R03, ADD-R09)."
+    on_failure: "A failed file is logged and retried on the next ~15s poll while other files still apply (ADD-R10, ADD-R11, NF05)."
+    rules: [ADD-R01, ADD-R02, ADD-R03, ADD-R04, ADD-R09, ADD-R10, ADD-R11]
+  helmchart_reconcile:
+    kind: job
+    producer: addons
+    consumers: ["helm-controller add-on"]
+    idempotency: "HelmChart CRs are applied like other manifests; the controller reconciles desired state idempotently (ADD-R05)."
+    on_failure: "failurePolicy retry keeps retrying a failed chart install and forceConflicts resolves field ownership conflicts (ADD-R12)."
+    rules: [ADD-R05, ADD-R06, ADD-R07, ADD-R08, ADD-R12]
+  agent_registration:
+    kind: http
+    producer: agent
+    consumers: [cluster]
+    idempotency: "Node registration is keyed by node name plus node-password hash; rejoining with the same credentials is idempotent (AGT-R03, CLS-R11)."
+    on_failure: "An agent presenting a wrong password hash is rejected; resetting the password requires operator action (AGT-R03, SEC-R08)."
+    rules: [AGT-R01, AGT-R02, AGT-R03, AGT-R04, AGT-R06, CLS-R11]
+  secrets_encryption:
+    kind: job
+    producer: security
+    consumers: ["Kubernetes API server (kube-apiserver)"]
+    idempotency: "Encryption is a two-phase prepare then re-encrypt pass over paginated Secrets; already-encrypted Secrets are skipped (SEC-R01, SEC-R02, SEC-R04)."
+    on_failure: "Re-encryption emits progress and complete Events per page so operators can track or abort a partial run (SEC-R04)."
+    rules: [SEC-R01, SEC-R02, SEC-R03, SEC-R04, SEC-R09]
+  certificate_rotation:
+    kind: job
+    producer: security
+    consumers: [cluster, agent]
+    idempotency: "Rotation runs in the background before expiry and is non-disruptive on a healthy cluster (SEC-R05, NF06)."
+    on_failure: "na: rotation failure leaves the current certificates valid until expiry; operators see rotation_state on CertificateSet."
+    rules: [SEC-R05, SEC-R06, SEC-R10]
+  upgrade_plan:
+    kind: job
+    producer: updates
+    consumers: [cluster, agent]
+    idempotency: "Each Plan targets a node selector and version; nodes already on the target version are skipped by the controller (UPD-R03, UPD-R04)."
+    on_failure: "A node that fails to come back keeps its Plan job failed and is not automatically retried; datastore snapshot failure can block the plan (UPD-R05, UPD-R07)."
+    rules: [UPD-R03, UPD-R04, UPD-R05, UPD-R06, UPD-R07, UPD-R08]
+  channel_metadata:
+    kind: http
+    producer: updates
+    consumers: ["k3s release channel update server"]
+    idempotency: "Channel metadata is fetched over HTTPS; an unreachable channel leaves nodes on their current version (UPD-R01, UPD-R09)."
+    on_failure: "na: fetch failure is non-fatal; nodes keep running the installed version until the channel is reachable."
+    rules: [UPD-R01, UPD-R02, UPD-R09, UPD-R10]
+external:
+  - "Kubernetes API server (kube-apiserver)"
+  - "helm-controller add-on"
+  - "k3s release channel update server"
+  - "system-upgrade-controller add-on"
+  - "MySQL/PostgreSQL external datastores via kine"
+structure:
+  cmd/: "k3s server/agent CLI entrypoints"
+  pkg/agent: "Agent registration, tunnel and kubelet setup"
+  pkg/cluster: "Datastore, etcd and bootstrap logic"
+  pkg/deploy: "Manifest directory deploy controller"
+  pkg/secrets: "Encryption at rest and certificate rotation controllers"

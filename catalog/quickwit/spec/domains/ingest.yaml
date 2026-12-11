@@ -1,0 +1,69 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: ingest
+prefix: ING
+summary: "Document ingestion: the REST ingest API with commit modes, ingest V1/V2 services, WAL-backed shards assigned by the control plane, and message-queue sources."
+patterns: [mediator, embedded-queue]
+pattern_details:
+  mediator:
+    roles:
+      mediator: ingest V2 router/routing table
+      colleagues: [ingester nodes, WAL shards]
+    evidence: ["quickwit-ingest/src/ingest_v2/router.rs", "quickwit-ingest/src/ingest_v2/routing_table.rs", "quickwit-ingest/src/ingest_v2/ingester.rs"]
+    note: "control plane assigns docs to WAL shards; router directs batches to shard owners"
+  embedded-queue:
+    roles:
+      queue: mrecordlog WAL shards
+      jobs: [debounced batches, publish tracker, fetch/reconcile loops]
+    evidence: ["quickwit-ingest/src/ingest_v2/", "quickwit-ingest/src/queue.rs"]
+    note: "ingest V2 keeps durable WAL-backed queues per shard inside ingest nodes"
+entities:                   # Entity: [fields]
+  IngestRequest: [index_id, docs, commit_mode]
+  Shard: [shard_id, source_id, ingester_id, state, publish_position]
+  SourceConfig: [source_id, source_type, params, enabled]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Shard: "open -> unavailable | closed"
+  IngestRequest: "received -> validated -> queued -> committed"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  data_producer: [ingest_docs, ingest_bulk]
+  index_admin: [configure_sources]
+rules:
+  ING-R01: The ingest API accepts newline-delimited JSON documents at api/v1/<index>/ingest and returns the ingest result for the batch.
+  ING-R02: "commit=auto returns once documents are queued, commit=wait_for waits until normal split rules commit them, and commit=force triggers an immediate commit and waits for it."
+  ING-R03: Ingest V2 is enabled and used by default; the legacy V1 service remains for migration and is controlled by QW_ENABLE_INGEST_V2 and QW_DISABLE_INGEST_V1.
+  ING-R04: V2 routes writes to WAL shards whose ingester is assigned by the control plane, so the receiving node may forward documents to another indexer.
+  ING-R05: V2 flushes every WAL write to the operating system before acknowledging; it does not fsync, so a host failure can lose acknowledged documents.
+  ING-R06: V2 parses and validates documents synchronously and returns schema or JSON errors in the ingest response; V1 only logged such errors.
+  ING-R07: "ingest_api.max_queue_memory_usage and ingest_api.max_queue_disk_usage bound the ingest queues; exceeding them produces 429 responses that clients should retry."
+  ING-R08: ingest_api.replication_factor exists for V2 WAL replication but is documented as not yet effective.
+  ING-R09: Sources pull documents from external systems such as Kafka, Kinesis, Pulsar, SQS, Google Pub/Sub, files, stdin and void, and each source is configured per index.
+  ING-R10: Shard states are open (accepts writes), unavailable (hosting ingester down) and closed (sealed once the publish position reaches end of file).
+  ING-R11: V2 tracks per-shard indexing progress in a dedicated metastore shards table instead of index metadata checkpoints used by V1.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  ING-UC01:
+    priority: P1
+    story: Client streams documents into an index through the ingest API
+    rules: [ING-R01, ING-R02, ING-R03]
+    acceptance:
+      - "Given an existing index, when JSON lines are POSTed to the ingest endpoint, then the response reports the batch result"
+      - "Given commit=force, when the request returns, then the documents are committed in a published split"
+      - "Given commit=auto, when the request returns, then documents may not yet appear in search results"
+  ING-UC02:
+    priority: P1
+    story: Client relies on acknowledged writes surviving a process crash
+    rules: [ING-R04, ING-R05, ING-R10, ING-R11]
+    acceptance:
+      - "Given a V2 ingest request, when acknowledged, then the WAL record was flushed to the OS even if the ingester is remote"
+      - "Given an ingester failure, when its shards are inspected, then they transition to unavailable and writes are reassigned"
+      - "Given a closed shard, when its publish position reaches the end, then the shard is eligible for cleanup"
+  ING-UC03:
+    priority: P2
+    story: Operator connects a message queue as an ingest source
+    rules: [ING-R07, ING-R09]
+    acceptance:
+      - "Given a Kafka source configured on an index, when messages arrive on the topic, then they are ingested like API documents"
+      - "Given full ingest queues, when a producer keeps sending, then it receives 429 and retries"
+edge_cases:
+  - "commit=force has a significant performance cost on small batches because it waits for a full commit cycle -> ING-R02"
+  - "Acknowledged V2 writes survive process crash but not host power loss, because fsync is skipped -> ING-R05"
+  - "V1 and V2 can run side by side during migration so unindexed V1 backlog is not lost -> ING-R03"

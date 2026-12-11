@@ -1,0 +1,226 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Django (Python) core under authentik/ with flows, stages, providers and rbac apps"
+  database: "PostgreSQL with django-pglock, django-pgtrigger and postgres-cache/extra"
+  queue: "django-dramatiq-postgres workers for background tasks on the Postgres broker"
+  realtime: "django-channels with postgres channel layer for websocket events"
+  proxy: "Go components (cmd/, internal/) serving outposts and proxy protocols"
+  crypto: "Rust crypto crate (Cargo.toml) plus Django crypto helpers"
+  frontend: "React SPA in web/ plus Flow-UI components"
+  config: "blueprints YAML for managed objects and environment-based settings"
+decisions:
+  D01:
+    decision: "Django + PostgreSQL as the core platform, exploiting postgres-specific extensions"
+    because: "the upstream codebase is Django-based and relies on pglock/pgtrigger per constraints.infra_allowed"
+    rejected: "a database-agnostic ORM-only design"
+    accepted_loss: "tight coupling to PostgreSQL features"
+    revisit_when: "PostgreSQL support is dropped upstream"
+  D02:
+    decision: "dramatiq workers with the PostgreSQL broker for background tasks"
+    because: "keeps infrastructure minimal with no separate broker per constraints.infra_allowed"
+    rejected: "celery with a dedicated Redis or RabbitMQ broker"
+    accepted_loss: "throughput ceiling of a database-backed queue"
+    revisit_when: "task volume outgrows the Postgres broker"
+  D03:
+    decision: "Policy-gated flow engine where stages evaluate policies at plan time and at execution time"
+    because: "it is the core product differentiator of the spec; per-app hardcoded login flows cannot express designation, re-evaluation and invalid-response policies"
+    rejected: "fixed per-protocol login pipelines"
+    accepted_loss: "flow indirection complicates debugging and reasoning"
+    revisit_when: "flow debugging cost dominates development"
+  D04:
+    decision: "Go components for outposts and proxy protocol handling alongside the Python core"
+    because: "proxy-facing protocols need high-performance, low-latency handling"
+    rejected: "implementing outposts inside the Django process"
+    accepted_loss: "a two-language codebase with duplicated models"
+    revisit_when: "the outpost feature set stabilizes"
+data_model:
+  Flow:
+    fields: [flowUuid, name, slug, title, layout, designation, background, compatibilityMode, deniedAction, authentication, stages]
+    relations:
+      - {to: FlowStageBinding, kind: one-to-many, via: stages}
+      - {to: FlowPlan, kind: one-to-many, via: flowPk}
+      - {to: FlowToken, kind: one-to-many, via: flow}
+      - {to: FlowExecution, kind: one-to-many, via: flow}
+  FlowStageBinding:
+    fields: [fsbUuid, target, stage, evaluateOnPlan, reEvaluatePolicies, invalidResponseAction, order, policies]
+    relations:
+      - {to: Flow, kind: many-to-one, via: flow}
+      - {to: Stage, kind: many-to-one, via: stage}
+  FlowPlan:
+    fields: [flowPk, bindings, context, markers]
+    relations:
+      - {to: Flow, kind: many-to-one, via: flowPk}
+      - {to: FlowStageBinding, kind: one-to-many, via: bindings}
+      - {to: FlowToken, kind: one-to-many, via: plan}
+      - {to: FlowExecution, kind: one-to-many, via: plan}
+  FlowToken:
+    fields: [key, identifier, user, flow, plan, expires, revokeOnExecution]
+    relations:
+      - {to: FlowPlan, kind: many-to-one, via: plan}
+      - {to: User, kind: many-to-one, via: user}
+      - {to: Flow, kind: many-to-one, via: flow}
+  FlowExecution:
+    fields: [flow, plan, currentBinding, currentStage, sessionKeys]
+    relations:
+      - {to: Flow, kind: many-to-one, via: flow}
+      - {to: FlowPlan, kind: many-to-one, via: plan}
+      - {to: FlowStageBinding, kind: many-to-one, via: currentBinding}
+      - {to: Stage, kind: many-to-one, via: currentStage}
+  Provider:
+    fields: [name, authenticationFlow, authorizationFlow, invalidationFlow, propertyMappings, backchannelApplication, isBackchannel]
+    relations:
+      - {to: Application, kind: one-to-many, via: provider}
+      - {to: OAuth2Provider, kind: one-to-one, via: provider}
+      - {to: SAMLProvider, kind: one-to-one, via: provider}
+      - {to: Flow, kind: many-to-many, via: authenticationFlow}
+  Application:
+    fields: [name, slug, group, provider, metaLaunchUrl, metaHide, openInNewTab]
+    relations:
+      - {to: Provider, kind: many-to-one, via: provider}
+      - {to: Group, kind: many-to-one, via: group}
+  OAuth2Provider:
+    fields: [clientType, grantTypes, clientId, clientSecret, redirectUris, accessCodeValidity, accessTokenValidity, refreshTokenValidity, refreshTokenThreshold, issuerMode, signingKey, encryptionKey]
+    relations:
+      - {to: Provider, kind: one-to-one, via: provider}
+  SAMLProvider:
+    fields: [acsUrl, spBinding, audience, issuerOverride, slsUrl, verificationKeypair, signingKeypair, encryptionKeypair, assertionValidNotBefore, assertionValidNotOnOrAfter]
+    relations:
+      - {to: Provider, kind: one-to-one, via: provider}
+  RefreshToken:
+    fields: [tokenHash, user, provider, scope, expires, revoked, rotatedAt, family]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+      - {to: OAuth2Provider, kind: many-to-one, via: provider}
+  AccessToken:
+    fields: [token, user, provider, scope, expires, revoked, family]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+      - {to: OAuth2Provider, kind: many-to-one, via: provider}
+  Role:
+    fields: [uuid, name, managed, users, groups]
+    relations:
+      - {to: User, kind: many-to-many, via: users}
+      - {to: Group, kind: many-to-many, via: groups}
+      - {to: InitialPermissions, kind: one-to-many, via: role}
+  User:
+    fields: [username, type, groups, roles, isActive, email, attributes, path]
+    relations:
+      - {to: Group, kind: many-to-many, via: groups}
+      - {to: Role, kind: many-to-many, via: roles}
+      - {to: FlowToken, kind: one-to-many, via: user}
+      - {to: RefreshToken, kind: one-to-many, via: user}
+      - {to: AccessToken, kind: one-to-many, via: user}
+      - {to: PasswordDevice, kind: one-to-one, via: user}
+      - {to: ObjectPermissionDecision, kind: one-to-many, via: user}
+  Group:
+    fields: [groupUuid, name, isSuperuser, users, roles, parents]
+    relations:
+      - {to: User, kind: many-to-many, via: users}
+      - {to: Role, kind: many-to-many, via: roles}
+      - {to: Group, kind: many-to-many, via: parents}
+      - {to: Application, kind: one-to-many, via: group}
+  InitialPermissions:
+    fields: [name, role, permissions]
+    relations:
+      - {to: Role, kind: many-to-one, via: role}
+  PermissionCheck:
+    fields: [checkUuid, name, expression, endpoints]
+  ObjectPermissionDecision:
+    fields: [user, permission, object, allowed]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+  Stage:
+    fields: [stageUuid, name, view, component]
+    relations:
+      - {to: FlowStageBinding, kind: one-to-many, via: stage}
+      - {to: IdentificationStage, kind: one-to-one, via: stageUuid}
+      - {to: PasswordStage, kind: one-to-one, via: stageUuid}
+      - {to: EmailStage, kind: one-to-one, via: stageUuid}
+  IdentificationStage:
+    fields: [userFields, passwordStage, captchaStage, webauthnStage, caseInsensitiveMatching, showMatchedUser, pretendUserExists, enableRememberMe, enrollmentFlow, recoveryFlow, passwordlessFlow, sources]
+    relations:
+      - {to: Stage, kind: one-to-one, via: stageUuid}
+      - {to: PasswordStage, kind: one-to-one, via: passwordStage}
+  PasswordStage:
+    fields: [backends, failedAttemptsBeforeCancel, failedAttemptsBeforeLockout, lastAttemptWarningMessage, lockoutMessage, allowShowPassword]
+    relations:
+      - {to: Stage, kind: one-to-one, via: stageUuid}
+      - {to: PasswordDevice, kind: one-to-many, via: backends}
+  PasswordDevice:
+    fields: [user, password, passwordChangeDate, failedAttempts, lockedAt]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+  EmailStage:
+    fields: [useGlobalSettings, tokenExpiry, activateUserOnSuccess, recoveryMaxAttempts, recoveryCacheTimeout, template]
+    relations:
+      - {to: Stage, kind: one-to-one, via: stageUuid}
+  ConsentChallenge:
+    fields: [token, permissions, additionalPermissions]
+contracts:
+  flow-executor-api:
+    kind: http
+    producer: flows
+    consumers: ["web browsers", "OIDC clients"]
+    idempotency: "flow tokens restore plans once and are deleted during execution (FLW-R12); stage answers re-enter the same binding"
+    rules: [FLW-R03, FLW-R08, FLW-R10, FLW-R12]
+  oauth2-oidc-provider:
+    kind: http
+    producer: providers
+    consumers: ["OIDC clients"]
+    idempotency: "authorization codes are single-use; refresh rotation consumes the old token in a family-locked transaction (PRV-R13)"
+    rules: [PRV-R05, PRV-R06, PRV-R07, PRV-R11, PRV-R13, PRV-R15]
+  saml-provider:
+    kind: http
+    producer: providers
+    consumers: ["SAML service providers"]
+    idempotency: "AuthnRequest signatures are verified per request when a verification keypair exists (PRV-R04)"
+    rules: [PRV-R04]
+  stage-execution:
+    kind: http
+    producer: stages
+    consumers: [flows]
+    idempotency: "stage views are request-scoped; pending users and tokens carry idempotent stage state (STG-R09, STG-R13)"
+    on_failure: "invalid stage responses follow invalid_response_action retry/cancel/restart (FLW-R09)"
+    rules: [STG-R01, STG-R05, STG-R06, STG-R10, FLW-R09]
+  email-token-delivery:
+    kind: http
+    producer: stages
+    consumers: ["SMTP servers"]
+    idempotency: "email tokens are single-use with expiry; resends create new tokens (STG-R13)"
+    on_failure: "send failure leaves no token consumed; the user retries within the rate limit (STG-R15)"
+    rules: [STG-R13, STG-R14, STG-R15]
+  rbac-checks:
+    kind: http
+    producer: rbac
+    consumers: [flows, providers]
+    idempotency: "permission checks are pure evaluations over roles and object permissions (RBC-R05, RBC-R11)"
+    rules: [RBC-R02, RBC-R05, RBC-R06, RBC-R11, RBC-R15]
+  outpost-proxy-protocols:
+    kind: http
+    producer: rbac
+    consumers: ["outposts"]
+    idempotency: "proxy auth requests are per-request evaluations forwarded to the core API"
+    rules: [RBC-R05, RBC-R06]
+  background-tasks:
+    kind: job
+    producer: providers
+    consumers: ["PostgreSQL"]
+    idempotency: "dramatiq tasks are at-least-once; handlers are idempotent per upstream task design"
+    on_failure: "failed tasks retry per dramatiq policy; token rotation is serialized by family locks (PRV-R13)"
+    rules: [PRV-R12, PRV-R13, PRV-R15]
+external:
+  - OIDC clients
+  - SAML service providers
+  - LDAP servers
+  - SMTP servers
+  - outposts
+  - web browsers
+  - PostgreSQL
+  - Redis
+structure:
+  - authentik/flows flow engine, stages and plans
+  - authentik/providers OAuth2, SAML, SCIM providers
+  - authentik/rbac roles, groups and permission checks
+  - authentik/stages concrete stage implementations
+  - web/ React single-page app
+  - cmd/ and internal/ Go outpost and proxy components

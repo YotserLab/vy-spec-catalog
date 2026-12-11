@@ -1,0 +1,95 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+domain: chat
+prefix: CHT
+summary: Live chat over websocket with display-name management, rate limiting, content filters and moderation controls.
+patterns: [observer, chain-of-responsibility, plugin-architecture]
+pattern_details:
+  observer:
+    roles:
+      subject: dispatcher.Dispatcher
+      listeners: [chat event consumers, pluginhost plugin listeners]
+    evidence: ["services/dispatcher/dispatcher.go", "pluginhost/pluginhost.go", "services/chat/events.go"]
+    note: "chat lifecycle events fan out synchronously to registered listeners including wasm plugin event handlers"
+  chain-of-responsibility:
+    roles:
+      handler: dispatcher.Dispatcher filters
+      chain: [pluginhost plugin chat filters, chat messageFilter]
+    evidence: ["services/dispatcher/dispatcher.go", "pluginhost/pluginhost.go", "services/chat/messageFilter.go", "services/chat/events.go"]
+    note: "ApplyFilters runs registered filters in order; any filter may drop the chat message event"
+  plugin-architecture:
+    roles:
+      plugins: [wasm plugins via services/plugins.Manager]
+      host: pluginhost (auth gates, chat bots, plugin events)
+    evidence: ["pluginhost/pluginhost.go", "pluginhost/pluginchatbot.go", "pluginhost/pluginevents.go", "services/plugins/manager.go"]
+    note: "plugins register as chat bots, event listeners and auth gates through the pluginhost surface"
+entities:
+  ChatUser: [id, display_name, previous_names, display_color, scopes, is_bot, disabled_at, created_at]
+  ChatMessage: [id, body, user, timestamp, visible]
+  ChatClient: [id, user, ip_address, access_token, connected_at]
+states:
+  ChatUser: "active -> disabled"
+permissions:
+  viewer: [send_messages, change_display_name, change_display_color]
+  moderator: [hide_messages, show_messages, send_system_messages, ban_ip_address, enable_disable_users, grant_moderator]
+  admin: [configure_chat, send_messages_as_system, disconnect_clients]
+rules:
+  CHT-R01: Chat connects over websocket; connections are rejected when chat is disabled, when the client IP is banned, or when the concurrent connection limit is exceeded.
+  CHT-R02: Inbound chat payloads are capped at 2048 bytes; oversized messages are dropped with a client notice and the socket read limit is twice the cap.
+  CHT-R03: When spam protection is enabled, non-moderator messages pass a token-bucket rate limiter; exceeding it rejects messages for a cooldown period, and moderators are exempt.
+  CHT-R04: When the slur filter is enabled, messages containing profane language are dropped with a client notice.
+  CHT-R05: Display names are sanitized to at most 30 characters; empty or whitespace-only names are rejected with a sync of the current name back to the client.
+  CHT-R06: A display name containing a configured forbidden name (case-insensitive substring match) cannot be claimed, and a name already registered by another user is rejected.
+  CHT-R07: Renaming to the same name is a no-op; successful renames broadcast a name-change event, record the previous name and fire a webhook.
+  CHT-R08: Display color changes are rejected when the requested color exceeds the maximum allowed value.
+  CHT-R09: User messages are dropped while the stream has been offline for more than 5 minutes; join and welcome messages only appear while the stream is online.
+  CHT-R10: Established-users-only mode rejects chat events from accounts younger than 15 minutes unless the user is a moderator.
+  CHT-R11: When chat authentication is required, messages from unauthenticated non-moderator users are rejected with an action notice.
+  CHT-R12: A user "parted" chat message is deferred by 10 seconds; a reconnect within that window cancels the part and is not treated as a new join.
+  CHT-R13: Join and part broadcasts are gated by the join/part-messages setting, but join/part webhooks fire regardless of that setting.
+  CHT-R14: Chat history is pruned so only roughly the last 2 hours of messages are retained.
+  CHT-R15: Moderators can toggle message visibility; hidden messages remain stored but are excluded from public views and a visibility-update event is broadcast.
+use_cases:
+  CHT-UC01:
+    priority: P1
+    story: Viewer sends a chat message while live
+    rules: [CHT-R02, CHT-R03, CHT-R09]
+    acceptance:
+      - "Given the stream is online and spam protection on, when a viewer sends a message within the rate limit, then it broadcasts to all clients and is persisted"
+      - "Given the stream went offline 6 minutes ago, when a viewer sends a message, then it is silently dropped"
+      - "Given a message over 2048 bytes, when it arrives, then it is discarded and the sender gets a size notice"
+  CHT-UC02:
+    priority: P1
+    story: Viewer picks a display name
+    rules: [CHT-R05, CHT-R06, CHT-R07]
+    acceptance:
+      - "Given a 40-character proposed name, when submitted, then it is truncated to 30 characters before validation"
+      - "Given a name containing a forbidden substring, when submitted, then the rename is rejected with an explanatory action"
+      - "Given a name already used by a registered user, when submitted, then the client is told to authenticate instead"
+      - "Given the same name as current, when submitted, then the client state is resent without a broadcast"
+  CHT-UC03:
+    priority: P1
+    story: Moderator moderates chat
+    rules: [CHT-R15, CHT-R03]
+    acceptance:
+      - "Given a stored message, when a moderator hides it, then the message is excluded from history views and a visibility-update event is broadcast"
+      - "Given a moderator floods messages, when spam protection is on, then the rate limiter does not apply to them"
+  CHT-UC04:
+    priority: P2
+    story: Chat access controls engage
+    rules: [CHT-R01, CHT-R10, CHT-R11]
+    acceptance:
+      - "Given chat authentication required, when an anonymous user sends a message, then it is rejected with an authentication notice"
+      - "Given established-users-only mode, when a 5-minute-old account sends a message, then it is rejected until the account ages past the threshold"
+      - "Given the IP is banned, when a client connects to chat, then the connection is refused with 403"
+  CHT-UC05:
+    priority: P3
+    story: Quick reconnect does not spam join/part
+    rules: [CHT-R12, CHT-R13]
+    acceptance:
+      - "Given a user disconnects and reconnects within 10 seconds, when the second connection registers, then no part or join broadcast or webhook fires"
+      - "Given join/part messages disabled, when a user joins, then the webhook still fires while the visible message is suppressed"
+edge_cases:
+  - "message sent just after going offline -> CHT-R09"
+  - "rename to registered username -> CHT-R06"
+  - "oversized websocket frame -> CHT-R02"
+  - "chat disabled mid-session -> CHT-R01"

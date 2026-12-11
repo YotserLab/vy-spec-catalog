@@ -1,0 +1,68 @@
+domain: storage
+prefix: STO
+summary: Chunk persistence model covering memory versus filesystem storage, buffer limits, backlog recovery and input pause on over-limit.
+patterns: [state, strategy]
+pattern_details:
+  state:
+    roles:
+      context: InputChunk
+      states: [staged, queued, in_flight, completed, down, deleted]
+    evidence: ["src/flb_input_chunk.c", "include/fluent-bit/flb_input_chunk.h", "lib/chunkio"]
+    note: "chunks are reference-counted across routes and only deleted when all routes finish"
+  strategy:
+    roles:
+      context: flb_storage / chunkio
+      strategy: storage backend
+      impls: [FLB_STORAGE_FS, FLB_STORAGE_MEM, FLB_STORAGE_MEMRB]
+    evidence: ["include/fluent-bit/flb_storage.h", "src/flb_storage.c", "lib/chunkio"]
+    note: "memory, filesystem and memory-ring-buffer backends are interchangeable per input"
+entities:
+  InputChunk:
+  - tag
+  - data
+  - fs_path
+  - state
+  - ref_count
+  StorageManager:
+  - type
+  - path
+  - sync
+  - total_limit_size
+states:
+  InputChunk: staged -> queued -> in_flight -> completed | down | deleted
+permissions:
+  operator:
+  - configure_storage
+  - inspect_chunk_metrics
+rules:
+  STO-R01: Chunks are buffered in memory by default; setting storage.type to filesystem moves chunk contents to files under the configured storage.path.
+  STO-R02: A chunk tracks a lifecycle from staged through queued and in-flight to completed, with filesystem chunks additionally counted as up or down in memory.
+  STO-R03: When a task fails on its last remaining route and filesystem storage is enabled, the chunk is persisted to disk before rescheduling.
+  STO-R04: storage.total_limit_size caps the total size of the filesystem buffer; exceeding it pauses input ingestion until space is freed.
+  STO-R05: storage.sync controls how aggressively chunk files are flushed to disk, trading durability for write performance.
+  STO-R06: On startup, unfinished filesystem chunks from a previous run are recovered as backlog and re-flushed to their matching outputs.
+  STO-R07: When an input's queued filesystem chunks exceed its configured limit, ingestion for that input pauses until the queue drains.
+  STO-R08: Chunk deletion happens only after all routes referencing it complete or the chunk is explicitly dropped.
+use_cases:
+  STO-UC01:
+    priority: P1
+    story: Operator enables filesystem storage so restarts do not lose pending data
+    rules:
+    - STO-R01
+    - STO-R03
+    - STO-R06
+    acceptance:
+    - Given storage.type filesystem and an output that keeps failing, when the process restarts, then pending chunks reload and are retried
+    - Given a task on a single failing route, when the output returns retry, then the chunk file is written down before rescheduling
+  STO-UC02:
+    priority: P2
+    story: Buffer limit protects the host from unbounded disk or memory growth
+    rules:
+    - STO-R04
+    - STO-R07
+    acceptance:
+    - Given storage.total_limit_size reached, when inputs keep producing, then ingestion pauses until chunks are delivered
+edge_cases:
+  - "Process killed mid-flush with fs chunks pending -> STO-R06"
+  - "Chunk shared by two routes, one completes -> STO-R08"
+  - "Filesystem path unwritable at startup -> STO-R01"

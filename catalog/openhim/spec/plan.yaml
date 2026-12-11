@@ -1,0 +1,99 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  runtime: "Node.js on Koa with Passport auth and koa middleware chain"
+  datastore: "MongoDB via Mongoose for config, transactions and audit logs"
+  jobs: "Agenda MongoDB-backed job scheduler for polling, auto-retry and reports"
+  messaging: "Apache Kafka via kafkajs for kafka-type routes and async channels"
+  alerts: "nodemailer SMTP for alert and report emails; Prometheus client metrics"
+  admin: "Handlebars server-rendered console with REST/JSON API"
+decisions:
+  D01:
+    decision: "One Node.js Koa process mediating all channels, routes and transaction logging"
+    because: "constraints.infra_allowed lists koa node.js runtime and mongodb; a single mediator keeps routing deterministic"
+    rejected: "per-channel or per-route services"
+    accepted_loss: "a single-process throughput ceiling"
+    revisit_when: "throughput requirements force horizontal scaling"
+  D02:
+    decision: "Kafka is an optional route type and async channel backend, not the core transport"
+    because: "constraints.infra_allowed lists kafka and RTR-R04 defines kafka routes for event-style health data exchange"
+    rejected: "making Kafka the mandatory message bus for all traffic"
+    accepted_loss: "two routing paths (HTTP and Kafka) to maintain"
+    revisit_when: "Kafka usage becomes dominant enough to simplify the model"
+  D03:
+    decision: "Every mediated transaction is persisted in MongoDB with TTL-bounded bodies"
+    because: "operators must audit, inspect and rerun exchanges; max_body_age_days bounds retention per CHN-R07"
+    rejected: "stateless pass-through without persistence"
+    accepted_loss: "storage growth proportional to mediated traffic"
+    revisit_when: "retention requirements exceed MongoDB TTL index limits"
+  D04:
+    decision: "Client authentication via local Passport strategies plus OpenID Connect and custom tokens"
+    because: "health facilities use different identity providers and machine clients need token auth per CLI-R02"
+    rejected: "single local-password authentication only"
+    accepted_loss: "multiple auth paths to secure, test and audit"
+    revisit_when: "an enterprise healthcare auth standard is mandated"
+data_model:
+  Channel: {fields: [id, name, description, url_pattern, methods, match_content_types, match_content_regex, match_content_xpath, match_content_json, match_content_value, priority, type, status, auth_type, allow, whitelist, is_asynchronous_process, request_body, response_body, max_body_age_days, timeout, routes, alerts, tx_view_acl, tx_view_full_acl, tx_rerun_acl, auto_retry_enabled, auto_retry_period_minutes, auto_retry_max_attempts, polling_schedule, rewrite_urls], relations: [{to: Route, kind: one-to-many, via: routes}, {to: Alert, kind: one-to-many, via: alerts}, {to: Transaction, kind: one-to-many, via: channel_id}]}
+  Route: {fields: [id, name, type, status, secured, host, port, path, path_transform, primary, username, password, forward_auth_header, wait_primary_response, status_codes_check, kafka_client_id, kafka_topic]}
+  Keystore: {fields: [id, key, cert, ca]}
+  Transaction: {fields: [id, client_id, client_ip, parent_id, child_ids, channel_id, request, response, routes, orchestrations, properties, can_rerun, auto_retry, auto_retry_attempt, was_rerun, error, status], relations: [{to: Channel, kind: many-to-one, via: channel_id}, {to: Client, kind: many-to-one, via: client_id}, {to: Transaction, kind: many-to-one, via: parent_id}]}
+  Task: {fields: [id, status, transactions, user, created, completed_date, remaining_transactions, total_transactions], relations: [{to: User, kind: many-to-one, via: user}, {to: Transaction, kind: many-to-many, via: transactions}]}
+  AutoRetry: {fields: [id, transaction_id, channel_id, request_timestamp], relations: [{to: Transaction, kind: many-to-one, via: transaction_id}, {to: Channel, kind: many-to-one, via: channel_id}]}
+  Alert: {fields: [id, channel_id, status, condition, groups, users], relations: [{to: Channel, kind: many-to-one, via: channel_id}]}
+  User: {fields: [id, firstname, surname, email, provider, groups, msisdn, daily_report, weekly_report, token, expiry, locked]}
+  Client: {fields: [id, client_id, client_domain, name, roles, custom_token_id, password_hash, cert_fingerprint, organization, location], relations: [{to: Role, kind: many-to-many, via: roles}]}
+  Role: {fields: [id, name, permissions]}
+  Passport: {fields: [id, protocol, email, password_hash, password_salt]}
+contracts:
+  channel_matching:
+    kind: http
+    producer: channels
+    consumers: [routing, transactions]
+    rules: [CHN-R01, CHN-R03, CHN-R05]
+  route_forwarding:
+    kind: http
+    producer: routing
+    consumers: ["downstream health information systems (FHIR, HL7, XDS)"]
+    rules: [RTR-R01, RTR-R02, RTR-R04, RTR-R06]
+  kafka_route_publish:
+    kind: queue
+    producer: routing
+    consumers: ["Kafka brokers and topic consumers", "downstream health information systems (FHIR, HL7, XDS)"]
+    idempotency: "each publish is recorded in the transaction orchestration so reruns do not double-publish silently"
+    on_failure: "publish errors mark the route/transaction failed and make it eligible for auto-retry per RTR-R10"
+    rules: [RTR-R04, TXN-R02]
+  transaction_monitoring_api:
+    kind: http
+    producer: transactions
+    consumers: [clients-access, tasks-alerts]
+    rules: [TXN-R01, TXN-R08, TXN-R11]
+  auto_retry:
+    kind: job
+    producer: tasks-alerts
+    consumers: [channels, transactions]
+    idempotency: "auto_retry_attempt counter and max attempts cap prevent unbounded retries per CHN-R13"
+    on_failure: "exhausted retries leave the transaction in error state and fire channel alerts"
+    rules: [TSK-R01, TSK-R04, CHN-R13, TXN-R06]
+  alert_notifications:
+    kind: event
+    producer: tasks-alerts
+    consumers: [clients-access, "SMTP email server"]
+    idempotency: "alert records track status so a fired alert is not re-sent for the same condition window"
+    on_failure: "delivery failure is retried by the alert scheduler and visible in alert status"
+    rules: [TSK-R05, TSK-R07, CHN-R10]
+  client_auth:
+    kind: http
+    producer: clients-access
+    consumers: [channels, transactions]
+    rules: [CLI-R01, CLI-R02, CLI-R10]
+external:
+  - "downstream health information systems (FHIR, HL7, XDS)"
+  - "Kafka brokers and topic consumers"
+  - "LDAP/Active Directory via OpenID Connect"
+  - "SMTP email server"
+  - "OpenHIM console browsers"
+  - "client applications (mobile apps, OpenMRS modules)"
+structure:
+  - "src/mediator: Koa app, channel matching, routing and transaction engine"
+  - "src/models: Mongoose schemas for channels, routes, transactions, users"
+  - "src/tasks or src/alerts: Agenda jobs, auto-retry and alerting"
+  - "templates/: Handlebars admin console"

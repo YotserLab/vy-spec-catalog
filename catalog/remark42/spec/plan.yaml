@@ -1,0 +1,170 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go (go-pkgz/rest, go-pkgz/auth, go-pkgz/notify)"
+  api: "REST JSON API with structured error codes (NF04)"
+  frontend: "plain TypeScript widget embedded via iframe; no framework"
+  data: "BoltDB (bbolt) single-file store with RPC accessor"
+  notify: "webhook, Telegram, Slack and SMTP via go-pkgz/notify"
+decisions:
+  D01:
+    decision: "Store all site data in a single embedded BoltDB file"
+    because: "remark42 targets single-container self-hosting; NF01 per-URL locks fit the single-writer model and constraints forbid requiring an external database."
+    rejected: "PostgreSQL or MySQL as the primary store"
+    accepted_loss: "single-node scale ceiling and file-based backups"
+    revisit_when: "multi-node high availability becomes a requirement"
+  D02:
+    decision: "Issue short-lived JWTs carried in a long-lived refreshable auth cookie"
+    because: "AUT-R04 balances XSS exposure against session length; AUT-R05 offers a header mode for cross-host embeds."
+    rejected: "Server-side session store with opaque IDs"
+    accepted_loss: "JWT revocation relies on expiry and cookie refresh"
+    revisit_when: "Immediate global logout becomes mandatory"
+  D03:
+    decision: "Store client IPs only as HMAC hashes keyed by a per-site secret"
+    because: "NF03 privacy requirement; A03 counts IPv6 clients by /64 network."
+    rejected: "Plaintext IP storage for audit"
+    accepted_loss: "IP-based debugging requires re-hashing on demand"
+    revisit_when: "Regulatory audit demands reversible IPs"
+  D04:
+    decision: "Isolate every record by site_id as a first-class namespace"
+    because: "NF05 requires no data crossing site boundaries; sites share one instance."
+    rejected: "Separate remark42 deployment per site"
+    accepted_loss: "All sites share one process and store file"
+    revisit_when: "Per-site resource quotas or isolation SLAs appear"
+  D05:
+    decision: "Keep the widget framework-free TypeScript inside an iframe"
+    because: "The embed contract is out of scope for backend changes and keeps host-page CSS conflicts out (out_of_scope)."
+    rejected: "Framework SPA widget (React/Vue)"
+    accepted_loss: "Manual DOM/state management in the widget"
+    revisit_when: "Widget complexity outgrows plain modules"
+data_model:
+  Comment:
+    fields: ["id: string", "parent_id: string", "text: string", "orig: string", "user: string", "locator: string", "score: int", "votes: int", "timestamp: int", "edit: timestamp", "pin: bool", "deleted: bool", "pending_approval: bool", "post_title: string"]
+    relations:
+      - {to: Comment, kind: many-to-one, via: parent_id}
+      - {to: Locator, kind: many-to-one, via: locator}
+      - {to: UserIdentity, kind: many-to-one, via: user}
+      - {to: Vote, kind: one-to-many, via: votes}
+      - {to: CommentApproval, kind: one-to-one, via: id}
+      - {to: VotedIP, kind: one-to-many, via: comment_id}
+  Locator:
+    fields: ["site_id: string", "url: string"]
+    relations:
+      - {to: Comment, kind: one-to-many, via: locator}
+      - {to: Site, kind: many-to-one, via: site_id}
+  Site:
+    fields: ["site_id: string", "admin_ids: list", "admin_email: string", "read_only: bool"]
+    relations:
+      - {to: UserIdentity, kind: one-to-many, via: site_id}
+      - {to: VerifiedUser, kind: one-to-many, via: site_id}
+      - {to: Comment, kind: one-to-many, via: locator}
+      - {to: MigrationJob, kind: one-to-many, via: site_id}
+  MigrationJob:
+    fields: ["id: string", "site_id: string", "status: enum", "progress: int"]
+    relations:
+      - {to: Site, kind: many-to-one, via: site_id}
+  Backup:
+    fields: ["file: string", "timestamp: int"]
+    relations:
+      - {to: Site, kind: many-to-one, via: file}
+  UserIdentity:
+    fields: ["site_id: string", "user_id: string", "provider: string", "name: string", "email: string", "picture: string"]
+    relations:
+      - {to: Site, kind: many-to-one, via: site_id}
+      - {to: SessionToken, kind: one-to-many, via: user_id}
+      - {to: Comment, kind: one-to-many, via: user}
+      - {to: Vote, kind: one-to-many, via: user_id}
+      - {to: BlockedUser, kind: one-to-one, via: user_id}
+      - {to: VerifiedUser, kind: one-to-one, via: user_id}
+  SessionToken:
+    fields: ["user_id: string", "jwt: string", "expiry: int"]
+    relations:
+      - {to: UserIdentity, kind: many-to-one, via: user_id}
+  PremoderationStrategy:
+    fields: ["value: enum"]
+  CommentApproval:
+    fields: ["comment_id: string", "status: enum"]
+    relations:
+      - {to: Comment, kind: one-to-one, via: comment_id}
+  BlockedUser:
+    fields: ["user_id: string", "name: string", "until: timestamp"]
+    relations:
+      - {to: UserIdentity, kind: many-to-one, via: user_id}
+  VerifiedUser:
+    fields: ["site_id: string", "user_id: string"]
+    relations:
+      - {to: Site, kind: many-to-one, via: site_id}
+      - {to: UserIdentity, kind: many-to-one, via: user_id}
+  Vote:
+    fields: ["comment_id: string", "user_id: string", "direction: enum", "timestamp: int"]
+    relations:
+      - {to: Comment, kind: many-to-one, via: comment_id}
+      - {to: UserIdentity, kind: many-to-one, via: user_id}
+      - {to: VotedIP, kind: one-to-many, via: comment_id}
+  VotedIP:
+    fields: ["comment_id: string", "ip_hash: string", "timestamp: int", "user_id: string", "direction: enum"]
+    relations:
+      - {to: Comment, kind: many-to-one, via: comment_id}
+      - {to: UserIdentity, kind: many-to-one, via: user_id}
+contracts:
+  comment-api:
+    kind: http
+    producer: comments
+    consumers: [administration, moderation]
+    idempotency: "server-generated IDs and timestamps; client-supplied fields discarded (COM-R02)"
+    rules: [COM-R01, COM-R02, COM-R03, COM-R11]
+  vote-update:
+    kind: event
+    producer: votes
+    consumers: [comments]
+    idempotency: "one vote per user per comment; direction switch replaces the previous vote (VOT-R01)"
+    on_failure: "the vote and score update are rejected together; no partial tally is stored"
+    rules: [VOT-R01, VOT-R06, VOT-R08]
+  moderation-events:
+    kind: event
+    producer: moderation
+    consumers: ["admin store"]
+    idempotency: "approval status transitions are monotonic pending -> approved | rejected"
+    on_failure: "notification failure is logged; the moderation decision itself stands"
+    rules: [MOD-R10, MOD-R04]
+  oauth-login:
+    kind: http
+    producer: "OAuth2 identity providers"
+    consumers: [auth]
+    idempotency: "JWT issuance is stateless; sessions refresh via the auth cookie (AUT-R04)"
+    rules: [AUT-R01, AUT-R02, AUT-R07]
+  email-auth:
+    kind: http
+    producer: "SMTP server"
+    consumers: [auth]
+    idempotency: "email confirmation codes are single-use tokens issued per attempt"
+    rules: [AUT-R01, AUT-R02]
+  backup-restore:
+    kind: job
+    producer: administration
+    consumers: [comments, votes, auth]
+    idempotency: "restore loads a chosen backup file; migration jobs report progress (ADM-R04)"
+    on_failure: "MigrationJob status becomes failed; progress can be polled until terminal state"
+    rules: [ADM-R03, ADM-R05, ADM-R06]
+  post-title-fetch:
+    kind: http
+    producer: "hosted pages"
+    consumers: [comments]
+    idempotency: "title fetched once and cached; blank or failed fetch stores nothing (COM-R10)"
+    rules: [COM-R10]
+external:
+  - "OAuth2 identity providers"
+  - "SMTP server"
+  - "webhook endpoints"
+  - "Telegram"
+  - "Slack"
+  - "admin store"
+  - "hosted pages"
+  - "Gravatar"
+structure:
+  - "backend/app/cmd (server entrypoint and config)"
+  - "backend/app/rest (HTTP API handlers and middleware)"
+  - "backend/app/store (BoltDB engine, service layer, RPC accessor)"
+  - "backend/app/providers (OAuth2/anonymous/email auth providers)"
+  - "backend/app/notify (Telegram/Slack/webhook/email dispatch)"
+  - "backend/app/migrator (export/import/remap jobs)"
+  - "frontend/app (TypeScript widget) and frontend/build (Go+esbuild bundler)"

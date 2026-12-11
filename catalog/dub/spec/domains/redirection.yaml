@@ -1,0 +1,82 @@
+domain: redirection
+prefix: RED
+summary: Runtime resolution of a short link click into a redirect, rewrite or error page.
+patterns: [cache, chain-of-responsibility]
+pattern_details:
+  cache:
+    roles:
+      cache: linkCache
+      key: domain+key
+    evidence: ["apps/web/lib/middleware/link.ts", "apps/web/lib/planetscale/get-link-via-edge.ts"]
+    note: "hot path resolves links from edge/Redis cache; DB fallback on miss"
+  chain-of-responsibility:
+    roles:
+      handler: LinkMiddleware decision chain
+      chain: [password wall, banned page, disabled page, expired redirect, geo targeting, iOS/Android override, A/B test variant]
+    evidence: ["apps/web/lib/middleware/link.ts", "apps/web/lib/middleware/utils/get-final-url.ts", "apps/web/lib/middleware/utils/resolve-ab-test-url.ts"]
+    note: "ordered guards in the redirect middleware pick the first applicable response"
+entities:
+  LinkResolution: [domain, key, clickId, ip, country, region, city, userAgent, referer, trigger, timestamp]
+states:
+  LinkResolution: "cache_lookup -> resolved -> redirected | rewritten | password_wall | expired_page | disabled_page | banned_page | notfound_page"
+permissions:
+  visitor: [resolve, inspect]
+rules:
+  RED-R01: Link keys are case-insensitive at resolution time unless the domain is configured as case-sensitive; keys are punycode-encoded before lookup.
+  RED-R02: A key with a trailing "+" opens inspect mode (link preview page) instead of redirecting, except when the link is password-protected.
+  RED-R03: Password-protected links rewrite to a password wall when the password is missing or wrong, no click is tracked in that case, and a correct password is stripped from the URL before redirecting.
+  RED-R04: Links belonging to the platform legal workspace render a banned page instead of redirecting.
+  RED-R05: A link with disabledAt set renders a disabled page and does not redirect.
+  RED-R06: A link past its expiresAt redirects with status 302 to its expiredUrl when one is set, otherwise renders an expired page.
+  RED-R07: The destination URL is overridden by geo targeting when the visitor country matches a configured country entry, and by the ios or android URL when the visitor device matches.
+  RED-R08: While an A/B test is running (before testCompletedAt), the destination is chosen among the test variants; after completion the main URL is always used.
+  RED-R09: Unsupported keys (e.g. ending in .php) redirect to the domain root with a no-track flag instead of resolving, because they attract bot traffic.
+  RED-R10: Every redirect response sets X-Robots-Tag noindex except for links on Dub-owned domains or links explicitly marked doIndex.
+  RED-R11: A clickId cookie is minted per domain+key pair with 16 random characters and reused on subsequent clicks of the same link by the same visitor.
+  RED-R12: The hot path resolves links from an edge cache; when the cache backend fails over, the redirect still happens but click tracking is skipped to avoid timeouts.
+use_cases:
+  RED-UC01:
+    priority: P1
+    story: Visitor clicks a short link and is redirected to the destination
+    rules: [RED-R01, RED-R11, RED-R12]
+    acceptance:
+      - "Given an active link dub.sh/github, when a visitor opens it, then they are redirected to the destination URL and a clickId cookie is set"
+      - "Given the link is in the edge cache, when the click happens, then no primary database read is needed for resolution"
+  RED-UC02:
+    priority: P1
+    story: Visitor opens an expired link with a fallback URL
+    rules: [RED-R06]
+    acceptance:
+      - "Given a link with expiresAt in the past and expiredUrl set, when a visitor opens it, then they receive a 302 redirect to the expiredUrl"
+      - "Given a link expired without expiredUrl, when a visitor opens it, then the expired page is rendered"
+  RED-UC03:
+    priority: P1
+    story: Visitor opens a password-protected link
+    rules: [RED-R03]
+    acceptance:
+      - "Given a protected link and no password, when the visitor opens it, then the password wall is shown and no click is tracked"
+      - "Given the correct password in the pw parameter, when the visitor opens the link, then they are redirected and the parameter is stripped"
+  RED-UC04:
+    priority: P2
+    story: Visitors in different countries and devices receive different destinations
+    rules: [RED-R07]
+    acceptance:
+      - "Given a link with geo targeting for BR, when a visitor in Brazil clicks, then they are sent to the Brazilian URL while others get the default"
+      - "Given a link with an ios URL, when an iPhone user clicks, then they are redirected to the iOS destination"
+  RED-UC05:
+    priority: P2
+    story: Visitor previews a link destination with inspect mode
+    rules: [RED-R02]
+    acceptance:
+      - "Given a public link, when the visitor opens the key with a trailing plus sign, then the inspect page is shown instead of the redirect"
+  RED-UC06:
+    priority: P3
+    story: An A/B test distributes visitors across variants
+    rules: [RED-R08]
+    acceptance:
+      - "Given a running test with two variants, when visitors click, then destinations distribute across variants until testCompletedAt"
+edge_cases:
+  - "Click during cache backend failover resolves but skips tracking -> RED-R12"
+  - "Password-protected link opened with trailing plus still hits the password wall -> RED-R02, RED-R03"
+  - "Bot traffic hammering a .php key is redirected to root without tracking -> RED-R09"
+  - "Link in the legal-banned workspace never redirects even if active -> RED-R04"

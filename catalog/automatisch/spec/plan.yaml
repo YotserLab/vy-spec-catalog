@@ -1,0 +1,165 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Node.js + Express REST API (packages/backend/src/server)"
+  database: "PostgreSQL via Knex migrations and Objection ORM models"
+  queue: "BullMQ on Redis for flow executions, repeatable scheduler jobs and delayed resumes"
+  sandbox: "isolated-vm for executing app-provided code safely"
+  auth: "API tokens (48-byte hex) for REST/MCP; session auth for the web app; OAuth clients for connections"
+  integrations: "axios HTTP client, xmlrpc, fast-xml-parser, oauth-1.0a for app connectors"
+  frontend: "React SPA in packages/web"
+  extras: "MCP server (@modelcontextprotocol/sdk), langchain agents, Sentry, rudderstack analytics"
+decisions:
+  D01:
+    decision: "PostgreSQL with Knex + Objection ORM for all domain state"
+    because: "flows, steps, executions and connections are relational; constraints.infra_allowed lists postgresql"
+    rejected: "a document store for flow definitions"
+    accepted_loss: "schema migrations are required for every model change"
+    revisit_when: "the deployment target moves away from Postgres"
+  D02:
+    decision: "BullMQ on Redis for executions, repeatable jobs and delayed resumes"
+    because: "the execution engine needs retries, scheduling and per-step isolation; redis is already required per constraints.infra_allowed"
+    rejected: "in-process timers and setTimeout for scheduling"
+    accepted_loss: "redis becomes a hard runtime dependency"
+    revisit_when: "queue throughput outgrows a single redis instance"
+  D03:
+    decision: "isolated-vm sandbox for running app-provided trigger/action code"
+    because: "third-party app code must not compromise the host process"
+    rejected: "eval or require inside the main Node process"
+    accepted_loss: "sandboxed code cannot use all Node APIs"
+    revisit_when: "apps need capabilities the sandbox cannot provide"
+  D04:
+    decision: "All trigger kinds (webhook, scheduler, polling, MCP, forms) normalized into one trigger step contract"
+    because: "the execution engine iterates trigger items through action steps uniformly (EXE-R01, EXE-R05)"
+    rejected: "a separate engine per trigger type"
+    accepted_loss: "polling triggers add latency bounded by pollInterval"
+    revisit_when: "near-real-time polling becomes a requirement"
+data_model:
+  Flow:
+    fields: [id, name, user_id, folder_id, remote_webhook_id, active, execution_interval, published_at, deleted_at, created_at, updated_at]
+    relations:
+      - {to: Folder, kind: many-to-one, via: folder_id}
+      - {to: Step, kind: one-to-many, via: flow_id}
+      - {to: TriggerStep, kind: one-to-many, via: flow_id}
+      - {to: WebhookEndpoint, kind: one-to-one, via: remote_webhook_id}
+      - {to: Execution, kind: one-to-many, via: flow_id}
+  Step:
+    fields: [id, flow_id, key, name, app_key, type, structural_type, parent_step_id, branch_conditions, connection_id, status, position, parameters, webhook_path, deleted_at]
+    relations:
+      - {to: Flow, kind: many-to-one, via: flow_id}
+      - {to: Step, kind: many-to-one, via: parent_step_id}
+      - {to: Connection, kind: many-to-one, via: connection_id}
+      - {to: ExecutionStep, kind: one-to-many, via: step_id}
+  TriggerStep:
+    fields: [id, flow_id, app_key, key, parameters, webhook_path, connection_id]
+    relations:
+      - {to: Flow, kind: many-to-one, via: flow_id}
+      - {to: Step, kind: one-to-one, via: id}
+      - {to: Connection, kind: many-to-one, via: connection_id}
+  WebhookEndpoint:
+    fields: [flow_id, path, remote_webhook_id]
+    relations:
+      - {to: Flow, kind: many-to-one, via: flow_id}
+  Folder:
+    fields: [id, name, user_id]
+    relations:
+      - {to: Flow, kind: one-to-many, via: folder_id}
+  Execution:
+    fields: [id, flow_id, test_run, internal_id, status, deleted_at, created_at]
+    relations:
+      - {to: Flow, kind: many-to-one, via: flow_id}
+      - {to: ExecutionStep, kind: one-to-many, via: execution_id}
+  ExecutionStep:
+    fields: [id, execution_id, step_id, data_in, data_out, status, error_details, deleted_at]
+    relations:
+      - {to: Execution, kind: many-to-one, via: execution_id}
+      - {to: Step, kind: many-to-one, via: step_id}
+  AppDefinition:
+    fields: [key, name, supports_connections, triggers, actions, auth]
+    relations:
+      - {to: Connection, kind: one-to-many, via: key}
+  Connection:
+    fields: [id, key, data, formatted_data, user_id, oauth_client_id, verified, draft, deleted_at]
+    relations:
+      - {to: AppDefinition, kind: many-to-one, via: key}
+      - {to: OAuthClient, kind: many-to-one, via: oauth_client_id}
+      - {to: Step, kind: one-to-many, via: connection_id}
+      - {to: TriggerStep, kind: one-to-many, via: connection_id}
+  OAuthClient:
+    fields: [id, formatted_auth_defaults, user_id]
+    relations:
+      - {to: Connection, kind: one-to-many, via: oauth_client_id}
+  ApiToken:
+    fields: [id, user_id, token, deleted_at, created_at]
+contracts:
+  rest-api-v1:
+    kind: http
+    producer: [flows, executions, apps, triggers]
+    consumers: ["api clients"]
+    idempotency: "GET endpoints are read-only; status updates are explicit PUTs (API-R04)"
+    rules: [API-R01, API-R02, API-R04, API-R06]
+  mcp-endpoint:
+    kind: http
+    producer: [flows, triggers]
+    consumers: ["MCP clients"]
+    idempotency: "MCP tool calls run the flow; test runs and webhook semantics bound side effects (TRG-R08)"
+    rules: [API-R05, TRG-R08]
+  webhook-trigger:
+    kind: http
+    producer: triggers
+    consumers: ["webhook senders"]
+    idempotency: "each request queues an async execution; unpublished flows run as test runs (TRG-R01, TRG-R02)"
+    rules: [TRG-R01, TRG-R02, TRG-R03, TRG-R10, APP-R05]
+  scheduler-polling:
+    kind: job
+    producer: triggers
+    consumers: [flows, executions]
+    idempotency: "repeatable BullMQ jobs keyed by flow id; publish/unpublish registers or removes them (FLW-R07, FLW-R08)"
+    on_failure: "failed job runs mark the Execution failed; the next scheduled tick retries (EXE-R12)"
+    rules: [TRG-R04, TRG-R05, FLW-R06, FLW-R07, FLW-R08]
+  flow-execution-engine:
+    kind: job
+    producer: flows
+    consumers: [executions, "third-party apps"]
+    idempotency: "trigger items deduplicated by meta.internalId within an execution (EXE-R10)"
+    on_failure: "failed steps do not stop the flow unless filtered; parent Execution records failure (EXE-R04, EXE-R06, EXE-R07)"
+    rules: [EXE-R01, EXE-R02, EXE-R04, EXE-R06, EXE-R10]
+  delayed-resume:
+    kind: job
+    producer: executions
+    consumers: [flows]
+    idempotency: "delay actions enqueue a resume job with computed delay; duplicates collapse per internalId (EXE-R08)"
+    on_failure: "resume job failure leaves the Execution in its last recorded step status for inspection"
+    rules: [EXE-R08]
+  app-action-dispatch:
+    kind: http
+    producer: executions
+    consumers: ["third-party apps"]
+    idempotency: "step parameters computed per run; action results recorded as ExecutionStep data_out (APP-R09, EXE-R02)"
+    on_failure: "action errors are recorded on the ExecutionStep and the flow continues (EXE-R06)"
+    rules: [APP-R01, APP-R09, EXE-R02, EXE-R06]
+  oauth-connection-flow:
+    kind: http
+    producer: apps
+    consumers: ["OAuth providers"]
+    idempotency: "OAuth client defaults merged into formatted_data; verification sets verified flag (APP-R04, APP-R08)"
+    on_failure: "failed verification leaves the connection as draft for retry (APP-R04)"
+    rules: [APP-R03, APP-R04, APP-R08, APP-R10]
+  remote-webhook-subscription:
+    kind: job
+    producer: triggers
+    consumers: ["third-party apps"]
+    idempotency: "subscription registered once per publish, removed on unpublish (TRG-R06)"
+    on_failure: "subscription failure leaves remote_webhook_id unset; webhook triggers still work"
+    rules: [TRG-R06, FLW-R07, FLW-R08]
+external:
+  - api clients
+  - MCP clients
+  - webhook senders
+  - third-party apps
+  - OAuth providers
+structure:
+  - packages/backend/src/server Express routers and controllers
+  - packages/backend/src/server/services execution engine and app executors
+  - packages/backend/src/server/queues BullMQ queue definitions
+  - packages/web React dashboard
+  - docker/ compose deployment assets

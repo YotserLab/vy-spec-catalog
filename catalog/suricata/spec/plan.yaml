@@ -1,0 +1,126 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "C (C11) single-binary daemon with a minimal bundled library set"
+  capture: "AF_PACKET, netmap, DAG, DPDK, NFQUEUE and ipfw capture sources plus an offline pcap reader"
+  threading: "multi-threaded detection workers with flow-hash affinity pinning each flow to one worker (NF01)"
+  rules: "text signature files with sid/gid/rev grammar, merged by suricata-update from vendor sources and local rules"
+  config: "suricata.yaml with include files, vars substitution and multi-detect tenant mapping"
+  outputs: "eve.json typed-record firehose, fast.log, stats and syslog/unix_dgram/unix_stream/redis transports"
+  filestore: "on-disk extraction under SHA256-named directories with incremental MD5/SHA1/SHA256 hashing"
+  control: "suricatasc unix-socket commands, USR2/suricatasc rule reload and OS-level logrotate"
+decisions:
+  D01:
+    decision: "Single multi-threaded C binary where each flow is pinned to one detection worker"
+    because: "line-rate packet inspection needs a zero-allocation hot path and per-flow ordering, so worker affinity is mandatory (NF01)"
+    rejected: "per-flow process model or scripting-language detection plugins"
+    accepted_loss: "protocol parsers are bespoke C code and a parser bug can crash the whole sensor"
+    revisit_when: "parser coverage outpaces what the C codebase can maintain safely"
+  D02:
+    decision: "eve.json typed-record firehose as the only integration surface for detection events"
+    because: "every alert, protocol and file event is a JSON record any log pipeline can consume without a plugin API (ALT-R03)"
+    rejected: "rich internal output plugin SDK as the primary contract"
+    accepted_loss: "downstream consumers must parse a versioned JSON schema rather than call structured APIs"
+    revisit_when: "event volume or consumer needs outgrow file/syslog/redis transports"
+  D03:
+    decision: "File contents are persisted only when a filestore rule keyword matches, named by SHA256"
+    because: "payload storage is opt-in and content-hash naming deduplicates repeated extractions (FIL-R04, FIL-R05, FIL-R06)"
+    rejected: "store-everything capture of all tracked files"
+    accepted_loss: "files matched by no filestore rule are never written to disk"
+    revisit_when: "compliance or forensics requires universal payload capture"
+  D04:
+    decision: "Rule reload builds the new ruleset then swaps it atomically while capture continues"
+    because: "a production sensor cannot stop inspecting traffic for every ruleset update (RUL-R12, OPS-R05)"
+    rejected: "restart-per-ruleset deployment model"
+    accepted_loss: "reload still parses every rule file and reports per-rule errors"
+    revisit_when: "ruleset sizes make the build window too long for large tenants"
+data_model:
+  AlertEvent:
+    fields: [timestamp, src_ip, dst_ip, protocol, signature_id, gid, rev, category, severity, action, flow_id, tx_id, metadata]
+    relations:
+    - {to: Flow, kind: many-to-one, via: flow_id}
+    - {to: Signature, kind: many-to-one, via: signature_id}
+  EveRecord:
+    fields: [timestamp, event_type, flow_id, fields]
+    relations:
+    - {to: Flow, kind: many-to-one, via: flow_id}
+  Packet:
+    fields: [timestamp, src_ip, dst_ip, protocol, payload, vlan]
+  Flow:
+    fields: [id, src_ip, dst_ip, src_port, dst_port, protocol, state, tx_count, packet_count, tenant]
+    relations:
+    - {to: Packet, kind: one-to-many, via: flow_id}
+    - {to: AppTransaction, kind: one-to-many, via: flow_id}
+  AppTransaction:
+    fields: [proto, tx_id, buffers]
+    relations:
+    - {to: Flow, kind: many-to-one, via: tx_id}
+    - {to: TrackedFile, kind: one-to-many, via: tx_id}
+  TrackedFile:
+    fields: [id, tx_id, name, size, md5, sha1, sha256, state, gaps]
+    relations:
+    - {to: AppTransaction, kind: many-to-one, via: tx_id}
+    - {to: FileStore, kind: many-to-one, via: sha256}
+  FileStore:
+    fields: [dir, naming, dedup]
+  Configuration:
+    fields: [main_yaml, include_files, vars, rule_files, outputs, capture]
+    relations:
+    - {to: Signature, kind: one-to-many, via: rule_files}
+  SocketCommand:
+    fields: [name, args, result]
+    relations:
+    - {to: Configuration, kind: many-to-one, via: name}
+  Signature:
+    fields: [sid, gid, rev, action, msg, classtype, priority, protocol, direction, addresses, ports, options, references, metadata]
+    relations:
+    - {to: AlertEvent, kind: one-to-many, via: signature_id}
+    - {to: RuleSource, kind: many-to-one, via: gid}
+  RuleSource:
+    fields: [name, vendor, enabled]
+contracts:
+  eve-json-firehose:
+    kind: event
+    producer: alerts
+    consumers: [Logstash, SIEM, forensic triage tools]
+    idempotency: "records are append-only and ordered per flow_id; consumers deduplicate on timestamp plus flow_id"
+    on_failure: "buffered writes are bounded by output-flush-interval (1-60s or 0); a crash loses the unflushed buffer (ALT-R05)"
+    rules: [ALT-R03, ALT-R04, ALT-R05, ALT-R11, ALT-R12]
+  redis-eve-stream:
+    kind: queue
+    producer: alerts
+    consumers: [SIEM]
+    idempotency: "redis stream mode trims with maxlen so consumers always read the newest bounded window"
+    on_failure: "publish or list push failures are logged and the record is dropped rather than blocking detection (ALT-R04)"
+    rules: [ALT-R04]
+  suricatasc-socket:
+    kind: http
+    producer: operations
+    consumers: [suricatasc]
+    idempotency: "stats and pcap-file commands are read-only or replay-safe; rule reload builds before swapping so a failed reload keeps the old ruleset (OPS-R05)"
+    rules: [OPS-R04, OPS-R05, OPS-R06, OPS-R11]
+  suricata-update-merge:
+    kind: job
+    producer: rules
+    consumers: [detection]
+    idempotency: "the merge regenerates the whole suricata.rules file from sources plus enable/disable lists, so reruns converge to the same output"
+    on_failure: "per-rule parse errors are reported while valid rules still merge; a failed source does not corrupt the previous output (RUL-R06, RUL-R07)"
+    rules: [RUL-R06, RUL-R07, RUL-R08, RUL-R09]
+  file-extraction:
+    kind: job
+    producer: files
+    consumers: [forensic triage tools]
+    idempotency: "stored files are named by SHA256 so re-extracting identical content updates the existing file timestamp instead of duplicating (FIL-R06)"
+    on_failure: "files exceeding file-store.stream-depth are truncated and gap-flagged files may be stored incomplete (FIL-R07, FIL-R10)"
+    rules: [FIL-R01, FIL-R04, FIL-R05, FIL-R06, FIL-R07, FIL-R10, FIL-R12]
+external:
+- Logstash
+- SIEM
+- forensic triage tools
+- suricatasc
+- Emerging Threats ruleset
+- OS logrotate
+structure:
+- src/: C detection engine, protocol parsers, rule engine and output modules
+- suricata.yaml: main configuration with includes and vars
+- rules/: signature grammar, classification and suricata-update tooling
+- doc/: user guides for deployment, rule writing and outputs

@@ -1,0 +1,93 @@
+domain: disputes
+prefix: DSP
+summary: Dispute ingestion from connector webhooks, evidence submission by merchants and dispute status lifecycle.
+patterns: [state-machine, repository, embedded-queue, ports-and-adapters]
+pattern_details:
+  state-machine:
+    roles:
+      entity: Dispute
+      states: [DisputeStatus, DisputeStage]
+    evidence: ["crates/common_enums/src/enums.rs", "crates/router/src/core/disputes.rs"]
+    note: "dispute lifecycle is modeled as named status/stage enums advanced by connector webhooks and merchant evidence submission"
+  repository:
+    roles:
+      interfaces: [DisputeInterface]
+      impls: [RouterStore, KVRouterStore, KafkaStore, MockDb]
+    evidence: ["crates/router/src/db/dispute.rs", "crates/router/src/db.rs"]
+    note: "dispute persistence behind the DisputeInterface trait"
+  embedded-queue:
+    roles:
+      jobs: [ProcessDisputeWorkflow, DisputeListWorkflow]
+      queue: ProcessTracker
+    evidence: ["crates/router/src/workflows/process_dispute.rs", "crates/router/src/workflows/dispute_list.rs"]
+    note: "dispute processing and list sync run as scheduled workflows"
+  ports-and-adapters:
+    roles:
+      ports: "dispute flow traits and ConnectorVerifyWebhookSource"
+      adapters: "hyperswitch_connectors::connectors::*"
+    evidence: ["crates/hyperswitch_interfaces/src/disputes.rs", "crates/hyperswitch_interfaces/src/api.rs"]
+    note: "inbound dispute events arrive through each connector's webhook verification adapter"
+entities:
+  Dispute:
+  - id
+  - payment_id
+  - merchant_id
+  - amount
+  - currency
+  - status
+  - dispute_stage
+  - reason
+  - connector_dispute_id
+  - evidence
+  - deadline
+  - submitted_at
+states:
+  Dispute: dispute_opened -> dispute_expired | dispute_accepted | dispute_cancelled | dispute_challenged -> dispute_won | dispute_lost
+permissions:
+  merchant:
+  - view_dispute
+  - list_disputes
+  - submit_dispute_evidence
+  - accept_dispute
+rules:
+  DSP-R01: Disputes are created or updated from verified connector webhook events keyed by the connector dispute id.
+  DSP-R02: Dispute status starts dispute-opened and can expire, be accepted, cancelled or challenged; a challenged dispute resolves to won
+    or lost.
+  DSP-R03: Disputes progress through stages pre-dispute, dispute, pre-arbitration, arbitration and dispute-reversal.
+  DSP-R04: Merchants can submit dispute evidence and accept a dispute; evidence is attached to the dispute record.
+  DSP-R05: Dispute amounts and currency are normalized from the connector payload into minor units.
+  DSP-R06: Dispute webhook events emitted to merchants mirror the dispute lifecycle, including dispute-opened, dispute-won and dispute-lost.
+  DSP-R07: Disputes are scoped to the owning merchant account.
+use_cases:
+  DSP-UC01:
+    priority: P1
+    story: Connector dispute notification creates a dispute
+    rules:
+    - DSP-R01
+    - DSP-R02
+    - DSP-R05
+    acceptance:
+    - "Given a verified dispute webhook, when processed, then a dispute is created in dispute-opened status with normalized amounts"
+    - "Given an existing dispute, when a new webhook arrives for the same connector dispute id, then it is updated not duplicated"
+  DSP-UC02:
+    priority: P1
+    story: Merchant submits evidence and the dispute resolves
+    rules:
+    - DSP-R04
+    - DSP-R02
+    - DSP-R06
+    acceptance:
+    - "Given an open dispute, when the merchant submits evidence, then it is stored on the dispute"
+    - "Given a challenged dispute, when the scheme rules against the merchant, then status becomes dispute-lost"
+  DSP-UC03:
+    priority: P3
+    story: Dispute expires or is accepted
+    rules:
+    - DSP-R02
+    - DSP-R03
+    acceptance:
+    - "Given a dispute past its deadline without challenge, when updated, then it becomes dispute-expired"
+edge_cases:
+  - "Duplicate dispute webhook -> DSP-R01"
+  - "Evidence after deadline -> DSP-R04"
+  - "Stage transition pre-arbitration -> DSP-R03"

@@ -1,0 +1,184 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP monolith (Matomo core plus plugins) serving tracker, API and UI"
+  database: "MySQL/MariaDB with raw log_* tables and archive tables holding serialized DataTable blobs"
+  tracker: "matomo.php/piwik.php tracking endpoint writing raw log tables synchronously during the request"
+  archiving: "cron core:archive aggregating log tables into period archives per site and segment"
+  cache: "optional Redis or file-based cache; no hard broker dependency"
+  frontend: "Vue.js components and Twig templates served by the same PHP app"
+  api: "token-authenticated Reporting API (module/action methods) over HTTP"
+decisions:
+  D01:
+    decision: "Raw hits are written synchronously to log tables during tracking, and reports are pre-aggregated into archive blobs by cron."
+    because: "TRK-R02 and NF01 keep tracking fast while ARC-R01 and RPT-R02 serve report queries from archives instead of raw logs."
+    rejected: "Aggregating reports directly over raw log tables on every query."
+    accepted_loss: "Report data lags until the next archiving run; ad-hoc queries can be slower."
+    revisit_when: "Near-real-time reporting becomes a hard requirement."
+  D02:
+    decision: "Archive blobs are serialized DataTables stored in dedicated archive tables keyed by site, period, date and report name."
+    because: "ARC-R09 fixes the storage shape so report plugins share one blob mechanism."
+    rejected: "Normalized fact tables per report metric."
+    accepted_loss: "The blob format couples storage to PHP serialization."
+    revisit_when: "Cross-language analytics consumers require open table formats."
+  D03:
+    decision: "Segments are boolean filter definitions over dimensions evaluated at query and archive time."
+    because: "SEG-R01 keeps one definition working identically in the API, tracking and segment archiving."
+    rejected: "Materializing membership rows for every segment up front."
+    accepted_loss: "Auto-archived segments multiply archive cardinality, bounded by SEG-R07."
+    revisit_when: "Segment count or complexity outgrows pre-aggregation."
+  D04:
+    decision: "The tracker is a separate lightweight endpoint that also accepts token-authenticated bulk hits."
+    because: "TRK-R10 bulk tracking needs an ingest path that does not load the full reporting stack."
+    rejected: "Routing all tracking through the UI request stack."
+    accepted_loss: "Two request paths must be secured and rate-limited."
+    revisit_when: "Ingest volume demands a dedicated collector service."
+data_model:
+  Site:
+    fields: [id, name, mainUrl, timezone, currency, ecommerce, sitesearch, excludedIps, excludedQueryParameters, excludedUserAgents, excludedReferrers, type, group]
+    relations: []
+  Goal:
+    fields: [id, idsite, name, matchAttribute, patternType, pattern, caseSensitive, revenue, allowMultipleConversionsPerVisit]
+    relations:
+      - {to: Site, kind: many-to-one, via: idsite}
+  MeasurableSettings:
+    fields: [idsite, settingName, settingValue]
+    relations:
+      - {to: Site, kind: many-to-one, via: idsite}
+  Visit:
+    fields: [id, idsite, idvisitor, visitIp, visitLastActionTime, refererUrl, userId, customVariables]
+    relations:
+      - {to: Site, kind: many-to-one, via: idsite}
+  Action:
+    fields: [id, idvisit, idsite, idaction, serverTime, url, type]
+    relations:
+      - {to: Visit, kind: many-to-one, via: idvisit}
+      - {to: Site, kind: many-to-one, via: idsite}
+  VisitAction:
+    fields: [idlinkva, idvisit, idaction, idsite, serverTime, customDimension]
+    relations:
+      - {to: Visit, kind: many-to-one, via: idvisit}
+      - {to: Site, kind: many-to-one, via: idsite}
+  Visitor:
+    fields: [idvisitor, fingerprint, firstVisit, lastVisit]
+    relations: []
+  Archive:
+    fields: [idsite, period, date1, date2, name, blob]
+    relations:
+      - {to: Site, kind: many-to-one, via: idsite}
+  ArchiveInvalidation:
+    fields: [idsite, period, date, report, segment]
+    relations:
+      - {to: Site, kind: many-to-one, via: idsite}
+  ArchiveState:
+    fields: [idsite, period, date, status]
+    relations:
+      - {to: Site, kind: many-to-one, via: idsite}
+  DataTable:
+    fields: [metadata, rows, serializedBlob]
+    relations: []
+  Conversion:
+    fields: [idvisit, idsite, idgoal, revenue, items, timestamp, url]
+    relations:
+      - {to: Site, kind: many-to-one, via: idsite}
+      - {to: Goal, kind: many-to-one, via: idgoal}
+      - {to: Visit, kind: many-to-one, via: idvisit}
+  EcommerceOrder:
+    fields: [idorder, idsite, revenue, subtotal, tax, shipping, items, customerEmail]
+    relations:
+      - {to: Site, kind: many-to-one, via: idsite}
+  PrivacySettings:
+    fields: [idsite, anonymizeIpEnabled, ipMaskLength, anonymizeOrder, doNotTrackEnabled, consentAwareEnabled, deleteDataSubjects]
+    relations:
+      - {to: Site, kind: many-to-one, via: idsite}
+  DataSubjectVisit:
+    fields: [idsite, visitIds, matchedBySegment]
+    relations:
+      - {to: Site, kind: many-to-one, via: idsite}
+  LogDataAnonymization:
+    fields: [idlinkva, visitIds, columnsAnonymized]
+    relations:
+      - {to: VisitAction, kind: many-to-one, via: idlinkva}
+  Report:
+    fields: [module, action, parameters, documentation]
+    relations: []
+  Widget:
+    fields: [idwidget, dashboard, module, action, parameters]
+    relations: []
+  ScheduledReport:
+    fields: [idreport, description, period, hour, reportType, evolutionPeriod, displayFormat, parameters]
+    relations: []
+  EvolutionGraph:
+    fields: [idsite, period, date, report]
+    relations:
+      - {to: Site, kind: many-to-one, via: idsite}
+  Segment:
+    fields: [idsegment, name, definition, login, enableAllUsers, enableOnlyIdsite, deleted]
+    relations: []
+  SegmentArchive:
+    fields: [idsite, period, date, name]
+    relations:
+      - {to: Site, kind: many-to-one, via: idsite}
+  User:
+    fields: [login, password, email, alias, superuserAccess, twoFactorAuthEnabled]
+    relations: []
+  Access:
+    fields: [login, idsite, access]
+    relations:
+      - {to: Site, kind: many-to-one, via: idsite}
+      - {to: User, kind: many-to-one, via: login}
+  ApiToken:
+    fields: [tokenAuth, login, description, createdAt, expiry]
+    relations:
+      - {to: User, kind: many-to-one, via: login}
+contracts:
+  tracker_endpoint:
+    kind: http
+    producer: "Measured website"
+    consumers: [tracking]
+    idempotency: "visits are deduplicated by visitor id and visit timestamp within the visit window"
+    rules: [TRK-R01, TRK-R02, TRK-R13]
+  bulk_tracking:
+    kind: http
+    producer: "Measured website"
+    consumers: [tracking]
+    idempotency: "bulk requests are authenticated by token auth and processed as a batch"
+    rules: [TRK-R10]
+  reporting_api:
+    kind: http
+    producer: "Reporting API client"
+    consumers: [reports]
+    idempotency: "report queries are read-only; format negotiated per request"
+    rules: [RPT-R01, RPT-R02, RPT-R09, USR-R05]
+  cron_archiving:
+    kind: job
+    producer: archiving
+    consumers: [archiving]
+    idempotency: "each site, period, date and report produces one archive blob; invalidated archives rebuild on next run"
+    on_failure: "per-archiver exceptions are collected without aborting the whole run and incomplete archives stay flagged"
+    rules: [ARC-R03, ARC-R05, ARC-R09, ARC-R11]
+  segment_archiving:
+    kind: job
+    producer: segments
+    consumers: [archiving]
+    idempotency: "segmented archives are computed once per segment, site, period and date"
+    on_failure: "failed segment archives are retried on the next archiving run"
+    rules: [SEG-R06, ARC-R06, SEG-R07]
+  scheduled_email_report:
+    kind: job
+    producer: reports
+    consumers: ["SMTP relay"]
+    idempotency: "each scheduled report sends once per configured period and hour in site timezone"
+    on_failure: "failed sends are retried on the next scheduled occurrence"
+    rules: [RPT-R06, RPT-R07]
+  privacy_export_delete:
+    kind: job
+    producer: privacy
+    consumers: [archiving, tracking]
+    idempotency: "deleting a data subject removes visit data once across log and archive tables"
+    on_failure: "affected archives are invalidated and rebuilt; partial failures are retried"
+    rules: [PRV-R06, PRV-R07, PRV-R09]
+external:
+  - "Measured website"
+  - "Reporting API client"
+  - "SMTP relay"
+structure: "na: spec describes the upstream matomo codebase layout, not a new greenfield structure"

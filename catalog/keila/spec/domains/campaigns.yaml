@@ -1,0 +1,77 @@
+domain: campaigns
+prefix: CMP
+summary: Campaign CRUD, audience targeting, scheduling, delivery orchestration, cloning and public archive links.
+patterns: [state-machine, embedded-queue, prototype]
+pattern_details:
+  state-machine:
+    roles:
+      entity: Keila.Mailings.Campaign
+      guards: [Keila.Mailings.deliver_campaign, Keila.Mailings.schedule_campaign]
+    evidence: ["lib/keila/mailings/mailings.ex", "lib/keila/mailings/schemas/campaign.ex"]
+    note: "draft/scheduled/sent derived from scheduled_for and sent_at; delivery locks the row FOR NO KEY UPDATE and rejects already-sent campaigns"
+  embedded-queue:
+    roles:
+      queue: campaign_scheduler
+      jobs: [Keila.Mailings.DeliverScheduledCampaignsWorker, Keila.Mailings.CampaignRenderWorker, Keila.Mailings.CampaignRenderRescueWorker]
+    evidence: ["lib/keila/mailings/deliver_scheduled_campaigns_worker.ex", "lib/keila/mailings/campaign_render_worker.ex", "lib/keila/mailings/campaign_render_rescue_worker.ex", "config/config.exs"]
+    note: "Oban cron picks due scheduled campaigns and enqueues per-campaign render jobs"
+  prototype:
+    roles:
+      prototype: Keila.Mailings.Campaign
+      cloner: Keila.Mailings.clone_campaign
+    evidence: ["lib/keila/mailings/mailings.ex"]
+    note: "clone_campaign maps the struct back to params, merges settings overrides and re-inserts a new draft"
+entities:
+  Campaign: [subject, preview_text, template_id, sender_id, segment_id, scheduled_for, sent_at, public_link_enabled, data]
+  CampaignSettings: [send_at, track_opens, track_clicks]
+states:
+  Campaign: draft -> scheduled -> sent
+permissions:
+  user:
+  - manage_campaigns
+  - schedule_campaign
+  - deliver_campaign
+  - clone_campaign
+  - delete_campaign
+  api_client:
+  - manage_campaigns
+  admin: [na: campaigns are project-scoped, not instance admin]
+rules:
+  CMP-R01: A campaign requires subject, project and settings; template, sender and segment are optional associations.
+  CMP-R02: Sending requires a sender; the send changeset validates sender_id presence.
+  CMP-R03: scheduled_for must be at least the configured minimum offset in the future, and rescheduling a campaign already near delivery is rejected.
+  CMP-R04: Delivery locks the campaign row, rejects already-sent campaigns, stamps sent_at, and inserts one unrendered message per active contact matching the segment filter.
+  CMP-R05: Campaigns with zero matching recipients fail delivery with no_recipients and no messages are created.
+  CMP-R06: A failed delivery clears scheduled_for so the campaign returns to unscheduled state.
+  CMP-R07: Campaigns can be filtered by status draft, scheduled or sent and sorted by schedule, send time or update time.
+  CMP-R08: Cloning a campaign copies content and allows overriding fields such as segment and sender.
+  CMP-R09: A sent campaign is publicly viewable only when public_link_enabled is set.
+  CMP-R10: Campaign custom data is capped at 32 KB.
+use_cases:
+  CMP-UC01:
+    priority: P1
+    story: User creates, schedules and delivers a campaign
+    rules: [CMP-R01, CMP-R02, CMP-R03, CMP-R04, CMP-R07]
+    acceptance:
+    - Given a draft campaign, when scheduled_for is set beyond the minimum offset, then it is scheduled
+    - Given a scheduled campaign, when the scheduler delivers it, then sent_at is stamped and messages are queued per recipient
+    - Given an already sent campaign, when delivery is attempted, then it is rejected
+  CMP-UC02:
+    priority: P2
+    story: User clones a campaign for a new send
+    rules: [CMP-R08]
+    acceptance:
+    - Given a sent campaign, when cloned, then a new draft exists with copied content and overridable fields
+  CMP-UC03:
+    priority: P2
+    story: Public reads a sent campaign archive link
+    rules: [CMP-R09]
+    acceptance:
+    - Given a sent campaign with public link enabled, when the public URL is opened, then the campaign renders without login
+    - Given public link disabled or unsent, when opened, then it is not found
+edge_cases:
+  - "Delivery without sender -> CMP-R02/CMP-R04 rejected"
+  - "Schedule in the past or too near -> CMP-R03"
+  - "Segment matches nobody -> CMP-R05"
+  - "Delivery crash after sent_at -> CMP-R06 unschedules on failure"
+  - "Data over 32 KB -> CMP-R10 constraint error"

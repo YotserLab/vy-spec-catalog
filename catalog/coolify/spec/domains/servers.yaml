@@ -1,0 +1,136 @@
+domain: servers
+prefix: SRV
+summary: SSH-connected servers, their validation pipeline, Docker network destinations, edge proxy and capacity settings.
+patterns: [strategy, observer, embedded-queue]
+pattern_details:
+  strategy:
+    roles:
+      context: Server
+      strategy: ProxyTypes
+      impls: [TRAEFIK, CADDY, NGINX, NONE]
+    evidence: ["app/Enums/ProxyTypes.php", "app/Models/Server.php"]
+    note: "proxyType() selects the edge proxy; config generation branches on the enum"
+  observer:
+    roles:
+      subjects: [Server]
+      listeners: [ProxyStatusChangedNotification, ServerReachabilityChanged]
+    evidence: ["app/Events/ProxyStatusChanged.php", "app/Listeners/ProxyStatusChangedNotification.php", "app/Events/ServerReachabilityChanged.php"]
+    note: "reachability and proxy status changes dispatch events that notify and refresh UI"
+  embedded-queue:
+    roles:
+      jobs: [ValidateAndInstallServerJob, ServerManagerJob, PushServerUpdateJob, DockerCleanupJob]
+      actions: [ValidateServer, InstallDocker, InstallPrerequisites]
+    evidence: ["app/Jobs/ValidateAndInstallServerJob.php", "app/Jobs/ServerManagerJob.php", "app/Actions/Server/ValidateServer.php"]
+    note: "server validation and maintenance run as queued jobs composed of action steps"
+entities:
+  Server:
+  - uuid
+  - name
+  - description
+  - ip
+  - port
+  - user
+  - team_id
+  - private_key_id
+  - proxy
+  - unreachable_count
+  - unreachable_notification_sent
+  - is_validating
+  ServerSetting:
+  - server_id
+  - is_reachable
+  - is_usable
+  - is_build_server
+  - server_role
+  - concurrent_builds
+  - deployment_queue_limit
+  - wildcard_domain
+  - force_docker_cleanup
+  - docker_cleanup_frequency
+  - docker_cleanup_threshold
+  - delete_unused_networks
+  - delete_unused_volumes
+  PrivateKey:
+  - id
+  - team_id
+  - name
+  - private_key
+  - fingerprint
+  Destination:
+  - uuid
+  - name
+  - network
+  - server_id
+states: 'na: the edge proxy is a schemaless binary flag (exited or running) on the server, not a lifecycle entity'
+permissions:
+  admin:
+  - create_server
+  - validate_server
+  - delete_server
+  - manage_destinations
+  - manage_proxy
+  - manage_settings
+  member:
+  - view_servers
+  api_client:
+  - create_server
+  - validate_server
+  - update_server_settings
+rules:
+  SRV-R01: A server connects over SSH with ip, port default 22, user default root and a team-owned private key; a non-root user must be able to run Docker through sudo.
+  SRV-R02: Validation runs in order SSH connection, supported OS, prerequisites, Docker Engine and Compose installed, then Docker Engine at least 24.0; a failure marks the server not usable.
+  SRV-R03: Two consecutive failed reachability checks mark the server unreachable and send one notification until it recovers.
+  SRV-R04: When a server is unreachable its applications, databases and services are marked exited without touching the remote containers.
+  SRV-R05: A destination is a Docker network on a server, unique per server and network pair; applications, services and databases deploy to a destination.
+  SRV-R06: Each server runs one managed edge proxy of type Traefik, Nginx, Caddy or NONE, tracked as exited or running; NONE means no proxy is managed.
+  SRV-R07: Server role is deployment, build or both; a build-only server runs builds but receives no proxy network and hosts no applications.
+  SRV-R08: concurrent_builds caps simultaneous builds on a server (default 2); queued deployments are assigned to the least-busy eligible build server.
+  SRV-R09: When a resource has no domain, the server wildcard domain generates a random subdomain, falling back to an sslip-style address derived from the server IP.
+  SRV-R10: The SSH host key is trusted when first verified; a later host-key change raises an alert until the new key is trusted again.
+  SRV-R11: Docker cleanup runs on a configurable frequency and disk-usage threshold, deleting unused networks and volumes only when their flags are enabled.
+  SRV-R12: Queued deployments of a deleted server can never start and are skipped by the queue.
+  SRV-R13: A server marked not usable cannot host new deployments until validation succeeds again.
+use_cases:
+  SRV-UC01:
+    priority: P1
+    story: Admin adds a server and validates it for deployments
+    rules:
+    - SRV-R01
+    - SRV-R02
+    - SRV-R13
+    acceptance:
+    - Given SSH credentials that connect, when validation runs, then OS, prerequisites and Docker Engine at least 24.0 are checked in order and the server becomes usable
+    - Given Docker Engine below 24.0, when validation reaches the version check, then it fails and the server stays not usable
+  SRV-UC02:
+    priority: P1
+    story: A server becomes unreachable during periodic checks
+    rules:
+    - SRV-R03
+    - SRV-R04
+    acceptance:
+    - Given two consecutive failed checks, when the second failure lands, then the server is unreachable and a single notification is sent
+    - Given an unreachable server, when resource statuses are read, then they report exited
+    - Given a recovered server, when the next check succeeds, then it becomes reachable and a later outage notifies again
+  SRV-UC03:
+    priority: P2
+    story: Admin dedicates a server to builds
+    rules:
+    - SRV-R07
+    - SRV-R08
+    acceptance:
+    - Given a server with role build, when deployments pick a build server, then it receives builds up to its concurrent_builds limit
+    - Given a build-only server, when proxy setup runs, then no proxy network is created on it
+  SRV-UC04:
+    priority: P2
+    story: Resource gets an automatic domain from the server wildcard
+    rules:
+    - SRV-R09
+    acceptance:
+    - Given a server with wildcard domain example.dev and a resource without a domain, when the FQDN is generated, then a random subdomain of example.dev is produced
+    - Given no wildcard domain configured, when the FQDN is generated, then an sslip-style address from the server IP is used
+edge_cases:
+- A non-root SSH user without Docker permissions fails validation -> SRV-R01
+- Docker Engine older than 24.0 blocks usability -> SRV-R02
+- A changed SSH host key silences normal operation until re-trusted -> SRV-R10
+- A deleted server leaves orphaned queued deployments -> SRV-R12
+- An empty wildcard domain falls back to the IP-derived domain -> SRV-R09

@@ -1,0 +1,171 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "TypeScript monorepo (Turborepo): Next.js 16 app in apps/web plus packages/* libraries"
+  database: "PostgreSQL 18 with pgvector image, accessed via Prisma ORM in packages/database"
+  cache_queue: "Redis / Valkey for cache and rate limiting; BullMQ queues in packages/jobs"
+  authz: "SpiceDB (AuthZed) permission service fed by async visibility projections fenced by a version (see NF02)"
+  storage: "S3-compatible object storage via packages/storage for file-upload answers"
+  deploy: "Docker Compose (docker/docker-compose.yml) and Helm charts for Kubernetes"
+decisions:
+  D01:
+    decision: "Authorization facts are projected asynchronously to SpiceDB fenced by a visibility version"
+    because: "Synchronous permission checks would couple every write to the authz service; fencing keeps projections ordered (see NF02)"
+    rejected: "Checking permissions only in Postgres - duplicates the relationship graph SpiceDB already models"
+    accepted_loss: "Permission changes are eventually consistent; stale grants persist until projection catches up"
+    revisit_when: "Projection lag causes visible authorization errors"
+  D02:
+    decision: "Public ingest re-validates every client value server-side against a fixed whitelist"
+    because: "Public endpoints are unauthenticated attack surface; reserved fields must never be client-writable (see NF03, NF04)"
+    rejected: "Trusting SDK-serialized payloads - allows arbitrary keys and forged reserved fields"
+    accepted_loss: "Duplicated validation logic between client SDK and server"
+    revisit_when: "Schema versioning makes dual validation unsustainable"
+  D03:
+    decision: "BullMQ durable jobs carry the five-step response pipeline (persist, notify, enrichment, integrations, finalize)"
+    because: "Webhook and integration fan-out must survive process restarts and retry independently (see INT-R09)"
+    rejected: "Inline post-response processing in the request - ingest latency and lost deliveries on crash"
+    accepted_loss: "Pipeline stages are at-least-once; consumers must tolerate duplicates"
+    revisit_when: "Pipeline ordering guarantees become a product requirement"
+  D04:
+    decision: "Monorepo with shared packages (database, jobs, surveys, storage) consumed by apps/web"
+    because: "The web app, workers and libraries share Prisma schema, types and pipeline code"
+    rejected: "Separate repositories per service - version skew across the ingest contract"
+    accepted_loss: "Build orchestration complexity (Turborepo) and a single deployable boundary"
+    revisit_when: "A component needs independent release cadence"
+  D05:
+    decision: "Helm charts deploy the stack to Kubernetes"
+    because: "constraints.infra_allowed lists Helm/Kubernetes deployment and upstream ships charts/ for it"
+    rejected: "Docker Compose only - lacks the scaling and service management multi-tenant SaaS needs"
+    accepted_loss: "Kubernetes operational burden for self-hosters; Compose remains supported"
+    revisit_when: "Self-hosted demand shifts to simpler orchestrators"
+data_model:
+  Organization:
+    fields: ["id: string", "name: string", "billing: json", "isAIEnabled: bool", "limits: json", "isContactsEnabled: bool", "isResponseMetadataEnabled: bool", "isInAppSurveyEnabled: bool", "retentionPolicy: json"]
+    relations: [{to: Workspace, kind: one-to-many, via: organizationId}, {to: Membership, kind: one-to-many, via: organizationId}, {to: Team, kind: one-to-many, via: organizationId}, {to: Invite, kind: one-to-many, via: organizationId}, {to: ApiKey, kind: one-to-many, via: organizationId}]
+  Workspace:
+    fields: ["id: string", "name: string", "organizationId: string", "slug: string", "retentionPolicy: json"]
+    relations: [{to: Organization, kind: many-to-one, via: organizationId}, {to: Survey, kind: one-to-many, via: workspaceId}, {to: Contact, kind: one-to-many, via: workspaceId}, {to: Segment, kind: one-to-many, via: workspaceId}, {to: Language, kind: one-to-many, via: workspaceId}, {to: ContactAttributeKey, kind: one-to-many, via: workspaceId}, {to: EmbeddedData, kind: one-to-many, via: workspaceId}, {to: WorkspaceTeam, kind: one-to-many, via: workspaceId}]
+  Team:
+    fields: ["id: string", "name: string", "organizationId: string"]
+    relations: [{to: Organization, kind: many-to-one, via: organizationId}, {to: TeamUser, kind: one-to-many, via: teamId}, {to: WorkspaceTeam, kind: one-to-many, via: teamId}]
+  TeamUser:
+    fields: ["teamId: string", "userId: string", "role: string"]
+    relations: [{to: Team, kind: many-to-one, via: teamId}]
+  WorkspaceTeam:
+    fields: ["workspaceId: string", "teamId: string", "permission: string"]
+    relations: [{to: Workspace, kind: many-to-one, via: workspaceId}, {to: Team, kind: many-to-one, via: teamId}]
+  Membership:
+    fields: ["organizationId: string", "userId: string", "role: string", "status: string"]
+    relations: [{to: Organization, kind: many-to-one, via: organizationId}]
+  Invite:
+    fields: ["id: string", "email: string", "name: string", "organizationId: string", "role: string", "teamIds: list", "expiresAt: datetime", "accepted: bool"]
+    relations: [{to: Organization, kind: many-to-one, via: organizationId}]
+  ApiKey:
+    fields: ["id: string", "hashedKey: string", "label: string", "organizationId: string"]
+    relations: [{to: Organization, kind: many-to-one, via: organizationId}, {to: ApiKeyWorkspace, kind: one-to-many, via: apiKeyId}]
+  ApiKeyWorkspace:
+    fields: ["apiKeyId: string", "workspaceId: string", "permission: string"]
+    relations: [{to: ApiKey, kind: many-to-one, via: apiKeyId}, {to: Workspace, kind: many-to-one, via: workspaceId}]
+  RetentionPolicy:
+    fields: ["id: string", "scope: string", "responsesDays: int", "contactsDays: int", "action: string", "warnDays: int"]
+    relations: [{to: RetentionExemption, kind: one-to-many, via: retentionPolicyId}]
+  RetentionExemption:
+    fields: ["id: string", "retentionPolicyId: string", "targetType: string", "targetId: string"]
+    relations: [{to: RetentionPolicy, kind: many-to-one, via: retentionPolicyId}]
+  Survey:
+    fields: ["id: string", "name: string", "type: string", "workspaceId: string", "createdBy: string", "ownerId: string", "visibility: string", "status: string", "questions: json", "blocks: json", "endings: json", "welcomeCard: json", "variables: json", "hiddenFields: list", "displayOption: string", "recontactDays: int", "displayLimit: int", "segmentId: string", "delay: int", "autoClose: int", "publishOn: datetime", "closeOn: datetime", "archivedAt: datetime", "singleUse: bool", "pin: bool", "isVerifyEmailEnabled: bool", "isCaptureIpEnabled: bool", "isAnonymizeResponsesEnabled: bool", "displayPercentage: int", "surveyClosedMessage: string", "languages: list", "embeddedData: json", "slug: string"]
+    relations: [{to: Workspace, kind: many-to-one, via: workspaceId}, {to: Segment, kind: many-to-one, via: segmentId}, {to: Response, kind: one-to-many, via: surveyId}, {to: SurveyQuota, kind: one-to-many, via: surveyId}, {to: SurveyLanguage, kind: one-to-many, via: surveyId}, {to: SurveyTrigger, kind: one-to-many, via: surveyId}, {to: Display, kind: one-to-many, via: surveyId}, {to: EmbeddedData, kind: one-to-many, via: surveyId}, {to: SurveyAttributeFilter, kind: one-to-many, via: surveyId}, {to: Webhook, kind: one-to-many, via: surveyIds}]
+  SurveyLanguage:
+    fields: ["surveyId: string", "languageId: string", "default: bool", "enabled: bool"]
+    relations: [{to: Survey, kind: many-to-one, via: surveyId}, {to: Language, kind: many-to-one, via: languageId}]
+  Language:
+    fields: ["id: string", "code: string", "alias: string", "workspaceId: string"]
+    relations: [{to: Workspace, kind: many-to-one, via: workspaceId}, {to: SurveyLanguage, kind: one-to-many, via: languageId}]
+  EmbeddedData:
+    fields: ["id: string", "key: string", "name: string", "source: string", "dataType: string", "defaultValue: string", "locked: bool", "surveyId: string", "workspaceId: string", "directoryId: string"]
+    relations: [{to: Survey, kind: many-to-one, via: surveyId}, {to: Workspace, kind: many-to-one, via: workspaceId}]
+  Response:
+    fields: ["id: string", "surveyId: string", "contactId: string", "finished: bool", "data: json", "variables: json", "ttc: int", "meta: json", "ingestFlags: json", "calBookings: json", "outcome: json", "notShown: json", "contactAttributes: json", "singleUseId: string", "language: string", "displayId: string", "endingId: string", "createdAt: datetime"]
+    relations: [{to: Survey, kind: many-to-one, via: surveyId}, {to: Contact, kind: many-to-one, via: contactId}, {to: ResponseQuotaLink, kind: one-to-many, via: responseId}]
+  Tag:
+    fields: ["id: string", "name: string", "workspaceId: string"]
+    relations: [{to: Workspace, kind: many-to-one, via: workspaceId}]
+  SurveyQuota:
+    fields: ["id: string", "surveyId: string", "name: string", "limit: int", "logic: json", "action: string", "endingCardId: string", "countPartialSubmissions: bool"]
+    relations: [{to: Survey, kind: many-to-one, via: surveyId}, {to: ResponseQuotaLink, kind: one-to-many, via: quotaId}]
+  ResponseQuotaLink:
+    fields: ["responseId: string", "quotaId: string", "status: string"]
+    relations: [{to: Response, kind: many-to-one, via: responseId}, {to: SurveyQuota, kind: many-to-one, via: quotaId}]
+  ActionClass:
+    fields: ["id: string", "name: string", "key: string", "type: string", "noCodeConfig: json", "workspaceId: string"]
+    relations: [{to: Workspace, kind: many-to-one, via: workspaceId}, {to: SurveyTrigger, kind: one-to-many, via: actionClassId}]
+  SurveyTrigger:
+    fields: ["id: string", "surveyId: string", "actionClassId: string"]
+    relations: [{to: Survey, kind: many-to-one, via: surveyId}, {to: ActionClass, kind: many-to-one, via: actionClassId}]
+  Segment:
+    fields: ["id: string", "title: string", "description: string", "isPrivate: bool", "filters: json", "workspaceId: string", "directoryId: string"]
+    relations: [{to: Workspace, kind: many-to-one, via: workspaceId}, {to: Survey, kind: one-to-many, via: segmentId}]
+  SurveyAttributeFilter:
+    fields: ["id: string", "attributeKeyId: string", "surveyId: string", "condition: string", "value: string"]
+    relations: [{to: Survey, kind: many-to-one, via: surveyId}, {to: ContactAttributeKey, kind: many-to-one, via: attributeKeyId}]
+  Contact:
+    fields: ["id: string", "directoryId: string", "workspaceId: string"]
+    relations: [{to: Workspace, kind: many-to-one, via: workspaceId}, {to: Response, kind: one-to-many, via: contactId}, {to: ContactAttribute, kind: one-to-many, via: contactId}, {to: Display, kind: one-to-many, via: contactId}]
+  ContactAttributeKey:
+    fields: ["id: string", "key: string", "name: string", "isUnique: bool", "type: string", "dataType: string", "directoryId: string", "workspaceId: string"]
+    relations: [{to: Workspace, kind: many-to-one, via: workspaceId}, {to: ContactAttribute, kind: one-to-many, via: attributeKeyId}]
+  ContactAttribute:
+    fields: ["id: string", "contactId: string", "attributeKeyId: string", "value: string", "valueNumber: float", "valueDate: datetime"]
+    relations: [{to: Contact, kind: many-to-one, via: contactId}, {to: ContactAttributeKey, kind: many-to-one, via: attributeKeyId}]
+  Display:
+    fields: ["id: string", "surveyId: string", "contactId: string", "creativeId: string", "createdAt: datetime"]
+    relations: [{to: Survey, kind: many-to-one, via: surveyId}, {to: Contact, kind: many-to-one, via: contactId}]
+  Webhook:
+    fields: ["id: string", "name: string", "url: string", "source: string", "triggers: list", "surveyIds: list", "secret: string", "createdAt: datetime"]
+    relations: [{to: Survey, kind: many-to-many, via: surveyIds}]
+  Integration:
+    fields: ["id: string", "type: string", "config: json", "workspaceId: string"]
+    relations: [{to: Workspace, kind: many-to-one, via: workspaceId}]
+  Pipeline:
+    fields: ["id: string", "workspaceId: string", "type: string", "channelId: string", "channelName: string", "enabled: bool", "events: list", "config: json", "campaigns: list", "createdBy: string"]
+    relations: [{to: Workspace, kind: many-to-one, via: workspaceId}]
+contracts:
+  public_response_ingest:
+    kind: http
+    producer: responses
+    consumers: [respondent, api_client]
+    idempotency: "Finished link-survey submissions identical within 60s fold into the stored response"
+    on_failure: "Validation errors return typed responses; partial responses remain updatable until finished"
+    rules: [RSP-R01, RSP-R02, RSP-R04, RSP-R06, RSP-R10]
+  webhook_delivery:
+    kind: event
+    producer: responses
+    consumers: [Webhook subscribers]
+    idempotency: "Standard Webhooks signature carries an id; consumers can dedupe on the delivery id"
+    on_failure: "Delivery failures surface as typed delivery errors; retries are handled by the delivery pipeline"
+    rules: [INT-R01, INT-R02, INT-R03, INT-R04, INT-R05, INT-R10]
+  response_pipeline:
+    kind: queue
+    producer: responses
+    consumers: [integrations]
+    idempotency: "Pipeline steps are durable and keyed per response; finishing creates or completes one feedback record"
+    on_failure: "BullMQ retries failed steps; step ordering is preserved per response"
+    rules: [INT-R06, INT-R08, INT-R09]
+  permission_projection:
+    kind: event
+    producer: surveys
+    consumers: [SpiceDB]
+    idempotency: "Each projection carries a monotonically increasing visibility version; stale writes are fenced out"
+    on_failure: "Projection failures retry via the job queue until SpiceDB catches up"
+    rules: [SRV-R07, ORG-R05]
+external:
+  - SpiceDB
+  - Webhook subscribers
+  - respondent
+  - api_client
+  - googleSheets / notion / airtable / slack integrations
+  - S3-compatible object storage
+  - reCAPTCHA
+structure:
+  - apps/web (Next.js app, API routes, admin UI)
+  - packages/database (Prisma schema), packages/jobs (BullMQ), packages/surveys, packages/storage
+  - docker/docker-compose.yml, charts/ (Helm)

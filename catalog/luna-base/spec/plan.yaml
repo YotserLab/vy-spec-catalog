@@ -1,0 +1,181 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  core: "C++ engine built with Makefile; modules under edf/, dsp/, spectral/, staging/, stats/, timeline/, sstore/"
+  api: "lunapi C API with Python bindings exposing the same commands and result tables"
+  database: "SQLite output database by default; optional typed DuckDB tables when built with the DuckDB SDK"
+  compute: "optional FFTW, LightGBM and ONNX Runtime backends selected at build time"
+  input: "EDF/EDF+ recordings plus .annot/.eannot annotation files and tab-separated sample lists"
+decisions:
+  D01:
+    decision: "All signals share one epoch-based unified timeline with standard and annotation-derived epochs"
+    because: "spectral, event, staging and statistics analyses must align on the same time grid (ANN-R01, EDF-R06)"
+    rejected: "independent timelines per analysis command"
+    accepted_loss: "signals must be restructured onto the common epoch mask before analysis"
+    revisit_when: "non-epoch analyses become a primary workflow"
+  D02:
+    decision: "Each run writes one output database (SQLite by default, DuckDB optionally) transactionally"
+    because: "cohort reproducibility needs a single queryable artifact per run (NF02, RES-R01, RES-R02)"
+    rejected: "per-command flat files with ad-hoc joins"
+    accepted_loss: "a rerun rewrites the whole output database"
+    revisit_when: "incremental result updates become required"
+  D03:
+    decision: "Heavy numerical backends (FFTW, LightGBM, ONNX Runtime, DuckDB) are build-time options, not runtime services"
+    because: "research deployments vary in available libraries; optional backends keep the core dependency-free (STM-R01)"
+    rejected: "mandatory external model or FFT services"
+    accepted_loss: "feature availability depends on build flags"
+    revisit_when: "a plugin runtime is introduced"
+  D04:
+    decision: "Each recording is held in memory as scaled floating-point samples, segmented when very long"
+    because: "EDF sizes are bounded per recording and segmentation covers long files without a streaming pipeline (NF03)"
+    rejected: "a streaming signal-processing pipeline"
+    accepted_loss: "very long EDFs require explicit segmentation"
+    revisit_when: "recordings exceed available memory budgets"
+data_model:
+  Recording:
+    fields: [source_path, edf_type, start_time, record_duration, n_records, n_signals, is_discontinuous]
+    relations:
+    - {to: Signal, kind: one-to-many, via: n_signals}
+    - {to: AnnotationSet, kind: one-to-many, via: source_file}
+  Signal:
+    fields: [label, transducer_type, phys_dimension, physical_min, physical_max, digital_min, digital_max, sample_rate, canonical_type, samples, physical_units, mask]
+    relations:
+    - {to: SampleStore, kind: one-to-many, via: signal_index}
+    - {to: Recording, kind: many-to-one, via: n_signals}
+    - {to: CorrectorChannel, kind: one-to-one, via: label}
+    - {to: Epoch, kind: many-to-many, via: mask}
+  SampleStore:
+    fields: [signal_index, samples, sample_rate, masked_intervals]
+    relations:
+    - {to: Signal, kind: many-to-one, via: signal_index}
+    - {to: Epoch, kind: many-to-many, via: masked_intervals}
+  AnnotationSet:
+    fields: [classes, aliases, source_file]
+    relations:
+    - {to: AnnotationClass, kind: one-to-many, via: classes}
+    - {to: Recording, kind: many-to-one, via: source_file}
+  AnnotationClass:
+    fields: [name, instances, variables_schema]
+    relations:
+    - {to: AnnotationInstance, kind: one-to-many, via: instances}
+  AnnotationInstance:
+    fields: [interval, id, variables, channel]
+    relations:
+    - {to: AnnotationClass, kind: many-to-one, via: channel}
+    - {to: Epoch, kind: many-to-one, via: interval}
+  Epoch:
+    fields: [index, start, stop, duration, length, masked]
+    relations:
+    - {to: Mask, kind: one-to-one, via: index}
+  Mask:
+    fields: [epoch_flags, channel_epoch_flags]
+    relations: []
+  Detection:
+    fields: [event_class, channel, start, stop, amplitude, frequency, quality]
+    relations:
+    - {to: Epoch, kind: many-to-one, via: start}
+    - {to: EventAnnotation, kind: many-to-one, via: event_class}
+    - {to: Signal, kind: many-to-one, via: channel}
+  EventAnnotation:
+    fields: [class_name, instances, variables]
+    relations:
+    - {to: AnnotationClass, kind: many-to-one, via: class_name}
+    - {to: Detection, kind: one-to-many, via: event_class}
+  ResultDatabase:
+    fields: [filename, format, tables, index_state]
+    relations:
+    - {to: Variable, kind: one-to-many, via: tables}
+    - {to: CacheTable, kind: one-to-many, via: tables}
+    - {to: DataPoint, kind: one-to-many, via: tables}
+  Variable:
+    fields: [name, command, label, value_type]
+    relations:
+    - {to: ResultDatabase, kind: many-to-one, via: command}
+    - {to: DataPoint, kind: one-to-many, via: variable}
+  DataPoint:
+    fields: [individual, command, variable, strata, timepoint, value]
+    relations:
+    - {to: Variable, kind: many-to-one, via: variable}
+    - {to: ResultDatabase, kind: many-to-one, via: command}
+  CacheTable:
+    fields: [name, key, rows]
+    relations:
+    - {to: ResultDatabase, kind: many-to-one, via: name}
+  FilterSpec:
+    fields: [type, order, frequencies, window, coefficients]
+    relations:
+    - {to: Signal, kind: many-to-one, via: coefficients}
+  CorrectorChannel:
+    fields: [label, samples, role]
+    relations:
+    - {to: Signal, kind: many-to-one, via: label}
+  Hypnogram:
+    fields: [epochs, stages, transitions, cycles]
+    relations:
+    - {to: SleepStage, kind: one-to-many, via: stages}
+    - {to: Epoch, kind: many-to-many, via: epochs}
+    - {to: StagingAnnotation, kind: one-to-many, via: per_epoch_labels}
+  SleepStage:
+    fields: [code, label, duration]
+    relations: []
+  StagingAnnotation:
+    fields: [class_name, per_epoch_labels, source]
+    relations:
+    - {to: AnnotationClass, kind: many-to-one, via: class_name}
+    - {to: Epoch, kind: many-to-many, via: per_epoch_labels}
+  Spectrum:
+    fields: [frequencies, power, method, window, segment_length]
+    relations:
+    - {to: BandPower, kind: one-to-many, via: frequencies}
+    - {to: Coherence, kind: one-to-many, via: frequencies}
+  BandPower:
+    fields: [band, power, relative_power, epoch]
+    relations:
+    - {to: Spectrum, kind: many-to-one, via: band}
+    - {to: Epoch, kind: many-to-one, via: epoch}
+  Coherence:
+    fields: [channel_pair, frequencies, magnitude, phase]
+    relations:
+    - {to: Spectrum, kind: many-to-one, via: channel_pair}
+  Dataset:
+    fields: [variables, individuals, strata, missing_policy]
+    relations:
+    - {to: Statistic, kind: one-to-many, via: variables}
+    - {to: Model, kind: one-to-many, via: variables}
+  Model:
+    fields: [algorithm, parameters, weights_file, metrics]
+    relations:
+    - {to: Dataset, kind: many-to-one, via: weights_file}
+  Statistic:
+    fields: [test, p_value, adjusted_p, effect]
+    relations:
+    - {to: Dataset, kind: many-to-one, via: test}
+contracts:
+  cohort_batch_run:
+    kind: job
+    producer: edf-ingestion
+    consumers: [signal-processing, spectral-analysis, event-detection, sleep-staging, statistics-models]
+    idempotency: "sample-list rows are selected by position or id filters; re-running a range recomputes the same per-individual results (RES-R05, RES-R06, NF01)"
+    on_failure: "a failing recording is logged and skipped while the run continues; only completed individuals land in the output database (EDF-R11, RES-R07, RES-R12)"
+    rules: [EDF-R01, EDF-R11, RES-R05, RES-R06, RES-R07, RES-R12]
+  result_persistence:
+    kind: job
+    producer: results-storage
+    consumers: [statistics-models, lunapi_python]
+    idempotency: "command outputs are stored as named variables so downstream commands query results by variable name; appends keep the existing format (RES-R01, RES-R03)"
+    on_failure: "database open or write failures halt the run with an error rather than silently dropping results (RES-R12)"
+    rules: [RES-R01, RES-R02, RES-R03, RES-R04, RES-R10, RES-R11, RES-R12]
+  intermediate_cache:
+    kind: job
+    producer: event-detection
+    consumers: [spectral-analysis, signal-processing]
+    idempotency: "cached intermediates such as spindle peaks and masks are stored under named cache keys and reused verbatim (RES-R10)"
+    on_failure: "a cache miss recomputes the intermediate; cache write failures do not fail the analysis (RES-R10)"
+    rules: [RES-R10, EVT-R01, SPC-R01, DSP-R01]
+  lunapi_binding:
+    kind: http
+    producer: edf-ingestion
+    consumers: [lunapi_python]
+    idempotency: "the C API and Python bindings invoke the same command registry, so scripted calls match CLI results (EDF-R01, RES-R08)"
+    rules: [EDF-R01, RES-R03, RES-R08, ANN-R01]
+external: [lunapi_python, duckdb_sdk, fftw_backend, lightgbm_backend, onnx_runtime_backend]
+structure: "C++ Makefile build: luna CLI (main.cpp, cli_workers), library modules (edf/, dsp/, spectral/, staging/, stats/, timeline/, sstore/, db/), lunapi/ Python bindings, tests/"

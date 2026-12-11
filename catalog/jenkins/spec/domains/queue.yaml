@@ -1,0 +1,104 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: queue
+prefix: QUE
+summary: Controller-wide build queue that assigns queued work to executors on nodes filtered by labels, mode and resource constraints.
+patterns: [embedded-queue, chain-of-responsibility, strategy, observer]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: hudson.model.Queue
+      worker: hudson.model.Executor
+      jobs: [Queue.WaitingItem, Queue.BlockedItem, Queue.BuildableItem]
+    evidence: ["core/src/main/java/hudson/model/Queue.java", "core/src/main/java/hudson/model/Executor.java"]
+    note: "maintain() migrates items waiting -> blocked -> buildable -> pending -> executor inside the controller"
+  chain-of-responsibility:
+    roles:
+      chain: Queue
+      handler: QueueTaskDispatcher
+    evidence: ["core/src/main/java/hudson/model/queue/QueueTaskDispatcher.java", "core/src/main/java/hudson/model/Queue.java"]
+    note: "each registered QueueTaskDispatcher.canRun may veto an item; the first non-null CauseOfBlockage wins"
+  strategy:
+    roles:
+      context: Queue
+      strategy: LoadBalancer
+      impls: [LoadBalancer.CONSISTENT_HASH]
+    evidence: ["core/src/main/java/hudson/model/LoadBalancer.java", "core/src/main/java/hudson/model/queue/MappingWorksheet.java"]
+    note: "LoadBalancer is an ExtensionPoint; CONSISTENT_HASH is the default executor-assignment algorithm"
+  observer:
+    roles:
+      subject: Queue
+      listeners: [QueueListener]
+    evidence: ["core/src/main/java/hudson/model/queue/QueueListener.java", "core/src/main/java/hudson/model/Queue.java"]
+    note: "queue enter/leave events notify QueueListener extensions"
+entities:                   # Entity: [fields]
+  QueueItem:
+  - task
+  - why_blocked
+  - quiet_period_remaining
+  Node:
+  - name
+  - mode
+  - num_executors
+  - labels
+  - offline
+  Executor:
+  - idle
+  - current_executable
+  - node
+states:
+  QueueItem: waiting -> assigned | cancelled
+  Executor: idle -> busy -> idle
+permissions:
+  developer: [read_queue, cancel_queued_items]
+  administrator: [manage_nodes, configure_executors]
+rules:
+  QUE-R01: Work is submitted to a single controller-wide queue and waits until an executor on a compatible node becomes free.
+  QUE-R02: Each node declares a number of executors, and each executor runs at most one build at a time.
+  QUE-R03: A node can be taken offline or disabled, which removes it from scheduling until it is re-enabled.
+  QUE-R04: Labels declared on nodes restrict which jobs may run on them; a job whose required labels match no online node stays queued.
+  QUE-R05: A queued item can declare a quiet period that delays assignment so rapid repeated submissions can coalesce.
+  QUE-R06: A queued item can be cancelled before it starts, removing it without producing a build.
+  QUE-R07: Queued work can declare resource requirements that block assignment until the required resources are free.
+  QUE-R08: An offline node's executors report no capacity, so queue items assigned to it show a blockage reason instead of failing silently.
+  QUE-R09: The built-in node acts as the controller's own executor pool and follows the same executor and label rules as remote nodes.
+  QUE-R10: When several items are queued, the configured queue ordering decides which eligible item is assigned first.
+use_cases:
+  QUE-UC01:
+    priority: P1
+    story: Build waits in queue until an executor frees up
+    rules:
+    - QUE-R01
+    - QUE-R02
+    acceptance:
+    - Given all executors busy, when a build is triggered, then it waits in the queue with a visible blockage reason
+    - Given an executor finishes, when the queue is processed, then the waiting build is assigned and starts
+  QUE-UC02:
+    priority: P1
+    story: Job pinned to a label only runs on matching agents
+    rules:
+    - QUE-R04
+    - QUE-R09
+    acceptance:
+    - Given a job requiring label docker and a node labeled docker online, when the job is queued, then it is assigned to that node
+    - Given no online node has the label, when the job is queued, then it stays queued until a matching node joins
+  QUE-UC03:
+    priority: P2
+    story: Administrator drains a node for maintenance
+    rules:
+    - QUE-R03
+    - QUE-R08
+    acceptance:
+    - Given a node with running and queued builds, when the administrator takes it offline, then no new builds are assigned to it
+    - Given the node is re-enabled, when executors reconnect, then queued eligible builds resume scheduling
+  QUE-UC04:
+    priority: P3
+    story: Developer cancels a queued build before it starts
+    rules:
+    - QUE-R06
+    acceptance:
+    - Given a build waiting in the queue, when the developer cancels it, then it is removed and no build record is created
+edge_cases:
+- A job requiring two labels matches only nodes having both -> QUE-R04
+- An agent disconnects mid-build - the executor reports the node offline and the build fails rather than hanging -> QUE-R08
+- Quiet period keeps a just-submitted item unassigned while newer submissions for the same job coalesce -> QUE-R05

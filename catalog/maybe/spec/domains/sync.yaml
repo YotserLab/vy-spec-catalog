@@ -1,0 +1,68 @@
+domain: sync
+prefix: SYN
+summary: Bank-data synchronization via Plaid items and accounts, orchestrated by a parent-child Sync state machine with windows, staleness cleanup and post-sync balance calculation.
+patterns: [state-machine, command]
+pattern_details:
+  state-machine:
+    roles:
+      context: Sync
+      states: [pending, syncing, completed, failed, stale]
+      machine: aasm column :status
+      hierarchy: parent-child syncs
+    evidence: ["app/models/sync.rb"]
+    note: "child sync completion propagates status up the parent chain"
+  command:
+    roles:
+      invoker: controllers / cron
+      command: [SyncJob, SyncAccountsJob]
+      receiver: PlaidItem, PlaidAccount
+    evidence: ["app/jobs/sync_job.rb", "app/models/family/syncer.rb", "app/models/family/sync_complete_event.rb"]
+    note: "syncs run as queued Sidekiq jobs per item/account"
+entities:
+  Sync: [id, syncable_type, syncable_id, parent_id, status, window_start_date, window_end_date, error]
+  PlaidItem: [family_id, name, access_token, plaid_region, status, scheduled_for_deletion, raw_payload]
+  PlaidAccount: [plaid_item_id, mask, name, type, subtype]
+states:
+  Sync: "pending -> syncing -> completed | failed | stale; pending window may expand"
+  PlaidItem: "good -> requires_update; active -> scheduled_for_deletion -> deleted"
+permissions:
+  family_admin: [connect_plaid, sync, disconnect, schedule_window]
+  family_member: [sync, read_sync_status]
+  api_client: [read]
+rules:
+  SYN-R01: "Every syncable entity (family, account, Plaid item) creates Sync records; syncs may form parent-child trees where children finalize before parents."
+  SYN-R02: "Sync lifecycle is pending, syncing, completed, failed, stale; a sync only starts from pending, fails store the error message, and a parent completes only when all children are finalized, failing if any child failed."
+  SYN-R03: "Syncs unresolved after 24 hours are marked stale by cleanup; UI visibility is limited to incomplete syncs younger than 5 minutes."
+  SYN-R04: "A pending sync's date window can expand to the earliest start and latest end of newly requested windows; window start must not be after window end."
+  SYN-R05: "Plaid item access tokens are stored with deterministic encryption; items carry region (us/eu), status good or requires_update, and a scheduled_for_deletion flag for deferred destruction."
+  SYN-R06: "Connecting or updating a Plaid item stores the provider snapshot (available and billed products, raw payload) and schedules account syncs under the parent sync."
+  SYN-R07: "Provider ITEM_NOT_FOUND errors mark the item requires_update instead of deleting it; disconnect marks scheduled_for_deletion and enqueues destruction which removes the provider-side item first."
+  SYN-R08: "After a successful sync completes, the family's latest_sync_completed_at timestamp is touched, which invalidates balance-sheet and aggregation caches."
+  SYN-R09: "Entry changes schedule an account sync whose window starts at the earliest affected date, keeping historical balances consistent."
+use_cases:
+  SYN-UC01:
+    priority: P1
+    story: Member connects a bank via Plaid
+    rules: [SYN-R05, SYN-R06, SYN-R07]
+    acceptance:
+      - "Given a Plaid link flow, when the item is stored, then the access token is encrypted, the snapshot saved and account syncs scheduled"
+      - "Given the provider reports ITEM_NOT_FOUND, when the error is handled, then the item is marked requires_update rather than deleted"
+  SYN-UC02:
+    priority: P1
+    story: System runs a scheduled account sync
+    rules: [SYN-R01, SYN-R02, SYN-R04, SYN-R09]
+    acceptance:
+      - "Given a pending sync, when performed, then it transitions syncing, runs the syncable, and completes or fails with the error stored"
+      - "Given a parent sync with children, when the last child finalizes, then the parent completes only if no child failed"
+      - "Given a pending sync and a wider requested window, when expand runs, then the window widens to cover both"
+  SYN-UC03:
+    priority: P2
+    story: System cleans up stale syncs
+    rules: [SYN-R03, SYN-R08]
+    acceptance:
+      - "Given an incomplete sync older than 24 hours, when cleanup runs, then it is marked stale"
+      - "Given a completed sync, when it finalizes, then the family sync timestamp updates and caches invalidate"
+edge_cases:
+  - "Sync performed while not pending -> SYN-R02 skipped with warning"
+  - "Window start after end -> SYN-R04 validation error"
+  - "Duplicate job enqueue -> SYN-R02 may_start guard prevents double start"

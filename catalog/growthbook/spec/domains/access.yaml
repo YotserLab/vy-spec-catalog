@@ -1,0 +1,187 @@
+domain: access
+prefix: ACC
+summary: Organizations, members, three-tier role scoping, invites, teams, projects, environments and API keys.
+patterns: [rbac-matrix, repository]
+pattern_details:
+  rbac-matrix:
+    roles:
+      actors: [noaccess, readonly, collaborator, engineer, analyst, experimenter, admin]
+      resolver: [PermissionsClass, resolveUserPermissions]
+      matrix: [POLICY_PERMISSION_MAP, GLOBAL_PERMISSIONS, PROJECT_SCOPED_PERMISSIONS, ENV_SCOPED_PERMISSIONS, DEFAULT_ROLES]
+    evidence: ["packages/shared/src/permissions/permissions.constants.ts", "packages/shared/src/permissions/permissionsClass.ts", "packages/shared/src/permissions/resolveUserPermissions.ts"]
+    note: "roles map to policies mapped to permissions, scoped by projects and environments"
+  repository:
+    roles:
+      store: MakeModelClass
+      impls: [OrganizationModel, ApiKeyModel, TeamModel]
+    evidence: ["packages/back-end/src/models/BaseModel.ts", "packages/back-end/src/models/OrganizationModel.ts"]
+    note: "Mongo collections wrapped by BaseModel subclasses with org-scoped queries"
+entities:
+  Organization:
+  - id
+  - members
+  - invites
+  - pending_members
+  - teams
+  - license_key
+  - settings
+  - restricted_login_method
+  Member:
+  - id
+  - role
+  - limit_access_by_environment
+  - environments
+  - project_roles
+  - additional_roles
+  - teams
+  - managed_by_idp
+  ProjectRole:
+  - project
+  - role
+  - limit_access_by_environment
+  - environments
+  - additional_roles
+  Project:
+  - id
+  - organization
+  - name
+  - settings
+  Environment:
+  - id
+  - organization
+  - projects
+  - default_state
+  Team:
+  - id
+  - organization
+  - name
+  - role
+  - project_roles
+  - limit_access_by_environment
+  Invite:
+  - email
+  - key
+  - role
+  - project_roles
+  - date_created
+  - invited_by
+  ApiKey:
+  - id
+  - organization
+  - secret
+  - role
+  - project
+  - environment
+  - encrypt_sdk
+  - disabled
+  - expires_at
+states:
+  Member: invited -> active -> removed
+  ApiKey: active -> expired | disabled
+permissions:
+  admin:
+  - manage_team
+  - manage_billing
+  - organization_settings
+  - manage_custom_roles
+  - manage_api_keys
+  - view_audit_log
+  project_admin:
+  - manage_project_members
+  - manage_project_settings
+  - manage_project_teams
+  experimenter:
+  - manage_own_membership
+  collaborator:
+  - view_members
+  api_client:
+  - call_rest_api
+  viewer:
+  - view_members
+rules:
+  ACC-R01: Permissions come in three scopes; global permissions apply organization-wide, project-scoped permissions may be limited to listed
+    projects, and environment-scoped permissions can be narrowed further by a member's environments list.
+  ACC-R02: A member holds exactly one global role plus optional project_roles, each binding a role to one project with its own optional
+    environment restriction and additional_roles.
+  ACC-R03: Project role rules must not duplicate a project, because two entries for the same project would union and grant more than meant;
+    extra roles inside one project attach via additional_roles instead.
+  ACC-R04: Default roles are noaccess, readonly, collaborator, visualEditor, engineer, analyst, experimenter and admin plus the reserved
+    projectAdmin, and custom roles compose policies from permission atoms.
+  ACC-R05: Reserved role ids cannot be reused by custom roles; the legacy designer and developer ids stay reserved because just-in-time
+    migrations inside the organization object still reference them.
+  ACC-R06: The environment-scoped set covers create, publish, revert and delete per flag entity plus run_experiments, manage_environments,
+    sdk connection and webhook management; review authority is scoped exactly where publish is so no one may approve what they could not
+    publish.
+  ACC-R07: Delivering a flag into another project requires targeting authority checked in the added project, and setting targeting to all
+    projects requires an unscoped grant.
+  ACC-R08: Invites snapshot a role and project roles bound to an email with a unique key and the inviter's identity.
+  ACC-R09: API keys carry their own role and optional project and environment scope; revealing key values and changing a key's authority
+    needs key-management permission, and deleting a key also disables it.
+  ACC-R10: A commercial feature gate and the permission check must both pass for premium behavior; holding the permission alone is
+    insufficient.
+  ACC-R11: Deleting an entity is environment-scoped while it is live, but deleting an already archived flag carries no environment binding.
+  ACC-R12: Teams group members and can carry their own role and project roles; writing a member's whole record without team-management
+    authority must leave the global role untouched.
+  ACC-R13: Every permission decision is re-asked inside compare-and-swap retries because a concurrent rebase can move the entity into a
+    project where the caller holds nothing; flows that already established authority pass it explicitly.
+  ACC-R14: Environments are organization objects optionally restricted to projects, and creating or editing them needs the
+    environment-scoped manage_environments permission.
+  ACC-R15: The noaccess global role grants no data access and is meant to be combined with project-scoped roles for per-project membership.
+use_cases:
+  ACC-UC01:
+    priority: P1
+    story: Admin invites a member scoped to one project and one environment
+    rules:
+    - ACC-R01
+    - ACC-R02
+    - ACC-R08
+    acceptance:
+    - Given an invite with global role readonly plus a project role engineer on project web limited to environment dev, when the invitee
+      accepts, then they hold readonly everywhere and engineer only inside web dev
+    - Given a member without limit_access_by_environment, when project-scoped permissions are checked, then all environments of the project
+      are allowed
+  ACC-UC02:
+    priority: P1
+    story: Admin grants two roles in the same project without duplicating rules
+    rules:
+    - ACC-R03
+    acceptance:
+    - Given a member with two project_role entries for the same project, when the update is validated, then it is rejected
+    - Given a member needing engineer and analyst in one project, when additional_roles carries the second role, then the union is granted
+  ACC-UC03:
+    priority: P1
+    story: Reviewer cannot approve a change they could not publish
+    rules:
+    - ACC-R06
+    acceptance:
+    - Given a member holding review authority on dev but not production, when a revision footprint spans production, then the review verdict
+      is refused
+  ACC-UC04:
+    priority: P2
+    story: Engineer targets a flag into another project
+    rules:
+    - ACC-R07
+    acceptance:
+    - Given a member holding targeting authority in project mobile only, when they add targeting to project web, then the write is rejected
+    - Given a member with an unscoped targeting grant, when they set targeting_all_projects, then the write is allowed
+  ACC-UC05:
+    priority: P2
+    story: Admin rotates an API key's authority
+    rules:
+    - ACC-R09
+    - ACC-R10
+    acceptance:
+    - Given a member without key-management permission, when they try to change a key's role, then the change is denied
+    - Given a deleted key, when a client authenticates with it, then the request is rejected because deletion disabled it
+  ACC-UC06:
+    priority: P3
+    story: Admin defines a custom role from permission atoms
+    rules:
+    - ACC-R04
+    - ACC-R05
+    acceptance:
+    - Given a custom role submitted with the id developer, when it is validated, then it is rejected as reserved
+edge_cases:
+- Two project_roles rows for one project are refused because their permissions would union silently -> ACC-R03
+- A whole-member update without team authority must preserve the member's global role -> ACC-R12
+- Deleting a live flag is environment-scoped but deleting an archived one is not -> ACC-R11

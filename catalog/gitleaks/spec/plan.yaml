@@ -1,0 +1,75 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  core: "single Go binary (gitleaks) plus an embeddable Detector API for Go consumers"
+  sources: "git log patch walking, staged diffs, filesystem walk, single file, stdin and io.Reader fragment producers"
+  detection: "regex rules with keyword prefilter via Aho-Corasick and bounded concurrent fragment processing (NF01, NF02)"
+  decode: "iterative decoding passes up to max-decode-depth to unwrap encoded secrets (NF03)"
+  config: "TOML configuration resolved from flag, env var or inline content with extend and per-rule disable"
+  report: "JSON, CSV, JUnit, SARIF and template writers with optional redaction and SCM links"
+decisions:
+  D01:
+    decision: "Ship as one self-contained Go binary with no daemon, network listener or persistent store"
+    because: "constraints.infra_forbidden excludes daemons and databases; SRC rules cover git, dir, stdin and file scans that run to completion"
+    rejected: "client-server scanner or hosted scanning service"
+    accepted_loss: "findings are ephemeral; dedup across runs requires a baseline file"
+    revisit_when: "users need incremental scanning state across runs"
+  D02:
+    decision: "Prefilter fragments with a single Aho-Corasick automaton built from all rule keywords before running regexes"
+    because: "NF02 makes keyword matching cheap so expensive regexes only run on candidate fragments"
+    rejected: "running every rule regex against every fragment"
+    accepted_loss: "rules without keywords must always run, keeping a slower path"
+    revisit_when: "keyword coverage misses secret shapes in benchmarks"
+  D03:
+    decision: "Re-scan content through decoding passes up to a configurable depth (default 5)"
+    because: "NF03 unwraps base64 and similar encodings that hide secrets from single-pass matching"
+    rejected: "single-pass detection only"
+    accepted_loss: "deeply nested encodings still evade detection and each pass costs CPU"
+    revisit_when: "false negatives on encoded secrets appear in reports"
+  D04:
+    decision: "Emit machine-readable reports (JSON, SARIF, JUnit, CSV) plus a baseline file for diffing findings"
+    because: "RPT rules serve CI gating and code-scanning integrations; baselines suppress known findings"
+    rejected: "console-only output"
+    accepted_loss: "report schema changes can break downstream parsers"
+    revisit_when: "a new report format is requested by an integration"
+data_model:
+  GitleaksConfig: {fields: [title, path, rules, keywords, allowlists, extend, min_version], relations: [{to: RuleConfig, kind: one-to-many, via: rules}, {to: AllowlistConfig, kind: one-to-many, via: allowlists}]}
+  RuleConfig: {fields: [id, regex, path, keywords, entropy, secret_group, required, allowlists, skip_report], relations: [{to: AllowlistConfig, kind: one-to-many, via: allowlists}]}
+  AllowlistConfig: {fields: [description, condition, commits, paths, regex_target, regexes, stop_words, target_rules]}
+  Rule: {fields: [rule_id, description, regex, path, keywords, entropy, secret_group, required_rules, allowlists, skip_report], relations: [{to: Finding, kind: one-to-many, via: rule_id}]}
+  Finding: {fields: [rule_id, file, commit, start_line, end_line, match, secret, entropy, fingerprint, tags], relations: [{to: Rule, kind: many-to-one, via: rule_id}, {to: FindingReport, kind: many-to-one, via: fingerprint}]}
+  FindingReport: {fields: [findings, report_path, report_format], relations: [{to: Finding, kind: one-to-many, via: findings}]}
+  ReportWriter: {fields: [format, output]}
+  Source: {fields: [kind, path, reader], relations: [{to: Fragment, kind: one-to-many, via: reader}]}
+  Fragment: {fields: [raw, file_path, commit_sha, start_line, commit_info, symlink_file]}
+contracts:
+  scan_pipeline:
+    kind: job
+    producer: sources
+    consumers: [configuration, detection, reporting]
+    on_failure: "scan errors abort the run with a non-zero exit code; unreadable fragments are logged and skipped per SRC rules"
+    rules: [SRC-R01, SRC-R02, SRC-R04, SRC-R05, DET-R01, DET-R02, RPT-R01]
+  detector_api:
+    kind: http
+    producer: detection
+    consumers: [configuration, reporting, sources]
+    rules: [DET-R01, DET-R03, DET-R04, DET-R05, RPT-R02, RPT-R04]
+  config_resolution:
+    kind: http
+    producer: configuration
+    consumers: [detection]
+    rules: [CFG-R01, CFG-R02, CFG-R03, CFG-R04]
+  report_output:
+    kind: screen
+    producer: reporting
+    consumers: ["CI pipelines and pre-commit hooks consuming exit codes and reports"]
+    rules: [RPT-R01, RPT-R02, RPT-R03, RPT-R05, RPT-R08]
+external:
+  - "git repositories and filesystems being scanned"
+  - "CI pipelines and pre-commit hooks consuming exit codes and reports"
+  - "Go applications embedding the Detector API"
+  - "code scanning platforms ingesting SARIF reports"
+structure:
+  - "cmd/: CLI entrypoints for git, dir, file, stdin and protect scans"
+  - "sources/, detect/, config/, report/, regexp/: pipeline packages"
+  - "config/: embedded default TOML rule set"
+  - "testdata/: fixtures for sources, rules and reports"

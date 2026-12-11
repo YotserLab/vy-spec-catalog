@@ -1,0 +1,133 @@
+domain: auth
+prefix: AUT
+summary: Authentication for auth collections via password, OAuth2 providers, OTP and MFA, plus verification, password reset, email change, tokens and impersonation.
+patterns: [strategy, observer]
+pattern_details:
+  strategy:
+    roles:
+      context: record auth endpoints
+      strategy: auth method
+      impls: [password, oauth2, OTP, MFA, impersonation]
+    evidence: ["apis/record_auth_with_password.go", "apis/record_auth_with_oauth2.go", "apis/record_auth_with_otp.go", "core/record_model_auth.go", "core/external_auth_model.go", "core/otp_model.go", "core/mfa_model.go"]
+    note: "enabled auth methods vary per auth collection and each has its own flow"
+  observer:
+    roles:
+      subject: Record
+      listeners: [OnRecordAuthRequest, OnRecordAuthWithPasswordRequest, OnRecordAuthWithOAuth2Request, OnRecordAuthWithOTPRequest, OnRecordAuthRefreshRequest, OnRecordRequestPasswordReset* hooks]
+    evidence: ["core/app.go", "core/events.go"]
+    note: "auth lifecycle events fire around each authentication request"
+entities:
+  AuthRecord:
+  - id
+  - collectionId
+  - email
+  - verified
+  - emailVisibility
+  - tokenKey
+  ExternalAuth:
+  - id
+  - recordRef
+  - collectionRef
+  - provider
+  - providerId
+  OTP:
+  - id
+  - recordRef
+  - collectionRef
+  - password
+  - expiresAt
+  MFA:
+  - id
+  - recordRef
+  - collectionRef
+  - method
+  - expiresAt
+  AuthToken:
+  - token
+  - recordRef
+  - type
+  - expiresAt
+states:
+  OTP: issued -> consumed | expired
+  MFA: pending -> verified | expired
+permissions:
+  guest:
+  - request OTP, password reset and verification
+  - authenticate via enabled methods
+  user:
+  - refresh own auth token
+  - request and confirm email change
+  superuser:
+  - impersonate any auth record
+rules:
+  AUT-R01: Password authentication requires passwordAuth enabled on the collection and matches the submitted identity against the configured identityFields, email by default.
+  AUT-R02: A failed password login performs a dummy bcrypt check with a random record when the identity is unknown, equalizing response timing.
+  AUT-R03: OAuth2 authentication requires a provider configured on the collection; the first successful login creates or links an auth record through an external auth record.
+  AUT-R04: OAuth2-created records without a submitted password receive a random password that bypasses plain password validators.
+  AUT-R05: OTP request returns an otpId; unknown emails receive a fake otpId response, and more than 9 unexpired OTPs for one record reuse the last issued one.
+  AUT-R06: OTP authentication accepts otpId and password, deletes the OTP on success, and allows at most 5 attempts per record per 180 seconds.
+  AUT-R07: Successful OTP authentication marks the record verified when the OTP destination equals the record email and randomizes the password when MFA is disabled.
+  AUT-R08: MFA requires at least two enabled auth methods on the collection and triggers a second step only for records matching the collection MFA rule.
+  AUT-R09: The MFA second step requires an unexpired mfaId bound to the same record and collection and a different auth method than the first factor.
+  AUT-R10: Password reset request always returns 204 regardless of the email, resends are limited to one email per 2 minutes per record, and reset tokens expire after 30 minutes.
+  AUT-R11: Email verification tokens expire after 1 day; email change requires an authenticated request and confirms via a 30-minute token.
+  AUT-R12: Auth tokens default to a 5-day duration and token refresh requires the same collection authentication context.
+  AUT-R13: A superuser can impersonate any auth record, minting a static auth token with an optional custom duration.
+  AUT-R14: A successful authentication sends a login alert email when the collection authAlert configuration is enabled.
+use_cases:
+  AUT-UC01:
+    priority: P1
+    story: User signs in with email and password
+    rules:
+    - AUT-R01
+    - AUT-R02
+    - AUT-R12
+    - AUT-R14
+    acceptance:
+    - Given a record whose email matches an identityField and the password is valid, when auth-with-password is called, then an auth token is returned
+    - Given an unknown email, when auth-with-password is called, then the same generic failure is returned after a dummy password check
+    - Given authAlert enabled, when login succeeds, then an alert email is sent to the record
+  AUT-UC02:
+    priority: P1
+    story: User authenticates with a one-time password sent by email
+    rules:
+    - AUT-R05
+    - AUT-R06
+    - AUT-R07
+    acceptance:
+    - Given an existing record email, when OTP is requested, then an otpId is returned and the code is emailed
+    - Given a valid otpId and code, when auth-with-otp is called, then the OTP is consumed, the record is verified if applicable and a token is issued
+    - Given more than 5 wrong attempts within 180 seconds, when auth-with-otp is called, then it is rejected as too many requests
+    - Given an unknown email, when OTP is requested, then a fake otpId is returned without sending email
+  AUT-UC03:
+    priority: P1
+    story: User resets a forgotten password
+    rules:
+    - AUT-R10
+    acceptance:
+    - Given any email, when password reset is requested, then a 204 is returned and an email is sent only for existing records
+    - Given a second request within 2 minutes for the same record, when reset is requested again, then no new email is sent
+    - Given a valid reset token within 30 minutes, when confirm-password-reset is called, then the password is updated
+  AUT-UC04:
+    priority: P2
+    story: User completes MFA after the first factor
+    rules:
+    - AUT-R08
+    - AUT-R09
+    acceptance:
+    - Given MFA enabled with two auth methods and a matching record rule, when the first factor succeeds, then an mfaId is returned instead of a token
+    - Given the mfaId and a different second auth method, when the second factor succeeds, then the MFA is consumed and a token is issued
+    - Given the same method as the first factor, when the second step is attempted, then it is rejected
+  AUT-UC05:
+    priority: P2
+    story: User signs in for the first time through an OAuth2 provider
+    rules:
+    - AUT-R03
+    - AUT-R04
+    acceptance:
+    - Given a configured OAuth2 provider, when the redirect flow completes, then an auth record is created or linked and a token is issued
+    - Given the created record had no password, when inspecting the record, then it holds a random unusable password
+edge_cases:
+- OTP sent to the record email also upgrades verified and randomizes password when MFA is off -> AUT-R07
+- Token key rotation on password change clears realtime client auth -> AUT-R12
+- MFA rule failure aborts authentication with a bad request -> AUT-R08

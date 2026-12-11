@@ -1,0 +1,116 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: posts
+prefix: PST
+summary: Post types, cooking pipeline, edit windows, revisions, hiding, soft delete, recovery and undo windows.
+patterns: [soft-delete, observer]
+pattern_details:
+  soft-delete:
+    roles:
+      concern: Trashable
+      fields: [deleted_at, deleted_by_id]
+      scopes: [default_scope "deleted_at IS NULL", with_deleted, only_deleted]
+    evidence: ["app/models/concerns/trashable.rb", "app/models/post.rb"]
+    note: "trash!/recover! flip deleted_at; the default scope hides trashed posts from all queries"
+  observer:
+    roles:
+      subject: [Post, PostCreator, PostRevisor]
+      listeners: ["plugin on(:post_created) handlers", "plugin on(:topic_created) handlers", Assigner.auto_assign, DiscourseAi::AiModeration::SpamScanner]
+    evidence: ["lib/post_creator.rb", "app/models/post.rb", "lib/discourse_event.rb", "plugins/discourse-assign/plugin.rb"]
+    note: "post lifecycle triggers named events (before_create_post, validate_post, post_created, post_hidden) subscribed via DiscourseEvent.on"
+entities:
+  Post:
+  - id
+  - topic_id
+  - post_number
+  - user_id
+  - post_type
+  - raw
+  - cooked
+  - hidden
+  - hidden_reason
+  - hidden_at
+  - deleted_at
+  - deleted_by_id
+  - user_deleted
+  - locked
+  - wiki
+  - last_editor_id
+  - version
+  - last_version_at
+  PostRevision:
+  - id
+  - post_id
+  - version
+  - user_id
+  - modifications
+  PostAction:
+  - id
+  - post_id
+  - user_id
+  - post_action_type_id
+  - deleted_at
+  - staff_only
+states:
+  Post: published -> hidden -> published | published -> trashed -> recovered
+permissions:
+  guest: [read_visible_posts]
+  member: [create_reply, edit_own_within_limit, delete_own_within_limits, undo_own_action_within_window]
+  leader: [edit_wiki_posts, rebake_posts, skip_bump]
+  moderator: [edit_any_post, hide_unhide_posts, delete_any_post, change_post_type]
+  administrator: [bypass_all_post_permissions]
+rules:
+  PST-R01: Post types are regular, moderator_action, small_action and whisper; regular posts are the only publicly visible type and whisper posts additionally require whisperer status (staff or configured group).
+  PST-R02: Post numbers are sequential per topic starting at 1; post_number 1 is the topic's primary content and drives first-post rules for editing, deletion and flagging.
+  PST-R03: Post content is cooked (markdown rendered and sanitized) at creation and after each content edit, while the raw source is retained for editing and revision diffs.
+  PST-R04: Editing your own post requires trusted-with-post-edits group membership, is blocked when silenced, locked-post or archived-topic conditions apply, and expires after a time limit that is shorter for users below TL2.
+  PST-R05: Every content change creates a PostRevision with an incremented version and editor id, and updates last_version_at which flag review uses to detect edits after flagging.
+  PST-R06: Hiding a post sets hidden, hidden_reason and hidden_at; reasons include flag thresholds reached, flags by TL3/TL4 users, new-user spam threshold, email spam headers and imported-as-unlisted.
+  PST-R07: The user who hid a post can unhide it only after the configured cooldown unless staff; all-hidden posts are visible only to staff or groups configured in hidden_post_visible_groups.
+  PST-R08: Deleting your own non-first post is allowed subject to per-minute and per-day deletion rate limits; the first post cannot be deleted through the post path.
+  PST-R09: Trashing a post is a soft delete recording deleted_at, deleted_by_id and user_deleted; recovering restores topic links, quoted posts, reply relationships and refreshes the category's latest activity.
+  PST-R10: A post action (like, flag) can be undone only within the configured undo window and never on an archived topic; undoing removes the action row logically.
+  PST-R11: Submitting raw content identical to a recent post by the same user in the same topic is rejected via a unique-post key; private message topics use a separate dedup namespace.
+  PST-R12: Edit history is public for wiki posts or when the site setting allows it; otherwise only the author, staff and category group moderators can view revisions of a post.
+  PST-R13: Hidden post types (moderator_action, small_action, whisper) are excluded from public post lists and their realtime messages are restricted to staff user ids, with PM audience bounds applied on top.
+  PST-R14: Posts in topics with slow_mode_seconds set reject replies from non-staff humans until the slow mode window passes.
+use_cases:
+  PST-UC01:
+    priority: P1
+    story: Member replies to a topic
+    rules: [PST-R01, PST-R02, PST-R03, PST-R14]
+    acceptance:
+    - "Given a member can create posts on the topic, when they submit a reply, then a regular post is created with the next post_number and cooked content"
+    - "Given the topic has slow mode active, when a non-staff member replies too soon, then the reply is rejected"
+  PST-UC02:
+    priority: P1
+    story: Member edits their own post within the window
+    rules: [PST-R04, PST-R05, PST-R12]
+    acceptance:
+    - "Given a member edits their post within the trust-level time limit, when saved, then a new PostRevision is recorded and last_version_at updates"
+    - "Given the edit window expired for a TL0 user, when they try to edit, then the edit is denied while a TL2 user still can"
+  PST-UC03:
+    priority: P2
+    story: Member deletes their own reply
+    rules: [PST-R08, PST-R09, PST-R10]
+    acceptance:
+    - "Given a member deletes their own non-first post within rate limits, when confirmed, then the post is soft-deleted with user_deleted set and can be recovered by the author"
+    - "Given the per-day deletion limit is reached, when they try to delete another post, then deletion is denied"
+  PST-UC04:
+    priority: P2
+    story: Moderator hides an abusive post
+    rules: [PST-R06, PST-R07]
+    acceptance:
+    - "Given a moderator hides a post, when saved, then hidden, hidden_reason and hidden_at are recorded and regular members no longer see it"
+    - "Given the same moderator tries to unhide immediately, when within the cooldown, then unhiding is denied unless they are staff"
+  PST-UC05:
+    priority: P3
+    story: Staff changes a post type or rebakes content
+    rules: [PST-R01, PST-R13]
+    acceptance:
+    - "Given staff change a post to moderator_action or whisper, when saved, then the post disappears from public lists and realtime messages go only to staff"
+edge_cases:
+  - "Edit after a flag was cast -> PST-R05"
+  - "Hidden post visibility for configured groups -> PST-R07"
+  - "Duplicate raw content spam -> PST-R11"
+  - "Archived topic post deletion -> PST-R08"

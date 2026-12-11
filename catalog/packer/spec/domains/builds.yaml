@@ -1,0 +1,97 @@
+domain: builds
+prefix: BLD
+summary: Build orchestration — prepare, builder run, sequential provisioners, post-processor chains, parallelism, error handling and artifact lifecycle.
+patterns: [observer, chain-of-responsibility]
+pattern_details:
+  observer:
+    roles:
+      subject: builder Run via packersdk.DispatchHook
+      listeners: [packer.ProvisionHook, CoreBuildProvisioner provisioners]
+    evidence: ["packer/build.go", "packer/provisioner.go"]
+    note: "provisioners register as HookProvision hooks the builder dispatches during its run"
+  chain-of-responsibility:
+    roles:
+      handler: CoreBuildPostProcessor sequence
+      chain: [declared post-processor sequence]
+    evidence: ["packer/build.go"]
+    note: "each post-processor receives the prior artifact; nil artifact halts the chain"
+entities:
+  Build:
+  - name
+  - type
+  - builder
+  - provisioners
+  - post_processors
+  - cleanup_provisioner
+  - on_error
+  - debug
+  Artifact:
+  - builder_id
+  - files
+  - builder_metadata
+  Provisioner:
+  - type
+  - only_except
+  - pause_before
+  - timeout
+  - max_retries
+  - continue_on_error
+  PostProcessor:
+  - type
+  - name
+  - config
+  - keep_input_artifact
+states:
+  Build: prepared -> running -> succeeded | failed
+  Artifact: created -> processed -> kept | destroyed
+permissions:
+  operator: [run, parallelize, debug, cancel]
+  template_author: [order_provisioners, order_post_processors, define_cleanup]
+rules:
+  BLD-R01: A build is identified by its source address (e.g. 'amazon-ebs.ubuntu'); each build runs one builder instance.
+  BLD-R02: Build execution requires Prepare() before Run(); Run panics if Prepare was not called.
+  BLD-R03: Provisioners run inside the builder via the provision hook, sequentially in template declaration order, against the builder's communicator.
+  BLD-R04: Provisioners can be filtered per build with 'only'/'except' and wrapped with pause_before, timeout, max_retries and continue_on_error behaviors.
+  BLD-R05: Provisioners require a communicator; if the builder exposes none (e.g. communicator 'none'), the provision hook fails with an explanatory error.
+  BLD-R06: An 'error-cleanup-provisioner' block is registered on the cleanup hook and runs when the build errors.
+  BLD-R07: Post-processors run after the builder artifact exists, in declared order within each chain; chains run sequentially.
+  BLD-R08: Each post-processor receives the previous artifact and returns a new one; a nil artifact halts that chain without error.
+  BLD-R09: keep_input_artifact defaults to the post-processor's recommendation; a user override is honored unless the post-processor forces keeping for integrity.
+  BLD-R10: Artifacts not kept are Destroy()ed; the original builder artifact is deleted unless a post-processor kept it; destroy failures accumulate as errors.
+  BLD-R11: Multiple builds run concurrently bounded by -parallelism; each build reports targeted UI output prefixed by build name.
+  BLD-R12: -on-error selects cleanup (default), abort, ask or run-cleanup-provisioner behavior when a build fails.
+  BLD-R13: Cancellation via context stops post-processor execution and prevents new builds from starting; in-flight work sees ctx.Done().
+  BLD-R14: -debug wraps provisioners so they can pause for interactive debugging; -force ignores communicator state checks.
+  BLD-R15: Build results are collected per build name; errors across components are aggregated into a multi-error returned to the command.
+use_cases:
+  BLD-UC01:
+    priority: P1
+    story: Operator runs a full build end to end
+    rules: [BLD-R01, BLD-R02, BLD-R03, BLD-R07]
+    acceptance:
+    - "Given a prepared build, when Run executes, then builder produces an artifact, provisioners run in order, then post-processors transform it"
+    - "Given a build whose builder returns nil artifact, when Run continues, then post-processors are skipped and nil is returned"
+  BLD-UC02:
+    priority: P1
+    story: Operator runs several builds in parallel
+    rules: [BLD-R11, BLD-R15]
+    acceptance:
+    - "Given 3 builds and -parallelism=2, when packer build runs, then at most 2 builds execute concurrently"
+  BLD-UC03:
+    priority: P2
+    story: Operator controls failure behavior
+    rules: [BLD-R06, BLD-R12, BLD-R14]
+    acceptance:
+    - "Given a failing build with -on-error=run-cleanup-provisioner, when the builder errors, then the error-cleanup-provisioner executes"
+    - "Given -debug, when a provisioner reaches a breakpoint, then execution pauses for interactive input"
+  BLD-UC04:
+    priority: P2
+    story: Operator interrupts a running build
+    rules: [BLD-R13]
+    acceptance:
+    - "Given builds in progress, when SIGINT arrives, then context cancellation stops post-processors and no new builds start"
+edge_cases:
+  - "Post-processor returns nil artifact -> BLD-R08 (chain halts, no error appended)"
+  - "keep_input_artifact=false on a forcing post-processor -> BLD-R09 (user value ignored, artifact kept)"
+  - "Zero builds selected by only/except -> BLD-R15 (command fails with 'No builds to run')"
+  - "Artifact Destroy() fails -> BLD-R10 (error recorded but does not stop remaining post-processors)"

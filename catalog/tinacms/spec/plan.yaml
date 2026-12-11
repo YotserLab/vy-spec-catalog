@@ -1,0 +1,139 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "TypeScript pnpm/turbo monorepo; CMS backend in packages/tinacms and @tinacms/* packages"
+  api: "GraphQL 15 schema generated from the collection schema; documents addressed by collection plus relativePath (COL-R03, DOC-R01)"
+  admin_ui: "React admin SPA inside packages/tinacms/src/admin plus framework integrations (next-tinacms, astro, sveltekit)"
+  persistence: "git repository as the content store via isomorphic-git in-process bridge or filesystem bridge; one commit per document write (GIT-R01)"
+  provider_forwarding: "post-write hook forwards each file change to git provider APIs such as GitHub, GitLab or Netlify (GIT-R07)"
+  auth: "auth collection users stored in a single index.json document with salted password hashes; optional Clerk/Auth.js providers (AUT-R01, AUT-R08)"
+  media: "git media store or pluggable custom store translating repo-relative paths to cloud asset URLs (MED-R01, MED-R04)"
+decisions:
+  D01:
+    decision: "Content lives in git: every document write becomes exactly one commit on the configured ref"
+    because: "git gives versioning, review and rollback for free and identical blob hashes short-circuit no-ops (GIT-R01, GIT-R02, NF01)"
+    rejected: "a separate database as the source of truth with git as export"
+    accepted_loss: "every save is a commit; high-frequency editing produces many small commits"
+    revisit_when: "commit volume makes git history unusable"
+  D02:
+    decision: "Reads resolve against the configured git ref, not the working tree, through the isomorphic-git bridge"
+    because: "the CMS backend may run serverless where there is no working tree, and ref-pinned reads are deterministic (GIT-R09, constraints.infra_allowed)"
+    rejected: "reading loose files from disk in production"
+    accepted_loss: "uncommitted local edits are invisible to the CMS"
+    revisit_when: "a deployment needs live working-tree reads"
+  D03:
+    decision: "Collections and fields are declared in a schema that generates both the GraphQL types and the admin forms"
+    because: "one schema source keeps API, validation and UI consistent (COL-R02, COL-R03, COL-R09)"
+    rejected: "hand-maintained API types and forms per collection"
+    accepted_loss: "schema expressiveness bounds what the UI can render"
+    revisit_when: "collections need UI behavior the schema cannot express"
+  D04:
+    decision: "Reference fields are stored as document paths and rewritten automatically on rename and delete via a rebuilt index"
+    because: "path-based links are portable across git and file moves, and the index is derived state so it cannot drift (REF-R01, REF-R02, REF-R03, REF-R07)"
+    rejected: "storing opaque document IDs that break on file moves"
+    accepted_loss: "reference rewrites scan and rewrite every referencing document on rename/delete"
+    revisit_when: "large wikis make rewrite scans too slow"
+data_model:
+  Collection:
+    fields: [name, label, path, format, match_include, match_exclude, fields, templates, is_detached, is_auth_collection, ui]
+    relations:
+    - {to: Field, kind: one-to-many, via: fields}
+    - {to: Template, kind: one-to-many, via: templates}
+    - {to: Document, kind: one-to-many, via: path}
+    - {to: FolderPlaceholder, kind: one-to-many, via: path}
+  Field:
+    fields: [name, type, required, list, fields, templates, ui_component]
+    relations:
+    - {to: Collection, kind: many-to-one, via: fields}
+    - {to: ReferenceField, kind: one-to-many, via: name}
+  Template:
+    fields: [name, label, fields, default_item]
+    relations:
+    - {to: Collection, kind: many-to-one, via: templates}
+    - {to: Document, kind: one-to-many, via: template}
+  Document:
+    fields: [collection, relative_path, data, raw_data, template, format]
+    relations:
+    - {to: Collection, kind: many-to-one, via: collection}
+    - {to: GitCommit, kind: one-to-many, via: relative_path}
+    - {to: ReferenceIndex, kind: one-to-many, via: relative_path}
+    - {to: MediaValue, kind: one-to-many, via: data}
+  FolderPlaceholder:
+    fields: [collection, relative_path, format]
+    relations:
+    - {to: Collection, kind: many-to-one, via: collection}
+  GitCommit:
+    fields: [sha, tree, message, author, committer, ref]
+    relations:
+    - {to: BridgeConfig, kind: many-to-one, via: ref}
+    - {to: Document, kind: many-to-one, via: tree}
+  BridgeConfig:
+    fields: [git_root, ref, commit_message, author, committer]
+    relations:
+    - {to: GitCommit, kind: one-to-many, via: ref}
+    - {to: Document, kind: one-to-many, via: git_root}
+  MediaConfig:
+    fields: [public_folder, media_root, static, accept, custom_store]
+    relations:
+    - {to: MediaValue, kind: one-to-many, via: media_root}
+    - {to: Collection, kind: one-to-one, via: public_folder}
+  MediaValue:
+    fields: [path, url, is_array]
+    relations:
+    - {to: MediaConfig, kind: many-to-one, via: path}
+    - {to: Document, kind: many-to-one, via: url}
+  ReferenceIndex:
+    fields: [referencing_path, target_path, collection]
+    relations:
+    - {to: Document, kind: many-to-one, via: target_path}
+    - {to: Collection, kind: many-to-one, via: collection}
+  ReferenceField:
+    fields: [name, collection, type]
+    relations:
+    - {to: Field, kind: many-to-one, via: name}
+    - {to: Collection, kind: many-to-one, via: collection}
+    - {to: ReferenceIndex, kind: one-to-many, via: collection}
+  AuthCollection:
+    fields: [path, user_field, index_document]
+    relations:
+    - {to: Collection, kind: one-to-one, via: path}
+    - {to: UserRecord, kind: one-to-many, via: user_field}
+  UserRecord:
+    fields: [uid, password_hash, password_change_required, roles]
+    relations:
+    - {to: AuthCollection, kind: many-to-one, via: uid}
+    - {to: Document, kind: one-to-one, via: index_document}
+contracts:
+  graphql_documents:
+    kind: http
+    producer: documents
+    consumers: [cms_admin_ui]
+    idempotency: "document mutations are addressed by collection plus relativePath and identical blob hashes short-circuit into no-op commits (DOC-R03, GIT-R02)"
+    rules: [DOC-R01, DOC-R02, DOC-R03, DOC-R04, DOC-R05, DOC-R08, COL-R09]
+  git_commit_pipeline:
+    kind: event
+    producer: git-persistence
+    consumers: [git_hosts]
+    idempotency: "one write produces one commit keyed by blob hash; identical content skips the commit (GIT-R01, GIT-R02)"
+    on_failure: "post-write provider forwarding failures are retried by the bridge; the local commit remains authoritative (GIT-R07)"
+    rules: [GIT-R01, GIT-R02, GIT-R03, GIT-R04, GIT-R06, GIT-R07, GIT-R09]
+  reference_rewrite:
+    kind: job
+    producer: documents
+    consumers: [references]
+    idempotency: "rewrites only touch documents whose stored value equals the old path; the index is rebuilt on every write (REF-R02, REF-R03, REF-R07)"
+    on_failure: "a failed rewrite leaves documents untouched and is retried on the next write that rebuilds the index (REF-R07)"
+    rules: [REF-R01, REF-R02, REF-R03, REF-R04, REF-R06, REF-R07]
+  media_resolution:
+    kind: http
+    producer: media
+    consumers: [media_stores]
+    idempotency: "path-to-URL translation is deterministic per media root; absolute URLs pass through unrewritten (MED-R01, MED-R02)"
+    rules: [MED-R01, MED-R02, MED-R04, MED-R05, MED-R06, MED-R07]
+  auth_store:
+    kind: http
+    producer: auth
+    consumers: [cms_admin_ui]
+    idempotency: "sign-in compares salted hashes with a dummy check for missing hashes; writes are serialized per database instance (AUT-R03, AUT-R09)"
+    rules: [AUT-R01, AUT-R02, AUT-R03, AUT-R04, AUT-R05, AUT-R07, AUT-R08, AUT-R09, AUT-R10]
+external: [cms_admin_ui, git_hosts, media_stores, auth_providers]
+structure: "pnpm/turbo monorepo: packages/tinacms (client+admin), packages/@tinacms/{graphql,bridge,cli,auth,datalayer,search}, framework integrations next-tinacms/astro/sveltekit"

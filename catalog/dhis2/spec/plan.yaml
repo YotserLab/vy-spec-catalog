@@ -1,0 +1,279 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Java 17+ Spring Boot WAR split into dhis-api, dhis-services, dhis-web-api and dhis-tracker modules"
+  database: "PostgreSQL operational store plus pre-aggregated readable tables for analytics"
+  cache_session: "Redis via spring-session-data-redis (optional)"
+  analytics: "optional ClickHouse or Doris engines for heavy analytics workloads"
+  build: "Maven multi-module reactor build deployed on Tomcat"
+  frontend: "Angular web app and Android/iOS capture apps consuming the REST API"
+decisions:
+  D01:
+    decision: "One Java/Spring Boot modular monolith sharing a single PostgreSQL schema"
+    because: "NF03 permission re-checks and NF05 serialized approval transitions need shared transactions, and constraints.infra_allowed lists PostgreSQL with a Tomcat WAR deployment"
+    rejected: "Independent deployable services per DHIS2 module"
+    accepted_loss: "A single large deployable couples release cadence across modules"
+    revisit_when: "one module needs independent scaling or release cadence"
+  D02:
+    decision: "Data entry writes target the operational store while analytics reads are served from pre-aggregated readable tables"
+    because: "NF02 mandates the write/read split so aggregate queries never scan entry tables"
+    rejected: "Running analytics directly against operational data value tables"
+    accepted_loss: "Readable tables lag writes until refresh completes"
+    revisit_when: "analytics freshness requirements tighten beyond refresh intervals"
+  D03:
+    decision: "Metadata-driven validation: data elements declare value types and option sets enforced at write time"
+    because: "DEV-R05 to DEV-R07 and MET-R05 to MET-R08 make metadata the single source of entry validation"
+    rejected: "Per-dataset bespoke validation schemas"
+    accepted_loss: "Invalid metadata surfaces as entry-time errors instead of design-time checks"
+    revisit_when: "the metadata model cannot express a new data type or constraint"
+  D04:
+    decision: "Approval transitions are serialized state-request rows rather than counters or flags"
+    because: "NF05 and APR-R09 require concurrent approve/unapprove calls to conflict instead of double-applying"
+    rejected: "In-memory approval counters updated without serialization"
+    accepted_loss: "Approval throughput is bounded by row-level serialization"
+    revisit_when: "approval volumes require batched or partitioned state tracking"
+data_model:
+  User:
+    fields: [uid, username, first_name, surname, email, user_credentials, active, user_roles, organisation_units]
+    relations:
+      - {to: UserRole, kind: one-to-many, via: user_roles}
+      - {to: OrganisationUnit, kind: many-to-many, via: organisation_units}
+      - {to: DataEntryAudit, kind: one-to-many, via: user_id}
+      - {to: DataApproval, kind: one-to-many, via: approver_id}
+  UserGroup:
+    fields: [uid, name, group_type, sharing_access, members]
+    relations:
+      - {to: User, kind: one-to-many, via: members}
+  UserRole:
+    fields: [uid, name, role_type, data_sets, organisation_units, authorities]
+    relations:
+      - {to: User, kind: many-to-one, via: user_roles}
+      - {to: DataSet, kind: one-to-many, via: data_sets}
+      - {to: OrganisationUnit, kind: one-to-many, via: organisation_units}
+  DataApprovalWorkflow:
+    fields: [id, name, level_count]
+    relations:
+      - {to: DataApprovalLevel, kind: one-to-many, via: level_count}
+      - {to: DataApproval, kind: one-to-many, via: workflow_id}
+      - {to: DatasetApprovalState, kind: one-to-many, via: workflow}
+  DataApprovalLevel:
+    fields: [id, approval_number, accepted_states, required_states]
+    relations:
+      - {to: DatasetApprovalState, kind: one-to-many, via: approved_level}
+  DatasetApprovalState:
+    fields: [dataset_id, org_unit_id, period_id, category_option_combo_id, state, approved_level]
+    relations:
+      - {to: DataSet, kind: many-to-one, via: dataset_id}
+      - {to: OrganisationUnit, kind: many-to-one, via: org_unit_id}
+      - {to: Period, kind: many-to-one, via: period_id}
+      - {to: CategoryOptionCombo, kind: many-to-one, via: category_option_combo_id}
+      - {to: DataApprovalLevel, kind: many-to-one, via: approved_level}
+  DataApproval:
+    fields: [workflow_id, dataset_id, period_id, org_unit_id, action, approver_id, comment, timestamp]
+    relations:
+      - {to: DataApprovalWorkflow, kind: many-to-one, via: workflow_id}
+      - {to: DataSet, kind: many-to-one, via: dataset_id}
+      - {to: OrganisationUnit, kind: many-to-one, via: org_unit_id}
+      - {to: User, kind: many-to-one, via: approver_id}
+  DataSet:
+    fields: [uid, name, short_name, period_type_id, category_option_combo_id, companion, domain_type, active]
+    relations:
+      - {to: PeriodType, kind: many-to-one, via: period_type_id}
+      - {to: CategoryOptionCombo, kind: many-to-one, via: category_option_combo_id}
+      - {to: DataValue, kind: one-to-many, via: dataset}
+      - {to: DataSetCompletion, kind: one-to-many, via: dataset_id}
+      - {to: CompleteDataSetRegistration, kind: one-to-many, via: dataset_id}
+      - {to: DatasetApprovalState, kind: one-to-many, via: dataset_id}
+      - {to: DataApproval, kind: one-to-many, via: dataset_id}
+  DataValue:
+    fields: [data_element_id, period, org_unit_id, category_option_combo_id, attribute_option_combo_id, value, comment]
+    relations:
+      - {to: DataElement, kind: many-to-one, via: data_element_id}
+      - {to: OrganisationUnit, kind: many-to-one, via: org_unit_id}
+      - {to: CategoryOptionCombo, kind: many-to-one, via: category_option_combo_id}
+      - {to: Period, kind: many-to-one, via: period}
+  DataEntryAudit:
+    fields: [uid, user_id, action, object_uid, timestamp]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+  DataSetCompletion:
+    fields: [dataset_id, period, org_unit_id, category_option_combo_id, completed, completed_by]
+    relations:
+      - {to: DataSet, kind: many-to-one, via: dataset_id}
+      - {to: OrganisationUnit, kind: many-to-one, via: org_unit_id}
+      - {to: Period, kind: many-to-one, via: period}
+  CompleteDataSetRegistration:
+    fields: [dataset_id, period, org_unit_id, category_option_combo_id, attributes, exported]
+    relations:
+      - {to: DataSet, kind: many-to-one, via: dataset_id}
+      - {to: OrganisationUnit, kind: many-to-one, via: org_unit_id}
+      - {to: Period, kind: many-to-one, via: period}
+  OrganisationUnit:
+    fields: [uid, name, short_name, parent, level, organisation_unit_type, coordinates, open_date, closed_date, active]
+    relations:
+      - {to: OrganisationUnit, kind: many-to-one, via: parent}
+      - {to: DataValue, kind: one-to-many, via: org_unit_id}
+      - {to: DataSetCompletion, kind: one-to-many, via: org_unit_id}
+      - {to: DatasetApprovalState, kind: one-to-many, via: org_unit_id}
+      - {to: DataApproval, kind: one-to-many, via: org_unit_id}
+      - {to: TrackedEntityInstance, kind: one-to-many, via: org_unit_id}
+      - {to: Enrollment, kind: one-to-many, via: org_unit_id}
+      - {to: ProgramInstance, kind: one-to-many, via: org_unit_id}
+      - {to: Event, kind: one-to-many, via: org_unit_id}
+  OrganisationUnitGroup:
+    fields: [uid, name, members]
+    relations:
+      - {to: OrganisationUnit, kind: one-to-many, via: members}
+      - {to: User, kind: one-to-many, via: members}
+  CategoryOptionSet:
+    fields: [uid, name, options, render_type, allow_api_use]
+    relations:
+      - {to: CategoryOption, kind: one-to-many, via: options}
+      - {to: DataElement, kind: one-to-many, via: option_set_id}
+  CategoryOption:
+    fields: [uid, name, code, color, start_date, end_date]
+    relations:
+      - {to: CategoryOptionCombo, kind: many-to-many, via: category_options}
+  CategoryOptionCombo:
+    fields: [uid, category_options]
+    relations:
+      - {to: CategoryOption, kind: many-to-many, via: category_options}
+      - {to: DataElement, kind: one-to-many, via: category_combo}
+      - {to: DataValue, kind: one-to-many, via: category_option_combo_id}
+      - {to: DataSet, kind: one-to-many, via: category_option_combo_id}
+      - {to: DatasetApprovalState, kind: one-to-many, via: category_option_combo_id}
+      - {to: DataSetCompletion, kind: one-to-many, via: category_option_combo_id}
+      - {to: CompleteDataSetRegistration, kind: one-to-many, via: category_option_combo_id}
+  DataElement:
+    fields: [uid, name, short_name, value_type, option_set_id, category_combo, min_value, max_value, aggregation_type, url, active]
+    relations:
+      - {to: CategoryOptionSet, kind: many-to-one, via: option_set_id}
+      - {to: CategoryOptionCombo, kind: many-to-one, via: category_combo}
+      - {to: DataValue, kind: one-to-many, via: data_element_id}
+      - {to: Indicator, kind: one-to-many, via: numerator}
+  Indicator:
+    fields: [uid, name, short_name, numerator, denominator, value_type, domain, active]
+    relations:
+      - {to: DataElement, kind: many-to-one, via: numerator}
+  PeriodType:
+    fields: [id, name, iso_8601, custom, period_length]
+    relations:
+      - {to: Period, kind: one-to-many, via: period_type_id}
+      - {to: DataInputPeriod, kind: one-to-many, via: period_type_id}
+      - {to: DataSet, kind: one-to-many, via: period_type_id}
+      - {to: Program, kind: one-to-many, via: period_type}
+  Period:
+    fields: [start_date, end_date, iso_date, period_type_id]
+    relations:
+      - {to: PeriodType, kind: many-to-one, via: period_type_id}
+      - {to: DataValue, kind: one-to-many, via: period}
+      - {to: DataSetCompletion, kind: one-to-many, via: period}
+      - {to: CompleteDataSetRegistration, kind: one-to-many, via: period}
+      - {to: DatasetApprovalState, kind: one-to-many, via: period_id}
+      - {to: DataApproval, kind: one-to-many, via: period_id}
+  DataInputPeriod:
+    fields: [id, period_type_id, start_date, end_date, opening_date, closed_date]
+    relations:
+      - {to: PeriodType, kind: many-to-one, via: period_type_id}
+  TrackedEntityType:
+    fields: [uid, name, tracked_entity_attributes]
+    relations:
+      - {to: TrackedEntityAttribute, kind: one-to-many, via: tracked_entity_attributes}
+      - {to: TrackedEntityInstance, kind: one-to-many, via: tracked_entity_type_id}
+  TrackedEntityAttribute:
+    fields: [uid, name, value_type, unique, program_attribute]
+    relations:
+      - {to: TrackedEntityType, kind: many-to-one, via: tracked_entity_attributes}
+  TrackedEntityInstance:
+    fields: [uid, tracked_entity_type_id, org_unit_id, attributes, deleted]
+    relations:
+      - {to: TrackedEntityType, kind: many-to-one, via: tracked_entity_type_id}
+      - {to: OrganisationUnit, kind: many-to-one, via: org_unit_id}
+      - {to: Enrollment, kind: one-to-many, via: tracked_entity_instance_id}
+  Program:
+    fields: [uid, name, org_unit_scope, period_type]
+    relations:
+      - {to: PeriodType, kind: many-to-one, via: period_type}
+      - {to: ProgramStage, kind: one-to-many, via: program_id}
+      - {to: Enrollment, kind: one-to-many, via: program_id}
+  ProgramStage:
+    fields: [uid, program_id, name, repeatable, period_days]
+    relations:
+      - {to: Program, kind: many-to-one, via: program_id}
+      - {to: ProgramInstance, kind: one-to-many, via: program_stage_id}
+      - {to: Event, kind: one-to-many, via: program_stage_id}
+  Enrollment:
+    fields: [uid, tracked_entity_instance_id, program_id, org_unit_id, status, enrolled_date, completed_date]
+    relations:
+      - {to: TrackedEntityInstance, kind: many-to-one, via: tracked_entity_instance_id}
+      - {to: Program, kind: many-to-one, via: program_id}
+      - {to: OrganisationUnit, kind: many-to-one, via: org_unit_id}
+      - {to: ProgramInstance, kind: one-to-many, via: enrollment_id}
+  ProgramInstance:
+    fields: [uid, enrollment_id, program_stage_id, org_unit_id, status, event_date]
+    relations:
+      - {to: Enrollment, kind: many-to-one, via: enrollment_id}
+      - {to: ProgramStage, kind: many-to-one, via: program_stage_id}
+      - {to: OrganisationUnit, kind: many-to-one, via: org_unit_id}
+      - {to: Event, kind: one-to-many, via: program_instance_id}
+  Event:
+    fields: [uid, program_instance_id, program_stage_id, event_date, org_unit_id, status, completed_date]
+    relations:
+      - {to: ProgramInstance, kind: many-to-one, via: program_instance_id}
+      - {to: ProgramStage, kind: many-to-one, via: program_stage_id}
+      - {to: OrganisationUnit, kind: many-to-one, via: org_unit_id}
+contracts:
+  data-entry-api:
+    kind: http
+    producer: data-entry
+    consumers: ["DHIS2 Capture mobile app", "web capture frontend", "tracker import clients"]
+    idempotency: "data value sets upsert by natural key; delete markers remove values (DEV-R01, DEV-R02)"
+    rules: "Routine data entry validates and stores data value sets -> DEV-R01, DEV-R03, DEV-R04, DEV-R05, DEV-R08, DEV-R09, DEV-R11, DEV-R14, DEV-R15"
+  tracker-import:
+    kind: job
+    producer: tracker
+    consumers: [data-entry]
+    idempotency: "import validated per batch; failed rows report per-row errors without partial writes (TRK-R11)"
+    on_failure: "a failed batch rolls back; per-row errors are returned to the importer (TRK-R11, DEV-R14)"
+    rules: "Tracker imports run program rules and write enrollments/events -> TRK-R08, TRK-R09, TRK-R10, TRK-R11"
+  approval-gating:
+    kind: http
+    producer: approvals
+    consumers: [data-entry, tracker]
+    idempotency: "approval actions append serialized state requests; repeats conflict instead of double-applying (APR-R09)"
+    rules: "Approval state gates data entry and deletion -> APR-R04, APR-R05, APR-R07, APR-R08, APR-R09, APR-R10"
+  metadata-resolution:
+    kind: http
+    producer: metadata
+    consumers: [data-entry, tracker, approvals]
+    idempotency: "metadata reads are immutable lookups keyed by UID (MET-R11, MET-R12)"
+    rules: "Entry validation resolves datasets, elements, periods and org units -> MET-R11, MET-R12, DEV-R03, DEV-R05, TRK-R08"
+  period-lifecycle:
+    kind: job
+    producer: periods
+    consumers: [data-entry]
+    idempotency: "closing/reopening a data input period flips flags on the same configuration row (PER-R05, PER-R06)"
+    on_failure: "a failed close leaves the period open and is audited; no partial state (PER-R06)"
+    rules: "Data input periods open and close entry windows -> PER-R05, PER-R06, PER-R08, DEV-R11"
+  readable-tables-refresh:
+    kind: job
+    producer: data-entry
+    consumers: ["analytics consumers"]
+    idempotency: "readable-table refresh is recomputed from operational tables; reruns converge (NF02)"
+    on_failure: "refresh failure leaves stale analytics while entry writes continue unaffected (NF02)"
+    rules: "Completion flags and export registrations drive analytics slices -> DEV-R12, DEV-R13"
+  access-enforcement:
+    kind: http
+    producer: access
+    consumers: [data-entry, tracker, metadata, approvals]
+    idempotency: "every request re-resolves roles, groups and org unit scope (ACC-R01, NF03)"
+    rules: "Roles, groups, sharing and org unit scope gate every write -> ACC-R01, ACC-R04, ACC-R05, ACC-R07, ACC-R09, DEV-R09, TRK-R08, APR-R08"
+external:
+  - DHIS2 Capture mobile app
+  - web capture frontend
+  - tracker import clients
+  - analytics consumers
+structure:
+  - "dhis-api REST resources"
+  - "dhis-services business logic and persistence"
+  - "dhis-web-api servlet layer"
+  - "dhis-tracker tracker services"

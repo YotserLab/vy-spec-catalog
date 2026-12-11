@@ -1,0 +1,100 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: cluster
+prefix: CLU
+summary: "Cluster topology and shard lifecycle: primary/replica allocation, cluster health computation, disk watermarks, index recovery and shard relocation controls."
+patterns: [chain-of-responsibility, observer, command]
+pattern_details:
+  chain-of-responsibility:
+    roles:
+      handler: AllocationDecider implementations
+      chain: [AllocationDeciders, DiskThresholdDecider, SameShardAllocationDecider, ThrottlingAllocationDecider]
+    evidence: ["server/src/main/java/org/opensearch/cluster/routing/allocation/decider/AllocationDeciders.java", "server/src/main/java/org/opensearch/cluster/routing/allocation/decider/DiskThresholdDecider.java", "server/src/main/java/org/opensearch/cluster/routing/allocation/decider/AllocationDecider.java"]
+    note: "each allocation decision passes through an ordered decider chain"
+  observer:
+    roles:
+      subject: ClusterApplierService / cluster state changes
+      listeners: [ClusterStateListener, TimeoutClusterStateListener, LocalNodeClusterManagerListener, AckedClusterStateTaskListener]
+    evidence: ["server/src/main/java/org/opensearch/cluster/ClusterStateListener.java", "server/src/main/java/org/opensearch/cluster/service/ClusterApplierService.java"]
+    note: "subscribers receive applied cluster-state change events"
+  command:
+    roles:
+      invoker: TransportAllocate*Action / allocation service
+      command: [AllocationCommand, MoveAllocationCommand, CancelAllocationCommand]
+      receiver: ShardAllocator / AllocationService
+    evidence: ["server/src/main/java/org/opensearch/cluster/routing/allocation/command/AllocationCommand.java", "server/src/main/java/org/opensearch/cluster/routing/allocation/command/MoveAllocationCommand.java", "server/src/main/java/org/opensearch/cluster/routing/allocation/AllocationService.java"]
+    note: "shard relocation intents are queued as allocation command objects"
+entities:
+  ClusterHealth:
+    - status
+    - active_shards
+    - unassigned_shards
+  Shard:
+    - index
+    - shard_id
+    - role
+    - state
+  Node:
+    - name
+    - roles
+    - disk_usage
+  AllocationFilter:
+    - attribute
+    - include
+    - exclude
+states:
+  Shard: initializing -> started | relocating -> started | unassigned
+  ClusterHealth: green -> yellow -> red | recovering
+permissions:
+  operator:
+    - view_cluster_health
+    - allocate_relocate_shard
+    - update_cluster_settings
+    - reroute
+    - cat_indices
+rules:
+  CLU-R01: Every index is split into number_of_shards primary shards; each primary may have up to number_of_replicas replica copies distributed across nodes.
+  CLU-R02: Replica shards are never primary-eligible; when a primary fails, a replica is promoted to primary and the shard recovers before the index returns to green.
+  CLU-R03: Cluster health is green when every shard of every index has an active copy, yellow when all primaries are active but at least one replica is missing, and red when at least one primary shard is unassigned.
+  CLU-R04: Shards move through initializing, relocating and started states; a relocating shard copies data to the target node and cuts over atomically.
+  CLU-R05: Disk watermarks gate allocation at 85% (low), 90% (high) and 95% (flood stage) of node disk; crossing low stops new allocations to that node and high stops shard movement away from it.
+  CLU-R06: Flood stage marks all indices on the node read_only_allow_delete and also blocks auto-release of shards, forcing an operator to free disk before writes resume.
+  CLU-R07: cluster.blocks.read_only and cluster.blocks.read_only_allow_delete apply cluster-wide and reject writes or deletes on every index without touching shard-level blocks.
+  CLU-R08: Shard allocation can be filtered per index or cluster-wide by node attributes, node names or ip ranges through cluster.routing.allocation.include/exclude/require settings.
+  CLU-R09: The cluster reroute API accepts commands (allocate_stale_primary, move, cancel) to manually assign or cancel shard relocations for recovery or maintenance.
+  CLU-R10: Segment replication uses search-only replicas that poll their primary's segments instead of translog replay, isolating read load from the indexing path.
+  CLU-R11: Recovery of a replica or relocated shard reuses the translog to replay recent operations before falling back to a full file copy when the gap is too large.
+  CLU-R12: Cluster state is published by the cluster manager and applied on every node; updates are versioned and conflicts resolve by term and version.
+  CLU-R13: Index-level shard allocation filtering (index.routing.allocation.*) overrides cluster-level settings for that index's shards.
+  CLU-R14: Unassigned shards report a reason (allocation_decision, node_left, disk watermark, throttled) in the cluster allocation explain API to aid diagnosis.
+use_cases:
+  CLU-UC01:
+    priority: P1
+    story: Operator monitors cluster health during node loss
+    rules: [CLU-R02, CLU-R03, CLU-R11]
+    acceptance:
+      - "Given a node holding replica shards leaves, when the cluster detects the loss, then health degrades to yellow while primaries stay active"
+      - "Given a node holding a primary shard leaves, when no replica exists, then health reports red and the shard is unassigned until recovery"
+  CLU-UC02:
+    priority: P1
+    story: Operator responds to disk pressure before the flood stage
+    rules: [CLU-R05, CLU-R06, CLU-R07]
+    acceptance:
+      - "Given a node crosses 90% disk, when shards would relocate away, then allocation honors the high watermark and keeps shards in place"
+      - "Given a node crosses 95% disk, when an index request arrives, then it is rejected by read_only_allow_delete while deletes still work"
+  CLU-UC03:
+    priority: P2
+    story: Operator pins indices to node roles with allocation filtering
+    rules: [CLU-R08, CLU-R13, CLU-R14]
+    acceptance:
+      - "Given hot nodes tagged with attribute tier=hot, when an index sets index.routing.allocation.require.tier=hot, then its shards only allocate on hot nodes"
+      - "Given an unassigned shard, when the allocation explain API is called, then it returns the reason and the decisions that were considered"
+  CLU-UC04:
+    priority: P3
+    story: Operator reroutes a stuck shard manually
+    rules: [CLU-R09]
+    acceptance:
+      - "Given a stale primary shard, when a reroute allocate_stale_primary command is issued, then the shard is allocated to a chosen node and recovered"
+edge_cases:
+  - "A single-node cluster with default replica=1 reports yellow forever because replicas cannot allocate; operators set number_of_replicas=0 -> CLU-R01"
+  - "Search-only replicas require segment replication enabled; on translog replication they are rejected at index creation -> CLU-R10"

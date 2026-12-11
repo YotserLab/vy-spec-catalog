@@ -1,0 +1,163 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go monorepo (atc API server, tsa, vars credential interpolation, fly CLI)"
+  database: "PostgreSQL via lib/pq"
+  web_ui: "Elm single-page app served by the ATC"
+  workers: "Garden-run worker containers executing job steps"
+decisions:
+  D01:
+    decision: "Single PostgreSQL database as the coordination point"
+    because: "NF03 states only the database is a single point of coordination; rejected multi-master stores; accepted_loss: Postgres is a SPOF; revisit_when: clustering demands change"
+    rejected: "multi-master or distributed coordination stores"
+    accepted_loss: "Postgres availability bounds the whole system"
+    revisit_when: "HA requirements outgrow a single database"
+  D02:
+    decision: "Whole-pipeline YAML configs replaced atomically via fly or API"
+    because: "PIP-R02 keeps the previous config untouched on validation failure; rejected incremental patching; accepted_loss: large configs rewrite fully on each set; revisit_when: config size becomes a bottleneck"
+    rejected: "incremental per-resource config patching"
+    accepted_loss: "every set rewrites the whole config"
+    revisit_when: "pipeline configs grow very large"
+  D03:
+    decision: "Secrets resolved at runtime from var sources and never persisted"
+    because: "NF02 and VAR-R05 keep plaintext secrets out of configs; rejected storing encrypted secrets in the database; accepted_loss: dependency on external vaults and credential managers; revisit_when: the var-source ecosystem changes"
+    rejected: "persisting encrypted secret values in the database"
+    accepted_loss: "runtime lookups depend on external secret managers"
+    revisit_when: "var-source integrations change"
+  D04:
+    decision: "Resource checks plus token-protected webhooks drive version discovery"
+    because: "RES-R02 and RES-R06 trigger checks on interval, manually or via webhook; rejected polling-only discovery; accepted_loss: webhook endpoints need token management; revisit_when: check load grows"
+    rejected: "polling-only version discovery"
+    accepted_loss: "webhook tokens must be managed per resource"
+    revisit_when: "check volume makes polling dominant"
+data_model:
+  Team:
+    fields: ["id: uuid", "name: string", "auth_providers: map[]", "member_users: string[]", "member_groups: string[]"]
+    relations:
+      - {to: Pipeline, kind: one-to-many, via: team_name}
+  User:
+    fields: ["username: string", "provider: string"]
+    relations:
+      - {to: AuthProvider, kind: many-to-one, via: provider}
+  AuthProvider:
+    fields: ["type: enum", "config: map"]
+  Build:
+    fields: ["id: uuid", "job_id: uuid", "status: enum", "created_at: timestamp", "scheduled_at: timestamp", "start_time: timestamp", "end_time: timestamp", "rerun_of: uuid", "rerun_number: int"]
+    relations:
+      - {to: Job, kind: many-to-one, via: job_id}
+      - {to: Build, kind: many-to-one, via: rerun_of}
+  BuildStep:
+    fields: ["name: string", "state: enum", "exit_status: int", "error: string", "logs: string"]
+    relations:
+      - {to: Build, kind: many-to-one, via: name}
+  Artifact:
+    fields: ["name: string", "path: string", "build_id: uuid"]
+    relations:
+      - {to: Build, kind: many-to-one, via: build_id}
+  Variable:
+    fields: ["path: string", "value: string", "source: string", "redacted: bool"]
+    relations:
+      - {to: VarSource, kind: many-to-one, via: source}
+  VarSource:
+    fields: ["type: enum", "config: map", "lookup_params: map"]
+  Job:
+    fields: ["id: uuid", "name: string", "paused: bool", "disable_manual_trigger: bool", "disable_reruns: bool", "serial: bool", "serial_groups: string[]", "max_in_flight: int", "interruptible: bool"]
+    relations:
+      - {to: Pipeline, kind: many-to-one, via: name}
+      - {to: Build, kind: one-to-many, via: job_id}
+      - {to: JobInput, kind: one-to-many, via: name}
+      - {to: JobOutput, kind: one-to-many, via: name}
+      - {to: Step, kind: one-to-many, via: name}
+  JobInput:
+    fields: ["name: string", "resource: string", "trigger: bool", "passed: string[]", "version: string", "params: map", "tags: string[]"]
+    relations:
+      - {to: Resource, kind: many-to-one, via: resource}
+      - {to: Job, kind: many-to-one, via: name}
+  JobOutput:
+    fields: ["name: string", "resource: string", "version: string", "params: map", "tags: string[]"]
+    relations:
+      - {to: Resource, kind: many-to-one, via: resource}
+      - {to: Job, kind: many-to-one, via: name}
+  Step:
+    fields: ["do: map", "get: map", "put: map", "task: map", "set_pipeline: map", "load_var: map", "across: map"]
+    relations:
+      - {to: Job, kind: many-to-one, via: name}
+  Pipeline:
+    fields: ["id: uuid", "name: string", "instance_vars: map", "paused: bool", "paused_by: string", "archived: bool", "groups: string[]", "team_name: string", "last_updated: timestamp"]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_name}
+      - {to: PipelineConfig, kind: one-to-one, via: name}
+      - {to: Job, kind: one-to-many, via: name}
+      - {to: Resource, kind: one-to-many, via: name}
+  PipelineConfig:
+    fields: ["name: string", "jobs: map[]", "resources: map[]", "resource_types: map[]", "groups: string[]", "display: map"]
+    relations:
+      - {to: Pipeline, kind: one-to-one, via: name}
+  Resource:
+    fields: ["name: string", "type: string", "source: map", "check_every: duration", "webhook_token: string", "pinned_version: string", "pinned_in_config: bool", "last_checked: timestamp"]
+    relations:
+      - {to: ResourceType, kind: many-to-one, via: type}
+      - {to: Pipeline, kind: many-to-one, via: name}
+      - {to: Version, kind: one-to-many, via: name}
+  ResourceType:
+    fields: ["name: string", "type: string", "source: map", "defaults: map", "privileged: bool", "check_every: duration"]
+    relations:
+      - {to: ResourceType, kind: many-to-one, via: type}
+  Version:
+    fields: ["key_value_metadata: map"]
+    relations:
+      - {to: Resource, kind: many-to-one, via: name}
+contracts:
+  atc-api:
+    kind: http
+    producer: pipelines
+    consumers: [jobs, builds, resources, auth-teams, fly-cli, atc-web-ui]
+    idempotency: "pipeline set is atomic and idempotent per config (PIP-R02)"
+    rules: "PIP-R02, PIP-R12, TEAM-R04, TEAM-R08, TEAM-R11"
+  resource-check:
+    kind: job
+    producer: resources
+    consumers: [jobs, "resource-implementations"]
+    idempotency: "checks discover versions idempotently; pinned versions block advancement (RES-R04, RES-R05)"
+    on_failure: "failed checks retry on the next check_every interval or manual trigger; timeouts configurable per resource"
+    rules: "RES-R02, RES-R03, RES-R12, RES-R13"
+  resource-webhook:
+    kind: http
+    producer: resources
+    consumers: ["webhook-senders"]
+    idempotency: "token-protected endpoint triggers a check on matching token (RES-R06)"
+    rules: "RES-R06, PIP-R10"
+  build-scheduling:
+    kind: job
+    producer: jobs
+    consumers: [builds]
+    idempotency: "one build per trigger; max_in_flight and serial groups bound concurrency (JOB-R08, JOB-R09)"
+    on_failure: "builds end failed, errored or aborted with per-step state; hooks run on outcome"
+    rules: "JOB-R01, JOB-R05, JOB-R08, JOB-R09, JOB-R11, BLD-R01, BLD-R03"
+  credential-interpolation:
+    kind: job
+    producer: credentials
+    consumers: [jobs, pipelines]
+    idempotency: "resolution is recursive and cached briefly per lookup (VAR-R07, VAR-R10)"
+    on_failure: "missing variables fail the referencing step with a clear error (VAR-R06); secrets stay redacted"
+    rules: "VAR-R01, VAR-R04, VAR-R05, VAR-R06, VAR-R08"
+  artifact-streaming:
+    kind: http
+    producer: builds
+    consumers: [fly-cli, atc-web-ui]
+    idempotency: "artifacts downloadable while the build is retained (BLD-R09)"
+    rules: "BLD-R08, BLD-R09, BLD-R12"
+  set-pipeline-step:
+    kind: http
+    producer: jobs
+    consumers: [pipelines]
+    idempotency: "same atomic whole-config replacement as the API (PIP-R02)"
+    rules: "PIP-R11, PIP-R02"
+  auth-flow:
+    kind: http
+    producer: auth-teams
+    consumers: ["oauth-providers", "oidc-providers", fly-cli]
+    idempotency: "tokens or basic auth obtained through the configured provider flow (TEAM-R11)"
+    rules: "TEAM-R07, TEAM-R11, TEAM-R12"
+external: ["fly-cli", "atc-web-ui", "resource-implementations", "webhook-senders", "oauth-providers", "oidc-providers", "vault", "credential-managers", "docker"]
+structure:
+  - "catalog/concourse/spec/"

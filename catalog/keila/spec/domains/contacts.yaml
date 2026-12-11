@@ -1,0 +1,80 @@
+domain: contacts
+prefix: CON
+summary: Contacts with custom data, dynamic segments, subscription forms, double opt-in flow, welcome emails and unsubscribe lifecycle.
+patterns: [state-machine, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      entity: Keila.Contacts.Contact
+      drivers: [Keila.Mailings.MessageActions.Unsubscription, Keila.Mailings.MessageActions.Complaint, Keila.Mailings.MessageActions.HardBounce]
+    evidence: ["lib/keila/contacts/schemas/contact.ex", "lib/keila/mailings/message_actions/"]
+    note: "status Ecto.Enum active/unsubscribed/unreachable; only unsubscribe, complaint and hard-bounce message actions mutate it"
+  embedded-queue:
+    roles:
+      queue: system
+      jobs: [Keila.Contacts.FormParamsPruner]
+    evidence: ["lib/keila/contacts/form_params_pruner.ex", "config/config.exs"]
+    note: "Oban cron prunes pending double opt-in FormParams after the retention window"
+entities:
+  Contact: [email, external_id, first_name, last_name, status, data, double_opt_in_at]
+  Segment: [name, filter]
+  Form: [name, field_settings, settings, sender_id]
+  FormParams: [email, params, ip, cancelled_at]
+states:
+  Contact: active -> unsubscribed | unreachable
+permissions:
+  user:
+  - manage_contacts
+  - import_contacts
+  - manage_segments
+  - manage_forms
+  subscriber:
+  - subscribe_via_form
+  - confirm_double_opt_in
+  - unsubscribe
+  api_client:
+  - manage_contacts
+  admin: [na: contacts are project-scoped, not instance admin]
+rules:
+  CON-R01: A contact requires an email unique within the project; status defaults to active.
+  CON-R02: Custom data is a string map validated against per-form field definitions with cast and required flags; data is capped at 8 KB.
+  CON-R03: Form submission upserts the contact by email within the project using the form field settings.
+  CON-R04: When a form requires double opt-in, submission creates pending FormParams and sends a confirmation email instead of creating the contact.
+  CON-R05: Double opt-in confirmation requires a valid HMAC for the form and params; success creates or updates the contact and sets double_opt_in_at.
+  CON-R06: Opt-in emails are rate limited to a configurable max per email per form and max distinct forms per email; cancelled params still count until pruned.
+  CON-R07: Pending FormParams are pruned after a configurable retention period (default 30 days).
+  CON-R08: A welcome email is sent after successful subscription only when the form enables it and has a sender configured.
+  CON-R09: Segments are named JSON filters evaluated dynamically; campaign delivery intersects the segment filter with status active.
+  CON-R10: Unsubscribe via a signed link marks the message and sets the contact status to unsubscribed.
+  CON-R11: A spam complaint marks the contact unsubscribed; a permanent bounce marks it unreachable; soft bounces only log the event.
+  CON-R12: CSV import creates contacts with per-row error reporting and configurable conflict handling.
+use_cases:
+  CON-UC01:
+    priority: P1
+    story: Visitor subscribes through a public form with double opt-in
+    rules: [CON-R03, CON-R04, CON-R05, CON-R06, CON-R08]
+    acceptance:
+    - Given a double-opt-in form, when a visitor submits, then a FormParams is stored and a confirmation email is sent, not a contact
+    - Given the confirmation link, when opened with valid HMAC, then the contact is created with double_opt_in_at set and welcome email may be sent
+    - Given repeated submissions beyond the limits, when the limiter trips, then no further opt-in emails are sent
+  CON-UC02:
+    priority: P1
+    story: Subscriber unsubscribes from a campaign email
+    rules: [CON-R10, CON-R11]
+    acceptance:
+    - Given a message unsubscribe link, when confirmed, then unsubscribed_at is set once and contact status becomes unsubscribed
+    - Given a complaint webhook, when processed, then the contact is unsubscribed
+    - Given a hard bounce webhook, when processed, then the contact becomes unreachable
+  CON-UC03:
+    priority: P2
+    story: User imports contacts and builds a segment
+    rules: [CON-R09, CON-R12, CON-R02]
+    acceptance:
+    - Given a CSV file, when imported, then contacts are created and row errors reported
+    - Given a segment filter, when a campaign targets it, then only active contacts matching the filter receive messages
+edge_cases:
+  - "Existing contact email on form submit -> CON-R03 upsert"
+  - "Invalid or missing HMAC on opt-in -> CON-R05 rejected"
+  - "Double opt-in disabled form -> CON-R04 contact created directly"
+  - "Unsubscribe of already-unsubscribed contact -> CON-R10 idempotent timestamp"
+  - "Soft bounce -> CON-R11 logged only, status unchanged"

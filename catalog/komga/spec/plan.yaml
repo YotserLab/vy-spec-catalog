@@ -1,0 +1,145 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Kotlin on Spring Boot (WebFlux + Spring MVC mix) with jOOQ for persistence, Flyway migrations and Spring Security"
+  database: "embedded SQLite for catalog data, tasks and sessions (three separate database files under komga.config-dir)"
+  media: "on-demand archive parsing (CBZ/CBR/EPUB/PDF) into page streams; Lucene index for search; background task queue in tasks.sqlite"
+  api: "REST API (springdoc OpenAPI), OPDS v1/v2 feeds, KOReader/Kindle/Tachiyomi-compatible sync endpoints and SSE events"
+  frontend: "Vue webui (next-ui) consuming the REST API; komga-tray desktop wrapper is out of scope"
+decisions:
+  D01:
+    decision: "Keep the catalog in embedded SQLite with jOOQ and Flyway instead of an external RDBMS"
+    because: "single-node self-hosted deployments need zero database administration; jOOQ gives typed SQL over the generated schema"
+    rejected: "requiring MySQL/PostgreSQL as a hard dependency for every install"
+    accepted_loss: "no multi-writer concurrency beyond SQLite locking; scale is bounded by one host"
+    revisit_when: "a deployment profile needs concurrent writers beyond a single node"
+  D02:
+    decision: "Analyze books asynchronously after scan and persist analysis results per book"
+    because: "NF01 and NF02 require page streaming without full buffering and forbid re-parsing already analyzed archives"
+    rejected: "synchronous archive parsing inside scan or read requests"
+    accepted_loss: "newly scanned books are unavailable for page reads until background analysis finishes"
+    revisit_when: "analysis latency becomes a user-facing complaint at scale"
+  D03:
+    decision: "Soft-delete books and series that disappear from disk and only purge on the next scan"
+    because: "CON rules require scans to reconcile filesystem state without losing read progress on transient mount failures"
+    rejected: "hard-deleting catalog rows the moment files vanish"
+    accepted_loss: "stale entries linger until a scan confirms deletion (or emptyTrashAfterScan purges them)"
+    revisit_when: "storage guarantees make transient file absence impossible"
+  D04:
+    decision: "Expose reading progress to e-reader devices through dedicated sync endpoints (KOReader hash, Tachiyomi mapping) plus OPDS feeds"
+    because: "SYN and REA rules require external devices to converge on the same per-user progress records"
+    rejected: "a single generic sync API ignoring each device protocol's quirks"
+    accepted_loss: "each device family needs its own adapter and hash mapping logic"
+    revisit_when: "a new device protocol family is added"
+data_model:
+  Library:
+    fields: [id, name, root, scanOnStartup, scanInterval, scanCbx, scanPdf, scanEpub, scanForceModifiedTime, scanDirectoryExclusions, oneshotsDirectory, emptyTrashAfterScan, hashFiles, hashPages, hashKoreader, analyzeDimensions, unavailableDate]
+    relations:
+      - {to: Series, kind: one-to-many, via: id}
+  Series:
+    fields: [id, name, url, libraryId, bookCount, oneshot, deletedDate, metadata]
+    relations:
+      - {to: Library, kind: many-to-one, via: libraryId}
+      - {to: Book, kind: one-to-many, via: id}
+      - {to: SeriesMetadata, kind: one-to-one, via: metadata}
+      - {to: SeriesCollection, kind: many-to-many, via: id}
+  Book:
+    fields: [id, name, url, libraryId, seriesId, number, numberSort, fileSize, fileHash, fileLastModified, deletedDate, oneshot, media]
+    relations:
+      - {to: Library, kind: many-to-one, via: libraryId}
+      - {to: Series, kind: many-to-one, via: seriesId}
+      - {to: Media, kind: one-to-one, via: media}
+      - {to: ReadProgress, kind: one-to-many, via: id}
+      - {to: R2Progression, kind: one-to-many, via: id}
+      - {to: ReadList, kind: many-to-many, via: id}
+  Media:
+    fields: [status, mediaType, profile, pages, pageCount, files, epubDivinaCompatible, epubIsKepub]
+  SeriesMetadata:
+    fields: [status, title, titleSort, summary, readingDirection, publisher, ageRating, language, genres, tags, totalBookCount, sharingLabels, links, alternateTitles, locks]
+  BookMetadata:
+    fields: [title, summary, number, numberSort, releaseDate, authors, notableEntities, isbn, links, tags, locks]
+  ContentRestrictions:
+    fields: ["ageRestriction(age+ALLOW_ONLY|EXCLUDE)", labelsAllow, labelsExclude]
+  SeriesCollection:
+    fields: [id, name, ordered, seriesIds, filtered, thumbnail]
+    relations:
+      - {to: Series, kind: many-to-many, via: seriesIds}
+  ReadList:
+    fields: [id, name, summary, ordered, "bookIds(position->book)", filtered, thumbnail]
+    relations:
+      - {to: Book, kind: many-to-many, via: bookIds}
+  ReadProgress:
+    fields: [bookId, userId, page, completed, readDate, deviceId, deviceName, locator]
+    relations:
+      - {to: Book, kind: many-to-one, via: bookId}
+      - {to: KomgaUser, kind: many-to-one, via: userId}
+      - {to: R2Device, kind: many-to-one, via: deviceId}
+  SyncPoint:
+    fields: [userId, deviceId, deviceName, entityType, lastSyncDate]
+    relations:
+      - {to: KomgaUser, kind: many-to-one, via: userId}
+  R2Progression:
+    fields: [bookId, userId, locator, page]
+    relations:
+      - {to: Book, kind: many-to-one, via: bookId}
+      - {to: KomgaUser, kind: many-to-one, via: userId}
+  R2Device:
+    fields: [deviceId, deviceName]
+    relations:
+      - {to: ReadProgress, kind: one-to-many, via: deviceId}
+  KomgaUser:
+    fields: [id, email, password, roles, sharedLibrariesIds, sharedAllLibraries, restrictions]
+    relations:
+      - {to: Library, kind: many-to-many, via: sharedLibrariesIds}
+      - {to: ContentRestrictions, kind: one-to-one, via: restrictions}
+      - {to: ApiKey, kind: one-to-many, via: id}
+      - {to: AuthenticationActivity, kind: one-to-many, via: id}
+      - {to: ReadProgress, kind: one-to-many, via: id}
+  ApiKey:
+    fields: [userId, key, comment]
+    relations:
+      - {to: KomgaUser, kind: many-to-one, via: userId}
+  AuthenticationActivity:
+    fields: [user, timestamp]
+    relations:
+      - {to: KomgaUser, kind: many-to-one, via: user}
+contracts:
+  komga-rest-api:
+    kind: http
+    producer: content
+    consumers: ["webui clients", "API clients"]
+    idempotency: "na: REST mutations are caller-driven; API keys authenticate per user (USR-R08)"
+    rules: "CON-R01 CON-R02 LIB-R03 LIB-R11 REA-R01 USR-R08"
+  opds-feeds:
+    kind: http
+    producer: content
+    consumers: ["OPDS reader apps"]
+    idempotency: "feeds are generated per user per request honoring the same restrictions as the REST API"
+    rules: "SYN-R07 ACC-R01 ACC-R02 REA-R05"
+  koreader-progress-sync:
+    kind: http
+    producer: sync
+    consumers: ["KOReader devices"]
+    idempotency: "device sync token plus per-page hashes make repeated progress posts converge to one record"
+    rules: "SYN-R03 SYN-R04 SYN-R06 REA-R04 REA-R07"
+  tachiyomi-progress-sync:
+    kind: http
+    producer: sync
+    consumers: ["Tachiyomi/Mihon apps"]
+    idempotency: "chapter-style progress maps onto book completion deterministically"
+    rules: "SYN-R05 SYN-R02 REA-R03 REA-R05"
+  library-scan-jobs:
+    kind: job
+    producer: libraries
+    consumers: ["background task queue"]
+    idempotency: "scans reconcile filesystem state; re-scanning unchanged files is a no-op unless scanForceModifiedTime applies"
+    on_failure: "failed tasks stay in tasks.sqlite for retry/polling per LIB-R13"
+    rules: "LIB-R03 LIB-R04 LIB-R05 LIB-R08 LIB-R09 LIB-R11 LIB-R13"
+  book-analysis:
+    kind: job
+    producer: content
+    consumers: ["background task queue"]
+    idempotency: "analysis results persist per book; already-analyzed books are not re-parsed"
+    on_failure: "the book stays in a non-READY media state and the task can be retried"
+    rules: "CON-R06 CON-R13 LIB-R13 REA-R08"
+external: ["webui clients", "API clients", "OPDS reader apps", "KOReader devices", "Tachiyomi/Mihon apps", "background task queue"]
+structure: "komga/ Kotlin Spring Boot backend (domain, infrastructure, interfaces layers), komga-webui and next-ui frontends, komga-tray wrapper, res/ for packaging"

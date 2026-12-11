@@ -1,0 +1,111 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  app: "Laravel 12 / PHP 8.2 application (October CMS 4.x) serving frontend theme pages and backend ajax controllers"
+  theme: "file-based Twig themes with ini page configs, PHP lifecycle sections and plugin-registered components"
+  content: "Tailor blueprints generating dedicated database tables for entries, globals, submissions and imports/exports"
+  users: "backend user accounts with roles, permission maps, throttling and access logs"
+  media: "Laravel filesystem disks backing the media library with cached folder listings (NF01)"
+  plugins: "composer packages plus an update manager that tracks builds, runs migrations and fetches from the October marketplace gateway (PLG-R08)"
+decisions:
+  D01:
+    decision: "Keep themes as files on disk (manifest, pages, layouts, partials, assets) instead of database-stored templates"
+    because: "CMS-R01/R02 require themes to version with code and inherit from parent themes, which file layout expresses naturally"
+    rejected: "database-driven page and layout storage"
+    accepted_loss: "theme editing requires filesystem access or a file manager, and caching must be invalidated on file changes (CMS-R12)"
+    revisit_when: "non-technical editors need to create themes without filesystem access"
+  D02:
+    decision: "Generate a dedicated database table per Tailor blueprint rather than an EAV or JSON document store"
+    because: "TAL-R01/R02 require schema migrations that propose column changes against a real table per content type"
+    rejected: "single JSON column per blueprint or generic EAV tables"
+    accepted_loss: "each schema needs its own migration lifecycle and table management"
+    revisit_when: "blueprint count makes per-table migrations a bottleneck"
+  D03:
+    decision: "Resolve plugin and theme installs through composer packages coordinated by the update manager with per-plugin version history"
+    because: "PLG-R05/R06/R07 require ordered update migrations and rollback to previous builds"
+    rejected: "direct file copying or a single mutable plugin directory"
+    accepted_loss: "updates depend on composer and the marketplace gateway being reachable"
+    revisit_when: "offline-first updates become a requirement"
+  D04:
+    decision: "Cache media folder listings and plugin disabled/registration lookups with invalidation on change"
+    because: "NF01/NF02 require avoiding disk rescans and provider rescans on every request"
+    rejected: "reading the filesystem and plugin registry on each request"
+    accepted_loss: "cache invalidation bugs can serve stale listings until TTL or explicit flush"
+    revisit_when: "cache staleness causes user-visible inconsistencies"
+data_model:
+  User: {fields: [id, first_name, last_name, login, email, password, role_id, group_id, permissions, is_activated, is_password_expired, password_changed_at, reset_password_at, language], relations: [{to: UserRole, kind: many-to-one, via: role_id}, {to: UserGroup, kind: many-to-one, via: group_id}]}
+  UserRole: {fields: [id, code, name, description, permissions, is_system], relations: [{to: User, kind: one-to-many, via: role_id}]}
+  UserGroup: {fields: [id, name, users_count], relations: [{to: User, kind: one-to-many, via: group_id}]}
+  UserThrottle: {fields: [id, user_id, throttle_key, attempts, last_attempt_at], relations: [{to: User, kind: many-to-one, via: user_id}]}
+  AccessLog: {fields: [id, user_id, action, subject_type, subject_id, ip_address, user_agent, created_at], relations: [{to: User, kind: many-to-one, via: user_id}]}
+  UserPreference: {fields: [id, user_id, context, key, value], relations: [{to: User, kind: many-to-one, via: user_id}]}
+  Theme: {fields: [folder, name, code, description, author, homepage, parent_theme, config], relations: [{to: Theme, kind: many-to-one, via: parent_theme}, {to: Page, kind: one-to-many, via: folder}, {to: Layout, kind: one-to-many, via: folder}, {to: Partial, kind: one-to-many, via: folder}]}
+  Page: {fields: [file_path, title, url, layout, ini_section, markup, php_section, css_section, js_section, view_bag], relations: [{to: Theme, kind: many-to-one, via: folder}, {to: Layout, kind: many-to-one, via: layout}]}
+  Layout: {fields: [file_path, title, markup, sections, parent_layout], relations: [{to: Theme, kind: many-to-one, via: folder}, {to: Layout, kind: many-to-one, via: parent_layout}]}
+  Partial: {fields: [file_path, name, markup, parameters], relations: [{to: Theme, kind: many-to-one, via: folder}]}
+  Component: {fields: [name, owner, properties, partials, ajax_handlers, lifecycle_hooks], relations: [{to: Plugin, kind: many-to-one, via: owner}]}
+  MediaLibraryItem: {fields: [path, name, type, size, last_modified, mime_type, is_folder, is_image, dimensions], relations: [{to: MediaFolder, kind: many-to-one, via: path}]}
+  MediaFolder: {fields: [path, item_count, children], relations: [{to: MediaLibraryItem, kind: one-to-many, via: path}]}
+  SiteDefinition: {fields: [id, name, app_url, is_custom_url, is_host_restricted, allow_hosts, locale, hard_locale, is_prefixed, route_prefix, theme, is_primary, enabled, role_restrictions], relations: [{to: Theme, kind: many-to-one, via: theme}, {to: SiteGroup, kind: many-to-many, via: site_definitions}]}
+  SiteGroup: {fields: [id, name, site_definitions], relations: [{to: SiteDefinition, kind: many-to-many, via: site_definitions}]}
+  Plugin: {fields: [id, namespace, author, name, description, code, folder, version, provider_class, enabled], relations: [{to: PluginVersion, kind: one-to-many, via: plugin_id}, {to: Dependency, kind: one-to-many, via: plugin_id}]}
+  PluginVersion: {fields: [id, plugin_id, build, version, description, applied_at], relations: [{to: Plugin, kind: many-to-one, via: plugin_id}]}
+  Dependency: {fields: [plugin_id, depends_on_plugin_id, required_version], relations: [{to: Plugin, kind: many-to-one, via: plugin_id}, {to: Plugin, kind: many-to-one, via: depends_on_plugin_id}]}
+  ContentSchema: {fields: [uuid, blueprint_handle, table_name, fields, groups, multisite, soft_delete], relations: [{to: EntryRecord, kind: one-to-many, via: blueprint_uuid}, {to: GlobalRecord, kind: one-to-many, via: blueprint_uuid}, {to: SubmissionRecord, kind: one-to-many, via: blueprint_uuid}]}
+  EntryRecord: {fields: [id, blueprint_uuid, title, slug, content_group, published_at, published_at_date, expired_at, status_code, is_enabled, parent_id, draft_mode, site_id], relations: [{to: ContentSchema, kind: many-to-one, via: blueprint_uuid}, {to: EntryRecord, kind: many-to-one, via: parent_id}, {to: SiteDefinition, kind: many-to-one, via: site_id}]}
+  GlobalRecord: {fields: [id, blueprint_uuid, title, values], relations: [{to: ContentSchema, kind: many-to-one, via: blueprint_uuid}]}
+  SingleRecord: {fields: [id, blueprint_uuid, values], relations: [{to: ContentSchema, kind: many-to-one, via: blueprint_uuid}]}
+  SubmissionRecord: {fields: [id, blueprint_uuid, uuid, data, status_code, ip_address, submitted_at], relations: [{to: ContentSchema, kind: many-to-one, via: blueprint_uuid}]}
+  PreviewToken: {fields: [id, token, table_name, record_id, expires_at], relations: [{to: EntryRecord, kind: many-to-one, via: record_id}]}
+  RecordImport: {fields: [id, blueprint_uuid, file, status, results], relations: [{to: ContentSchema, kind: many-to-one, via: blueprint_uuid}]}
+  RecordExport: {fields: [id, blueprint_uuid, format, file, filters], relations: [{to: ContentSchema, kind: many-to-one, via: blueprint_uuid}]}
+contracts:
+  page_render:
+    kind: screen
+    producer: cms-theme
+    consumers: ["visitor clients"]
+    rules: [CMS-R02, CMS-R03, CMS-R04, CMS-R05, CMS-R08, CMS-R09, CMS-R12]
+  backend_ajax:
+    kind: http
+    producer: "backend users"
+    consumers: [backend-users, tailor-content, media-library, cms-theme]
+    idempotency: "backend actions are request-scoped; destructive operations use explicit form submissions rather than blind retries"
+    on_failure: "validation failures render form errors inline; access denials return 403 without mutating state"
+    rules: [USR-R01, USR-R04, USR-R10, TAL-R11, MED-R03, CMS-R10]
+  submission_notify:
+    kind: event
+    producer: tailor-content
+    consumers: ["SMTP email servers"]
+    idempotency: "each accepted submission sends one notification keyed by the submission record uuid"
+    on_failure: "a failed notification does not lose the submission record; the record stays stored for retry or manual resend"
+    rules: [TAL-R08, TAL-R09, TAL-R10, NF04]
+  user_invite:
+    kind: event
+    producer: backend-users
+    consumers: ["SMTP email servers"]
+    idempotency: "invitation emails are keyed by the reset code stored on the user, so resending replaces rather than duplicates"
+    on_failure: "if the mail send fails the user record remains created and the invite can be resent"
+    rules: [USR-R07, USR-R08]
+  marketplace_gateway:
+    kind: http
+    producer: plugins-system
+    consumers: ["October marketplace"]
+    idempotency: "package fetches and update checks are read-only against the gateway; installs are keyed by plugin namespace and version"
+    on_failure: "a missing project key or unreachable gateway leaves installed plugins untouched and reports the update as failed"
+    rules: [PLG-R05, PLG-R08, PLG-R09]
+  record_io:
+    kind: job
+    producer: "backend users"
+    consumers: [tailor-content]
+    idempotency: "import rows are validated per row and reported individually; re-running an import creates a new RecordImport record"
+    on_failure: "a failed import or export is recorded on the job record with per-row results instead of aborting silently"
+    rules: [TAL-R11]
+external:
+  - "visitor clients"
+  - "backend users"
+  - "October marketplace"
+  - "SMTP email servers"
+structure:
+  - "app/: Laravel application core and modules"
+  - "modules/: October core modules (backend, cms, tailor, media, system, editor)"
+  - "plugins/: installable plugin packages"
+  - "themes/: file-based theme directories"

@@ -1,0 +1,366 @@
+stack:
+  core: Rust single binary serving a HTTP REST API
+  storage: LMDB via heed for index data, tasks and settings
+  engine: inverted index with typo tolerance, faceting, ranking rules and vector/embedders support
+  tasks: internal async task queue processing document, settings, index and key mutations
+  auth: master key bootstrap plus scoped API keys and signed tenant tokens for search-only access
+  dumps: binary dump and snapshot export/import
+decisions:
+  D01:
+    decision: Rust core with LMDB storage, single-node first
+    because: constraints infra_allowed lists single-node and infra_forbidden bans multi-node-cluster controls; one binary
+      simplifies self-hosting
+    rejected: distributed cluster-first design
+    accepted_loss: horizontal scale limited to vertical growth
+    revisit_when: cluster edition demands shared-nothing shards
+  D02:
+    decision: Async task queue for every mutation
+    because: index updates, settings changes and document writes enqueue tasks with observable status
+    rejected: synchronous read-modify-write on the index
+    accepted_loss: write visibility delayed until task processing completes
+    revisit_when: real-time update SLAs appear
+  D03:
+    decision: Tenant tokens for search-scoped access
+    because: auth domain issues signed tokens restricting indexes and filters for end-user search
+    rejected: session-based auth only
+    accepted_loss: token issuance and signature management
+    revisit_when: fine-grained per-document ACLs are required
+data_model:
+  ApiKey:
+    fields:
+    - uid
+    - key
+    - actions
+    - indexes
+    - expires_at
+    - description
+    - name
+    relations: []
+  MasterKey:
+    fields:
+    - value
+    relations: []
+  TenantToken:
+    fields:
+    - search_rules
+    - api_key_uid
+    - signature
+    relations:
+    - to: ApiKey
+      kind: many-to-one
+      via: api_key_uid
+  AuthFilter:
+    fields:
+    - key_authorized_indexes
+    - search_rules
+    - allow_index_creation
+    relations:
+    - to: ApiKey
+      kind: one-to-one
+      via: key
+  Document:
+    fields:
+    - id
+    - fields
+    - primary_key
+    relations: []
+  DocumentBatch:
+    fields:
+    - payload
+    - format
+    - primary_key
+    relations:
+    - to: Document
+      kind: one-to-many
+      via: payload
+  DocumentDeletion:
+    fields:
+    - index_uid
+    - document_ids
+    - filter
+    relations:
+    - to: Index
+      kind: many-to-one
+      via: index_uid
+  Dump:
+    fields:
+    - uid
+    - path
+    - version
+    - created_at
+    relations:
+    - to: DumpContents
+      kind: one-to-one
+      via: uid
+  Snapshot:
+    fields:
+    - uid
+    - path
+    - created_at
+    relations: []
+  DumpContents:
+    fields:
+    - indexes
+    - tasks
+    - api_keys
+    - settings
+    relations:
+    - to: Index
+      kind: one-to-many
+      via: indexes
+    - to: Task
+      kind: one-to-many
+      via: tasks
+    - to: ApiKey
+      kind: one-to-many
+      via: api_keys
+  Index:
+    fields:
+    - uid
+    - primary_key
+    - created_at
+    - updated_at
+    relations:
+    - to: IndexSettings
+      kind: one-to-one
+      via: uid
+  IndexSwap:
+    fields:
+    - indexes
+    - rename
+    relations:
+    - to: Index
+      kind: many-to-many
+      via: indexes
+  IndexStats:
+    fields:
+    - number_of_documents
+    - is_indexing
+    - field_distribution
+    relations:
+    - to: Index
+      kind: one-to-one
+      via: uid
+  SearchQuery:
+    fields:
+    - q
+    - filter
+    - sort
+    - facets
+    - attributes_to_search
+    - matching_strategy
+    relations: []
+  SearchResult:
+    fields:
+    - hits
+    - estimated_total_hits
+    - facet_distribution
+    - processing_time_ms
+    relations:
+    - to: SearchHit
+      kind: one-to-many
+      via: hits
+  SearchHit:
+    fields:
+    - id
+    - fields
+    - formatted
+    - ranking_score
+    relations: []
+  FederatedSearch:
+    fields:
+    - queries
+    - federation_options
+    relations:
+    - to: SearchQuery
+      kind: one-to-many
+      via: queries
+  IndexSettings:
+    fields:
+    - displayed_attributes
+    - searchable_attributes
+    - filterable_attributes
+    - sortable_attributes
+    - ranking_rules
+    - synonyms
+    - stop_words
+    - typo_tolerance
+    - distinct_attribute
+    - faceting
+    - pagination
+    - localized_attributes
+    - embedders
+    relations: []
+  Task:
+    fields:
+    - uid
+    - index_uid
+    - kind
+    - status
+    - enqueued_at
+    - started_at
+    - finished_at
+    - error
+    relations:
+    - to: Index
+      kind: many-to-one
+      via: index_uid
+    - to: TaskDetails
+      kind: one-to-one
+      via: uid
+  TaskDetails:
+    fields:
+    - received_documents
+    - indexed_documents
+    - primary_key
+    - updated_at
+    - canceled_by
+    relations: []
+  Batch:
+    fields:
+    - task_ids
+    - kind
+    - index_uid
+    relations:
+    - to: Task
+      kind: many-to-many
+      via: task_ids
+contracts:
+  enqueue-mutation:
+    kind: queue
+    producer: indexes
+    consumers:
+    - tasks
+    idempotency: each mutation returns a task uid; batches group related task uids
+    on_failure: failed tasks carry an error payload; batch siblings may be canceled
+    rules:
+    - TSK-R01
+    - TSK-R02
+    - TSK-R03
+    - TSK-R04
+    - TSK-R05
+    - TSK-R06
+    - TSK-R07
+    - TSK-R08
+    - TSK-R09
+    - TSK-R10
+    - TSK-R11
+    - TSK-R12
+    - TSK-R13
+  update-documents:
+    kind: http
+    producer: indexer-apps
+    consumers:
+    - documents
+    idempotency: document upserts keyed by primary_key; deletions by id or filter
+    rules:
+    - DOC-R01
+    - DOC-R02
+    - DOC-R03
+    - DOC-R04
+    - DOC-R05
+    - DOC-R06
+    - DOC-R07
+    - DOC-R08
+    - DOC-R09
+    - DOC-R10
+    - DOC-R11
+    - DOC-R12
+  search-index:
+    kind: http
+    producer: api-clients
+    consumers:
+    - search
+    idempotency: queries are read-only; federated search merges per-index hits
+    rules:
+    - SRCH-R01
+    - SRCH-R02
+    - SRCH-R03
+    - SRCH-R04
+    - SRCH-R05
+    - SRCH-R06
+    - SRCH-R07
+    - SRCH-R08
+    - SRCH-R09
+    - SRCH-R10
+    - SRCH-R11
+    - SRCH-R12
+    - SRCH-R13
+    - SRCH-R14
+  configure-index:
+    kind: http
+    producer: api-clients
+    consumers:
+    - settings
+    - indexes
+    idempotency: settings updates enqueue tasks like other mutations
+    rules:
+    - SET-R01
+    - SET-R02
+    - SET-R03
+    - SET-R04
+    - SET-R05
+    - SET-R06
+    - SET-R07
+    - SET-R08
+    - SET-R09
+    - SET-R10
+    - SET-R11
+    - SET-R12
+    - SET-R13
+    - SET-R14
+    - IDX-R01
+    - IDX-R02
+    - IDX-R03
+    - IDX-R04
+    - IDX-R05
+    - IDX-R06
+    - IDX-R07
+    - IDX-R08
+    - IDX-R09
+    - IDX-R10
+  import-dump:
+    kind: job
+    producer: dump-file
+    consumers:
+    - dumps
+    idempotency: dump import is versioned; re-import of same dump is detectable
+    on_failure: failed import leaves prior instance data intact; version mismatch rejected
+    rules:
+    - DMP-R01
+    - DMP-R02
+    - DMP-R03
+    - DMP-R04
+    - DMP-R05
+    - DMP-R06
+    - DMP-R07
+    - DMP-R08
+    - DMP-R09
+    - DMP-R10
+  authorize:
+    kind: http
+    producer: api-clients
+    consumers:
+    - auth
+    idempotency: API key actions and index scopes checked per request; tenant token signature verified
+    on_failure: expired or unauthorized keys rejected with 401/403
+    rules:
+    - AUT-R01
+    - AUT-R02
+    - AUT-R03
+    - AUT-R04
+    - AUT-R05
+    - AUT-R06
+    - AUT-R07
+    - AUT-R08
+    - AUT-R09
+    - AUT-R10
+    - AUT-R11
+    - AUT-R12
+external:
+- api-clients
+- indexer-apps
+- dump-file
+structure:
+- spec/
+- dist/ artifacts generated by catalog tooling

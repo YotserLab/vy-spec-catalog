@@ -1,0 +1,203 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Nx/Bun monorepo of Next.js apps (builder, viewer, workflows) with tRPC-style API handlers and Prisma ORM"
+  database: "PostgreSQL 16 via Prisma schema"
+  queue: "Redis (ioredis) plus a durable workflows server for long-running session jobs"
+  storage: "S3-compatible object storage for result files and uploaded media"
+  frontend: "React 19 builder SPA and embeddable chat viewer"
+decisions:
+  D01:
+    decision: "A typebot flow is stored as one versioned JSON document and publishing copies it into an immutable PublicTypebot snapshot"
+    because: "Live respondents must never see half-edited drafts; atomic republish keeps executions consistent (NF03, RUN-R01)"
+    rejected: "Normalizing groups, blocks and edges into relational tables"
+    accepted_loss: "The document is re-parsed on every read and legacy versions need migration-on-read (NF01)"
+    revisit_when: "Flows grow large enough that whole-document rewrites become a write bottleneck"
+  D02:
+    decision: "Chat sessions execute through durable workflow jobs backed by Redis so long pauses (webhook waits, user think time) survive restarts"
+    because: "Sessions suspend on webhook blocks and expire by timeout; durable execution avoids holding request workers open (INT-R05, RUN-R08)"
+    rejected: "Keeping session state only in memory or a single request lifecycle"
+    accepted_loss: "Session state is duplicated across chat session, result and history rows that must be reconciled"
+    revisit_when: "Workflow engine operational cost outweighs session durability needs"
+  D03:
+    decision: "Outbound webhook and HTTP blocks are executed through a DNS-pinned dispatcher with scheme and private-range validation"
+    because: "User-defined URLs are an SSRF vector; validation must survive DNS re-resolution (INT-R02, INT-R04)"
+    rejected: "Plain fetch with a one-time URL string check"
+    accepted_loss: "Some legitimate endpoints behind exotic DNS setups may be rejected"
+    revisit_when: "A supported deployment requires reaching private-network endpoints"
+  D04:
+    decision: "Credential payloads are stored encrypted per workspace or user and decrypted only inside the owning execution context"
+    because: "Integrations need secrets at runtime but they must never leak across tenants (NF02, INT-R06)"
+    rejected: "Storing plaintext credentials or sharing a single workspace key"
+    accepted_loss: "Credential rotation requires re-encryption passes"
+    revisit_when: "A key-management service becomes available in the deployment"
+data_model:
+  Typebot:
+    fields: [id, version, name, icon, groups, events, variables, edges, theme, settings, publicId, customDomain, folderId, workspaceId, spaceId, isArchived, isClosed, whatsAppCredentialsId, riskLevel, resultsTablePreferences, createdAt, updatedAt]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+      - {to: DashboardFolder, kind: many-to-one, via: folderId}
+      - {to: Credentials, kind: many-to-one, via: whatsAppCredentialsId}
+      - {to: Group, kind: one-to-many, via: groups}
+      - {to: Variable, kind: one-to-many, via: variables}
+      - {to: Edge, kind: one-to-many, via: edges}
+      - {to: Event, kind: one-to-many, via: events}
+  Group:
+    fields: [id, title, graphCoordinates, blocks]
+    relations: []
+  Edge:
+    fields: [id, from, to]
+    relations: []
+  Event:
+    fields: [id, type, graphCoordinates, outgoingEdgeId]
+    relations:
+      - {to: Edge, kind: many-to-one, via: outgoingEdgeId}
+  Variable:
+    fields: [id, name, value, isSessionVariable]
+    relations: []
+  DashboardFolder:
+    fields: [id, name, parentFolderId, workspaceId]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+      - {to: DashboardFolder, kind: many-to-one, via: parentFolderId}
+  Webhook:
+    fields: [id, url, method, queryParams, headers, body, typebotId]
+    relations:
+      - {to: Typebot, kind: many-to-one, via: typebotId}
+  Credentials:
+    fields: [id, workspaceId, userId, name, type, data, iv]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+  UploadedFile:
+    fields: [key, workspaceId, typebotId, resultId, fileName]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+      - {to: Typebot, kind: many-to-one, via: typebotId}
+      - {to: Result, kind: many-to-one, via: resultId}
+  RuntimeMediaIdCache:
+    fields: [publicTypebotId, provider, url, mediaId, expiresAt]
+    relations:
+      - {to: PublicTypebot, kind: many-to-one, via: publicTypebotId}
+  PendingWebhook:
+    fields: [room, blockId, nonce, expiresAt]
+    relations: []
+  Condition:
+    fields: [logicalOperator, comparisons]
+    relations:
+      - {to: Comparison, kind: one-to-many, via: comparisons}
+  Comparison:
+    fields: [id, variableId, comparisonOperator, value]
+    relations:
+      - {to: Variable, kind: many-to-one, via: variableId}
+  SetVariableHistoryItem:
+    fields: [resultId, index, variableId, blockId, blockIndex, value]
+    relations:
+      - {to: Result, kind: many-to-one, via: resultId}
+      - {to: Variable, kind: many-to-one, via: variableId}
+  VisitedEdge:
+    fields: [resultId, edgeId, index]
+    relations:
+      - {to: Result, kind: many-to-one, via: resultId}
+      - {to: Edge, kind: many-to-one, via: edgeId}
+  PublicTypebot:
+    fields: [id, typebotId, version, groups, events, variables, edges, theme, settings, lastActivityAt, createdAt, updatedAt]
+    relations:
+      - {to: Typebot, kind: many-to-one, via: typebotId}
+  ChatSession:
+    fields: [id, state, isReplying, createdAt, updatedAt]
+    relations: []
+  Result:
+    fields: [id, typebotId, variables, isCompleted, hasStarted, isArchived, lastChatSessionId, createdAt]
+    relations:
+      - {to: Typebot, kind: many-to-one, via: typebotId}
+      - {to: ChatSession, kind: many-to-one, via: lastChatSessionId}
+      - {to: Answer, kind: one-to-many, via: resultId}
+      - {to: AnswerV2, kind: one-to-many, via: resultId}
+      - {to: Log, kind: one-to-many, via: resultId}
+  Answer:
+    fields: [resultId, blockId, groupId, variableId, content]
+    relations:
+      - {to: Result, kind: many-to-one, via: resultId}
+      - {to: Variable, kind: many-to-one, via: variableId}
+  AnswerV2:
+    fields: [id, resultId, blockId, content, attachedFileUrls]
+    relations:
+      - {to: Result, kind: many-to-one, via: resultId}
+  Log:
+    fields: [id, resultId, status, context, description, details]
+    relations:
+      - {to: Result, kind: many-to-one, via: resultId}
+  Workspace:
+    fields: [id, name, icon, plan, stripeId, customChatsLimit, customSeatsLimit, chatsHardLimit, isQuarantined, isSuspended, isPastDue, isVerified, additionalChatsIndex, additionalStorageIndex]
+    relations:
+      - {to: Typebot, kind: one-to-many, via: workspaceId}
+      - {to: MemberInWorkspace, kind: one-to-many, via: workspaceId}
+  MemberInWorkspace:
+    fields: [userId, workspaceId, role, createdAt]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+  WorkspaceInvitation:
+    fields: [id, email, workspaceId, type]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+  CollaboratorsOnTypebots:
+    fields: [userId, typebotId, type]
+    relations:
+      - {to: Typebot, kind: many-to-one, via: typebotId}
+  Invitation:
+    fields: [email, typebotId, type]
+    relations:
+      - {to: Typebot, kind: many-to-one, via: typebotId}
+  CustomDomain:
+    fields: [name, workspaceId]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+contracts:
+  builder_api:
+    kind: http
+    producer: Typebot Builder
+    consumers: [graph, workspaces]
+    idempotency: "Typebot updates carry updatedAt optimistic checks; stale writes are rejected with a conflict (GPH-R07)"
+    on_failure: "na: synchronous http; validation failures return structured errors to the builder"
+    rules: "Only whitelisted fields are persisted and settings are re-sanitized -> GPH-R08; workspace-scoped credentials and webhooks are stripped on save -> GPH-R09"
+  chat_api:
+    kind: http
+    producer: Typebot Chat Client
+    consumers: [runtime]
+    idempotency: "startChat and continueChat are session-scoped; repeated calls resume the same session or result id"
+    on_failure: "na: synchronous http; expired or unknown sessions are rejected with explicit errors (RUN-R08)"
+    rules: "Live execution always runs the published snapshot resolved by publicId or custom domain -> RUN-R01, RUN-R04; expired sessions are rejected -> RUN-R08"
+  outbound_block_requests:
+    kind: http
+    producer: runtime
+    consumers: [Customer Webhook Endpoint]
+    idempotency: "Each block execution issues a fresh signed request; webhook wait blocks use a nonce-scoped listenForWebhook token (INT-R05)"
+    on_failure: "A failing outbound request records an error log on the result and the flow continues on the configured outgoing edge (INT-R08)"
+    rules: "Outbound URLs are restricted to http/https and private ranges are rejected -> INT-R02; requests are pinned to a validated DNS resolution -> INT-R04"
+  result_export_job:
+    kind: job
+    producer: runtime
+    consumers: [Typebot Builder]
+    idempotency: "Export jobs are keyed per request and re-running produces the same filtered result set"
+    on_failure: "Failed exports surface an error status on the job; result data is never mutated"
+    rules: "Result listings expose only started, non-archived rows -> RUN-R15"
+  webhook_callback:
+    kind: event
+    producer: Customer Webhook Endpoint
+    consumers: [runtime]
+    idempotency: "The listenForWebhook token is nonce-scoped to the session room and expires with the session (INT-R05)"
+    on_failure: "An unmatched or expired callback leaves the session pending until its timeout rejects it (RUN-R08)"
+    rules: "Webhook blocks suspend the session and resume on a signed callback -> INT-R05; media uploads are cached per provider -> INT-R09"
+  result_file_storage:
+    kind: http
+    producer: integrations
+    consumers: [S3-compatible storage]
+    idempotency: "Files are stored under a workspace and typebot scoped key prefix; re-uploads overwrite the same key (INT-R07)"
+    on_failure: "na: storage writes are synchronous; failures abort the upload with an error to the respondent"
+    rules: "File input answers live under a workspace+typebot scoped prefix -> INT-R07"
+external:
+  - Typebot Builder
+  - Typebot Chat Client
+  - Customer Webhook Endpoint
+  - S3-compatible storage
+  - Messaging providers
+structure: "Nx monorepo: apps/builder, apps/viewer, apps/workflows; packages/ holds feature modules (blocks, chat-api, credentials, prisma)"

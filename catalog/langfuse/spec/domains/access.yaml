@@ -1,0 +1,94 @@
+domain: access
+prefix: ACC
+summary: "Organizations, projects, users, memberships, invitations, groups, role assignments and API keys that scope every resource."
+patterns: [rbac-matrix, soft-delete, cache]
+pattern_details:
+  rbac-matrix:
+    roles:
+      actors: [OWNER, ADMIN, MEMBER, VIEWER, AI_GATEWAY]
+      resolver: authorize
+      matrix: [projectRoleAccessRights, organizationRoleAccessRights, systemRoleAccessRights]
+      checkers: [checkAccess, checkProjectAccess, checkOrganizationAccess]
+    evidence: ["web/src/features/rbac/authorize.ts", "web/src/features/rbac/utils/checkAccess.ts", "packages/shared/src/features/rbac/", "packages/shared/src/server/auth/userProjectRoleAuth.ts"]
+    note: "role x scope x action rights resolved through policy sets; direct project role overrides org role, group grants only add access, expired role_assignments excluded"
+  soft-delete:
+    roles:
+      flag: Project.deletedAt
+      purge: ProjectDelete queue
+    evidence: ["packages/shared/prisma/schema.prisma", "worker/src/queues/projectDelete.ts"]
+    note: "deleting a project sets deletedAt; physical removal happens later in an async purge job"
+  cache:
+    roles:
+      cache: evictUserAccessCaches
+      source: role_assignments
+    evidence: ["web/src/features/rbac/server/evictUserAccessCaches.ts"]
+    note: "cached API-key credentials and gateway resolve contexts evicted after committed role or membership changes"
+entities:
+  Organization: [id, name, plan, cloud_config, public_sharing_disabled, verified_domains]
+  Project: [id, org_id, name, retention_days, deleted_at, metadata]
+  User: [id, name, email, admin, feature_flags]
+  OrganizationMembership: [id, org_id, user_id, role]
+  ProjectMembership: [project_id, user_id, role]
+  MembershipInvitation: [id, email, org_id, org_role, project_id, project_role]
+  Group: [id, org_id, display_name, external_id, source]
+  RoleAssignment: [id, owner_id, principal_id, system_role, project_id, org_id, expires_at, tags]
+  ApiKey: [id, public_key, hashed_secret_key, scope, project_id, org_id, user_id, expires_at, last_used_at]
+states:
+  Project: "active -> deleted (deletedAt set) | purged"
+  MembershipInvitation: "pending -> accepted | superseded by re-invite"
+  ApiKey: "active -> expired | deleted"
+  Group: "synced -> renamed -> removed (membership cascades)"
+permissions:
+  org_owner: [manage org settings, members, invitations, org API keys, billing plan, verified domains]
+  org_admin: [manage members, invitations, org projects, org API keys]
+  project_owner: [full control of one project incl. members, API keys, deletion]
+  project_admin: [manage project resources and members, no ownership transfer]
+  project_member: [create and edit traces, prompts, datasets, scores, evals, dashboards]
+  project_viewer: [read-only access to project data]
+  annotator: [claim and complete assigned annotation queue items]
+  api_client: [call public REST API within the scopes of its API key]
+  instrumented_app: [send telemetry via ingestion endpoints with an INGEST-scoped key]
+  worker: [execute background jobs: evals, exports, retention, monitors, deletions]
+rules:
+  ACC-R01: "An organization membership grants one of OWNER, ADMIN, MEMBER or VIEWER and is unique per (orgId, userId)."
+  ACC-R02: "A project membership role overrides the user's org role for that project; the effective role is the highest of direct org/project roles plus non-expired group grants, and groups never lower access."
+  ACC-R03: "Groups (SCIM-synced or manual) grant roles through role_assignments rows bound to the group; group membership cascades when the user leaves the org."
+  ACC-R04: "A membership invitation is unique per (email, orgId), carries an orgRole plus optional projectId/projectRole, and re-inviting updates the pending invitation."
+  ACC-R05: "An API key has scope ORGANIZATION, PROJECT or USER, a unique publicKey (pk-lf-*) and a secret stored only as a hash; the UI shows a masked displaySecretKey."
+  ACC-R06: "API keys can be bound to system roles: INGEST allows traces:create, scores:save, media:create, project:read; SCORES_INGEST allows only scores:save; APPLICATION adds prompts:read and skills:read."
+  ACC-R07: "A role assignment binds a principal (user, apiKey or group) to a system role on an org or project owner with optional expiresAt and tags; it is unique per (ownerId, principalId, roleId)."
+  ACC-R08: "An API key bound to a user is revoked when that user leaves the organization."
+  ACC-R09: "Deleting a project sets deletedAt and enqueues a project-delete job that purges its Postgres and ClickHouse data; org deletion cascades to all projects."
+  ACC-R10: "Organizations support SSO via SsoConfig and SCIM provisioning through /api/public/scim endpoints for Users and Groups."
+  ACC-R11: "An org can set publicSharingDisabled, after which trace/session public flags are ignored for access checks and publishing is rejected."
+  ACC-R12: "Every sensitive admin action writes an AuditLog row with actor (user or apiKey), org/project roles, resource type and id, action, and before/after JSON snapshots."
+  ACC-R13: "Users authenticate through NextAuth with email+password credentials, OAuth providers (Google, GitHub, GitHub Enterprise) or enterprise SSO; a user must sign in with the same provider that created the account."
+  ACC-R14: "Password reset and email sign-in use single-use email verification tokens; resetting consumes the token and sets the new password in one transaction."
+use_cases:
+  ACC-UC01:
+    priority: P1
+    story: Org owner invites a member and assigns project access
+    rules: [ACC-R01, ACC-R02, ACC-R04]
+    acceptance:
+      - "Given an org, when the owner invites user@x.com as MEMBER with project viewer role, then a pending invitation exists unique per email+org"
+      - "Given the invitee accepts, when they open the project, then their effective role is the project role, not the org role"
+  ACC-UC02:
+    priority: P1
+    story: Developer creates a project API key for ingestion
+    rules: [ACC-R05, ACC-R06, ACC-R07]
+    acceptance:
+      - "Given a project, when a member creates an API key with INGEST role, then the key can send traces and scores but cannot read prompts"
+      - "Given the secret, when displayed later, then only the masked displaySecretKey is shown"
+  ACC-UC03:
+    priority: P2
+    story: Admin provisions users via SCIM groups with roles
+    rules: [ACC-R03, ACC-R10]
+    acceptance:
+      - "Given a SCIM-synced group with a role assignment, when a user joins the group, then they gain that role on the org or project"
+      - "Given the user is removed from the org, when memberships are cleaned up, then their group memberships and bound API keys are revoked"
+edge_cases:
+  - "Re-invite same email to same org -> ACC-R04"
+  - "User in two groups with different roles -> ACC-R02"
+  - "Expired role assignment -> ACC-R02, ACC-R07"
+  - "Invitation for an email already invited -> ACC-R04"
+  - "User-bound key after user leaves org -> ACC-R08"

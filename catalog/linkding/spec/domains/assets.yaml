@@ -1,0 +1,88 @@
+domain: assets
+prefix: AS
+summary: "Per-bookmark generated assets: web archive snapshots, local HTML snapshots, uploaded files, favicons and preview images managed as background tasks."
+patterns: [embedded-queue, state-machine, cache, observer]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: Huey
+      backend: SqliteHuey
+      jobs: [_create_web_archive_snapshot_task, _load_favicon_task, _load_preview_image_task, _create_html_snapshot_task, _refresh_metadata_task]
+    evidence: ["bookmarks/services/tasks.py", "bookmarks/settings/base.py"]
+    note: "huey.contrib.djhuey tasks with retry/backoff run asset generation inside the app"
+  state-machine:
+    roles:
+      entity: BookmarkAsset
+      states: [pending, complete, failure]
+    evidence: ["bookmarks/models.py"]
+    note: "STATUS_PENDING -> STATUS_COMPLETE | STATUS_FAILURE on the asset row tracks generation outcome"
+  cache:
+    roles:
+      cache: favicon_loader
+      source: "favicon endpoint responses"
+      key: "sanitized URL filename"
+    evidence: ["bookmarks/services/favicon_loader.py"]
+    note: "favicon files memoized on disk and reused until _is_stale marks them expired"
+  observer:
+    roles:
+      subject: BookmarkAsset
+      listeners: [bookmark_asset_deleted]
+    evidence: ["bookmarks/models.py"]
+    note: "post_delete receiver removes the asset file from disk when the row is deleted"
+entities:
+  BookmarkAsset:
+  - id
+  - bookmark
+  - file
+  - file_size
+  - asset_type (snapshot|upload)
+  - content_type (text/html|application/pdf)
+  - display_name
+  - status (pending|complete|failure)
+  - gzip
+  Bookmark:
+  - web_archive_snapshot_url
+  - favicon_file
+  - preview_image_file
+states:
+  BookmarkAsset: pending -> complete | pending -> failure
+permissions:
+  user:
+  - trigger snapshot creation and upload assets on own bookmarks
+  api_client:
+  - same rights as token owner via API
+rules:
+  AS-R01: A web archive snapshot is requested on bookmark creation and on URL change, only when the user enabled web archive integration and background tasks are not disabled.
+  AS-R02: An existing web archive snapshot is not recreated unless force update is requested (URL change).
+  AS-R03: Web archive snapshot failures (rate limiting, provider errors) are logged and leave web_archive_snapshot_url empty; a fallback archive URL is synthesized from the bookmark date for display.
+  AS-R04: Local HTML snapshots create a pending BookmarkAsset processed by a single locked background task that works through pending assets sequentially.
+  AS-R05: HTML snapshot creation can be disabled per request or globally; uploads of user-provided snapshot files are rejected when asset upload is disabled.
+  AS-R06: Favicons and preview images are downloaded in background tasks only when the corresponding profile flag is enabled and background tasks run.
+  AS-R07: Favicon/preview/snapshot background tasks exit silently when the bookmark no longer exists.
+  AS-R08: Assets are only accessible through bookmark-level authorization; asset download re-checks bookmark read access and returns 404 for missing files.
+  AS-R09: Deleting a bookmark cascades to its assets; deleting an asset removes the stored file from disk.
+  AS-R10: Bulk refresh metadata reloads title/description from the website and regenerates the preview image for owned bookmarks.
+  AS-R11: Imported or missing favicons and previews are scheduled only for bookmarks that lack them.
+use_cases:
+  AS-UC01:
+    priority: P1
+    story: New bookmark triggers background asset generation
+    rules: [AS-R01, AS-R04, AS-R06]
+    acceptance:
+    - Given user enabled web archive integration, when bookmark is created, then a snapshot task is queued
+    - Given snapshots enabled, when bookmark is created, then a pending snapshot asset exists until the worker completes it
+    - Given favicons disabled in profile, when bookmark is created, then no favicon task is queued
+  AS-UC02:
+    priority: P2
+    story: User uploads a custom HTML snapshot for a bookmark
+    rules: [AS-R05, AS-R08]
+    acceptance:
+    - Given asset upload enabled, when a file is uploaded for an owned bookmark, then an asset record is created and downloadable
+    - Given asset upload disabled, when upload is attempted, then the request is forbidden
+  AS-UC03:
+    priority: P3
+    story: Bookmark deletion cleans up generated files
+    rules: [AS-R09]
+    acceptance:
+    - Given a bookmark with preview image and assets, when deleted, then the database rows and stored files are removed
+edge_cases: []

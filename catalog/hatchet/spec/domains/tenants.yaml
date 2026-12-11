@@ -1,0 +1,84 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: tenants
+prefix: TEN
+summary: Tenants, members with role inheritance, invites, API tokens with capabilities and tenant-level entitlements in Hatchet.
+patterns: [repository, rbac-matrix, state-machine]
+pattern_details:
+  repository:
+    roles:
+      store: Repository
+      impls: [TenantRepository, APITokenRepository, TenantInviteRepository, TenantEntitlementRepository, TenantLimitRepository]
+    evidence: ["pkg/repository/repository.go", "pkg/repository/tenant.go", "pkg/repository/api_token.go", "pkg/repository/tenant_invite.go", "pkg/repository/tenant_entitlement.go"]
+    note: "tenant, member, invite, token and entitlement aggregates each have a repository"
+  rbac-matrix:
+    roles:
+      actors: [OWNER, ADMIN, MEMBER, VIEWER]
+      resolver: [Users, Tokens]
+      matrix: [users.yaml, tokens.yaml]
+    evidence: ["internal/permissions/permissions.go", "internal/permissions/users.yaml", "internal/permissions/tokens.yaml", "pkg/enums/enums.gen.go"]
+    note: "REST and token permissions loaded from YAML specs checked against tenant member roles and API token capabilities"
+  state-machine:
+    roles:
+      context: TenantMember
+      states: [invited, active, removed]
+      impls: [TenantInvite, ApiToken]
+    evidence: ["pkg/repository/tenant_invite.go", "pkg/repository/api_token.go"]
+    note: "invites pend then accept/reject/expire; API tokens toggle active/revoked"
+entities:                   # Entity: [fields]
+  Tenant: [tenant_id, name, entitlements, alerting, analytics_opt_out]
+  TenantMember: [user_id, tenant_id, role]
+  TenantInvite: [email, role, status, expires_at, tenant_id]
+  ApiToken: [token_id, tenant_id, capabilities, read_only, next_alert_at]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  TenantMember: "invited -> active -> removed"
+  TenantInvite: "pending -> accepted | rejected | expired"
+  ApiToken: "active -> revoked"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  tenant_owner: [manage_members, manage_invites, manage_tokens, update_tenant, update_entitlements]
+  tenant_admin: [manage_members, manage_invites, manage_tokens, update_tenant]
+  tenant_member: [trigger_runs, manage_own_resources, list_tokens]
+  tenant_viewer: [read_runs, read_metrics, read_workers]
+  unverified_user: [read_own_profile, logout]
+rules:
+  TEN-R01: Every resource is scoped to a tenant; events, runs, workers, tokens and settings are isolated per tenant id.
+  TEN-R02: "Member roles inherit downward: OWNER inherits ADMIN, ADMIN inherits MEMBER, and MEMBER inherits VIEWER."
+  TEN-R03: VIEWER can read runs, metrics and workers but cannot mutate workflows, workers or tenant settings.
+  TEN-R04: MEMBER can trigger, cancel and replay runs and manage workflows, workers, crons, events and filters, but cannot manage members or tokens.
+  TEN-R05: ADMIN can additionally manage members, invites, API tokens, tenant settings and Labs entitlements.
+  TEN-R06: OWNER can do everything an admin can plus invite or promote other owners.
+  TEN-R07: Users who have not verified their email are capped to reading their own profile and logging out regardless of role.
+  TEN-R08: In auth-disabled builds every request resolves to the NOAUTH role, which behaves like MEMBER plus tenant update.
+  TEN-R09: Invites are sent by admins or owners to an email with a role; invitees can accept or reject before expiration.
+  TEN-R10: API tokens carry named capabilities such as all, read-only and worker; a token may call an operation when any held capability grants it.
+  TEN-R11: Tokens stored without capabilities resolve to all, or to read-only when the token was created with the read-only flag.
+  TEN-R12: Some operations are unavailable to every token regardless of capabilities, including listing or creating tokens and changing Labs entitlements.
+  TEN-R13: A tenant may opt out of analytics and configure alerting destinations such as email groups or Slack webhooks.
+  TEN-R14: Tenant entitlements gate Labs features and are updatable only by owner-level permission.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  TEN-UC01:
+    priority: P1
+    story: Owner sets up a tenant with members and roles
+    rules: [TEN-R01, TEN-R02, TEN-R05, TEN-R06]
+    acceptance:
+      - "Given an owner invites a member with the MEMBER role, when the invite is accepted, then the member can trigger and manage runs but not tokens"
+      - "Given a viewer member calls a write endpoint, when authorization runs, then the request is denied"
+  TEN-UC02:
+    priority: P1
+    story: CI system authenticates with a scoped API token
+    rules: [TEN-R10, TEN-R11, TEN-R12]
+    acceptance:
+      - "Given a worker-capability token, when the worker registers and receives tasks, then the calls succeed"
+      - "Given a read-only token calls a mutating operation, when authorization runs, then the request is denied"
+      - "Given any token calls ApiTokenCreate, when authorization runs, then the call is always denied"
+  TEN-UC03:
+    priority: P2
+    story: Unverified user has restricted access
+    rules: [TEN-R07]
+    acceptance:
+      - "Given a user who has not verified email but holds ADMIN role, when they call a member-management endpoint, then the request is denied"
+edge_cases:               # "situation -> TEN-R01" (each one points to a rule)
+- "Token created before capabilities existed -> TEN-R11"
+- "Token attempts to manage other tokens -> TEN-R12"
+- "Unverified admin tries privileged operation -> TEN-R07"
+- "Cross-tenant resource access attempt -> TEN-R01"

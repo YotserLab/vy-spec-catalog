@@ -1,0 +1,106 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP >= 8.4 application managed by Composer, served by Apache/mod_php or php-fpm"
+  database: "MariaDB/MySQL via PDO/mysqli; Doctrine DBAL and migrations for schema"
+  api: "REST endpoints under apis/ plus FHIR R4 routes and dispatch"
+  frontend: "PHP server-rendered templates with jQuery/Bootstrap; optional portal UIs"
+  auth: "OpenEMR ARO/ACO ACL engine plus optional LDAP/OIDC modules"
+  billing: "OmniPay payment abstraction with gateway drivers (Authorize.Net, Stripe, others)"
+  integrations: "HL7 v2 library (aranyasen/hl7), SOAP ext-soap, ext-ldap for directories"
+decisions:
+  D01:
+    decision: "Single PHP codebase serving UI, REST API and FHIR endpoints"
+    because: "upstream is a mature PHP application deployed as one Apache site; constraints.infra_allowed lists apache web server and mariadb/mysql"
+    rejected: "splitting UI, API and billing into separately deployed services"
+    accepted_loss: "tight coupling between presentation and API code paths"
+    revisit_when: "a staged framework migration or service split is adopted upstream"
+  D02:
+    decision: "Authorization via ARO/ACO access control lists evaluated per section and object"
+    because: "practice workflows need per-section and per-object grants beyond simple role flags"
+    rejected: "role-only boolean permission flags"
+    accepted_loss: "ACL evaluation cost on every request and a complex admin matrix UI"
+    revisit_when: "fine-grained ACL evaluation becomes a measurable performance bottleneck"
+  D03:
+    decision: "HL7 v2 and FHIR R4 interfaces for labs, registries and health information exchanges"
+    because: "US healthcare interoperability requires HL7/FHIR exchange with external systems rather than proprietary APIs"
+    rejected: "proprietary-only integration contracts"
+    accepted_loss: "dual-format maintenance for every exchanged message type"
+    revisit_when: "a national API mandate displaces HL7/FHIR usage"
+  D04:
+    decision: "Payment gateways abstracted behind the OmniPay driver layer"
+    because: "practices use different processors and cardholder data must not transit the application"
+    rejected: "hard-coded per-gateway payment integrations"
+    accepted_loss: "only gateways with an OmniPay driver are supported"
+    revisit_when: "a required gateway lacks an OmniPay driver"
+  D05:
+    decision: "Enumerations such as statuses, classes and lists stored in list_options-style tables"
+    because: "each practice customizes workflows without code changes, matching NF02 data-driven configuration"
+    rejected: "hard-coded enum lists in application code"
+    accepted_loss: "weaker referential integrity for configurable list values"
+    revisit_when: "custom lists require strict referential validation"
+data_model:
+  Patient: {fields: [id, uuid, pid, pubpid, fname, mname, lname, DOB, sex, status, providerID, ref_providerID], relations: [{to: Provider, kind: many-to-one, via: providerID}, {to: Provider, kind: many-to-one, via: ref_providerID}]}
+  PatientAddress: {fields: [street, city, state, postal_code, country_code]}
+  InsurancePolicy: {fields: [insurance_data_id, pid, type, payer_id, subscriber_id, copay], relations: [{to: Patient, kind: many-to-one, via: pid}]}
+  Provider: {fields: [id, fname, lname, npi, taxonomy]}
+  Employer: {fields: [id, name]}
+  Encounter: {fields: [id, uuid, encounter, pid, date, reason, facility, facility_id, provider_id, supervisor_id, referring_provider_id, ordering_provider_id, class_code, pos_code, date_end, invoice_refno, parent_encounter_id], relations: [{to: Patient, kind: many-to-one, via: pid}, {to: Provider, kind: many-to-one, via: provider_id}, {to: Encounter, kind: many-to-one, via: parent_encounter_id}]}
+  EncounterNote: {fields: [form_id, pid, encounter, date, note], relations: [{to: Patient, kind: many-to-one, via: pid}, {to: Encounter, kind: many-to-one, via: encounter}]}
+  VitalSigns: {fields: [form_vitals_id, pid, encounter, weight, height, bp], relations: [{to: Patient, kind: many-to-one, via: pid}, {to: Encounter, kind: many-to-one, via: encounter}]}
+  SoapNote: {fields: [form_soap_id, pid, encounter, subjective, objective, assessment, plan], relations: [{to: Patient, kind: many-to-one, via: pid}, {to: Encounter, kind: many-to-one, via: encounter}]}
+  Charge: {fields: [id, pid, encounter, code_type, code, modifier, units, fee, billed, bill_process, payer_id, provider_id], relations: [{to: Patient, kind: many-to-one, via: pid}, {to: Encounter, kind: many-to-one, via: encounter}, {to: Provider, kind: many-to-one, via: provider_id}]}
+  Payment: {fields: [id, pid, dtime, encounter, method, amount1, amount2, posted1, posted2], relations: [{to: Patient, kind: many-to-one, via: pid}, {to: Encounter, kind: many-to-one, via: encounter}]}
+  PaymentSession: {fields: [session_id, payer_id, user_id, patient_id, pay_total, global_amount, payment_type, payment_method, check_date, deposit_date, closed, reference], relations: [{to: Patient, kind: many-to-one, via: patient_id}, {to: User, kind: many-to-one, via: user_id}]}
+  ActivityLine: {fields: [pid, encounter, sequence_no, code, payer_type, pay_amount, adj_amount, account_code, memo, deleted], relations: [{to: Patient, kind: many-to-one, via: pid}, {to: Encounter, kind: many-to-one, via: encounter}]}
+  FeeSchedule: {fields: [insurance_company_id, plan, code, modifier, type, fee, effective_date]}
+  Appointment: {fields: [pc_eid, uuid, pc_pid, pc_aid, pc_catid, pc_title, pc_time, pc_eventDate, pc_endDate, pc_startTime, pc_endTime, pc_duration, pc_apptstatus, pc_recurrtype, pc_recurrspec, pc_recurrfreq, pc_fee, pc_facility], relations: [{to: Patient, kind: many-to-one, via: pc_pid}, {to: AppointmentCategory, kind: many-to-one, via: pc_catid}]}
+  AppointmentCategory: {fields: [pc_catid, name, color, provider]}
+  PatientTracker: {fields: [apptdate, appttime, eid, pid, status, tracker_status], relations: [{to: Patient, kind: many-to-one, via: pid}, {to: Appointment, kind: many-to-one, via: eid}]}
+  User: {fields: [id, uuid, username, fname, lname, authorized, active, facility_id, main_menu_role, patient_menu_role, npi, taxonomy, calendar]}
+  Group: {fields: [id, name, user], relations: [{to: User, kind: many-to-one, via: user}]}
+  AclSection: {fields: [value, order_value, name]}
+  AclObject: {fields: [value, name, section_value], relations: [{to: AclSection, kind: many-to-one, via: section_value}]}
+  Acl: {fields: [user_id, group_id, access_aro_value, access_aco_section_value, access_aco_value, access_mask], relations: [{to: User, kind: many-to-one, via: user_id}, {to: Group, kind: many-to-one, via: group_id}, {to: AclSection, kind: many-to-one, via: access_aco_section_value}, {to: AclObject, kind: many-to-one, via: access_aco_value}]}
+  AccessCategory: {fields: [id, name, value, aco_spec]}
+  ModuleAclSetting: {fields: [user_id, module, setting], relations: [{to: User, kind: many-to-one, via: user_id}]}
+contracts:
+  patient_chart_api:
+    kind: http
+    producer: patients
+    consumers: [encounters, billing, calendar]
+    rules: [PAT-R01, PAT-R03, ENC-R01]
+  fhir_hl7_interop:
+    kind: http
+    producer: encounters
+    consumers: ["FHIR R4 endpoints", "HL7 v2 interfaces", "external registries and labs"]
+    rules: [ENC-R03, ENC-R08]
+  payment_processing:
+    kind: http
+    producer: billing
+    consumers: ["payment gateways (Authorize.Net, Stripe, PayPal via OmniPay)"]
+    rules: [BIL-R02, BIL-R04, BIL-R09]
+  calendar_external_sync:
+    kind: http
+    producer: calendar
+    consumers: ["external calendar providers"]
+    rules: [CAL-R01, CAL-R11]
+  acl_session:
+    kind: http
+    producer: access
+    consumers: [patients, encounters, billing, calendar]
+    rules: [ACL-R01, ACL-R04, ACL-R08]
+external:
+  - "FHIR R4 endpoints"
+  - "HL7 v2 interfaces"
+  - "external registries and labs"
+  - "payment gateways (Authorize.Net, Stripe, PayPal via OmniPay)"
+  - "LDAP/Active Directory identity providers"
+  - "external calendar providers"
+  - "SMTP email server"
+  - "OpenEMR mobile and API clients"
+structure:
+  - "apis/: REST dispatch and FHIR route definitions"
+  - "library/: PHP class libraries (ACL, billing, forms)"
+  - "interface/: HL7 and external exchange code"
+  - "sql/ and db/: schema patches and migrations"
+  - "portal/ and templates/: server-rendered UIs"

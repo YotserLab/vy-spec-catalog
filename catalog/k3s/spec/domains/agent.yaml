@@ -1,0 +1,88 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: agent
+prefix: AGT
+summary: Agent node lifecycle - registration via token and node-password, kubelet API tunneling, OS/kernel setup, node labels and taints, and container runtime configuration.
+patterns: [proxy, observer]
+pattern_details:
+  proxy:
+    roles:
+      proxy: proxy.Proxy
+      real: apiproxy
+    evidence: ["pkg/agent/proxy/apiproxy.go", "pkg/agent/tunnel/tunnel.go"]
+    note: "Proxy interface stands in for direct supervisor/kubelet access; agentTunnel syncs endpointslices into the proxy over websocket tunnels"
+  observer:
+    roles:
+      subject: corev1.SecretInformer
+      listeners: [toolscache.ResourceEventHandlerFuncs]
+    evidence: ["pkg/nodepassword/controller.go", "pkg/agent/tunnel/tunnel.go"]
+    note: "node-password secrets and tunnel endpointslices are watched through informers with event handler funcs"
+entities:
+  AgentNode:
+  - node_name
+  - server_url
+  - token
+  - node_password
+  - labels
+  - taints
+  - disabled_components
+  - os_config
+  NodePasswordSecret:
+  - node_name
+  - password_hash
+  - owner_reference
+  AgentTunnel:
+  - server_endpoint
+  - protocol
+  - kubelet_api_proxy
+states:
+  AgentNode: unregistered -> registered -> ready -> disconnected
+permissions:
+  node_operator: [run_agent, set_node_labels, set_node_taints, disable_components, configure_registries]
+  cluster_operator: [issue_agent_token, approve_node_join]
+rules:
+  AGT-R01: An agent starts with --server URL and a token (flags or K3S_URL/K3S_TOKEN env); without both it cannot join the cluster.
+  AGT-R02: The agent registers as a Kubernetes Node via kubelet; the node name defaults to the hostname and can be overridden with --node-name.
+  AGT-R03: Each agent holds a node password stored server-side as a Secret in kube-system; the server verifies the hash before accepting registration from that node name.
+  AGT-R04: The kubelet API is not exposed on agent nodes; kubelet traffic is proxied through a websocket tunnel to the server control plane.
+  AGT-R05: "Agent startup performs OS setup - cgroup detection and mounts, required sysctls and kernel modules, honoring --protect-kernel-defaults to avoid overriding host settings."
+  AGT-R06: --node-label and --node-taint set Node labels and taints at registration; labels use key=value and taints key=value:effect format.
+  AGT-R07: --disable accepts component names (coredns, servicelb, traefik, local-storage, metrics-server, flannel, kube-proxy, nodelocaldns); disabling networking components degrades pod networking.
+  AGT-R08: Container image pull credentials and registry mirrors come from /etc/rancher/k3s/registries.yaml; the file supports per-registry mirrors, configs and auth entries.
+  AGT-R09: Agent runtime configuration comes from /etc/rancher/k3s/config.yaml.d and /var/lib/rancher/k3s/agent/etc/containerd/config.toml.d template fragments merged at startup.
+  AGT-R10: The default pod network backend is Flannel VXLAN (UDP 8472); --flannel-backend selects wireguard, host-gw, ipsec or none, and external CNI is supported by disabling flannel.
+  AGT-R11: Node-password secrets gain an OwnerReference to their Node; secrets whose Node is deleted are garbage-collected after a minimum orphan age.
+  AGT-R12: Rootless agent mode runs k3s as an unprivileged user on Linux, requires cgroup v2 and user namespaces, and remaps privileged ports through rootlesskit.
+use_cases:
+  AGT-UC01:
+    priority: P1
+    story: Operator joins a worker node to the cluster
+    rules: [AGT-R01, AGT-R02, AGT-R04]
+    acceptance:
+    - "Given K3S_URL and K3S_TOKEN set, when k3s agent starts, then it performs OS setup, registers a Node and proxies kubelet access through the server tunnel"
+    - "Given no server URL or token, when k3s agent starts, then it exits with a configuration error"
+  AGT-UC02:
+    priority: P1
+    story: Operator labels and taints a node and disables optional components
+    rules: [AGT-R06, AGT-R07]
+    acceptance:
+    - "Given --node-label gpu=true --node-taint dedicated=gpu:NoSchedule, when the agent registers, then the Node carries the label and taint"
+    - "Given --disable=servicelb --disable=traefik, when the agent starts, then those add-ons are not deployed on the cluster"
+  AGT-UC03:
+    priority: P2
+    story: Cluster rotates or resets a node password after credential compromise
+    rules: [AGT-R03, AGT-R11]
+    acceptance:
+    - "Given a node-password secret exists for node worker-1, when the node registers with a wrong password, then registration is rejected until the password matches or the secret is reset"
+    - "Given the Node worker-1 is deleted, when the orphan age passes, then the node-password secret is garbage-collected"
+  AGT-UC04:
+    priority: P2
+    story: Operator configures private registry mirrors for image pulls
+    rules: [AGT-R08]
+    acceptance:
+    - "Given a registries.yaml mirror for docker.io, when a pod pulls an image from docker.io, then containerd resolves it through the configured mirror endpoint"
+edge_cases:
+- Agent restarted after node-password secret deleted -> AGT-R03
+- Node name collision with different machine -> AGT-R03
+- kubelet API accessed directly on agent port -> AGT-R04
+- Host kernel sysctl already set differently -> AGT-R05

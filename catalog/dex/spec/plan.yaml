@@ -1,0 +1,173 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "single Go binary exposing OAuth2/OIDC HTTP endpoints and a gRPC admin API"
+  storage: "pluggable storage interface with memory, sqlite3, postgres, mysql, etcd and Kubernetes CRD backends"
+  frontend: "server-rendered login, consent, device and logout pages (no SPA)"
+  connectors: "PasswordConnector, CallbackConnector and SAMLConnector implementations per upstream IdP"
+  crypto: "go-jose/go-webauthn libraries for JWT signing, PKCE and MFA"
+decisions:
+  D01:
+    decision: "Pluggable storage interface with a shared conformance suite over memory, sqlite, postgres, mysql, etcd and Kubernetes CRD backends"
+    because: "NF02 requires every backend to pass the same conformance suite and constraints.infra_allowed permits any of the listed backends"
+    rejected: "A single hard-coded database schema"
+    accepted_loss: "Two SQL ORM stacks are maintained behind a feature flag (A03)"
+    revisit_when: "a new backend cannot provide atomic compare-and-swap updates (STR-R02)"
+  D02:
+    decision: "Upstream IdPs sit behind three connector mechanisms (password, callback, SAML) with per-connector grant-type restrictions"
+    because: "CON-R02 fixes the mechanism registry and constraints.infra_allowed requires federation to external identity providers"
+    rejected: "Bespoke login code paths per upstream provider"
+    accepted_loss: "Connector configuration surface grows with each provider"
+    revisit_when: "a new IdP protocol cannot be expressed by the three mechanisms"
+  D03:
+    decision: "Refresh tokens rotate on use with a bounded reuse interval instead of static long-lived secrets"
+    because: "TOK-R07 limits the replay window; NF01 requires constant-time secret comparison"
+    rejected: "Non-rotating refresh tokens with only absolute expiry"
+    accepted_loss: "Clients must handle invalid_grant by starting a fresh login (TOK-R12)"
+    revisit_when: "rotation semantics break a major relying-party ecosystem"
+  D04:
+    decision: "Browser sessions live in an encrypted cookie carrying id plus secret with absolute and idle expiry"
+    because: "SES-R01 to SES-R03 define the cookie contract; constraints.infra_allowed allows the memory backend so no server-side session store is required"
+    rejected: "A server-side session table as the source of truth"
+    accepted_loss: "Session state is limited to what fits the cookie payload"
+    revisit_when: "session payload requirements exceed practical cookie size"
+data_model:
+  Client:
+    fields: [id, secret, redirect_uris, post_logout_redirect_uris, backchannel_logout_uri, refresh_token_lifetime, trusted_peers, public, name, logo_url, allowed_connectors, mfa_chain, sso_shared_with, client_credentials_claims]
+    relations:
+      - {to: AuthRequest, kind: one-to-many, via: client_id}
+      - {to: AuthCode, kind: one-to-many, via: client_id}
+      - {to: RefreshToken, kind: one-to-many, via: client_id}
+      - {to: RefreshTokenRef, kind: one-to-many, via: client_id}
+      - {to: DeviceRequest, kind: one-to-many, via: client_id}
+      - {to: LogoutState, kind: one-to-many, via: client_id}
+  AuthRequest:
+    fields: [id, client_id, response_types, scopes, redirect_uri, nonce, state, force_approval_prompt, prompt, max_age, auth_time, expiry, logged_in, claims, connector_id, connector_data, pkce, hmac_key, mfa_validated]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+      - {to: Connector, kind: many-to-one, via: connector_id}
+      - {to: AuthSession, kind: many-to-one, via: logged_in}
+  Connector:
+    fields: [id, type, name, resource_version, config, grant_types]
+    relations:
+      - {to: AuthRequest, kind: one-to-many, via: connector_id}
+      - {to: AuthSession, kind: one-to-many, via: connector_id}
+      - {to: UserIdentity, kind: one-to-many, via: connector_id}
+      - {to: OfflineSessions, kind: one-to-many, via: conn_id}
+      - {to: LogoutState, kind: one-to-many, via: connector_id}
+  Password:
+    fields: [email, hash, hash_from_env, username, name, preferred_username, email_verified, user_id, groups]
+    relations:
+      - {to: Connector, kind: many-to-one, via: type}
+  DeviceRequest:
+    fields: [user_code, device_code, client_id, client_secret, scopes, expiry]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+      - {to: DeviceToken, kind: one-to-one, via: device_code}
+  DeviceToken:
+    fields: [device_code, status, token, expiry, last_request_time, poll_interval_seconds, pkce]
+    relations:
+      - {to: DeviceRequest, kind: one-to-one, via: device_code}
+  AuthSession:
+    fields: [id, secret, user_id, connector_id, client_states, connector_data, created_at, last_activity, ip_address, user_agent, absolute_expiry, idle_expiry, logout_state]
+    relations:
+      - {to: Connector, kind: many-to-one, via: connector_id}
+      - {to: UserIdentity, kind: many-to-one, via: user_id}
+      - {to: ClientAuthState, kind: one-to-many, via: client_states}
+      - {to: LogoutState, kind: one-to-one, via: logout_state}
+      - {to: AuthCode, kind: one-to-many, via: session_id}
+      - {to: RefreshTokenRef, kind: one-to-many, via: session_id}
+  ClientAuthState:
+    fields: [authenticated_at, last_activity, last_token_issued_at, via_sso]
+    relations:
+      - {to: AuthSession, kind: many-to-one, via: client_states}
+  LogoutState:
+    fields: [post_logout_redirect_uri, state, client_id, connector_id, connector_state]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+      - {to: Connector, kind: many-to-one, via: connector_id}
+      - {to: AuthSession, kind: many-to-one, via: logout_state}
+  UserIdentity:
+    fields: [user_id, connector_id, claims, consents, mfa_secrets, webauthn_credentials, created_at, last_login, blocked_until]
+    relations:
+      - {to: Connector, kind: many-to-one, via: connector_id}
+      - {to: OfflineSessions, kind: one-to-one, via: user_id}
+  AuthCode:
+    fields: [id, client_id, redirect_uri, nonce, scopes, connector_id, connector_data, claims, expiry, session_id, auth_time, pkce]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+      - {to: Connector, kind: many-to-one, via: connector_id}
+      - {to: AuthSession, kind: many-to-one, via: session_id}
+  RefreshToken:
+    fields: [id, token, obsolete_token, created_at, last_used, client_id, connector_id, connector_data, claims, scopes, nonce]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+      - {to: Connector, kind: many-to-one, via: connector_id}
+      - {to: RefreshToken, kind: many-to-one, via: obsolete_token}
+  RefreshTokenRef:
+    fields: [id, client_id, created_at, last_used, session_id]
+    relations:
+      - {to: Client, kind: many-to-one, via: client_id}
+      - {to: AuthSession, kind: many-to-one, via: session_id}
+  OfflineSessions:
+    fields: [user_id, conn_id, refresh, connector_data]
+    relations:
+      - {to: Connector, kind: many-to-one, via: conn_id}
+      - {to: UserIdentity, kind: many-to-one, via: conn_id}
+  Keys:
+    fields: [signing_key, signing_key_pub, verification_keys, next_rotation]
+contracts:
+  authorize-flow:
+    kind: http
+    producer: clients
+    consumers: [connectors, tokens, sessions]
+    idempotency: "auth requests are single-use and expire; replays fail validation (CLI-R10, TOK-R02)"
+    rules: "Authorization request validation, connector selection, consent and approval -> CLI-R04, CLI-R08, CLI-R10, CLI-R11, SES-R05"
+  connector-verification:
+    kind: http
+    producer: connectors
+    consumers: [sessions, tokens]
+    idempotency: "credential checks are read-only; upstream failures map to retryable or invalid_grant distinctly (CON-R09, CON-R10)"
+    rules: "Connector verifies credentials and refreshes identity claims -> CON-R02, CON-R03, CON-R08, CON-R09, CON-R10, TOK-R11, TOK-R12"
+  token-issuance:
+    kind: http
+    producer: tokens
+    consumers: [clients]
+    idempotency: "authorization codes are single-use; refresh rotation tolerates reuse inside the interval (TOK-R01, TOK-R07)"
+    rules: "Token endpoint grants mint access, ID and refresh tokens -> TOK-R01, TOK-R02, TOK-R03, TOK-R06, TOK-R07, TOK-R13, TOK-R14"
+  device-flow:
+    kind: http
+    producer: device
+    consumers: [clients, tokens]
+    idempotency: "device token completes only once; polling states are idempotent (DEV-R05, DEV-R06)"
+    rules: "RFC 8628 device authorization with polling and slow_down -> DEV-R01, DEV-R04, DEV-R05, DEV-R06"
+  storage-backends:
+    kind: http
+    producer: storage
+    consumers: ["PostgreSQL", "MySQL", "SQLite", "etcd", "Kubernetes API"]
+    idempotency: "updaters use atomic compare-and-swap and may be retried safely (STR-R02)"
+    rules: "Storage contract CRUD, CAS updates, GC and health checks -> STR-R01, STR-R02, STR-R04, STR-R10"
+  backchannel-logout:
+    kind: http
+    producer: sessions
+    consumers: ["relying-party back-channel endpoints"]
+    idempotency: "logout token carries a 2-minute lifetime; delivery is best-effort (SES-R11)"
+    rules: "RP logout posts signed logout tokens to client back-channel URIs -> SES-R08, SES-R09, SES-R11, SES-R15"
+  admin-api:
+    kind: http
+    producer: storage
+    consumers: ["gRPC admin clients"]
+    idempotency: "admin CRUD operations are ordinary storage writes; deletes are idempotent (STR-R11)"
+    rules: "gRPC admin API exposes CRUD over stored entities -> STR-R06, STR-R11"
+external:
+  - upstream identity providers
+  - relying-party back-channel endpoints
+  - PostgreSQL
+  - MySQL
+  - SQLite
+  - etcd
+  - Kubernetes API
+  - gRPC admin clients
+structure:
+  - "server/ HTTP handlers and connector implementations"
+  - "storage/ backend implementations and conformance suite"
+  - "api/v2/ protobuf admin API"

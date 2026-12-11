@@ -1,0 +1,136 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP 8.2+ on Laravel 12 with custom Leantime\\Core bootstrap and ~42 domain modules under app/Domain"
+  data_access: "Core/Db repository layer (raw SQL + query builder) over zp_-prefixed tables; models are plain data structures"
+  database: "MySQL 8 / MariaDB 10.6+ primary store"
+  api: "JSON-RPC surface leantime.rpc.{domain}.{service}.{method} exposing domain service methods"
+  frontend: "server-rendered Blade plus legacy tpl.php templates, HTMX partials and jQuery/Bootstrap JS"
+  jobs_events: "Laravel queue jobs and a string-based event dispatcher (DispatchesEvents trait)"
+decisions:
+  D01:
+    decision: "Business logic lives in domain services and repositories; the same service methods are exposed as the JSON-RPC API"
+    because: "one implementation serves both the UI and API clients, keeping rules single-sourced (A02 focus on service-level behavior)"
+    rejected: "separate API controllers duplicating service logic"
+    accepted_loss: "any public service method is callable via RPC; the @api annotation is not enforced"
+    revisit_when: "upstream enforces explicit API allow-lists"
+  D02:
+    decision: "Canvas-family data shares zp_canvas/zp_canvas_items tables keyed by canvasId and box, and every access resolves the owning project from the canvas type and fails closed"
+    because: "a bare-id read could land on a foreign canvas type or project (NF03, IDA-R02, IDA-R03, IDA-R04)"
+    rejected: "per-canvas-type tables or trusting the caller-supplied project id"
+    accepted_loss: "every canvas read/write pays an extra resolution and authorization step"
+    revisit_when: "canvas types move to dedicated tables"
+  D03:
+    decision: "Effective access combines a global role capability, the user-project relation role and the project psettings visibility"
+    because: "authorization must hold for manager-level bypass, client users and restricted projects alike (NF04, USR-R01, USR-R04, PRJ-R05)"
+    rejected: "a single global permission check or UI-only filtering"
+    accepted_loss: "permission resolution is computed per request across three sources"
+    revisit_when: "a centralized policy engine replaces the layered checks"
+  D04:
+    decision: "Timestamps are stored in UTC while user-facing dates are interpreted in the user's timezone at the boundary"
+    because: "project dates, punch-out work dates and sprint windows must render consistently per user (NF01, PRJ-R08, TSH-R07)"
+    rejected: "storing user-local times or a single display timezone"
+    accepted_loss: "every date boundary needs explicit timezone conversion"
+    revisit_when: "upstream adopts a single canonical timezone model"
+  D05:
+    decision: "Timesheet entries are unique per user, ticket, work date and kind; writes accumulate hours instead of duplicating rows"
+    because: "punch-out and manual edits of the same slot must merge deterministically (TSH-R06, TSH-R05)"
+    rejected: "one row per punch event or allowing duplicate entries"
+    accepted_loss: "historical per-event detail is not retained, only accumulated hours"
+    revisit_when: "audit requirements demand per-event timesheet rows"
+data_model:
+  IdeaBoard:
+    fields: [id, title, projectId, author, type]
+    relations:
+    - {to: Project, kind: many-to-one, via: projectId}
+    - {to: IdeaItem, kind: one-to-many, via: canvasId}
+  IdeaItem:
+    fields: [id, canvasId, box, author, description, status, assumptions, data, conclusion, sortindex, milestoneId, tags]
+    relations:
+    - {to: IdeaBoard, kind: many-to-one, via: canvasId}
+    - {to: Ticket, kind: many-to-one, via: milestoneId}
+  Project:
+    fields: [id, name, details, clientId, type, parent, state, start, end, hourBudget, dollarBudget, psettings, sortIndex, progress]
+    relations:
+    - {to: Project, kind: many-to-one, via: parent}
+    - {to: Project, kind: one-to-many, via: parent}
+    - {to: Client, kind: many-to-one, via: clientId}
+    - {to: ProjectMember, kind: one-to-many, via: projectId}
+    - {to: ProjectRelation, kind: one-to-many, via: projectId}
+    - {to: Ticket, kind: one-to-many, via: projectId}
+    - {to: Sprint, kind: one-to-many, via: projectId}
+    - {to: IdeaBoard, kind: one-to-many, via: projectId}
+  ProjectMember:
+    fields: [userId, projectId, projectRole]
+    relations:
+    - {to: Project, kind: many-to-one, via: projectId}
+    - {to: User, kind: many-to-one, via: userId}
+  Sprint:
+    fields: [id, name, projectId, startDate, endDate, modified]
+    relations:
+    - {to: Project, kind: many-to-one, via: projectId}
+    - {to: Ticket, kind: one-to-many, via: sprint}
+  Ticket:
+    fields: [id, headline, type, description, projectId, editorId, userId, priority, status, date, dateToFinish, timeToFinish, storypoints, planHours, hourRemaining, sprint, milestoneid, dependingTicketId, tags, collaborators, sortIndex, acceptanceCriteria, outcomeImpact, editFrom, editTo, parentHeadline]
+    relations:
+    - {to: Project, kind: many-to-one, via: projectId}
+    - {to: Ticket, kind: many-to-one, via: dependingTicketId}
+    - {to: Ticket, kind: one-to-many, via: dependingTicketId}
+    - {to: Sprint, kind: many-to-one, via: sprint}
+    - {to: TicketStatusLabel, kind: many-to-one, via: status}
+    - {to: Timesheet, kind: one-to-many, via: ticketId}
+    - {to: IdeaItem, kind: one-to-many, via: milestoneId}
+  TicketStatusLabel:
+    fields: [id, projectId, name, statusType, kanbanCol, sortKey]
+    relations:
+    - {to: Project, kind: many-to-one, via: projectId}
+  Timesheet:
+    fields: [id, userId, ticketId, workDate, kind, hours, invEmpl, invComp, paid]
+    relations:
+    - {to: User, kind: many-to-one, via: userId}
+    - {to: Ticket, kind: many-to-one, via: ticketId}
+  PunchClock:
+    fields: [id, userId, punchIn]
+    relations:
+    - {to: User, kind: many-to-one, via: userId}
+  User:
+    fields: [id, firstname, lastname, username, email, role, clientId, status, profileId]
+    relations:
+    - {to: Client, kind: many-to-one, via: clientId}
+    - {to: Project, kind: many-to-many, via: project_relation}
+    - {to: ProjectMember, kind: one-to-many, via: userId}
+    - {to: ProjectRelation, kind: one-to-many, via: userId}
+    - {to: Timesheet, kind: one-to-many, via: userId}
+    - {to: PunchClock, kind: one-to-many, via: userId}
+  Client:
+    fields: [id, name, street, zip, city, state, country, phone, internet, email]
+    relations:
+    - {to: Project, kind: one-to-many, via: clientId}
+    - {to: User, kind: one-to-many, via: clientId}
+  ProjectRelation:
+    fields: [userId, projectId, projectRole]
+    relations:
+    - {to: Project, kind: many-to-one, via: projectId}
+    - {to: User, kind: many-to-one, via: userId}
+contracts:
+  json_rpc_api:
+    kind: http
+    producer: api_clients
+    consumers: [projects, tickets, sprints, timesheets, ideas, users]
+    idempotency: "service methods are invoked per call; writes upsert where the repository defines accumulation, e.g. timesheet slots (TSH-R06)"
+    rules: [TKT-R09, TKT-R02, SPR-R06, TSH-R03, IDA-R03, USR-R02]
+  domain_events:
+    kind: event
+    producer: [projects, tickets, sprints, timesheets, ideas, users]
+    consumers: [event_listeners]
+    idempotency: "events are string-named and dispatched once per triggering action, e.g. member-added only for saved roles (USR-R10)"
+    on_failure: "listener failures are logged and do not roll back the triggering write; archive fires only on transition into archived (PRJ-R02)"
+    rules: [USR-R10, PRJ-R02, TKT-R08]
+  project_duplication:
+    kind: job
+    producer: projects
+    consumers: [tickets, projects]
+    idempotency: "duplicating a project copies tickets, milestones, goals and members with milestone and parent references remapped through an id map (PRJ-R07)"
+    on_failure: "na: duplication runs synchronously inside the service call; failures surface as errors to the caller"
+    rules: [PRJ-R07]
+external: [api_clients, event_listeners, notification_channels, ldap_provider, oidc_provider, smtp_server, s3_file_storage]
+structure: "Laravel app: app/Domain/<Domain>/{Controllers,Hxcontrollers,Services,Repositories,Models,Templates,Listeners}, app/Core (bootstrap, Db, Events, Plugins), routes per domain, config/laravelConfig.php"

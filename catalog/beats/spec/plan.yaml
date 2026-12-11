@@ -1,0 +1,216 @@
+stack:
+  language: Go — single static binary per beat built on the shared libbeat framework
+  config: YAML files with env-var expansion, CLI flag overrides and keystore secrets
+  pipeline: libbeat central queue (in-memory/disk) -> processor chain -> output worker groups with bulk batching and ACK tracking
+  harvesting: prospector file discovery + per-file harvester + registry cursor persisted to disk/SQLite
+  collectors: metricbeat modules and metricsets with autodiscover templates and periodic gathering
+  monitoring: internal HTTP endpoint exposing pipeline, queue and harvester metrics
+decisions:
+  D01:
+    decision: 'One Go codebase: libbeat framework plus per-input beats (filebeat, metricbeat, heartbeat) sharing one pipeline'
+    because: shared queue, retry and ACK machinery avoids duplicating delivery semantics per source type (NF02 keeps inputs
+      running under output outage)
+    rejected: separate daemons per source each reimplementing queueing and retries
+    accepted_loss: one codebase couples release cadence and binary size across beats
+    revisit_when: a source type needs a runtime Go cannot host
+  D02:
+    decision: Registry cursor persisted only after the output acknowledges the batch
+    because: NF01 bounds re-ingested data to unacknowledged batches
+    rejected: persist file position when the event is read
+    accepted_loss: a crash replays the unacked tail of each file
+    revisit_when: an output without ACK semantics becomes primary
+  D03:
+    decision: Bounded central queue decouples collectors from outputs
+    because: NF02 applies backpressure to collectors instead of crashing them when outputs are slow or down
+    rejected: synchronous per-event send from input to output
+    accepted_loss: queue memory/disk is bounded by config and DropIfFull can lose events
+    revisit_when: workloads require strict per-event ordering end to end
+data_model:
+  Module:
+    fields:
+    - name
+    - hosts
+    - period
+    - enabled
+    relations: []
+  MetricSet:
+    fields:
+    - name
+    - period
+    - collector
+    relations: []
+  Event:
+    fields:
+    - module
+    - metricset
+    - service_name
+    - fields
+    - timestamp
+    - content
+    - flags
+    relations:
+    - to: Module
+      kind: many-to-one
+      via: module
+    - to: MetricSet
+      kind: many-to-one
+      via: metricset
+  CollectorConfig:
+    fields:
+    - module_d_files
+    - autodiscover_template
+    relations: []
+  InputConfig:
+    fields:
+    - id
+    - paths
+    - ignore_older
+    - ignore_inactive
+    - harvester_limit
+    - clean_inactive
+    - clean_removed
+    - close_on_state_change
+    - delete_enabled
+    relations:
+    - to: Harvester
+      kind: one-to-many
+      via: paths
+  File:
+    fields:
+    - path
+    - fingerprint
+    - inode
+    - modtime
+    - size
+    relations: []
+  Harvester:
+    fields:
+    - source
+    - offset
+    - parsers
+    - reader
+    relations:
+    - to: File
+      kind: many-to-one
+      via: source
+  RegistryEntry:
+    fields:
+    - key
+    - cursor
+    - in_sync_state
+    - ttl
+    relations:
+    - to: File
+      kind: one-to-one
+      via: key
+  BeatClient:
+    fields:
+    - publish_mode
+    - event_listener
+    - state
+    relations: []
+  PipelineQueue:
+    fields:
+    - type
+    - capacity
+    - events
+    relations: []
+  OutputGroup:
+    fields:
+    - hosts
+    - bulk_size
+    - worker_count
+    - output_name
+    - loadbalance
+    - ssl
+    - auth
+    relations: []
+  BulkRequest:
+    fields:
+    - events
+    - items
+    - ack_count
+    relations:
+    - to: Event
+      kind: one-to-many
+      via: events
+  BeatConfig:
+    fields:
+    - name
+    - output
+    - processors
+    - logging
+    - path_data
+    - path_logs
+    - path_home
+    - shutdown_timeout
+    relations: []
+  BeatInstance:
+    fields:
+    - config
+    - beater
+    - pipeline
+    - state
+    relations:
+    - to: BeatConfig
+      kind: many-to-one
+      via: config
+contracts:
+  ship-events:
+    kind: event
+    producer: pipeline
+    consumers:
+    - elasticsearch
+    - logstash
+    - kafka
+    idempotency: no event idempotency key; loss bounded by ACK-then-persist cursor (NF01)
+    on_failure: bulk send retried with backoff up to max_retries, then dropped and counted
+    rules:
+    - PL-R05
+    - PL-R06
+    - PL-R07
+    - PL-R08
+    - PL-R09
+  publish-to-queue:
+    kind: event
+    producer: harvesting
+    consumers:
+    - pipeline
+    idempotency: events deduplicated only by registry cursor position
+    on_failure: publish blocks or drops per publish_mode; cursor stays at last ACK
+    rules:
+    - PL-R02
+    - PL-R03
+    - PL-R04
+    - HV-R10
+    - HV-R11
+  collect-metrics:
+    kind: job
+    producer: collectors
+    consumers:
+    - pipeline
+    idempotency: periodic metricset runs may overlap; last write wins per timestamp
+    on_failure: failed collection logged and retried on next period; beat keeps running
+    rules:
+    - CO-R01
+    - CO-R02
+    - CO-R05
+    - CO-R08
+  expose-metrics:
+    kind: http
+    producer: runtime
+    consumers:
+    - prometheus
+    idempotency: GET-only monitoring endpoint
+    rules:
+    - RT-R08
+    - RT-R09
+    - PL-R14
+external:
+- elasticsearch
+- logstash
+- kafka
+- prometheus
+structure:
+- spec/
+- dist/ artifacts generated by catalog tooling

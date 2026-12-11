@@ -1,0 +1,121 @@
+domain: inference
+prefix: INF
+summary: Generate, chat and embed endpoints that render prompts, schedule runners, stream NDJSON responses and report timing metrics and unload semantics.
+patterns: [strategy]
+pattern_details:
+  strategy:
+    roles:
+      context: server inference handlers
+      strategy: Renderer
+      impls: [model/renderers per-model renderers, model/parsers per-model parsers]
+    evidence: ["model/renderers/renderer.go", "model/parsers/parsers.go"]
+    note: "chat template renderer and stream parser selected per model through registries"
+entities:
+  Model:
+  - name
+  - digest
+  InferenceRequest:
+  - endpoint
+  - payload
+  GenerateRequest:
+  - model
+  - prompt
+  - system
+  - template
+  - raw
+  - images
+  - options
+  - stream
+  - keep_alive
+  ChatRequest:
+  - model
+  - messages
+  - tools
+  - options
+  - stream
+  - keep_alive
+  InferenceResponse:
+  - model
+  - response
+  - message
+  - done
+  - done_reason
+  - context
+  - metrics
+  Options:
+  - num_ctx
+  - num_predict
+  - temperature
+  - top_p
+  - top_k
+  - seed
+  - repeat_penalty
+  - stop
+states:
+  Model: unloaded -> loading -> loaded -> expired -> unloaded
+  InferenceRequest: received -> scheduled -> generating -> done
+permissions:
+  api_client:
+  - generate
+  - chat
+  - embed
+  - list_running
+rules:
+  INF-R01: Generate accepts prompt, system, raw and images; raw bypasses template rendering and system is prepended as a system message.
+  INF-R02: Chat accepts a message list with roles and optional tool definitions; the chat prompt is rendered through the model's template before being sent to the runner.
+  INF-R03: When the rendered chat prompt exceeds num_ctx, oldest non-system messages are dropped first while always keeping system messages and the latest message.
+  INF-R04: Responses stream newline-delimited JSON by default; setting stream to false returns one final JSON document.
+  INF-R05: Each streamed chunk carries incremental response or message content and the final chunk sets done true plus a done_reason.
+  INF-R06: done_reason is 'stop' when generation ends naturally or on a stop sequence, and 'length' when num_predict or the context limit is reached.
+  INF-R07: keep_alive on a request sets how long the model stays loaded after the response; keep_alive of 0 requests unload once the response completes.
+  INF-R08: Default generation options are temperature 0.8, top_p 0.9, top_k 40, repeat_penalty 1.0, seed -1 and num_predict -1 (unbounded until stop or context end).
+  INF-R09: num_ctx defaults to the server context length configuration, which itself defaults to an automatic VRAM-tier value when unset.
+  INF-R10: "Every response reports timing metrics: total_duration, load_duration, prompt_eval_count/duration and eval_count/duration."
+  INF-R11: Embeddings endpoints return a normalized vector per input and reject vectors containing NaN or infinite values.
+  INF-R12: A request for a model that is not stored locally fails with a model-not-found error unless the name resolves to a pullable registry reference.
+  INF-R13: Options supplied per request override the model's stored parameters, which in turn override the built-in defaults.
+  INF-R14: Format option (e.g. json) constrains output through the model's grammar/structured-output support when the runner provides it.
+  INF-R15: An empty-prompt request with keep_alive acts purely as a load or unload command and returns no generated content.
+use_cases:
+  INF-UC01:
+    priority: P1
+    story: Client streams a text completion
+    rules: [INF-R01, INF-R04, INF-R05, INF-R06, INF-R08, INF-R10]
+    acceptance:
+      - "Given a pulled model, when generate is called with stream default, then NDJSON chunks arrive until a final chunk with done true and done_reason 'stop'"
+      - "Given num_predict 5, when generation exceeds it, then the final chunk reports done_reason 'length'"
+      - "Given stream false, when generate completes, then a single JSON response with full text and metrics is returned"
+  INF-UC02:
+    priority: P1
+    story: Client runs a multi-turn chat with context overflow
+    rules: [INF-R02, INF-R03, INF-R13]
+    acceptance:
+      - "Given messages whose rendered prompt exceeds num_ctx, when chat runs, then oldest non-system messages are dropped and system plus the last message are kept"
+      - "Given model parameter temperature 0.1 and request temperature 0.9, when chat runs, then 0.9 wins"
+  INF-UC03:
+    priority: P1
+    story: Client controls model residency via keep_alive
+    rules: [INF-R07, INF-R15]
+    acceptance:
+      - "Given a loaded model, when a request sets keep_alive 0, then the model is unloaded after the response and ps no longer lists it"
+      - "Given keep_alive '10m', when the request finishes, then the model remains listed with an expires_at about 10 minutes out"
+      - "Given an empty prompt and keep_alive 0, when generate is called, then the model is loaded and immediately unloaded"
+  INF-UC04:
+    priority: P2
+    story: Client obtains embeddings
+    rules: [INF-R11]
+    acceptance:
+      - "Given an embedding-capable model, when embed is called with a prompt, then a unit-normalized vector is returned"
+      - "Given an empty prompt on embed, when called, then only the model load happens and an empty embedding is returned"
+  INF-UC05:
+    priority: P2
+    story: Client requests structured JSON output
+    rules: [INF-R14]
+    acceptance:
+      - "Given format 'json', when generate runs on a capable model, then output is constrained to valid JSON"
+edge_cases:
+- Prompt exceeding context window -> INF-R03
+- num_predict -1 never reaching a stop -> INF-R08
+- keep_alive omitted -> INF-R07, INF-R09
+- Model not pulled -> INF-R12
+- NaN in embedding vector -> INF-R11

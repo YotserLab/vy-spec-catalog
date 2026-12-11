@@ -1,0 +1,94 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: index-management
+prefix: IDX
+summary: "Index lifecycle: creation with shard/replica settings, open/close state, blocks, mappings and aliases, and the fixed shard count that forces rollover or shrink for growth."
+patterns: [state-machine]
+pattern_details:
+  state-machine:
+    roles:
+      context: IndexMetadata.State
+      states: [OPEN, CLOSE]
+      transitions: [MetadataIndexStateService, TransportOpenIndexAction, TransportCloseIndexAction]
+    evidence: ["server/src/main/java/org/opensearch/cluster/metadata/IndexMetadata.java", "server/src/main/java/org/opensearch/cluster/metadata/MetadataIndexStateService.java"]
+    note: "index metadata carries an OPEN/CLOSE state applied through cluster-state update actions"
+entities:
+  Index:
+    - name
+    - number_of_shards
+    - number_of_replicas
+    - state
+    - blocks
+    - aliases
+  IndexSettings:
+    - refresh_interval
+    - max_result_window
+    - number_of_replicas
+    - auto_expand_replicas
+  IndexMapping:
+    - fields
+    - dynamic
+    - meta
+  IndexBlock:
+    - name
+    - kind
+  Alias:
+    - name
+    - index
+    - filter
+    - routing
+states:
+  Index: created -> open | closed
+  IndexMapping: implicit -> explicit -> blocked_by_write_block
+permissions:
+  operator:
+    - create_index
+    - delete_index
+    - open_close_index
+    - update_settings
+    - put_mapping
+    - manage_alias
+    - query_data
+rules:
+  IDX-R01: Creating an index requires a name and a mapping or settings payload; when index.number_of_shards is omitted it defaults to 1 and index.number_of_replicas defaults to 1.
+  IDX-R02: index.number_of_shards is immutable after creation; changing shard count requires rollover, shrink or reindex, and a single index may not exceed 1024 shards.
+  IDX-R03: index.number_of_replicas is dynamic and can be changed at runtime; index.auto_expand_replicas can grow or shrink replicas automatically between bounds when a node joins or leaves.
+  IDX-R04: An index has two states, open and closed; a closed index stays in cluster metadata but blocks all read and write operations on its shards until reopened.
+  IDX-R05: Cluster and index blocks (read, write, read_only, read_only_allow_delete, metadata, search_only) are metadata-level switches that reject matching operations before they reach shards.
+  IDX-R06: The flood-stage disk watermark marks every index on the affected node with the read_only_allow_delete block, which rejects indexing and updates but still permits deletes.
+  IDX-R07: index.refresh_interval controls how often in-memory indexed documents become searchable; the default is 1 second and -1 disables automatic refresh.
+  IDX-R08: Dynamic mapping adds new fields automatically when an unmapped field is first indexed, governed by the index.mapping.dynamic setting; strict dynamic rejects documents containing unmapped fields.
+  IDX-R09: An alias is a named pointer to one or more indices that can carry a filter and routing rules, letting queries span or partition logical names without copying data.
+  IDX-R10: The create index API accepts wait_for_active_shards to control whether the call returns before all shard copies are active, defaulting to 1.
+  IDX-R11: Deleting an index removes its shards, translog and stored documents; when wildcard patterns are used the request requires explicit acknowledgement and matching indices are deleted atomically.
+  IDX-R12: A frozen or search_only index block rejects write and indexing operations respectively while keeping the index visible for reads or search-only workloads.
+use_cases:
+  IDX-UC01:
+    priority: P1
+    story: Operator creates an index with explicit shard and replica layout
+    rules: [IDX-R01, IDX-R02, IDX-R03, IDX-R10]
+    acceptance:
+      - "Given a cluster, when PUT /products is called with number_of_shards 3 and number_of_replicas 1, then the index is created with 3 primaries and 1 replica each and the call waits for active shards"
+      - "Given an existing index, when number_of_shards is changed via settings, then the update is rejected as immutable"
+  IDX-UC02:
+    priority: P1
+    story: Operator freezes writes on a hot index without deleting it
+    rules: [IDX-R04, IDX-R05, IDX-R06]
+    acceptance:
+      - "Given an index exceeding the flood-stage disk watermark, when indexing is attempted, then writes are rejected but deletes still succeed via read_only_allow_delete"
+      - "Given a closed index, when a search or index request arrives, then the request fails with index closed"
+  IDX-UC03:
+    priority: P2
+    story: Operator searches a logical name backed by multiple concrete indices
+    rules: [IDX-R09]
+    acceptance:
+      - "Given indices products-2024 and products-2025, when an alias products points to both with a filter, then a search on products returns merged hits restricted by the alias filter"
+  IDX-UC04:
+    priority: P2
+    story: Operator changes replica count live as nodes join or leave
+    rules: [IDX-R03, IDX-R11]
+    acceptance:
+      - "Given auto_expand_replicas configured, when a node leaves the cluster, then replica count is recomputed within the configured bounds"
+edge_cases:
+  - "Setting number_of_replicas above available nodes leaves replica shards unassigned; cluster health reports yellow, not red -> IDX-R03"
+  - "Deleting by wildcard with no matching index is an error, not a silent success -> IDX-R11"

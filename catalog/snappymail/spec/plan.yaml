@@ -1,0 +1,97 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP web application (RainLoop-derived SnappyMail) serving JSON API endpoints and server-rendered pages"
+  frontend: "vanilla JavaScript SPA bundled with Rollup/gulp"
+  storage: "file-based storage backend with optional PDO (MySQL/MariaDB) persistence for accounts, contacts and settings"
+  integrations: "IMAP/SMTP/Sieve/CardDAV plugin drivers; per-domain admin configuration"
+decisions:
+  D01:
+    decision: "Keep mail state on the IMAP server; the app stores only UI state (checkable folders, sort order, draft pointers) locally"
+    because: "Single source of truth for messages is the mailbox; NF01 caches listings by folder etag to stay cheap"
+    rejected: "Mirroring full mailboxes into a local database"
+    accepted_loss: "Every listing hits IMAP unless the etag cache is fresh; no offline mail access"
+    revisit_when: "Offline-first mail reading becomes a requirement"
+  D02:
+    decision: "Pluggable protocol drivers for IMAP, SMTP, Sieve and CardDAV behind capability checks"
+    because: "NF03: features are gated by per-account capabilities, not UI hiding; servers differ widely"
+    rejected: "Hard-coding a single mail stack"
+    accepted_loss: "Capability matrix must be probed per account; unsupported features degrade silently to false"
+    revisit_when: "A protocol needs semantics beyond the current driver contract"
+  D03:
+    decision: "Encrypt additional-account passwords with a key derived from the main account password"
+    because: "NF02: stored credentials must not be recoverable without the main account"
+    rejected: "Storing additional-account passwords in plaintext or a server-wide key"
+    accepted_loss: "Changing the main password invalidates stored additional-account secrets"
+    revisit_when: "A proper secret-management backend is introduced"
+data_model:
+  MainAccount:
+    fields: [email, imap_user, smtp_user, domain, password, sign_me]
+    relations:
+      - {to: Folder, kind: one-to-many, via: account}
+      - {to: AddressBook, kind: one-to-many, via: account}
+      - {to: SieveModule, kind: one-to-many, via: account}
+      - {to: Draft, kind: one-to-many, via: account}
+  Domain:
+    fields: [name, imap_settings, smtp_settings, sieve_settings, whitelist, aliases, disabled]
+    relations:
+      - {to: MainAccount, kind: one-to-many, via: domain}
+  AddressBook:
+    fields: [driver, active, sync_mode, sync_url, sync_user]
+    relations:
+      - {to: MainAccount, kind: many-to-one, via: account}
+  Folder:
+    fields: [name, parent, delimiter, subscribed, checkable, special_use, metadata, acl]
+    relations:
+      - {to: MainAccount, kind: many-to-one, via: account}
+      - {to: Folder, kind: many-to-one, via: parent}
+  Draft:
+    fields: [folder, uid, message_id]
+    relations:
+      - {to: Folder, kind: many-to-one, via: folder}
+  Attachment:
+    fields: [hash, filename, mimetype, size]
+    relations:
+      - {to: Draft, kind: many-to-one, via: message}
+  SieveModule:
+    fields: [name]
+    relations:
+      - {to: MainAccount, kind: many-to-one, via: account}
+contracts:
+  imap_mailbox:
+    kind: event
+    producer: "IMAP server"
+    consumers: [messages, folders]
+    idempotency: "Folder etag hash caching (NF01); uid-based message identity; flag updates are idempotent IMAP STORE ops"
+    on_failure: "Listing failures surface per-request errors; cached etag data is served only when unchanged (NF01)"
+    rules: [MSG-R01, MSG-R07, MSG-R13, FLD-R10, FLD-R09]
+  smtp_send:
+    kind: job
+    producer: messages
+    consumers: ["SMTP server"]
+    idempotency: "Each send composes a fresh MIME message; retries target the configured Sent folder (MSG-R04)"
+    on_failure: "SMTP auth errors surface as auth error, other failures as generic send error; draft stays saved (MSG-R03, MSG-R06)"
+    rules: [MSG-R03, MSG-R04, MSG-R05, MSG-R10]
+  sieve_scripts:
+    kind: http
+    producer: sieve
+    consumers: ["Sieve server"]
+    idempotency: "PutScript stores body under script name; single active script pointer (SIE-R04, SIE-R05)"
+    rules: [SIE-R01, SIE-R02, SIE-R04, SIE-R05, SIE-R06]
+  carddav_contacts:
+    kind: http
+    producer: contacts
+    consumers: ["CardDAV server"]
+    idempotency: "Streaming sync with progress reporting; dummy password placeholder preserves stored secret (CBT-R06, CBT-R07)"
+    rules: [CBT-R06, CBT-R07, CBT-R08]
+  admin_domain_config:
+    kind: screen
+    producer: admin
+    consumers: [accounts]
+    idempotency: "Domain create-or-update is a single save endpoint; aliases map extra domains to same settings (ADM-R02, ADM-R03)"
+    rules: [ADM-R01, ADM-R02, ADM-R03, ADM-R08]
+external:
+  - "IMAP server"
+  - "SMTP server"
+  - "Sieve server"
+  - "CardDAV server"
+structure: "snappymail/v/ RainLoop-derived PHP app, plugins/ protocol drivers, public_html/ static assets"

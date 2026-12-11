@@ -1,0 +1,285 @@
+stack:
+  backend: PHP 8.1+ framework (flarum/framework) on Illuminate components, extended via the extender API
+  database: MySQL/MariaDB via Eloquent ORM
+  cache_queue: Illuminate cache and queue contracts; Redis optional
+  realtime: none in core; realtime is delegated to optional extensions
+  frontend: forum JavaScript frontend and admin (out of scope)
+decisions:
+  D01:
+    decision: Store all post kinds in one polymorphic posts table discriminated by a type column
+    because: event posts (lock, sticky, rename, tag, approval) merge into a single timeline and NF01 recomputes counters from
+      the posts table
+    rejected: a dedicated table per post type
+    accepted_loss: type-specific fields live in JSON-ish columns and validation moves to the application layer
+    revisit_when: post-table query performance degrades at scale
+  D02:
+    decision: Ship lock, sticky, flags, suspend and approval as bundled extensions over the core extender API
+    because: keeps core minimal while the spec treats them as product behavior (assumption A02)
+    rejected: hard-coding moderation into the framework core
+    accepted_loss: behavior is split across extension boundaries
+    revisit_when: extension indirection measurably slows moderation paths
+  D03:
+    decision: Resolve permissions as a group-union with an administrator bypass, cached per request, through overridable model
+      policies
+    because: NF02 requires fast cached checks and every ability check flows through policies
+    rejected: per-endpoint ACL lists
+    accepted_loss: cache invalidation must be handled on group changes
+    revisit_when: permission resolution latency becomes measurable
+  D04:
+    decision: Share one throttle window between post creation and content edits
+    because: 'NF03: both paths trigger the same expensive content re-parsing'
+    rejected: independent throttles per action
+    accepted_loss: edit-heavy users consume the same window as posters
+    revisit_when: legitimate editing workflows are throttled
+data_model:
+  Discussion:
+    fields:
+    - id
+    - title
+    - slug
+    - user_id
+    - first_post_id
+    - created_at
+    - last_posted_at
+    - last_posted_user_id
+    - last_post_id
+    - last_post_number
+    - comment_count
+    - participant_count
+    - is_private
+    - is_approved
+    - hidden_at
+    - hidden_user_id
+    - is_locked
+    - is_sticky
+    relations:
+    - to: Post
+      kind: many-to-one
+      via: first_post_id
+    - to: Post
+      kind: many-to-one
+      via: last_post_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+  UserState:
+    fields:
+    - discussion_id
+    - user_id
+    - last_read_post_number
+    - last_read_at
+    - subscription
+    relations:
+    - to: Discussion
+      kind: many-to-one
+      via: discussion_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+  User:
+    fields:
+    - suspended_until
+    - suspend_reason
+    - suspend_message
+  Flag:
+    fields:
+    - post_id
+    - user_id
+    - type
+    - reason
+    - reason_detail
+    - created_at
+    relations:
+    - to: Post
+      kind: many-to-one
+      via: post_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+  EventPost:
+    fields:
+    - type
+    - discussion_id
+    relations:
+    - to: Discussion
+      kind: many-to-one
+      via: discussion_id
+  Notification:
+    fields:
+    - id
+    - user_id
+    - from_user_id
+    - type
+    - subject_id
+    - data
+    - created_at
+    - read_at
+    - deleted_at
+    - is_deleted
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: User
+      kind: many-to-one
+      via: from_user_id
+  NotificationBlueprint:
+    fields:
+    - type
+    - channels
+    - subject
+  UnsubscribeToken:
+    fields:
+    - token
+    - user_id
+    relations:
+    - to: User
+      kind: many-to-one
+      via: user_id
+  Group:
+    fields:
+    - id
+    - name
+    - is_hidden
+  GroupPermission:
+    fields:
+    - group_id
+    - permission
+    relations:
+    - to: Group
+      kind: many-to-one
+      via: group_id
+  PermissionCache:
+    fields:
+    - actor
+    - permissions
+  Post:
+    fields:
+    - id
+    - discussion_id
+    - number
+    - user_id
+    - type
+    - content
+    - is_private
+    - is_approved
+    - edited_at
+    - edited_user_id
+    - hidden_at
+    - hidden_user_id
+    - created_via
+    - ip_address
+    relations:
+    - to: Discussion
+      kind: many-to-one
+      via: discussion_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+    - to: PostType
+      kind: many-to-one
+      via: type
+  PostType:
+    fields:
+    - type
+    - class
+  Tag:
+    fields:
+    - id
+    - name
+    - slug
+    - description
+    - color
+    - icon
+    - icon_image_path
+    - position
+    - parent_id
+    - is_primary
+    - is_restricted
+    - is_hidden
+    - default_sort
+    - discussion_count
+    - last_posted_at
+    - last_posted_discussion_id
+    - last_posted_user_id
+    relations:
+    - to: Tag
+      kind: many-to-one
+      via: parent_id
+    - to: Discussion
+      kind: many-to-one
+      via: last_posted_discussion_id
+  TagState:
+    fields:
+    - tag_id
+    - user_id
+    - marked_as_read_at
+    - is_hidden
+    relations:
+    - to: Tag
+      kind: many-to-one
+      via: tag_id
+    - to: User
+      kind: many-to-one
+      via: user_id
+contracts:
+  post_lifecycle_api:
+    kind: http
+    producer: posts
+    consumers:
+    - discussions
+    idempotency: post numbering is atomic per discussion; deletes are idempotent
+    rules:
+    - POST-R01
+    - POST-R02
+    - DIS-R01
+    - DIS-R08
+    - DIS-R10
+  moderation_actions:
+    kind: http
+    producer: moderation
+    consumers:
+    - posts
+    - notifications
+    - discussions
+    idempotency: lock/sticky/approve toggles are idempotent state changes
+    rules:
+    - MOD-R01
+    - MOD-R03
+    - MOD-R05
+    - MOD-R07
+    - MOD-R08
+  notification_dispatch:
+    kind: job
+    producer: notifications
+    consumers:
+    - Notification email channel
+    idempotency: each notification row is delivered once per channel per user preference
+    on_failure: failed deliveries stay queued/retried by the queue driver; unsubscribe tokens gate email (NTF-R07)
+    rules:
+    - NTF-R01
+    - NTF-R02
+    - NTF-R05
+    - NTF-R06
+    - NTF-R07
+  permission_enforcement:
+    kind: http
+    producer: permissions
+    consumers:
+    - discussions
+    - posts
+    - moderation
+    - tags
+    idempotency: ability checks are pure reads cached per request
+    rules:
+    - PER-R01
+    - PER-R04
+    - PER-R06
+    - PER-R07
+    - PER-R08
+external:
+- Notification email channel
+- SMTP mail server
+- Optional realtime extension
+- Search index driver
+structure: 'na: upstream repository layout is out of scope; the spec describes the product surface only'

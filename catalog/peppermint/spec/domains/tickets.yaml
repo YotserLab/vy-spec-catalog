@@ -1,0 +1,89 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: tickets
+prefix: TKT
+summary: Ticket lifecycle with workflow status, completion flag, priority, type, assignment, comments, files and time tracking.
+patterns: [state-machine, observer]
+pattern_details:
+  state-machine:
+    roles:
+      context: Ticket.status
+      states: [TicketStatus.hold, TicketStatus.needs_support, TicketStatus.in_progress, TicketStatus.in_review, TicketStatus.done]
+    evidence: ["apps/api/src/prisma/schema.prisma", "apps/api/src/controllers/ticket.ts"]
+    note: "TicketStatus enum defines the workflow states; isComplete flag marks completion"
+  observer:
+    roles:
+      subject: Ticket events (created, status_changed, assigned, commented, priority_changed)
+      listeners: [assignedNotification, commentNotification, priorityNotification, statusNotification, sendWebhookNotification]
+    evidence: ["apps/api/src/controllers/ticket.ts", "apps/api/src/lib/notifications/issue/", "apps/api/src/lib/notifications/webhook.ts"]
+    note: "ticket mutations fan out to per-event notification functions and registered webhooks"
+entities:                   # Entity: [fields]
+  Ticket: [id, Number, title, detail, name, email, note, priority, status, type, isComplete, hidden, locked, fromImap, following, createdBy, teamId, userId, clientId, linked]
+  Comment: [id, text, public, reply, replyEmail, edited, editedAt, previous, userId, ticketId]
+  TicketFile: [id, filename, path, mime, encoding, size, ticketId, userId]
+  TimeTracking: [id, title, comment, time, userId, clientId, ticketId]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Ticket: "open -> closed -> open"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  admin: [view, create, update, delete, assign, transfer, comment, hide, lock]
+  agent: [view, create, update, delete, assign, transfer, comment, hide, lock]
+  external_user: [view_own_by_email, create_public]
+  imap_service: [create, comment_reply]
+  webhook_consumer: [na: receives events only, never mutates tickets]
+rules:
+  TKT-R01: Every ticket gets an autoincrement Number used as its human-facing identifier in notifications and messages.
+  TKT-R02: On creation priority defaults to low, type is lowercased and defaults to support, isComplete is false, fromImap is false and detail is stored as a JSON string.
+  TKT-R03: Ticket workflow status is one of hold, needs_support, in_progress, in_review or done, defaulting to needs_support.
+  TKT-R04: Ticket type is one of bug, feature, support, incident, service, maintenance, access or feedback.
+  TKT-R05: isComplete is the open/closed flag; the status/update endpoint sets it from a boolean and is separate from the workflow status enum.
+  TKT-R06: Hidden tickets are excluded from every list and count endpoint; the hidden flag is toggled via a dedicated endpoint.
+  TKT-R07: The locked flag is stored on the ticket via a dedicated endpoint to signal edit restriction.
+  TKT-R08: Updating a ticket notifies followers only when priority or workflow status actually changed values.
+  TKT-R09: Transferring a ticket assigns it to a user (sending assignment email and notification) or clears the assignee when no user is given; it requires issue::transfer.
+  TKT-R10: Transferring a ticket to a client sets clientId, or clears it when no client is given.
+  TKT-R11: A comment stores text with a public flag defaulting to false (internal note) and a reply flag; a public comment on a ticket with an email address emails the customer.
+  TKT-R12: Subscribing adds the user id to the ticket's following array and rejects duplicates; the creator is treated as an implicit follower for notifications.
+  TKT-R13: Status changes, priority changes, comments and assignments create in-app notifications for all followers plus the creator, excluding the acting user.
+  TKT-R14: External users only see tickets whose email matches their account email and that are not hidden.
+  TKT-R15: Deleting a ticket is a hard delete that cascades to its comments and requires issue::delete.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  TKT-UC01:
+    priority: P1
+    story: Agent creates a ticket for a client and assigns it
+    rules: [TKT-R01, TKT-R02, TKT-R09]
+    acceptance:
+      - "Given a create request without priority, when the ticket is saved, then priority is low, type is support, isComplete is false and a Number is assigned"
+      - "Given an assignee, when the ticket is created, then the assignee gets an email and notification"
+  TKT-UC02:
+    priority: P1
+    story: Agent works a ticket through comments and status changes
+    rules: [TKT-R03, TKT-R05, TKT-R11, TKT-R13]
+    acceptance:
+      - "Given an open ticket, when status/update sets isComplete true, then followers and the creator get notifications and status-changed webhooks fire"
+      - "Given a public comment on a ticket with an email, when posted, then the customer receives an email reply"
+      - "Given an internal comment (public false), when posted, then no customer email is sent"
+  TKT-UC03:
+    priority: P1
+    story: External customer views only their own tickets
+    rules: [TKT-R14]
+    acceptance:
+      - "Given tickets from multiple requesters, when an external user lists tickets, then only tickets matching their email and not hidden are returned"
+  TKT-UC04:
+    priority: P2
+    story: Agent triages the queue with hide, lock and assignment
+    rules: [TKT-R06, TKT-R07, TKT-R09, TKT-R10]
+    acceptance:
+      - "Given a noisy ticket, when hidden is set true, then it disappears from open, completed, unassigned and count endpoints"
+      - "Given an unassigned ticket, when transfer runs with no user, then userId is cleared"
+  TKT-UC05:
+    priority: P2
+    story: User subscribes to ticket updates
+    rules: [TKT-R12, TKT-R13]
+    acceptance:
+      - "Given a user not following a ticket, when subscribe runs, then their id is appended to following"
+      - "Given a user already following, when subscribe runs again, then it returns already-following without duplicating"
+edge_cases:
+  - "Status and priority unchanged on update -> no follower notifications -> TKT-R08"
+  - "IMAP reply whose subject lacks a ticket UUID -> INT-R05"
+  - "Ticket deleted -> comments cascade -> TKT-R15"
+  - "Duplicate subscribe -> TKT-R12"

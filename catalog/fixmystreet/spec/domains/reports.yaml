@@ -1,0 +1,77 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: reports
+prefix: REP
+summary: "Street problem reports: creation with location and category, contact routing, email or SMS confirmation, problem state machine, public visibility, updates and user marking fixed or reopened."
+patterns: [state-machine]
+pattern_details:
+  state-machine:
+    roles:
+      context: Problem
+      states: [unconfirmed, confirmed, investigating, planned, in progress, action scheduled, fixed, fixed - user, fixed - council, closed, hidden, partial, duplicate, unable to fix, not responsible, internal referral]
+    evidence: ["perllib/FixMyStreet/DB/Result/Problem.pm", "perllib/FixMyStreet/DB/ResultSet/Problem.pm", "perllib/FixMyStreet/DB/Result/State.pm"]
+    note: "state taxonomy stored in the states table; open/fixed/closed groupings drive visibility and alerts"
+entities:
+  Problem: [id, postcode, latitude, longitude, uprn, bodies_str, bodies_missing, areas, category, subcategory, title, detail, photo, user_id, name, anonymous, non_public, state, confirmed, created, lastupdate, send_state, send_fail_count, send_fail_reason, flagged, cobrand, lang, service, extra]
+  Update: [id, problem_id, user_id, text, state, confirmed, problem_state, mark_fixed, mark_open, anonymous, send_state, external_id]
+  Token: [scope, token, data, created]
+states:
+  Problem: unconfirmed -> confirmed -> investigating | planned | in progress | action scheduled -> fixed | fixed - user | fixed - council | closed -> hidden | partial | duplicate | unable to fix | not responsible | internal referral
+  Update: unconfirmed -> confirmed | hidden
+permissions:
+  public_visitor: [create_report, view_public_problems, comment_on_problem, subscribe_alerts]
+  registered_user: [create_report, comment_on_problem, mark_own_problem_fixed, mark_own_problem_open, view_own_reports]
+  council_user: [comment_as_body, set_problem_state, send_updates_to_council]
+  admin: [edit_any_problem, change_state, resend_problem, moderate]
+rules:
+  REP-R01: A report requires a category that matches at least one contact for the location; reports submitted where no contact matches are rejected with a category error.
+  REP-R02: The report is routed to bodies by storing the matching contact bodies as a comma-separated bodies_str; a single-body override or prefer-if-multiple contact can narrow the list, and bodies with no contact details are recorded in bodies_missing.
+  REP-R03: Categories flagged as non-public force the report to be non_public, and non-public reports are excluded from public listings and alerts.
+  REP-R04: New reports start in state unconfirmed; they become confirmed when the owner confirms via token, when created by a logged-in user on a cobrand that never confirms, or when contributed on behalf of another user, a body or anonymously.
+  REP-R05: Unconfirmed reports can only be confirmed through a token sent by email or SMS; the token payload carries the report data and is consumed on use.
+  REP-R06: States hidden, unconfirmed and partial are never publicly visible; all other states are listed and searchable.
+  REP-R07: A user may mark their own problem fixed, which sets state fixed - user, or reopen it, which sets state confirmed; only the problem owner can reopen.
+  REP-R08: Updates (comments) on a problem are created unconfirmed for the public and confirmed for privileged senders; they carry the problem state at time of writing for external sync.
+  REP-R09: An update may carry mark_fixed or mark_open flags that change the problem state to fixed - user or confirmed respectively, and may carry an explicit problem_state that sets any valid state.
+  REP-R10: Hiding the latest update that marked a problem fixed reverts the problem state back to confirmed.
+  REP-R11: Report title and detail text are cleaned of markup before storage, and report photos are stored as binary data attached to the problem.
+  REP-R12: Report anonymity is controlled per report and per update through may_show_name and contribute-as options; non-public reports always store the reporter anonymously.
+  REP-R13: Every state change by an authorized editor generates a templated update comment on the problem and is recorded in the admin log.
+  REP-R14: Problems store the MapIt area ids covering the location plus an optional UPRN and a JSON geocode payload for later spatial queries.
+  REP-R15: Council updates received through the Open311 servicerequestupdates endpoint or scheduled fetch jobs are stored as confirmed comments carrying the council's external id, deduplicated against updates already on the problem.
+use_cases:
+  REP-UC01:
+    priority: P1
+    story: Visitor reports a street problem and confirms it
+    rules: [REP-R01, REP-R02, REP-R04, REP-R05, REP-R11]
+    acceptance:
+      - "Given a location with contacts for the chosen category, when the visitor submits the report, then the problem is created unconfirmed with bodies_str set to the matching bodies"
+      - "Given an unconfirmed report, when the reporter clicks the emailed token link, then the problem becomes confirmed with a confirmed timestamp"
+      - "Given a category with no matching contact, when the report is submitted, then it is rejected asking for a valid category"
+  REP-UC02:
+    priority: P1
+    story: Reporter tracks the problem and adds updates
+    rules: [REP-R06, REP-R07, REP-R08, REP-R09]
+    acceptance:
+      - "Given a confirmed problem, when the public lists problems, then it appears with its current state and updates"
+      - "Given the problem owner, when they post an update marking it fixed, then the problem state becomes fixed - user"
+      - "Given the problem owner, when they later reopen, then the state returns to confirmed"
+  REP-UC03:
+    priority: P2
+    story: Council user sends and receives updates on a report
+    rules: [REP-R08, REP-R09, REP-R13]
+    acceptance:
+      - "Given a council-linked user, when they post an update with a state, then the update is confirmed and the problem state changes accordingly"
+      - "Given any state change, when it is saved, then a templated update comment is added to the problem timeline"
+  REP-UC04:
+    priority: P2
+    story: Non-public and hidden problems stay out of public view
+    rules: [REP-R03, REP-R06, REP-R10]
+    acceptance:
+      - "Given a report in a non-public category, when it is created, then it is flagged non_public and excluded from listings and alerts"
+      - "Given a hidden or partial problem, when the public browses reports, then it does not appear"
+      - "Given a problem fixed via an update later hidden, when the update is hidden, then the problem reverts to confirmed"
+edge_cases:
+- A report with no matching contact is still saved with bodies_str unset so it can be routed manually later -> REP-R02
+- Reopening is silently ignored for anyone other than the problem owner -> REP-R07
+- bodies_missing records bodies that had categories but lacked contact details, distinct from bodies_str -> REP-R02

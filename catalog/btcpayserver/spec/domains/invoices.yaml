@@ -1,0 +1,164 @@
+domain: invoices
+prefix: INV
+summary: Invoice creation, pricing, payment accounting, watcher-driven lifecycle transitions and manual status marking.
+patterns: [state-machine, observer, strategy, repository, embedded-queue, soft-delete]
+pattern_details:
+  state-machine:
+    roles:
+      entity: Invoice
+      states: [New, Processing, Expired, Invalid, Settled]
+      transitioner: InvoiceWatcher
+    evidence: ["BTCPayServer/HostedServices/InvoiceWatcher.cs", "BTCPayServer.Client/Models/InvoiceData.cs"]
+    note: "InvoiceWatcher recomputes status from recorded payments, expiration and speed policy; merchants may also mark status manually"
+  observer:
+    roles:
+      subject: Invoice
+      listeners: [WebhookTriggerProvider, InvoiceWatcher]
+    evidence: ["BTCPayServer/EventAggregator.cs", "BTCPayServer/Events/InvoiceEvent.cs"]
+    note: "InvoiceEvent, InvoiceDataChangedEvent and InvoiceNeedUpdateEvent are published on the EventAggregator"
+  strategy:
+    roles:
+      context: Invoice
+      strategy: IPaymentMethodHandler
+      impls: [LightningLikePaymentHandler, LNURLPayPaymentHandler]
+    evidence: ["BTCPayServer/Payments/IPaymentMethodHandler.cs", "BTCPayServer/Services/Invoices/PaymentMethodHandlerDictionary.cs"]
+    note: "payment method handlers provide payment details, networks and checkout models per method, resolved via PaymentMethodHandlerDictionary"
+  repository:
+    roles:
+      repository: InvoiceRepository
+      aggregate: InvoiceData
+    evidence: ["BTCPayServer/Services/Invoices/InvoiceRepository.cs"]
+  embedded-queue:
+    roles:
+      runner: EventHostedServiceBase
+      jobs: [InvoiceWatcher, InvoiceEventSaverService, LightningListener]
+    evidence: ["BTCPayServer/HostedServices/EventHostedServiceBase.cs", "BTCPayServer/HostedServices/InvoiceWatcher.cs"]
+    note: "background hosted services consume events and poll payment networks inside the app process"
+  soft-delete:
+    roles:
+      entity: Invoice
+      flag: archived
+    evidence: ["BTCPayServer.Data/Data/InvoiceData.cs"]
+entities:
+  Invoice:
+  - id
+  - store_id
+  - type
+  - status
+  - exception_status
+  - currency
+  - price
+  - tax_included
+  - payment_tolerance
+  - expiration_time
+  - monitoring_expiration
+  - speed_policy
+  - default_payment_method
+  - redirect_automatically
+  - lazy_payment_methods
+  - archived
+  - metadata
+  - payment_methods
+  Payment:
+  - id
+  - invoice_id
+  - payment_method
+  - status
+  - received_amount
+  - invoice_paid_amount_net
+  - invoice_paid_amount_gross
+  - received_time
+states:
+  Invoice: new -> processing | expired | invalid | settled
+  Payment: processing -> settled | unaccounted
+permissions:
+  server_admin:
+  - view_store_invoices
+  store_user:
+  - create_invoice
+  - view_invoice
+  - modify_invoice
+  - manage_invoice_status
+  - refund_invoice
+  - archive_invoice
+  api_client:
+  - create_invoice
+  - view_invoice
+  - modify_invoice
+  - manage_invoice_status
+  - refund_invoice
+  customer:
+  - view_invoice
+  - pay_invoice
+rules:
+  INV-R01: An invoice is either standard with an explicit amount or a top-up without amount whose price is set by its first payment.
+  INV-R02: Invoice price is clamped between zero and a maximum amount and rounded to the currency significant digits; a zero-price standard
+    invoice is rejected unless the store enables zero-amount invoices.
+  INV-R03: Invoice currency defaults to the store default currency, is uppercased and must be a known currency.
+  INV-R04: A new invoice expires at creation time plus the checkout or store expiration window and stops being monitored one monitoring window
+    after expiration.
+  INV-R05: Checkout payment methods restrict which store payment methods appear; a priced or top-up invoice requires at least one active
+    payment method or creation fails.
+  INV-R06: Underpayment is measured against price minus payment tolerance percent; a payment below the tolerance-adjusted minimum leaves the
+    invoice underpaid.
+  INV-R07: A new invoice past its expiration becomes expired; a new invoice whose payments cover the full price becomes processing, marked
+    paid-over when the paid amount exceeds the price.
+  INV-R08: An expired invoice that later receives full payment keeps expired status and gains the paid-late exception instead of processing.
+  INV-R09: Any payment on an unpaid invoice sets the paid-partial exception; a processing invoice that becomes underpaid reverts to new.
+  INV-R10: A processing invoice becomes settled once confirmed payments cover the tolerance-adjusted minimum due; if monitoring expires first
+    it becomes invalid.
+  INV-R11: Payments progress through processing to settled or unaccounted; only settled payments count toward settled totals.
+  INV-R12: Manual mark-complete is allowed from new, processing, expired, invalid or a marked state and forces status settled with exception
+    marked.
+  INV-R13: Manual mark-invalid is allowed from new, processing, expired or a marked state and forces status invalid with exception marked.
+  INV-R14: Refunds are allowed for settled or invalid invoices and for expired invoices carrying a paid exception; a refund creates payout(s)
+    whose variant chooses rate-then, current-rate, fiat, custom amount or overpaid amount.
+  INV-R15: Archiving only hides the invoice from listings and never changes its status or payment accounting.
+use_cases:
+  INV-UC01:
+    priority: P1
+    story: Merchant creates an invoice and customer pays it to settlement
+    rules:
+    - INV-R01
+    - INV-R04
+    - INV-R05
+    - INV-R07
+    - INV-R10
+    - INV-R11
+    acceptance:
+    - "Given a store with an active payment method, when a standard invoice is created, then it starts new with expiration and monitoring windows"
+    - "Given a new invoice, when a payment covering the price confirms, then the invoice becomes processing then settled"
+  INV-UC02:
+    priority: P1
+    story: Unpaid invoice expires and late payment is flagged
+    rules:
+    - INV-R04
+    - INV-R07
+    - INV-R08
+    - INV-R09
+    acceptance:
+    - "Given a new invoice past expiration, when the watcher runs, then it becomes expired"
+    - "Given an expired invoice, when a full payment arrives, then it stays expired with paid-late exception"
+  INV-UC03:
+    priority: P2
+    story: Merchant manually marks invoice status
+    rules:
+    - INV-R12
+    - INV-R13
+    acceptance:
+    - "Given a new invoice, when a user with manage-invoice-status marks it complete, then status is settled with marked exception"
+    - "Given a settled invoice without marked exception, when marking invalid is attempted, then it is rejected"
+  INV-UC04:
+    priority: P2
+    story: Merchant refunds a settled invoice
+    rules:
+    - INV-R14
+    acceptance:
+    - "Given a settled invoice with settled payments, when a refund is requested at current rate, then a pull payment funding the refund is
+      created"
+    - "Given a new invoice, when a refund is requested, then it is rejected as non-refundable"
+edge_cases:
+  - "Underpaid processing invoice whose payment is replaced -> INV-R09"
+  - "Invoice paid over tolerance -> INV-R06, INV-R07"
+  - "Top-up invoice first payment sets price -> INV-R01"
+  - "Processing invoice regresses to new when payment is replaced -> INV-R09"

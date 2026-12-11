@@ -1,0 +1,95 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  framework: "PHP / Symfony monolith with Doctrine ORM and Twig templates"
+  extraction: "Graby content-extraction library for server-side article fetching and cleaning"
+  api: "REST API with OAuth2 bearer tokens plus RSS and OPDS endpoints"
+  async: "optional RabbitMQ or Redis producers for imports and feed fetches, synchronous fallback"
+  storage: "relational DB (MySQL, PostgreSQL or SQLite) plus a filesystem data directory"
+decisions:
+  D01:
+    decision: "Fetch and clean article content server-side through the Graby library at save time"
+    because: "NF01 requires stored entries to be readable offline; fetch failures degrade to a localized error page flagged isNotParsed"
+    rejected: "client-side or on-read fetching of article bodies"
+    accepted_loss: "sites that change markup after save keep stale extracted content until reload"
+    revisit_when: "a second extraction backend or readability fallback is adopted"
+  D02:
+    decision: "Deduplicate entries per user by sha1 hash of the urldecoded URL stored in hashedUrl"
+    because: "NF02 makes URL-variant duplicates collapse while keeping the raw URL canonical"
+    rejected: "exact-string URL comparison or global cross-user dedup"
+    accepted_loss: "two users saving the same article each store their own copy"
+    revisit_when: "shared/team libraries need cross-user deduplication"
+  D03:
+    decision: "Dispatch heavy imports and feed fetches to RabbitMQ or Redis when configured, otherwise run them synchronously"
+    because: "NF04 keeps self-hosted installs working without a broker while letting large imports scale out"
+    rejected: "mandatory queue infrastructure or always-synchronous processing"
+    accepted_loss: "behavior differs between queued and synchronous deployments"
+    revisit_when: "one execution mode becomes the only supported path"
+  D04:
+    decision: "Expose the REST API via OAuth2 bearer tokens and RSS/OPDS via username plus per-user feed token"
+    because: "AC-R03/AC-R07 separate API clients from feed readers while keeping both scoped to the owning user"
+    rejected: "session-cookie auth for API clients or a single shared feed credential"
+    accepted_loss: "feed tokens must be rotated independently of the account password"
+    revisit_when: "a unified token scheme replaces both credential types"
+  D05:
+    decision: "Encrypt per-user site credentials at rest with a key file under the data directory"
+    because: "NF03 protects stored third-party passwords without requiring an external secrets manager"
+    rejected: "plaintext storage or mandatory KMS integration"
+    accepted_loss: "losing the data directory key file makes stored credentials unrecoverable"
+    revisit_when: "deployments standardize on an external secrets backend"
+data_model:
+  User: {fields: [id, username, email, roles, config, siteCredentials], relations: [{to: SiteCredential, kind: one-to-many, via: siteCredentials}, {to: Client, kind: one-to-many, via: clients}, {to: Entry, kind: one-to-many, via: entries}, {to: Annotation, kind: one-to-many, via: annotations}, {to: FeedUrl, kind: one-to-many, via: feeds}]}
+  SiteCredential: {fields: [id, host, username, password, user], relations: [{to: User, kind: many-to-one, via: user}]}
+  Client: {fields: [id, user], relations: [{to: User, kind: many-to-one, via: user}]}
+  Entry: {fields: [id, url, hashedUrl, givenUrl, hashedGivenUrl, originUrl, title, content, isArchived, archivedAt, isStarred, starredAt, isNotParsed, uid, readingTime, domainName, mimetype, language, publishedAt, publishedBy, previewPicture, httpStatus, user], relations: [{to: User, kind: many-to-one, via: user}, {to: Annotation, kind: one-to-many, via: annotations}, {to: Tag, kind: many-to-many, via: tags}]}
+  Annotation: {fields: [id, text, quote, ranges, createdAt, updatedAt, user, entry], relations: [{to: Entry, kind: many-to-one, via: entry}, {to: User, kind: many-to-one, via: user}]}
+  FeedUrl: {fields: [id, title, url, updatedAt, automatic, user, items], relations: [{to: User, kind: many-to-one, via: user}, {to: FeedItem, kind: one-to-many, via: items}]}
+  FeedItem: {fields: [id, url, urlHash, title, image, publishedAt, isTrashed], relations: [{to: FeedUrl, kind: many-to-one, via: feed}]}
+  Tag: {fields: [id, label, slug, entries], relations: [{to: Entry, kind: many-to-many, via: entries}]}
+  TaggingRule: {fields: [id, rule, tags, config], relations: [{to: Tag, kind: many-to-many, via: tags}]}
+  IgnoreOriginUserRule: {fields: [id, rule, config], relations: [{to: User, kind: many-to-one, via: user}]}
+contracts:
+  rest_api_oauth:
+    kind: http
+    producer: access
+    consumers: ["api clients (OAuth2 bearer tokens)"]
+    idempotency: "entry creation dedups by hashedUrl per user; batch creation is capped at 10 URLs per request"
+    rules: [AC-R03, EN-R01, EN-R15, EN-R09, AN-R05, TG-R06, IE-R05]
+  content_fetch:
+    kind: http
+    producer: entries
+    consumers: ["external websites (article content via Graby)"]
+    idempotency: "reload returns HTTP 304 when extracted content is unchanged; refetches replace content atomically"
+    rules: [EN-R02, EN-R07, EN-R12, EN-R13]
+  feed_fetch_job:
+    kind: job
+    producer: feeds
+    consumers: [entries]
+    idempotency: "each fetch dedups staged items by sha256 URL hash and processes at most 10 new items per run"
+    on_failure: "a failed fetch leaves the subscription intact; the next scheduled run retries from the stored feed URL"
+    rules: [FD-R02, FD-R03, FD-R04, FD-R05, FD-R06, FD-R07, FD-R08]
+  import_dispatch:
+    kind: queue
+    producer: import_export
+    consumers: [entries]
+    idempotency: "imported items skip URLs whose hashedUrl already exists for the user, so re-running an import is safe"
+    on_failure: "queued import failures are logged and the file can be re-submitted; synchronous mode surfaces the error directly"
+    rules: [IE-R02, IE-R03, IE-R04]
+  rss_opds_access:
+    kind: http
+    producer: feeds
+    consumers: ["feed readers (RSS/OPDS clients)"]
+    idempotency: "feed endpoints are read-only and scoped by username plus feed token"
+    rules: [AC-R07, AC-R08]
+  export_render:
+    kind: http
+    producer: import_export
+    consumers: ["api clients (OAuth2 bearer tokens)"]
+    idempotency: "exports are generated on demand from current entry state; filenames are sanitized per export content"
+    rules: [IE-R05, IE-R06, IE-R07]
+external:
+  - "api clients (OAuth2 bearer tokens)"
+  - "external websites (article content via Graby)"
+  - "feed readers (RSS/OPDS clients)"
+  - "import file sources (Pocket, Instapaper, Pinboard and other exports)"
+  - "RabbitMQ or Redis queue brokers (optional, NF04)"
+structure: "wallabag/ Symfony app (controllers, services, Graby integration), data/ directory for keys and exports"

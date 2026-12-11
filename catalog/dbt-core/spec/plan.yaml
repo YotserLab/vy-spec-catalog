@@ -1,0 +1,134 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Python CLI (dbt Core) invoked per command: parse, run, test, build, seed, snapshot, docs generate"
+  templating: "Jinja2 for model SQL and YAML rendering"
+  data_processing: "agate for seed/CSV handling"
+  warehouse_access: "dbt-adapters protocol implemented per warehouse (Postgres, Snowflake, BigQuery, etc.)"
+  artifacts: "Versioned JSON schemas written under target/ (manifest.json, run_results.json, catalog.json, sources.json)"
+decisions:
+  D01:
+    decision: "Everything is manifest-first: parse resolves refs, sources and configs into a dependency graph before any execution"
+    because: "NF01 requires repeatable parsing; MAN-R08 and MAN-R09 make depends_on edges and cycle rejection parse-time concerns"
+    rejected: "Interpreting refs at execution time per node"
+    accepted_loss: "Parse cost is paid on every invocation even for narrow selections"
+    revisit_when: "Partial-parse coverage proves insufficient for very large projects"
+  D02:
+    decision: "Warehouse access goes through the dbt-adapters protocol so core never imports a vendor driver"
+    because: "The adapter_maintainer user role and EXE rules require swappable connections, materializations and relation handling"
+    rejected: "Core implementing per-warehouse SQL directly"
+    accepted_loss: "Adapter capability differences leak into core conditionals"
+    revisit_when: "Adapter API churn forces frequent core releases"
+  D03:
+    decision: "Artifacts are versioned JSON contracts written to target/, readable by older dbt versions"
+    because: "NF03 and NF04 make manifest.json, run_results.json, catalog.json and sources.json the integration surface for CI, deferral and docs"
+    rejected: "Binary or undocumented serialization formats"
+    accepted_loss: "Every artifact schema change must maintain backward-compatible readers"
+    revisit_when: "Artifact consumers need streaming or incremental formats"
+  D04:
+    decision: "One selector syntax (name, graph operators, method:value, state:, unions and exclusions) feeds every command"
+    because: "SEL-R01 to SEL-R12 unify selection across run, test, build, retry and docs"
+    rejected: "Per-command selection dialects"
+    accepted_loss: "The selector grammar is dense and hard to extend without breaking parses"
+    revisit_when: "Selector complexity outgrows the current grammar"
+  D05:
+    decision: "Node execution uses a thread pool bounded by the configured threads count with fail-fast and dependency-ordered scheduling"
+    because: "NF02 bounds parallelism; EXE-R02, EXE-R04 and EXE-R07 define ordering, skip propagation and fail-fast"
+    rejected: "Unbounded async execution or one-thread-per-node"
+    accepted_loss: "Parallelism is capped by threads even when the warehouse could take more"
+    revisit_when: "Warehouse-side concurrency limits make thread tuning the bottleneck"
+data_model:
+  Artifact:
+    fields: [name, schema_version, path]
+    relations: []
+  FreshnessResult:
+    fields: [status, max_loaded_at, snapshotted_at, age, criteria]
+    relations: []
+  ExecutionResult:
+    fields: [results, elapsed_time]
+    relations:
+      - {to: NodeResult, kind: one-to-many, via: results}
+  NodeResult:
+    fields: [node, status, timing, thread_id, execution_time, adapter_response, message, failures]
+    relations:
+      - {to: Node, kind: many-to-one, via: node}
+  RunStatus:
+    fields: [success, error, fail, warn, skipped, partial_success, no_op]
+    relations: []
+  BatchResult:
+    fields: [batch_results]
+    relations:
+      - {to: NodeResult, kind: one-to-many, via: batch_results}
+  Project:
+    fields: [name, version, profile, model_paths, macro_paths, seed_paths, snapshot_paths, test_paths]
+    relations: []
+  Node:
+    fields: [unique_id, resource_type, name, package_name, path, raw_code, config, depends_on, refs, sources, metrics, disabled]
+    relations:
+      - {to: Node, kind: many-to-many, via: depends_on}
+      - {to: Source, kind: many-to-many, via: sources}
+      - {to: Node, kind: many-to-many, via: refs}
+  Source:
+    fields: [unique_id, source_name, name, loader, loaded_at_field, freshness, quoting]
+    relations: []
+  Exposure:
+    fields: [unique_id, name, type, owner, depends_on]
+    relations:
+      - {to: Node, kind: many-to-many, via: depends_on}
+  Manifest:
+    fields: [nodes, sources, macros, docs, exposures, metrics, semantic_models, saved_queries, disabled, metadata]
+    relations:
+      - {to: Node, kind: one-to-many, via: nodes}
+      - {to: Source, kind: one-to-many, via: sources}
+      - {to: Exposure, kind: one-to-many, via: exposures}
+  SelectionSpec:
+    fields: [raw_selector, method, value, parents_depth, children_depth, childrens_parents]
+    relations: []
+  NodeSelector:
+    fields: [selected_uids, excluded_uids, indirect_selection]
+    relations:
+      - {to: Node, kind: many-to-many, via: selected_uids}
+  IndirectSelection:
+    fields: [mode]
+    relations: []
+contracts:
+  manifest-parse:
+    kind: job
+    producer: manifest
+    consumers: [selection, execution]
+    idempotency: "Parsing the same project and dependencies yields the same manifest (NF01, MAN-R12)"
+    on_failure: "Parse errors (cycles, bad refs) abort before execution; partial-parse cache is only reused on clean state (MAN-R09, ART-R07)"
+    rules: [MAN-R08, MAN-R09, MAN-R11, MAN-R12]
+  selection-resolution:
+    kind: job
+    producer: selection
+    consumers: [execution]
+    idempotency: "Selection operates on the parsed manifest; unselected nodes are never queued (SEL-R10)"
+    on_failure: "Empty or invalid selectors warn or error per command rather than silently running nothing (SEL-R11)"
+    rules: [SEL-R01, SEL-R05, SEL-R06, SEL-R08, SEL-R10, SEL-R11]
+  warehouse-execution:
+    kind: job
+    producer: execution
+    consumers: [Data Warehouse]
+    idempotency: "Node results record per-node status so retry re-executes only failed nodes (EXE-R06, EXE-R09)"
+    on_failure: "Node errors skip downstream dependents; run fails only when required nodes exhaust retries (EXE-R04, EXE-R05, EXE-R07)"
+    rules: [EXE-R02, EXE-R03, EXE-R04, EXE-R05, EXE-R06, EXE-R07, EXE-R09]
+  artifact-publication:
+    kind: job
+    producer: artifacts
+    consumers: [CI Systems, BI tools consuming catalog.json]
+    idempotency: "Artifacts are rewritten deterministically per run; readers pin schema_version (ART-R06, NF04)"
+    on_failure: "Artifact write failures surface as task errors; catalog/docs require a live warehouse connection (ART-R10)"
+    rules: [ART-R01, ART-R02, ART-R03, ART-R04, ART-R05, ART-R06, ART-R10, ART-R12]
+  dependency-install:
+    kind: job
+    producer: manifest
+    consumers: ["Package Registry (hub.getdbt.com)"]
+    idempotency: "dbt deps installs declared packages before parse; repeated installs converge on packages.yml pins (MAN-R11)"
+    on_failure: "Dependency resolution failure aborts before parsing; no partial manifest is produced"
+    rules: [MAN-R11, MAN-R12]
+external:
+  - Data Warehouse
+  - Package Registry (hub.getdbt.com)
+  - CI Systems
+  - BI tools consuming catalog.json
+structure: "Python package: core/ (manifest, parsing, selection), task/ (run, test, seed, snapshot, docs), adapters/, clients/; target/ artifacts"

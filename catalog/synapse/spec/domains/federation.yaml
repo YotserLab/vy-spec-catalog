@@ -1,0 +1,93 @@
+domain: federation
+prefix: FE
+summary: Server-to-server transport - X-Matrix request signing and key verification, /send transactions carrying PDUs and EDUs, per-destination send queues with retries, backfill and outlier handling.
+entities:
+  FederationTransaction:
+  - origin
+  - pdus
+  - edus
+  - signatures
+  ServerKey:
+  - server_name
+  - key_id
+  - verify_key
+  - valid_until
+  SendQueue:
+  - destination
+  - pending_pdus
+  - pending_edus
+  - retry_interval
+  BackfillRequest:
+  - room_id
+  - from_token
+  - limit
+  - min_depth
+states:
+  SendQueue: idle -> sending -> retrying -> idle
+permissions:
+  remote_server:
+  - send_signed_transactions
+  - query_keys_and_state
+  - serve_backfill
+  user:
+  - trigger_federation_via_local_actions
+  admin:
+  - configure_domain_whitelist
+  - configure_transport
+rules:
+  FE-R01: Every federation request is authenticated by an X-Matrix authorization header whose signature covers the method, URI, origin, destination and canonical JSON body, verified against the origin server's published keys.
+  FE-R02: When the signature includes a destination it must equal the receiving server name, otherwise the request is rejected as unauthorized.
+  FE-R03: If a federation domain whitelist is configured, requests from origins not on the list are denied before signature checks complete.
+  FE-R04: A /send transaction batches PDUs and EDUs and the entire transaction JSON is signed as a whole by the sending server.
+  FE-R05: A received PDU is rejected when it lists more than 20 prev_events or more than 10 auth_events.
+  FE-R06: An event already known locally is ignored on redelivery unless it was previously stored as an outlier, in which case it is de-outliered and processed.
+  FE-R07: PDUs for rooms the receiving server is not a member of are dropped, except leave events that rescind an invite addressed to a local user.
+  FE-R08: When a received PDU references unknown prev events, the server requests them via backfill from the sending server, bounded by the room's minimum known depth.
+  FE-R09: A PDU that fails authorization only because dependencies cannot be fetched is kept as an outlier rather than rejected outright.
+  FE-R10: Outgoing room events are queued per destination server and packed into transactions of at most 50 PDUs plus EDUs, with reserved slots for receipts and device updates.
+  FE-R11: Failed sends to a destination retry with exponential backoff recorded per destination; destinations in backoff are skipped until their retry time.
+  FE-R12: Read receipts, presence updates, to-device messages and device list updates travel as EDUs inside the same per-destination transaction stream as PDUs.
+  FE-R13: Server signing keys are published through a well-known key endpoint and rotated over time; receivers fetch and cache the origin's keys to verify signatures.
+  FE-R14: Remote membership changes (join, invite, knock) received via federation go through the same authorization rules as local ones after any missing state is fetched.
+  FE-R15: Third-party signed invites are verified against the configured identity server before the invited membership is honored.
+use_cases:
+  FE-UC01:
+    priority: P1
+    story: Receive a signed transaction with room events
+    rules: [FE-R01, FE-R02, FE-R04, FE-R05]
+    acceptance:
+    - "Given a valid X-Matrix signature from a known origin, when a /send transaction arrives, then each PDU is authenticated and processed"
+    - "Given a signature whose destination mismatches, when the request arrives, then it is rejected 401"
+  FE-UC02:
+    priority: P1
+    story: Fan out a local event to all remote member servers
+    rules: [FE-R10, FE-R12]
+    acceptance:
+    - "Given a new room event, when the send queue runs, then up to 50 PDUs and pending EDUs are packed per destination transaction"
+  FE-UC03:
+    priority: P2
+    story: Backfill missing history for a received event
+    rules: [FE-R08, FE-R09]
+    acceptance:
+    - "Given a PDU with unknown prev_events, when processed, then a backfill request is sent to the origin bounded by min_depth"
+    - "Given dependencies still unavailable, when auth fails, then the event is stored as outlier not rejected"
+  FE-UC04:
+    priority: P2
+    story: Retry delivery to an unreachable server
+    rules: [FE-R11, FE-R10]
+    acceptance:
+    - "Given a failed transaction send, when backoff elapses, then the destination queue retries the pending PDUs and EDUs"
+  FE-UC05:
+    priority: P1
+    story: Reject a forged federation request
+    rules: [FE-R01, FE-R03]
+    acceptance:
+    - "Given a request with an invalid signature, when received, then it is rejected before any event processing"
+    - "Given an origin outside the whitelist, when configured, then the request is denied"
+edge_cases:
+- "PDU with 25 prev_events -> FE-R05"
+- "Redelivery of already persisted event -> FE-R06"
+- "PDU for a room we already left -> FE-R07"
+- "Origin server keys rotated mid-session -> FE-R13"
+- "Destination in retry backoff -> FE-R11"
+- "Transaction exceeding EDU batch limits -> FE-R10"

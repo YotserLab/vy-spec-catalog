@@ -1,0 +1,143 @@
+domain: flows
+prefix: FLW
+summary: Flow definitions with ordered steps, folders, publish lifecycle, execution intervals and cloud quota gating.
+patterns: [state-machine, composite, soft-delete]
+pattern_details:
+  state-machine:
+    roles:
+      subject: Flow
+      states: [draft, published, paused]
+      guards: [throwIfHavingIncompleteSteps, throwIfHavingLessThanTwoSteps, publishedAt, active]
+    evidence: ["packages/backend/src/models/flow.js"]
+    note: "status derived from active + cloud pause; publish sets publishedAt, registers trigger hooks and repeatable jobs"
+  composite:
+    roles:
+      composite: Step
+      children: childrenSteps
+      node: [parentStepId, structuralType]
+      leaves: leaf action/trigger steps
+    evidence: ["packages/backend/src/models/step.js"]
+    note: "steps form a tree via parentStepId; branch/paths structuralType steps own children"
+  soft-delete:
+    roles:
+      subjects: [Flow]
+      flag: deleted_at
+      filter: ExtendedQueryBuilder
+    evidence: ["packages/backend/src/models/query-builder.js", "packages/backend/src/models/flow.js"]
+entities:
+  Flow:
+  - id
+  - name
+  - user_id
+  - folder_id
+  - remote_webhook_id
+  - active
+  - execution_interval
+  - published_at
+  - deleted_at
+  - created_at
+  - updated_at
+  Step:
+  - id
+  - flow_id
+  - key
+  - name
+  - app_key
+  - type
+  - structural_type
+  - parent_step_id
+  - branch_conditions
+  - connection_id
+  - status
+  - position
+  - parameters
+  - webhook_path
+  - deleted_at
+  Folder:
+  - id
+  - name
+  - user_id
+states:
+  Flow: draft -> published -> paused -> published | deleted
+  Step: incomplete -> completed
+permissions:
+  automation_builder:
+  - create_flow
+  - update_flow
+  - delete_flow
+  - publish_flow
+  - unpublish_flow
+  - create_folder
+  - assign_folder
+  admin:
+  - manage_all_flows
+rules:
+  FLW-R01: A flow requires a name and belongs to a user; a new flow is created with an initial trigger step at position 1 and an action step at position 2.
+  FLW-R02: Publishing or activating a flow is rejected while any step has status incomplete, and a flow must keep at least one trigger and one action step.
+  FLW-R03: Steps are ordered by position within a flow, inserting a step after another shifts the positions of all following steps.
+  FLW-R04: A step is either type action or trigger, has structural type single, paths or branch, and a branch step requires at least one branch condition.
+  FLW-R05: A step may only be a child of a parent step whose structural type is branch or paths.
+  FLW-R06: A flow's execution interval is one of 1, 2, 5, 10, 15, 30 or 60 minutes with default 15; without a valid license it is forced to 15 minutes.
+  FLW-R07: Publishing a non-webhook flow registers a repeatable background job keyed by the flow id using the trigger's own interval when defined, otherwise the flow execution interval as a cron pattern.
+  FLW-R08: Unpublishing a polling or scheduler flow removes its repeatable job, while webhook triggers call registerHook on publish and unregisterHook on unpublish.
+  FLW-R09: Publishing sets published_at, and the derived status is draft when inactive, paused when the owner cannot run flows, otherwise published.
+  FLW-R10: A flow may be assigned to a folder owned by the same user, or to no folder.
+  FLW-R11: Flows, steps and folders are soft-deleted via deleted_at rather than removed.
+  FLW-R12: In cloud mode a non-test run is blocked when the owner is in trial-expired state without an active subscription inside plan quota.
+  FLW-R13: Flow listing filters by name substring, published or draft status, folder including the no-folder case, and owner, ordered by active descending then updated_at descending.
+  FLW-R14: A flow can be exported and imported as JSON carrying its steps and configuration.
+use_cases:
+  FLW-UC01:
+    priority: P1
+    story: Builder creates a flow and publishes it
+    rules:
+    - FLW-R01
+    - FLW-R02
+    - FLW-R07
+    - FLW-R09
+    acceptance:
+    - Given a new flow, when it is created, then it contains a trigger step at position 1 and an action step at position 2 in draft status
+    - Given a flow with an incomplete step, when the builder tries to publish, then validation rejects with incomplete steps
+    - Given a complete polling flow, when the builder publishes it, then a repeatable job keyed by the flow id is registered
+  FLW-UC02:
+    priority: P1
+    story: Builder organizes flows into folders
+    rules:
+    - FLW-R10
+    - FLW-R11
+    acceptance:
+    - Given two folders owned by the builder, when a flow is assigned to one, then the folder reference is stored
+    - Given a folder owned by another user, when the builder assigns it, then the lookup fails
+  FLW-UC03:
+    priority: P2
+    story: Builder edits step order and structure
+    rules:
+    - FLW-R03
+    - FLW-R04
+    - FLW-R05
+    acceptance:
+    - Given steps at positions 2 and 3, when a step is inserted after position 2, then the old steps shift to positions 3 and 4
+    - Given a branch step without conditions, when it is saved, then validation rejects it
+    - Given a single-type parent, when a step tries to attach under it, then validation rejects the parent structural type
+  FLW-UC04:
+    priority: P2
+    story: Builder configures how often a flow runs
+    rules:
+    - FLW-R06
+    - FLW-R07
+    acceptance:
+    - Given a valid license, when the builder sets interval 5, then the flow schedules every 5 minutes
+    - Given no valid license, when the builder sets interval 1, then the stored interval is forced to 15
+  FLW-UC05:
+    priority: P3
+    story: Builder unpublishes a flow to stop scheduled runs
+    rules:
+    - FLW-R08
+    - FLW-R09
+    acceptance:
+    - Given a published polling flow, when the builder unpublishes it, then its repeatable job is removed and status becomes draft
+    - Given a published webhook flow, when the builder unpublishes it, then the remote hook is unregistered
+edge_cases:
+- Activating an already-active flow is a no-op that skips hook registration -> FLW-R08
+- Deleting a user cascades soft-deleted flows and folders -> FLW-R11
+- A trigger's own getInterval overrides the flow-level execution interval -> FLW-R07

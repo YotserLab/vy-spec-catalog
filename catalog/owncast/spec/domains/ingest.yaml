@@ -1,0 +1,69 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+domain: ingest
+prefix: ING
+summary: RTMP ingest authentication, single-broadcaster enforcement and the online/offline stream lifecycle.
+patterns: [observer]
+pattern_details:
+  observer:
+    roles:
+      subject: services/stream Service (StreamConnected/StreamDisconnected)
+      listeners: [webhooks.Service, chat.Service system actions, activitypub outbox pings]
+    evidence: ["services/stream/stream.go", "services/webhooks/stream.go", "services/activitypub/outbox/outbox.go"]
+    note: "stream online/offline transitions synchronously notify webhooks, chat and federation subscribers"
+entities:
+  StreamKey: [key, comment]
+  CurrentBroadcast: [output_settings, latency_level]
+  StreamStatus: [online, last_connect_time, last_disconnect_time, stream_title, viewer_count, session_max_viewer_count, overall_max_viewer_count]
+states:
+  StreamStatus: "offline -> live -> offline"
+permissions:
+  broadcaster: [publish_rtmp]
+  admin: [manage_stream_keys, set_stream_title, disconnect_broadcaster]
+rules:
+  ING-R01: Inbound RTMP publishing is only accepted on the /live/ path and the trailing segment must constant-time match a configured stream key or the temporary CLI override key.
+  ING-R02: Only one broadcaster may be connected at a time; a second authenticated RTMP connection is closed immediately without taking over the existing stream.
+  ING-R03: At startup, if no stream key is configured and no temporary key was provided, streaming ingest is disabled and an error is logged; a missing admin password aborts startup entirely.
+  ING-R04: An inbound RTMP connection that yields no readable packet for 10 seconds is treated as disconnected and the stream goes offline.
+  ING-R05: When a stream connects, online side effects run once per go-live, including session stats reset, storage setup, a go-live chat action, welcome messages and a stream-started webhook.
+  ING-R06: When a stream disconnects, status flips offline, broadcaster info clears, a stream-stopped webhook fires and a federation leave announcement is sent when federation is enabled.
+  ING-R07: After a broadcast ends, each output variant's playlist is rewritten to loop an offline clip until the offline cleanup timer completes the transition.
+  ING-R08: A disconnect that arrives with no current broadcast (failed stream) skips the variant rewrite and transitions straight to offline content.
+  ING-R09: Admin can force-disconnect the active broadcaster, which tears down the RTMP connection and moves the stream offline.
+  ING-R10: A temporary stream key passed at startup replaces the persisted key list for ingest authentication only.
+  ING-R11: Stream title updates while live propagate to status responses and trigger a stream-title-updated event.
+  ING-R12: Each go-live resets the session max viewer counter while the overall max viewer counter persists across sessions.
+use_cases:
+  ING-UC01:
+    priority: P1
+    story: Broadcaster goes live with a valid stream key
+    rules: [ING-R01, ING-R05]
+    acceptance:
+      - "Given a configured stream key, when an encoder publishes to /live/<key>, then the FLV stream is piped to the transcoder and online side effects fire once"
+      - "Given an invalid key, when an encoder publishes, then the RTMP connection is closed and no stream starts"
+      - "Given a temporary CLI key override, when an encoder publishes with it, then ingest accepts it even if persisted keys differ"
+  ING-UC02:
+    priority: P1
+    story: Second broadcaster is rejected while live
+    rules: [ING-R02]
+    acceptance:
+      - "Given an active broadcast, when a second RTMP connection authenticates, then it is closed and the existing stream is untouched"
+  ING-UC03:
+    priority: P1
+    story: Stream ends and offline state is restored
+    rules: [ING-R04, ING-R06, ING-R07]
+    acceptance:
+      - "Given a live stream, when the encoder stops sending packets for 10 seconds, then the stream is treated as disconnected"
+      - "Given a graceful disconnect, when the stream ends, then variant playlists are rewritten to the offline clip and a stream-stopped webhook is dispatched"
+      - "Given a failed stream with no broadcast settings, when it disconnects, then the server transitions to offline without rewriting variants"
+  ING-UC04:
+    priority: P2
+    story: Admin manages stream configuration
+    rules: [ING-R03, ING-R09, ING-R11]
+    acceptance:
+      - "Given no stream key configured, when the server starts, then an error is logged and ingest stays disabled"
+      - "Given a live stream, when the admin forces disconnect, then the broadcaster connection is closed and the stream goes offline"
+      - "Given a new stream title, when the admin saves it, then status responses and subscribers see the updated title"
+edge_cases:
+  - "broadcaster stalls mid-stream -> ING-R04"
+  - "RTMP path without /live/ prefix -> ING-R01"
+  - "server restart with no keys -> ING-R03"

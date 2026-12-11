@@ -1,0 +1,212 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "NestJS (TypeScript/Node) modules under server/src/modules extending SubModule, TypeORM repositories, CASL ability guards per module (NF04)"
+  database: "PostgreSQL as the platform store; workspace tables additionally live in schema workspace_<organizationId> for ToolJet Database (WS-R01, TDB-R03)"
+  cache: "Redis for session/cache and throttling state in docker-compose deployments"
+  app_builder_db: "PostgREST proxy exposing ToolJet Database relations to released apps with scoped JWTs (TDB-R04)"
+  plugins: "Lerna monorepo under plugins/packages with 40+ connector packages; marketplace plugins run in a vm sandbox (QRY-R05, DS-R12)"
+  frontend: "React + Webpack builder and viewer; released apps render pages/components from app version definitions"
+  auth: "JWT sessions in tj_auth_token cookie; password, Google and GitHub SSO in CE (USR-R01, USR-R06)"
+  deployment: "docker-compose for dev; Helm charts and container manifests under deploy/"
+decisions:
+  D01:
+    decision: "Every resource is scoped by organizationId (the workspace tenant boundary) enforced at CASL guard layer, not the UI"
+    because: "multi-workspace isolation must hold for apps, users, data sources and ToolJet Database tables (WS-R01, NF01, NF04)"
+    rejected: "relying on route-level checks or frontend filtering"
+    accepted_loss: "every query must carry the workspace scope"
+    revisit_when: "row-level security replaces application scoping"
+  D02:
+    decision: "Data source credentials marked encrypted live in a separate credentials table and decrypt only at query/test time on the server"
+    because: "list APIs must never expose secrets while queries need plaintext to connect (DS-R03, DS-R04, NF02)"
+    rejected: "storing plaintext options or returning decrypted values to clients"
+    accepted_loss: "credential resolution happens per query run"
+    revisit_when: "a secrets manager replaces the credentials table"
+  D03:
+    decision: "Queries belong to app versions, not apps; only the priority-1 development environment version is editable"
+    because: "versions are the unit of release and promotion, so query edits must follow version immutability (QRY-R01, QRY-R03, VER-R02)"
+    rejected: "queries bound to the app with per-environment overrides"
+    accepted_loss: "promoting content requires cloning queries into the next version"
+    revisit_when: "shared query libraries across versions are needed"
+  D04:
+    decision: "ToolJet Database tables are logical names resolving to per-environment Postgres relations, promoted by replaying migrations"
+    because: "builders need stable table names while each environment keeps its own physical schema (TDB-R01, TDB-R02, TDB-R06, TDB-R07)"
+    rejected: "one physical table shared across environments"
+    accepted_loss: "promotion can be blocked or warned by missing migrations"
+    revisit_when: "environment drift makes migration replay unreliable"
+data_model:
+  Workspace:
+    fields: [name, slug, status, settings, ssoConfigs]
+    relations:
+    - {to: WorkspaceUser, kind: one-to-many, via: organizationId}
+    - {to: PermissionGroup, kind: one-to-many, via: organizationId}
+    - {to: App, kind: one-to-many, via: organizationId}
+    - {to: DataSource, kind: one-to-many, via: organizationId}
+    - {to: User, kind: many-to-many, via: organizationId}
+  WorkspaceUser:
+    fields: [userId, status, role]
+    relations:
+    - {to: Workspace, kind: many-to-one, via: organizationId}
+    - {to: User, kind: many-to-one, via: userId}
+    - {to: PermissionGroup, kind: many-to-many, via: role}
+  PermissionGroup:
+    fields: [name, type, permissions, resourcePermissions]
+    relations:
+    - {to: Workspace, kind: many-to-one, via: organizationId}
+    - {to: WorkspaceUser, kind: many-to-many, via: role}
+  User:
+    fields: [email, password, source, status, mfa]
+    relations:
+    - {to: Session, kind: one-to-many, via: userId}
+    - {to: PasswordResetToken, kind: one-to-many, via: userId}
+    - {to: WorkspaceUser, kind: one-to-many, via: userId}
+    - {to: SsoConfig, kind: one-to-many, via: organizationId}
+  Session:
+    fields: [userId, token, expiry]
+    relations:
+    - {to: User, kind: many-to-one, via: userId}
+  PasswordResetToken:
+    fields: [token, expiry]
+    relations:
+    - {to: User, kind: many-to-one, via: userId}
+  SsoConfig:
+    fields: [organizationId, type, enabled]
+    relations:
+    - {to: Workspace, kind: many-to-one, via: organizationId}
+    - {to: User, kind: one-to-many, via: organizationId}
+  App:
+    fields: [name, slug, type, organizationId, currentVersionId, coRelationId, isPublic]
+    relations:
+    - {to: Workspace, kind: many-to-one, via: organizationId}
+    - {to: AppVersion, kind: one-to-many, via: appId}
+    - {to: AppVersion, kind: one-to-one, via: currentVersionId}
+  AppVersion:
+    fields: [appId, name, slug, icon, isPublic, status, currentEnvironmentId, branchId]
+    relations:
+    - {to: App, kind: many-to-one, via: appId}
+    - {to: Environment, kind: many-to-one, via: currentEnvironmentId}
+    - {to: WorkspaceBranch, kind: many-to-one, via: branchId}
+    - {to: Page, kind: one-to-many, via: appVersionId}
+    - {to: DataQuery, kind: one-to-many, via: appVersionId}
+    - {to: DataSourceVersion, kind: one-to-many, via: appVersionId}
+  Environment:
+    fields: [name, priority]
+    relations:
+    - {to: AppVersion, kind: one-to-many, via: currentEnvironmentId}
+    - {to: DataSourceVersionOptions, kind: one-to-many, via: environmentId}
+    - {to: InternalTableRelation, kind: one-to-many, via: environmentId}
+  WorkspaceBranch:
+    fields: [name, appVersionId]
+    relations:
+    - {to: AppVersion, kind: one-to-one, via: appVersionId}
+    - {to: App, kind: many-to-one, via: appVersionId}
+  Page:
+    fields: [appVersionId, name, handle, isDefault, variables, layouts]
+    relations:
+    - {to: AppVersion, kind: many-to-one, via: appVersionId}
+    - {to: Component, kind: one-to-many, via: pageId}
+    - {to: Layout, kind: one-to-many, via: pageId}
+  Component:
+    fields: [pageId, type, name, position, properties, styles, coRelationId]
+    relations:
+    - {to: Page, kind: many-to-one, via: pageId}
+    - {to: Event, kind: one-to-many, via: componentId}
+  Layout:
+    fields: [pageId, dsl, order]
+    relations:
+    - {to: Page, kind: many-to-one, via: pageId}
+  Event:
+    fields: [componentId, trigger, action, queryId]
+    relations:
+    - {to: Component, kind: many-to-one, via: componentId}
+    - {to: DataQuery, kind: many-to-one, via: queryId}
+  DataSource:
+    fields: [name, kind, type, scope, organizationId, coRelationId]
+    relations:
+    - {to: Workspace, kind: many-to-one, via: organizationId}
+    - {to: DataSourceVersion, kind: one-to-many, via: dataSourceId}
+    - {to: DataQuery, kind: one-to-many, via: dataSourceId}
+    - {to: Credential, kind: one-to-many, via: dataSourceId}
+  DataSourceVersion:
+    fields: [dataSourceId, isDefault, branchId, isActive]
+    relations:
+    - {to: DataSource, kind: many-to-one, via: dataSourceId}
+    - {to: DataSourceVersionOptions, kind: one-to-many, via: dataSourceVersionId}
+    - {to: AppVersion, kind: many-to-one, via: branchId}
+  DataSourceVersionOptions:
+    fields: [dataSourceVersionId, environmentId, options]
+    relations:
+    - {to: DataSourceVersion, kind: many-to-one, via: dataSourceVersionId}
+    - {to: Environment, kind: many-to-one, via: environmentId}
+    - {to: Credential, kind: many-to-one, via: options}
+  Credential:
+    fields: [value, encrypted]
+    relations:
+    - {to: DataSourceVersionOptions, kind: one-to-many, via: options}
+  DataQuery:
+    fields: [appVersionId, dataSourceId, name, kind, options, transformation]
+    relations:
+    - {to: AppVersion, kind: many-to-one, via: appVersionId}
+    - {to: DataSource, kind: many-to-one, via: dataSourceId}
+    - {to: Event, kind: one-to-many, via: queryId}
+    - {to: QueryResultCache, kind: one-to-many, via: queryId}
+  QueryResultCache:
+    fields: [queryId, token, ttlSeconds, keyByUser]
+    relations:
+    - {to: DataQuery, kind: many-to-one, via: queryId}
+  InternalTable:
+    fields: [name, organizationId, coRelationId, deleted]
+    relations:
+    - {to: Workspace, kind: many-to-one, via: organizationId}
+    - {to: InternalTableRelation, kind: one-to-many, via: internalTableId}
+    - {to: MigrationRecord, kind: one-to-many, via: relationId}
+  InternalTableRelation:
+    fields: [internalTableId, environmentId, branchId, relationId, configurations]
+    relations:
+    - {to: InternalTable, kind: many-to-one, via: internalTableId}
+    - {to: Environment, kind: many-to-one, via: environmentId}
+    - {to: MigrationRecord, kind: one-to-many, via: relationId}
+  MigrationRecord:
+    fields: [relationId, migrationId, status]
+    relations:
+    - {to: InternalTableRelation, kind: many-to-one, via: relationId}
+contracts:
+  builder_api:
+    kind: http
+    producer: builder_clients
+    consumers: [workspaces, apps, versions, pages-components, data-sources, queries, users-access]
+    idempotency: "mutations are version-scoped and transactional; query names are unique per version via advisory lock (QRY-R02, QRY-R11)"
+    rules: [APP-R01, APP-R04, APP-R07, VER-R01, VER-R02, VER-R03, QRY-R01, QRY-R02, WS-R01, NF04]
+  released_app_viewer:
+    kind: http
+    producer: app_visitors
+    consumers: [apps, queries]
+    idempotency: "viewers only consume apps.currentVersionId and public-app query runs are throttled but unauthenticated (APP-R07, APP-R08, QRY-R08)"
+    rules: [APP-R07, APP-R08, APP-R10, QRY-R04, QRY-R07, QRY-R08, QRY-R09]
+  query_execution:
+    kind: http
+    producer: queries
+    consumers: [connector_plugins]
+    idempotency: "plugin connections are cached per dataSourceId-environmentId and OAuth tokens refresh inside invoke with one retry (QRY-R05, QRY-R06, DS-R11)"
+    on_failure: "failed queries return a result object with status failed rather than HTTP errors; credential or permission refusals surface as tj-401 (QRY-R09)"
+    rules: [QRY-R04, QRY-R05, QRY-R06, QRY-R07, QRY-R09, QRY-R10, DS-R07, DS-R11, DS-R12]
+  tooljet_database_proxy:
+    kind: http
+    producer: tooljet-database
+    consumers: [postgrest, end_user_apps]
+    idempotency: "PostgREST proxy rewrites table refs through the relation resolver with a scoped JWT; DDL/DML map to fixed action sets (TDB-R04, TDB-R05)"
+    rules: [TDB-R03, TDB-R04, TDB-R05]
+  schema_migrations:
+    kind: job
+    producer: tooljet-database
+    consumers: [tooljet-database]
+    idempotency: "promote replays only the missing migration set per relation; foreign keys fail closed on ambiguity (TDB-R06, TDB-R07, TDB-R10)"
+    on_failure: "tables with no relation in the target environment hard-block promotion; behind-migration tables warn (TDB-R08, TDB-R09)"
+    rules: [TDB-R01, TDB-R02, TDB-R06, TDB-R07, TDB-R08, TDB-R09, TDB-R10]
+  auth_sessions:
+    kind: http
+    producer: users-access
+    consumers: [login_clients]
+    idempotency: "password reset tokens are single-use with expiry; workspace switch re-authorizes before issuing a session (USR-R05, USR-R11)"
+    rules: [USR-R01, USR-R02, USR-R03, USR-R04, USR-R05, USR-R06, USR-R10, USR-R11]
+external: [builder_clients, app_visitors, connector_plugins, postgrest, end_user_apps, login_clients]
+structure: "superproject: server/ (NestJS+TypeORM), frontend/ (React+Webpack), plugins/ (Lerna connector monorepo), marketplace/, packages/widget-definitions shared between server and frontend, deploy/{helm,kubernetes}"

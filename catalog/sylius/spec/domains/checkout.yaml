@@ -1,0 +1,139 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: checkout
+prefix: CHK
+summary: Cart checkout state machine, order creation cascade, order/payment/shipping states, inventory hold-sell-release and totals.
+patterns: [state-machine, factory]
+pattern_details:
+  state-machine:
+    roles:
+      context: Order
+      states: [cart, addressed, shipping_selected, payment_selected, completed]
+      machine: sylius_order_checkout
+    evidence: ["src/Sylius/Bundle/CoreBundle/Resources/config/app/workflow/sylius_order_checkout.yaml", "src/Sylius/Abstraction/StateMachine/"]
+    note: "checkout progression modeled as a Symfony Workflow state machine with guarded transitions"
+  factory:
+    roles:
+      factory: OrderItemUnitFactory
+      products: [OrderItemUnit, Adjustment]
+    evidence: ["src/Sylius/Component/Order/Factory/OrderItemUnitFactory.php", "src/Sylius/Component/Order/Factory/AdjustmentFactory.php"]
+    note: "order item units and adjustments created through factories implementing FactoryInterface"
+entities:                   # Entity: [fields]
+  Order:
+    - id
+    - token
+    - channel
+    - customer
+    - state
+    - checkout_state
+    - payment_state
+    - shipping_state
+    - items_total
+    - adjustment_total
+    - total
+    - promotion_coupon
+    - promotions
+    - completed_at
+  OrderCheckout:
+    - state
+  OrderPayment:
+    - state
+  OrderShipping:
+    - state
+  OrderItem:
+    - variant
+    - quantity
+    - unit_price
+    - total
+    - adjustments
+  Shipment:
+    - method
+    - state
+    - adjustments
+    - shipping_units
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Order: "cart -> new -> cancelled | fulfilled"
+  OrderCheckout: "cart -> addressed -> shipping_selected | shipping_skipped -> payment_selected | payment_skipped -> completed"
+  OrderPayment: "cart -> awaiting_payment -> partially_authorized | authorized -> partially_paid | paid -> partially_refunded | refunded | cancelled"
+  OrderShipping: "cart -> ready -> partially_shipped | shipped | cancelled"
+  Shipment: "cart -> ready -> shipped | cancelled"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  shopper:
+    - manage_own_cart
+    - advance_checkout
+    - select_shipping_method
+    - select_payment_method
+    - apply_promotion_coupon
+    - complete_checkout
+  merchant_admin:
+    - cancel_order
+    - manage_order_states
+    - mark_shipment_shipped
+rules:
+  CHK-R01: Checkout advances through named transitions - address, select_shipping/skip_shipping, select_payment/skip_payment, complete - each guarded by the state machine graph.
+  CHK-R02: Addressing may be redone from any pre-completion state, and shipping or payment selection may be changed until the order is completed.
+  CHK-R03: The shipping step is auto-skipped when the order does not require shipping, has no shipments, or - only if the channel allows skipping - every shipment has exactly one supported method.
+  CHK-R04: The payment step is auto-skipped when the order total is not positive, or - only if the channel allows skipping - every payment already has exactly one supported method selected.
+  CHK-R05: Re-selecting payment from the payment_skipped state is blocked by a guard, and completing is only allowed from payment_selected or payment_skipped.
+  CHK-R06: Completing checkout cascades order creation - assigns the order number and a unique token, requests shipping and payment states, and creates payments and shipments.
+  CHK-R07: Order creation holds inventory by adding item quantities to onHold of tracked variants, increments promotion and coupon usage counters, saves addresses on the customer and freezes item names.
+  CHK-R08: The order payment state is derived from payment records - full completed coverage means paid, partial coverage partially_paid, full authorization authorized, and full refund refunded; an order with no payments resolves to paid.
+  CHK-R09: The order shipping state resolves to shipped when all shipments are shipped, partially_shipped when only some are, and ready right after creation.
+  CHK-R10: Cancelling a new order cascades cancellation to its payments, shipments and payment/shipping states, releases held stock and decrements promotion usages.
+  CHK-R11: On cancellation, paid or refunded orders return stock to onHand while unpaid ones only release onHold; coupon usage is kept when the coupon is not reusable from cancelled orders.
+  CHK-R12: When an order becomes fully paid, tracked variants lose the sold quantity from both onHold and onHand, failing when either counter would go negative.
+  CHK-R13: Every checkout transition re-runs the order processor, which recomputes promotions, taxes, shipping charges and totals from the current items, shipments and addresses.
+  CHK-R14: Adding or updating a cart item requires stock sufficiency - onHand minus onHold must cover the quantity for tracked variants - while untracked variants are always available and quantity is capped by a configurable limit.
+  CHK-R15: Checkout completion is rejected when any order item lacks stock sufficiency, and payment-method selection is only available while the order total is positive.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  CHK-UC01:
+    priority: P1
+    story: Shopper walks addressing, shipping and payment steps and completes the order
+    rules: [CHK-R01, CHK-R06, CHK-R07, CHK-R13]
+    acceptance:
+      - "Given a cart with items and a shipping address, when the shopper confirms the address, then checkout state becomes addressed and totals are recalculated"
+      - "Given an addressed order, when the shopper selects a shipping method and payment method, then checkout state reaches payment_selected"
+      - "Given a payment_selected order, when the shopper completes checkout, then order state becomes new, payments and shipments are created and inventory is held"
+  CHK-UC02:
+    priority: P1
+    story: Shopper buys a zero-total order without choosing payment
+    rules: [CHK-R04, CHK-R05, CHK-R15]
+    acceptance:
+      - "Given an order whose promotions bring the total to zero, when checkout state is resolved, then payment step is skipped automatically"
+      - "Given a payment_skipped order with positive total, when the shopper tries select_payment, then the transition is blocked"
+      - "Given an order with total zero, when payment method selection availability is checked, then it is unavailable"
+  CHK-UC03:
+    priority: P1
+    story: Shopper buys a digital-only order without choosing shipping
+    rules: [CHK-R03]
+    acceptance:
+      - "Given an order whose items do not require shipping, when checkout state is resolved after addressing, then shipping step is skipped"
+      - "Given a channel that allows skipping and a shipment with a single supported method, when checkout state is resolved, then shipping step is skipped"
+  CHK-UC04:
+    priority: P2
+    story: Shopper goes back to change address or shipping method mid-checkout
+    rules: [CHK-R02, CHK-R13]
+    acceptance:
+      - "Given a payment_selected order, when the shopper re-addresses, then checkout returns to addressed and shipping and payment selections reset"
+      - "Given an addressed order, when the shopper re-selects shipping, then totals and shipment charges are recomputed"
+  CHK-UC05:
+    priority: P2
+    story: Merchant cancels a placed order and stock/promotions are rolled back
+    rules: [CHK-R10, CHK-R11]
+    acceptance:
+      - "Given a new unpaid order, when the merchant cancels it, then onHold is released back and promotion usage counters decrement"
+      - "Given a new paid order, when it is cancelled, then onHand is incremented by the sold quantities"
+      - "Given a cancelled order whose coupon is not reusable from cancelled orders, when usages decrement, then the coupon usage counter is not decremented"
+  CHK-UC06:
+    priority: P3
+    story: Shopper cannot complete checkout when stock ran out meanwhile
+    rules: [CHK-R14, CHK-R15]
+    acceptance:
+      - "Given an order item whose variant no longer has sufficient onHand minus onHold, when the shopper tries to complete checkout, then completion is rejected"
+edge_cases:                 # "situation -> CHK-R01" (each one points to a rule)
+  - "shopper double-clicks complete -> CHK-R01"
+  - "promotion removed itself after shipping was selected -> CHK-R13"
+  - "address changed after payment selected -> CHK-R02"
+  - "channel allows payment skip and only one gateway supports the payment -> CHK-R04"
+  - "order cancelled after being paid -> CHK-R11"
+  - "stock depleted by another order during checkout -> CHK-R15"

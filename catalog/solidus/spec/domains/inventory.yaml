@@ -1,0 +1,132 @@
+domain: inventory
+prefix: INV
+summary: Stock items and movements, inventory units lifecycle, shipments, cartons, backorders and stock locations.
+patterns: [builder]
+pattern_details:
+  builder:
+    roles:
+      builder: "Spree::Stock::InventoryUnitBuilder"
+      product: inventory units per shipment
+    evidence: [core/app/models/spree/stock/inventory_unit_builder.rb]
+    note: inventory units for a shipment are constructed step by step by the builder
+entities:
+  StockLocation:
+  - id
+  - name
+  - active
+  - propagate_all_variants
+  StockItem:
+  - id
+  - stock_location_id
+  - variant_id
+  - count_on_hand
+  - backorderable_default
+  StockMovement:
+  - id
+  - stock_item_id
+  - quantity
+  - originator_type
+  - originator_id
+  InventoryUnit:
+  - id
+  - variant_id
+  - line_item_id
+  - shipment_id
+  - carton_id
+  - state
+  - pending
+  Shipment:
+  - id
+  - order_id
+  - stock_location_id
+  - shipping_method_id
+  - state
+  - cost
+  - tracking
+  - shipped_at
+  Carton:
+  - id
+  - number
+  - address_id
+  - stock_location_id
+  - shipping_method_id
+states:
+  InventoryUnit: on_hand -> shipped | backordered -> on_hand | on_hand -> canceled | backordered -> canceled | shipped -> canceled | shipped -> returned | on_hand -> returned
+  Shipment: pending -> ready -> shipped | pending -> canceled | ready -> canceled | canceled -> pending | canceled -> ready
+permissions:
+  merchant_admin:
+  - adjust_stock
+  - create_stock_movement
+  - ship_shipment
+  - cancel_shipment
+  customer:
+  - view_own_order_shipments
+rules:
+  INV-R01: A stock item's count_on_hand must be zero or positive unless its variant is backorderable, in which case it may go negative.
+  INV-R02: A stock item is unique per variant and stock location among non-deleted records.
+  INV-R03: Adjusting or setting count_on_hand runs under a row lock and processes backorders by the quantity delta received.
+  INV-R04: fill_status splits a requested quantity into on_hand up to available count and backordered remainder only when backorderable.
+  INV-R05: Creating a stock movement adjusts its stock item's count_on_hand by the movement quantity after create.
+  INV-R06: Each ordered quantity produces inventory units starting on_hand or backordered depending on available stock at shipment creation.
+  INV-R07: An inventory unit can only ship from on_hand state; backordered units fill to on_hand when stock arrives.
+  INV-R08: Inventory units are cancelable from on_hand, backordered and shipped states when not pending.
+  INV-R09: An inventory unit cannot be destroyed unless it is backordered or on_hand and its shipment is neither shipped nor canceled.
+  INV-R10: Shipment transitions are pending to ready to shipped, with ready able to return to pending, cancel allowed from pending or ready, and resume from canceled.
+  INV-R11: Shipping a shipment transitions its inventory units to shipped and finalizes pending units.
+  INV-R12: Order shipment_state is backorder when any unit is backordered, partial when shipments have multiple states, otherwise the shared shipment state or nil.
+  INV-R13: Backordered inventory units are fulfilled in order of order completed_at within the same stock location.
+  INV-R14: A carton requires an address, stock location, shipping method, inventory units and shipped_at timestamp.
+  INV-R15: Creating a variant auto-creates stock items for stock locations configured to propagate all variants.
+use_cases:
+  INV-UC01:
+    priority: P1
+    story: Order checkout creates proposed shipments and inventory units
+    rules:
+    - INV-R06
+    - INV-R07
+    - INV-R15
+    acceptance:
+    - Given a line item for a variant with stock 5, when delivery step creates shipments, then 5 inventory units are on_hand and remainder backordered only if backorderable
+    - Given a stock location propagating all variants, when a new variant is created, then a stock item exists for that location
+  INV-UC02:
+    priority: P1
+    story: Merchant receives stock and backorders are fulfilled
+    rules:
+    - INV-R01
+    - INV-R03
+    - INV-R04
+    - INV-R13
+    acceptance:
+    - Given a backorderable stock item at -3, when 10 units arrive via stock movement, then count becomes 7 and oldest backordered units fill first by completed_at
+    - Given a non-backorderable item at 0, when fill_status requests 2, then both units are backordered zero and on_hand zero
+  INV-UC03:
+    priority: P1
+    story: Merchant ships a ready shipment
+    rules:
+    - INV-R10
+    - INV-R11
+    acceptance:
+    - Given a shipment in ready state, when ship is invoked, then state becomes shipped and its inventory units transition to shipped
+    - Given a shipment in pending, when ship is attempted directly, then the transition is rejected by the state machine
+  INV-UC04:
+    priority: P2
+    story: Merchant cancels and resumes a shipment
+    rules:
+    - INV-R10
+    - INV-R08
+    acceptance:
+    - Given a pending shipment, when cancel runs, then it becomes canceled and its pre-shipment units become cancelable
+    - Given a canceled shipment, when resume runs, then it returns to pending or ready depending on stock
+  INV-UC05:
+    priority: P2
+    story: Order shipment_state summarizes fulfillment progress
+    rules:
+    - INV-R12
+    acceptance:
+    - Given an order with one backordered unit, when shipment_state recalculates, then it reports backorder
+    - Given shipments in two different states, when recalculated, then shipment_state reports partial
+edge_cases:
+- Concurrent stock adjustments -> INV-R03 row lock serializes them
+- Stock arrives covering only part of backorders -> INV-R03 processes delta, remainder stays backordered
+- Canceling shipped inventory unit -> INV-R08 allows cancel from shipped state
+- Destroying inventory unit of shipped shipment -> INV-R09 blocks destroy

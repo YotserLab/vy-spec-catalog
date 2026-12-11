@@ -1,0 +1,175 @@
+domain: documents
+prefix: DOC
+summary: Document record and metadata lifecycle, versions, custom fields, notes, storage paths, filenames and trash.
+patterns: [observer]
+pattern_details:
+  observer:
+    roles:
+      subject: Document
+      listeners: [document_consumption_finished handlers, post_save receivers]
+    evidence: [src/documents/signals/handlers.py]
+    note: Django signal receivers react to document lifecycle events
+entities:
+  Document:
+  - id
+  - title
+  - content
+  - mime_type
+  - checksum
+  - archive_checksum
+  - correspondent_id
+  - document_type_id
+  - storage_path_id
+  - owner_id
+  - created
+  - added
+  - modified
+  - filename
+  - archive_filename
+  - original_filename
+  - archive_serial_number
+  - page_count
+  - root_document_id
+  - version_index
+  - version_label
+  - deleted_at
+  Note:
+  - id
+  - document_id
+  - user_id
+  - note
+  - format
+  - created
+  - deleted_at
+  CustomField:
+  - id
+  - name
+  - data_type
+  - extra_data
+  CustomFieldInstance:
+  - id
+  - document_id
+  - field_id
+  - value_text
+  - value_bool
+  - value_url
+  - value_date
+  - value_int
+  - value_float
+  - value_monetary
+  - value_document_ids
+  - value_select
+  - value_long_text
+  - deleted_at
+states:
+  Document: active -> trashed -> restored | purged
+permissions:
+  member:
+  - create_document
+  - edit_document
+  - delete_document
+  - manage_custom_fields
+  - manage_notes
+  - restore_trash
+  admin:
+  - manage_all_documents
+  - empty_trash
+  system:
+  - purge_expired_trash
+rules:
+  DOC-R01: A document stores the SHA-256 checksum of the original file and a separate checksum of the generated archive
+    file, and duplicate detection compares the incoming checksum against both.
+  DOC-R02: The document title is limited to 128 characters and defaults to the uploaded filename stem when no title
+    override is given.
+  DOC-R03: The created date is resolved in order from an explicit override, then the date parsed from the document, then
+    the source file modification time.
+  DOC-R04: The archive serial number is unique across all documents including trashed ones and must stay within 0 to
+    4294967295.
+  DOC-R05: Stored filename and archive filename are unique per storage root; name collisions are resolved by appending
+    _01, _02 and so on before the extension.
+  DOC-R06: The stored filename is rendered from the document storage path template, else the global filename format,
+    else the zero-padded document id; an unsafe or overlong rendered path falls back to the id-based default.
+  DOC-R07: filename and archive_filename are only written by the dedicated file-placement code; a normal document save
+    on an existing row never touches them.
+  DOC-R08: Moving a document to trash soft-deletes it together with all its versions under one transaction id so the
+    whole version family is restored or purged together.
+  DOC-R09: A trashed document is permanently deleted when the trash is emptied, and the scheduled empty-trash job only
+    purges documents whose deleted_at is older than the configured delay (default 30 days, minimum 1).
+  DOC-R10: Restoring works on root documents only; attempting to restore a single version is rejected and the caller
+    must restore the root.
+  DOC-R11: A document version belongs to a root document, has a version_index unique within that root, and the root's
+    effective content, barcodes and filename context are read from the newest version.
+  DOC-R12: A custom field has a globally unique name and an immutable data type that selects which typed value column
+    stores its data; a document can hold each custom field at most once.
+  DOC-R13: A monetary custom field stores a currency-prefixed string and derives a numeric amount by stripping the
+    3-character prefix, using the raw value when it already starts with a digit.
+  DOC-R14: Changing a document's storage path or a metadata field referenced by its filename template regenerates the
+    filename and moves the stored file after the database commit.
+  DOC-R15: Notes belong to one document, are written by a user, support plain or markdown format and are soft-deleted
+    independently of the document.
+use_cases:
+  DOC-UC01:
+    priority: P1
+    story: Member edits metadata on a stored document
+    rules:
+    - DOC-R02
+    - DOC-R06
+    - DOC-R14
+    acceptance:
+    - Given a document with a storage path template, when the member changes the correspondent used by the template,
+      then the stored file is moved to the newly rendered location after commit
+    - Given a title override longer than 128 characters, when the document is saved, then the title is truncated to the
+      limit
+  DOC-UC02:
+    priority: P1
+    story: Member deletes and later restores a document through the trash
+    rules:
+    - DOC-R08
+    - DOC-R09
+    - DOC-R10
+    acceptance:
+    - Given a document with two versions, when the member sends it to trash, then the root and both versions are
+      trashed under one transaction id
+    - Given a trashed version, when the member tries to restore it directly, then the request is rejected and the root
+      must be restored instead
+    - Given a document trashed 40 days ago with the default delay, when the scheduled empty-trash runs, then the
+      document and its audit entries are permanently deleted
+  DOC-UC03:
+    priority: P2
+    story: Member adds a new version to an existing document
+    rules:
+    - DOC-R11
+    acceptance:
+    - Given a root document, when a new version file is consumed, then the version gets the next version_index and the
+      root serves the newest version content and barcodes
+    - Given two versions on one root, when the member searches the document, then the newest version content is used as
+      the effective content
+  DOC-UC04:
+    priority: P2
+    story: Member attaches typed custom fields to a document
+    rules:
+    - DOC-R12
+    - DOC-R13
+    acceptance:
+    - Given a select custom field, when the member sets a value, then the stored option id resolves to its label for
+      search and display
+    - Given a monetary field value of "EUR1234.56", when the amount is indexed, then the numeric part 1234.56 is
+      derived by stripping the currency prefix
+    - Given a document that already has a field, when the member assigns the same field again, then the uniqueness
+      constraint prevents a second instance
+  DOC-UC05:
+    priority: P3
+    story: Member annotates a document with notes
+    rules:
+    - DOC-R15
+    acceptance:
+    - Given a document, when a member adds a markdown note, then the note is stored with its author and format
+edge_cases:
+- Duplicate file arriving while delete-duplicates is disabled is still consumed and gets its own checksum-matched
+  record -> DOC-R01
+- Filename template rendering becomes unsafe after placeholder removal and silently falls back to id-based naming ->
+  DOC-R06
+- A stale document instance saved after a file move cannot revert the stored paths because it never writes the filename
+  fields -> DOC-R07
+- Trashed document keeps its archive serial number and still blocks reuse of the same ASN -> DOC-R04
+- Deleting an owner leaves the document ownerless and therefore visible to every user -> SHR-R09

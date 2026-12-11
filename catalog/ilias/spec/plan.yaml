@@ -1,0 +1,156 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP 8.3/8.4 monolith under components/ILIAS with server-rendered templates"
+  database: "MySQL 8 or MariaDB 10.5+ single relational database"
+  auth: "pluggable auth plugins: local passwords, LDAP, CAS, SAML2/Shibboleth via SimpleSAMLphp"
+  async: "cron-triggered background tasks and direct mail sending; no message broker"
+  frontend: "server-rendered UI with jQuery-based client components"
+decisions:
+  D01:
+    decision: "Keep the whole platform as one PHP monolith with component libraries"
+    because: "upstream ships a single deployable under components/ILIAS; a modular monolith keeps repository objects, roles and the access pipeline consistent"
+    rejected: "splitting domains into separate services"
+    accepted_loss: "scaling is vertical and upgrades touch the whole codebase"
+    revisit_when: "constraints require horizontal scaling beyond one application server"
+  D02:
+    decision: "Answer every access question through a single evaluator pipeline (cache, RBAC grants, activation, tree path, type status)"
+    because: "ACC-R01 requires one ordered decision path so permission logic cannot diverge per module"
+    rejected: "per-module ad-hoc permission checks"
+    accepted_loss: "every request pays the full pipeline cost unless cached"
+    revisit_when: "a new object type cannot express its veto inside the status-check hook"
+  D03:
+    decision: "Model permissions as (ref_id, role, operations) grants inherited from parent objects"
+    because: "REP-R05 propagates role permissions down the repository tree without duplicating rows"
+    rejected: "per-user ACL rows copied to every child object"
+    accepted_loss: "permission resolution must walk the ancestor chain"
+    revisit_when: "deep trees make ancestor resolution measurably slow"
+  D04:
+    decision: "Abstract password storage behind PasswordEncoder plugins with transparent re-encoding of legacy hashes"
+    because: "USR-R02/USR-R03 keep old md5/bcrypt accounts working while new passwords use argon2id"
+    rejected: "a single hardcoded hashing algorithm"
+    accepted_loss: "encoder selection and salt handling complexity"
+    revisit_when: "all supported legacy encoders are retired"
+data_model:
+  User:
+    fields: [id, login, title, firstname, lastname, email, passwd, passwd_encoding_type, passwd_salt, auth_mode, active, inactivation_date, passwd_policy_reset, last_password_change, is_self_registered, time_limit_unlimited, time_limit_until]
+    relations:
+    - {to: PasswordEncoder, kind: many-to-one, via: passwd_encoding_type}
+  PasswordEncoder:
+    fields: [name, requires_salt, legacy]
+    relations: []
+  RepositoryObject:
+    fields: [obj_id, ref_id, type, title, description, owner, parent_ref_id, import_id, offline_status]
+    relations:
+    - {to: RepositoryObject, kind: many-to-one, via: parent_ref_id}
+    - {to: User, kind: many-to-one, via: owner}
+  ObjectReference:
+    fields: [obj_id, ref_id, tree_id]
+    relations:
+    - {to: RepositoryObject, kind: many-to-one, via: ref_id}
+  Role:
+    fields: [obj_id, parent_ref_id, title, type]
+    relations:
+    - {to: RepositoryObject, kind: many-to-one, via: parent_ref_id}
+  RoleTemplate:
+    fields: [obj_id, operations]
+    relations: []
+  ObjectPermission:
+    fields: [ref_id, role_id, operations]
+    relations:
+    - {to: Role, kind: many-to-one, via: role_id}
+    - {to: RepositoryObject, kind: many-to-one, via: ref_id}
+  RoleAssignment:
+    fields: [ref_id, role_id, user_id]
+    relations:
+    - {to: Role, kind: many-to-one, via: role_id}
+    - {to: RepositoryObject, kind: many-to-one, via: ref_id}
+    - {to: User, kind: many-to-one, via: user_id}
+  AccessLogEntry:
+    fields: [user_id, ref_id, operation, result]
+    relations:
+    - {to: User, kind: many-to-one, via: user_id}
+    - {to: RepositoryObject, kind: many-to-one, via: ref_id}
+  Course:
+    fields: [obj_id, ref_id, title, registration_access_code, subscription_type, subscription_limitation_type, subscription_start, subscription_end, activation_start, activation_end, subscription_unlimited, subscription_max_members, subscription_min_members, subscription_password, subscription_membership_limitation, waiting_list_mode, status_determination]
+    relations:
+    - {to: RepositoryObject, kind: one-to-one, via: ref_id}
+  CourseSubscriber:
+    fields: [course_ref_id, user_id, status, subscription_time]
+    relations:
+    - {to: Course, kind: many-to-one, via: course_ref_id}
+    - {to: User, kind: many-to-one, via: user_id}
+  CourseWaitingEntry:
+    fields: [course_ref_id, user_id, position]
+    relations:
+    - {to: Course, kind: many-to-one, via: course_ref_id}
+    - {to: User, kind: many-to-one, via: user_id}
+  Group:
+    fields: [obj_id, ref_id, title, group_type, registration, registration_password, access_code, max_members, min_members, waiting_list]
+    relations:
+    - {to: RepositoryObject, kind: one-to-one, via: ref_id}
+  GroupMember:
+    fields: [group_ref_id, user_id, role, registration_time]
+    relations:
+    - {to: Group, kind: many-to-one, via: group_ref_id}
+    - {to: User, kind: many-to-one, via: user_id}
+  Participant:
+    fields: [obj_id, usr_id, role, passed, blocked, notification]
+    relations:
+    - {to: User, kind: many-to-one, via: usr_id}
+  Subscriber:
+    fields: [obj_id, usr_id, subject, sub_time]
+    relations:
+    - {to: User, kind: many-to-one, via: usr_id}
+  WaitingListEntry:
+    fields: [obj_id, usr_id, position]
+    relations:
+    - {to: User, kind: many-to-one, via: usr_id}
+  MemberAgreement:
+    fields: [obj_id, usr_id, accepted]
+    relations:
+    - {to: User, kind: many-to-one, via: usr_id}
+  RegistrationSettings:
+    fields: [registration_type, role_mode, fixed_role, approved_roles_by_domain, access_limitation, password_generation, hash_lifetime_minutes]
+    relations: []
+  RegistrationCode:
+    fields: [code, role_local, alimit, alimitdt, used, valid_until]
+    relations: []
+  RegistrationRequest:
+    fields: [user_id, status, requested_roles, approved_roles]
+    relations:
+    - {to: User, kind: many-to-one, via: user_id}
+contracts:
+  external_auth_providers:
+    kind: http
+    producer: ldap_server
+    consumers: [users]
+    idempotency: "stateless auth protocol exchanges per login attempt"
+    rules: [USR-R06]
+  self_registration_flow:
+    kind: screen
+    producer: registration
+    consumers: [users]
+    idempotency: "single-use activation links and registration codes prevent duplicate activation"
+    rules: [REG-R02, REG-R04, REG-R07]
+  membership_notifications:
+    kind: job
+    producer: membership
+    consumers: [courses, groups, users]
+    idempotency: "notification mails are best-effort side effects of membership changes"
+    on_failure: "mail failures are logged; membership state changes are not rolled back"
+    rules: [MBR-R10, CRS-R12, GRP-R08]
+  participant_administration:
+    kind: screen
+    producer: membership
+    consumers: [courses, groups]
+    idempotency: "adding an existing participant is a no-op returning false (MBR-R03)"
+    rules: [MBR-R01, MBR-R02, MBR-R05]
+external:
+- ldap_server
+- cas_server
+- saml_idp
+- smtp_server
+structure:
+- components/ILIAS
+- components/Services
+- templates

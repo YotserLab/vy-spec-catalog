@@ -1,0 +1,85 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  web: "Node.js/TypeScript monorepo; Ghost core is an Express application served behind a reverse proxy (nginx or Caddy)"
+  orm: "Bookshelf models over Knex query builder with knex-migrator migrations; MySQL in production, SQLite3 for simple installs"
+  jobs: "in-process Ghost job queue for scheduled posts, email batches and webhook deliveries; optional Redis (cache-manager-ioredis) only for multi-instance setups"
+  billing: "Stripe Checkout and webhooks synchronized into local subscription rows"
+  mail: "transactional/bulk email through configured providers (SMTP or services such as Mailgun)"
+  frontend: "Handlebars public themes plus shipped client apps (admin, portal) in the pnpm workspace"
+decisions:
+  D01:
+    decision: "Keep a single Node.js process owning the Express app, Bookshelf models and job queue"
+    because: "PST/NWS rules rely on in-process scheduled jobs and row locks; upstream runs one core process per instance"
+    rejected: "splitting jobs or API into separate deployables"
+    accepted_loss: "horizontal scale requires the optional shared Redis cache and load balancer"
+    revisit_when: "a deployment needs more than a handful of instances"
+  D02:
+    decision: "Store money as integers in the smallest currency unit and normalize currency codes to uppercase"
+    because: "NF02 and TIR/MBR rules require exact minor-unit arithmetic for prices and MRR"
+    rejected: "floating-point currency columns"
+    accepted_loss: "callers must convert major units at API boundaries"
+    revisit_when: "a currency without two decimals is supported"
+  D03:
+    decision: "Write member status, product links, subscription rows and paid-subscription events in one transaction"
+    because: "NF03 and MBR-R14 require membership state to commit or roll back atomically on Stripe callbacks"
+    rejected: "updating member status in a separate step after subscription sync"
+    accepted_loss: "comped cleanup and webhook retries must re-derive status idempotently"
+    revisit_when: "subscription sources beyond Stripe need different consistency rules"
+  D04:
+    decision: "Let staff gate posts by visibility expressions evaluated per member segment"
+    because: "PST-R12 and PST-R13 resolve paid, members and custom segment visibility at read time"
+    rejected: "duplicating posts per audience"
+    accepted_loss: "visibility evaluation adds per-request cost for gated content"
+    revisit_when: "gated-content traffic makes evaluation a bottleneck"
+data_model:
+  Member: {fields: [id, uuid, transient_id, email, status, email_disabled, email_count, email_opened_count, enable_comment_notifications, created_at, updated_at], relations: [{to: MemberProduct, kind: one-to-many, via: member_id}, {to: MemberNewsletter, kind: one-to-many, via: member_id}, {to: MemberPaidSubscriptionEvent, kind: one-to-many, via: member_id}]}
+  MemberProduct: {fields: [id, member_id, product_id, expiry_at, sort_order], relations: [{to: Member, kind: many-to-one, via: member_id}, {to: Tier, kind: many-to-one, via: product_id}]}
+  StripeCustomerSubscription: {fields: [id, customer_id, subscription_id, status, cancel_at_period_end, current_period_end, start_date, stripe_price_id, plan_interval, plan_amount, plan_currency, mrr, offer_id]}
+  MemberPaidSubscriptionEvent: {fields: [id, member_id, source, type, subscription_id, from_plan, to_plan, mrr_delta, created_at], relations: [{to: Member, kind: many-to-one, via: member_id}]}
+  Tier: {fields: [id, slug, name, description, welcome_page_url, status, visibility, type, trial_days, currency, monthly_price, yearly_price, created_at, updated_at], relations: [{to: MemberProduct, kind: one-to-many, via: product_id}, {to: TierAccess, kind: one-to-many, via: tier_id}]}
+  Benefit: {fields: [id, name, created_at, updated_at]}
+  StripePrice: {fields: [id, stripe_price_id, stripe_product_id, active, nickname, currency, amount, type, interval]}
+  Post: {fields: [id, uuid, title, slug, status, type, visibility, published_at, published_by, newsletter_id, email_recipient_filter, lexical, html, plaintext, featured, created_at, updated_at], relations: [{to: PostRevision, kind: one-to-many, via: post_id}, {to: TierAccess, kind: one-to-many, via: post_id}, {to: Newsletter, kind: many-to-one, via: newsletter_id}]}
+  PostRevision: {fields: [id, post_id, lexical, title, custom_excerpt, feature_image, post_status, created_at], relations: [{to: Post, kind: many-to-one, via: post_id}]}
+  TierAccess: {fields: [post_id, tier_id, sort_order], relations: [{to: Post, kind: many-to-one, via: post_id}, {to: Tier, kind: many-to-one, via: tier_id}]}
+  Newsletter: {fields: [id, uuid, name, description, slug, sender_name, sender_email, sender_reply_to, status, visibility, subscribe_on_signup, sort_order, feedback_enabled, created_at, updated_at], relations: [{to: MemberNewsletter, kind: one-to-many, via: newsletter_id}, {to: Email, kind: one-to-many, via: newsletter_id}, {to: Post, kind: one-to-many, via: newsletter_id}]}
+  MemberNewsletter: {fields: [id, member_id, newsletter_id], relations: [{to: Member, kind: many-to-one, via: member_id}, {to: Newsletter, kind: many-to-one, via: newsletter_id}]}
+  Email: {fields: [id, uuid, post_id, newsletter_id, status, recipient_filter, track_opens, track_clicks, delivered_count, opened_count, failed_count, preflight_email_count, created_at, updated_at], relations: [{to: Post, kind: many-to-one, via: post_id}, {to: Newsletter, kind: many-to-one, via: newsletter_id}, {to: EmailBatch, kind: one-to-many, via: email_id}]}
+  EmailBatch: {fields: [id, email_id, member_segment, status, recipient_count, fallback_sending_domain, created_at, updated_at], relations: [{to: Email, kind: many-to-one, via: email_id}]}
+contracts:
+  publishing_api:
+    kind: http
+    producer: posts
+    consumers: [tiers, newsletters, memberships]
+    rules: [PST-R01, PST-R02, PST-R03, PST-R04, PST-R07, PST-R13, TIR-R12, MBR-R02]
+  member_portal:
+    kind: screen
+    producer: memberships
+    consumers: [tiers, newsletters, posts]
+    rules: [MBR-R01, MBR-R04, PST-R13, NWS-R11]
+  stripe_webhook:
+    kind: http
+    producer: "Stripe payments platform"
+    consumers: [memberships, tiers]
+    rules: [MBR-R02, MBR-R03, MBR-R05, MBR-R09, MBR-R10, MBR-R11, MBR-R14]
+  checkout_session:
+    kind: http
+    producer: memberships
+    consumers: ["Stripe payments platform"]
+    rules: [MBR-R03, MBR-R06, MBR-R07, MBR-R08, MBR-R12]
+  newsletter_send:
+    kind: job
+    producer: newsletters
+    consumers: [memberships, posts]
+    on_failure: "emails stuck in submitting are reclaimed by the row lock; sends older than 24 hours are marked failed; batch preparation retries per segment"
+    rules: [NWS-R10, NWS-R12, NWS-R13, NWS-R14, NWS-R15]
+external:
+  - "Stripe payments platform"
+  - "transactional and bulk email providers (SMTP, Mailgun-style services)"
+  - "member browsers and email clients"
+  - "S3-compatible media storage"
+structure:
+  - "ghost/core/: Express application, Bookshelf models, services and jobs"
+  - "ghost/core/server/services/: domain services (members, tiers, newsletters, posts)"
+  - "clients/: shipped client apps (admin, portal, signup-form)"
+  - "framework/: shared foundation packages; packages/: workspace libraries"

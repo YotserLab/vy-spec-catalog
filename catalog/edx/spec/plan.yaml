@@ -1,0 +1,132 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Python 3.12 + Django monolith split into lms/ and cms/ Django apps plus openedx/ shared packages"
+  database: "MySQL/MariaDB for relational LMS state (Django ORM, mysqlclient/django-mysql) and MongoDB for the course content modulestore (pymongo)"
+  cache: "Memcached for Django caches; Redis for caching and locking"
+  queue: "Celery workers with Redis as broker; django-celery-results for task state"
+  events: "edx-event-bus producing/consuming domain events over Redis (grade, enrollment, certificate changes, NF03)"
+  api: "Django REST Framework endpoints with per-role throttles (NF02)"
+decisions:
+  D01:
+    decision: "Every course-scoped record is keyed by an opaque course key of org+course+run plus user id; there is no numeric course id"
+    because: "courses are authored in the CMS and imported into the LMS, so identity must survive environment boundaries (NF01)"
+    rejected: "surrogate numeric primary keys for courses"
+    accepted_loss: "every join and query carries composite string keys"
+    revisit_when: "key parsing or indexing becomes a measured bottleneck"
+  D02:
+    decision: "Course content lives in a MongoDB modulestore while enrollments, grades and certificates stay in MySQL"
+    because: "the course block tree and relational learner state have different access patterns and scale profiles"
+    rejected: "storing course content in the relational database"
+    accepted_loss: "two consistency domains; content publishes must sync read-optimized copies like CourseOverview (CRS-R01)"
+    revisit_when: "modulestore migrations to a single store complete upstream"
+  D03:
+    decision: "Grade, enrollment and certificate changes are emitted asynchronously on the event bus"
+    because: "analytics and downstream consumers must never block the learner request path (NF03)"
+    rejected: "synchronous in-request notification of consumers"
+    accepted_loss: "consumers observe changes with queue latency"
+    revisit_when: "stronger ordering guarantees are required between grade and certificate events"
+  D04:
+    decision: "Certificate PDF generation runs as a Celery task after the certificate record reaches a generating state"
+    because: "PDF rendering is slow and failure-prone; the learner must see a record immediately (NF04, CERT-R13)"
+    rejected: "generating the PDF synchronously inside the request"
+    accepted_loss: "certificate availability lags generation; failures need an error status"
+    revisit_when: "generation latency becomes unacceptable to learners"
+data_model:
+  GeneratedCertificate:
+    fields: [id, user_id, course_id, status, mode, grade, verify_uuid, download_url, created, modified]
+    relations:
+    - {to: CourseOverview, kind: many-to-one, via: course_id}
+    - {to: CourseEnrollment, kind: one-to-one, via: user_id}
+  CertificateAllowlist:
+    fields: [id, user_id, course_id, allowlist, notes]
+    relations:
+    - {to: CourseOverview, kind: many-to-one, via: course_id}
+  CertificateInvalidation:
+    fields: [id, user_id, course_id]
+    relations:
+    - {to: CourseOverview, kind: many-to-one, via: course_id}
+    - {to: GeneratedCertificate, kind: one-to-many, via: course_id}
+  CourseOverview:
+    fields: [id, org, display_name, display_number_with_default, display_org_with_default, start, end, advertised_start, enrollment_start, enrollment_end, invitation_only, max_student_enrollments_allowed, self_paced, pacing, catalog_visibility, course_visibility, visible_to_staff_only, certificate_available_date, days_early_for_beta, version]
+    relations:
+    - {to: CourseEnrollment, kind: one-to-many, via: id}
+    - {to: CourseMode, kind: one-to-many, via: id}
+    - {to: CourseGrade, kind: one-to-many, via: id}
+    - {to: StudentModule, kind: one-to-many, via: id}
+    - {to: BlockCompletion, kind: one-to-many, via: id}
+  StudentModule:
+    fields: [id, user_id, course_id, module_state_key, state, module_type, created, modified]
+    relations:
+    - {to: CourseOverview, kind: many-to-one, via: course_id}
+  BlockCompletion:
+    fields: [id, user_id, course_id, block_key, complete, completion, version]
+    relations:
+    - {to: CourseOverview, kind: many-to-one, via: course_id}
+  CourseEnrollment:
+    fields: [id, user_id, course_id, mode, is_active, created, enterprise_uuid]
+    relations:
+    - {to: CourseOverview, kind: many-to-one, via: course_id}
+    - {to: CourseMode, kind: many-to-one, via: mode}
+    - {to: GeneratedCertificate, kind: one-to-one, via: user_id}
+    - {to: EnrollmentAttribute, kind: one-to-many, via: course_id}
+  CourseMode:
+    fields: [id, course_id, mode_slug, min_price, expiration_datetime]
+    relations:
+    - {to: CourseOverview, kind: many-to-one, via: course_id}
+    - {to: CourseEnrollment, kind: one-to-many, via: mode_slug}
+  CourseEnrollmentAllowed:
+    fields: [id, email, course_id, user_id, source]
+    relations:
+    - {to: CourseOverview, kind: many-to-one, via: course_id}
+    - {to: CourseEnrollment, kind: many-to-one, via: user_id}
+  EnrollmentAttribute:
+    fields: [id, username, course_id, namespace, name, value]
+    relations:
+    - {to: CourseEnrollment, kind: many-to-one, via: course_id}
+  CourseGrade:
+    fields: [id, user_id, course_id, percent, letter_grade, passed, passed_timestamp, grading_policy_hash, last_updated]
+    relations:
+    - {to: CourseOverview, kind: many-to-one, via: course_id}
+    - {to: SubsectionGrade, kind: one-to-many, via: course_id}
+  SubsectionGrade:
+    fields: [id, user_id, course_id, usage_key, percent, attempts]
+    relations:
+    - {to: CourseOverview, kind: many-to-one, via: course_id}
+    - {to: CourseGrade, kind: many-to-one, via: course_id}
+contracts:
+  enrollment_rest_api:
+    kind: http
+    producer: enrollments
+    consumers: [course-catalog, grades]
+    idempotency: "one active CourseEnrollment per user+course (ENR-R01); API throttled per NF02 and API-key callers bypass it"
+    rules: [ENR-R01, ENR-R04, ENR-R08, ENR-R11, CRS-R06, CRS-R08]
+  course_publish:
+    kind: event
+    producer: course-catalog
+    consumers: [courseware-progress, enrollments, grades]
+    idempotency: "CourseOverview is a read-optimized copy keyed by course key; republishes converge (CRS-R01)"
+    on_failure: "publish failures retry through the modulestore signal pipeline; stale overviews are detectable by version"
+    rules: [CRS-R01, CRS-R09, CWP-R01, ENR-R04]
+  progress_to_grades:
+    kind: event
+    producer: courseware-progress
+    consumers: [grades]
+    idempotency: "block completion is keyed per user+block+version, so re-emitted completions converge (CWP-R09)"
+    on_failure: "events are durable on the bus; grade recomputation is on-demand and persisted (GRD-R12)"
+    rules: [CWP-R09, CWP-R10, CWP-R11, GRD-R02, GRD-R12]
+  grade_to_certificates:
+    kind: event
+    producer: grades
+    consumers: [certificates]
+    idempotency: "certificate generation is guarded by enrollment mode, allowlist and invalidation lists (CERT-R02..CERT-R07)"
+    on_failure: "generation failures land in an error status rather than blocking the learner (NF04, CERT-R13)"
+    rules: [GRD-R07, GRD-R12, CERT-R02, CERT-R03, CERT-R07, CERT-R13]
+  certificate_pdf_render:
+    kind: job
+    producer: certificates
+    consumers: [pdf_renderer]
+    idempotency: "one GeneratedCertificate per user+course; regeneration is refused once downloadable (CERT-R01, CERT-R08)"
+    on_failure: "PDF generation failures set an error status and emit certificate events (CERT-R13)"
+    rules: [CERT-R08, CERT-R11, CERT-R13]
+external: [cms, pdf_renderer, event_bus_consumers]
+structure: "lms/, cms/, openedx/, common/ Django apps; conf/ for environment YAML; requirements/ for pinned deps"

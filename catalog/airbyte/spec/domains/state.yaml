@@ -1,0 +1,77 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: state
+prefix: STC
+summary: Checkpoint state exchanged between source and destination — state message types, per-stream vs global formats, and the destination pending-flushed-committed lifecycle.
+patterns: [state-machine, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      subject: AirbyteStateMessage
+      manager: DestStateLifecycleManager
+      impls: [DestSingleStateLifecycleManager, DestStreamStateLifecycleManager, GlobalAsyncStateManager]
+      states: [pending, flushed, committed]
+      transitions: [markPendingAsFlushed, markFlushedAsCommitted, markPendingAsCommitted]
+    evidence: ["airbyte-cdk/java/airbyte-cdk/core/src/main/kotlin/io/airbyte/cdk/integrations/destination/dest_state_lifecycle_manager/"]
+    note: "destination checkpoints move pending -> flushed -> committed; only committed states are emitted back"
+  embedded-queue:
+    roles:
+      queues: [MemoryBoundedLinkedBlockingQueue, StreamAwareQueue, BufferEnqueue, BufferDequeue]
+      workers: [FlushWorkers, RunningFlushWorkers]
+      consumer: AsyncStreamConsumer
+    evidence: ["airbyte-cdk/java/airbyte-cdk/core/src/main/kotlin/io/airbyte/cdk/integrations/destination/async/"]
+    note: "records queue in memory-bounded buffers; in-process flush workers commit them before acking states"
+entities:                   # Entity: [fields]
+  AirbyteStateMessage: [type, global, stream, data, source_stats, destination_stats]
+  AirbyteStreamState: [stream_descriptor, stream_state]
+  AirbyteGlobalState: [shared_state, stream_state]
+  DestStateLifecycleManager: [pending, flushed, committed]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  DestStateLifecycleManager: "pending -> flushed -> committed"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  connector_developer: [emit_state, read_state]
+  platform_operator: [persist_state, supply_state]
+  data_engineer: [na: "state is managed automatically by the platform and connectors"]
+rules:
+  STC-R01: State messages carry a type of GLOBAL, STREAM or LEGACY, and an absent type is treated as LEGACY.
+  STC-R02: GLOBAL state holds one shared state plus per-stream states, STREAM state holds a single stream's isolated state, and LEGACY reads the deprecated data blob.
+  STC-R03: State managers convert between state formats so connectors can consume legacy state and emit the negotiated type.
+  STC-R04: The destination tracks each incoming state as pending until its associated records are flushed to storage.
+  STC-R05: A pending or flushed state becomes committed only after the associated records are committed to the destination.
+  STC-R06: Committed state messages are returned to the platform only after the data commit succeeds, so checkpoints never run ahead of data.
+  STC-R07: Destinations may commit records and emit the state message immediately on each state arrival when the commit is cheap.
+  STC-R08: Source state managers merge per-stream cursor state so every stream resumes from its own last checkpoint.
+  STC-R09: State messages emitted during a failed sync must not advance the checkpoint; only successfully processed data may be checkpointed.
+  STC-R10: A destination supports per-stream state flushing only for state types it declares compatible.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  STC-UC01:
+    priority: P1
+    story: Incremental sync resumes from the last checkpoint
+    rules: [STC-R01, STC-R02, STC-R08]
+    acceptance:
+      - "Given a previous GLOBAL state, when read starts, then each stream resumes from its stored cursor"
+      - "Given a LEGACY state blob, when read starts, then the state manager interprets the deprecated data field"
+  STC-UC02:
+    priority: P1
+    story: Destination checkpoints state atomically with data
+    rules: [STC-R04, STC-R05, STC-R06]
+    acceptance:
+      - "Given records buffered before a STATE message, when the state arrives, then records are flushed and committed before the state is emitted to the platform"
+      - "Given a commit failure, when the state would be emitted, then the state is not returned and the checkpoint does not advance"
+  STC-UC03:
+    priority: P2
+    story: Destination commits on every state message
+    rules: [STC-R07]
+    acceptance:
+      - "Given a destination implementing commit-on-state, when a STATE message arrives, then pending records are committed immediately and the state is forwarded"
+  STC-UC04:
+    priority: P3
+    story: Connector migrates legacy state to a typed format
+    rules: [STC-R03]
+    acceptance:
+      - "Given a stored LEGACY state, when the connector initializes its state manager, then it can emit STREAM or GLOBAL typed state going forward"
+edge_cases:              # "situation -> STC-R01" (each one points to a rule)
+- "State message without type field -> STC-R01"
+- "Commit fails after records flushed -> STC-R05"
+- "Mixed GLOBAL and STREAM messages in one sync -> STC-R10"
+- "Sync fails mid-stream -> STC-R09"

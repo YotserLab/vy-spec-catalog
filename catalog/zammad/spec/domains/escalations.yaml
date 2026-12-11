@@ -1,0 +1,79 @@
+domain: escalations
+prefix: ESC
+summary: Business-time calculation, scheduling, warning and deduplication of ticket escalation events.
+entities:
+  TicketEscalation: [ticket_id, escalation_at, first_response_escalation_at, update_escalation_at, close_escalation_at, first_response_in_min, first_response_diff_in_min, update_in_min, update_diff_in_min, close_in_min, close_diff_in_min]
+  Calendar: [id, name, timezone, business_hours, public_holidays, default, ical_url, updated_at]
+  DailyEventLock: [id, lock_type, lock_activator, date, ticket_id, related_object_type, related_object_id, updated_at]
+  EscalationEvent: [ticket_id, article_id, type, user_id, created_at]
+states:
+  TicketEscalation: "unscheduled -> scheduled -> warning_due -> escalated | cleared | recalculated"
+  DailyEventLock: "created -> active_for_day | expired_cleanup"
+permissions:
+  admin: [configure_sla, configure_calendar, rebuild]
+  agent: [view_escalation_state]
+  system: [calculate, warn, escalate, cleanup_locks]
+rules:
+  ESC-R01: "After a ticket transaction commits, escalation information is recalculated on a freshly loaded copy unless import mode is active, the ticket was destroyed or the save is already a calculation callback."
+  ESC-R02: "When no SLA or no calendar applies, first-response, update, close and next escalation timestamps are all cleared."
+  ESC-R03: "A ticket state flagged ignore_escalation disables forward escalation scheduling for that ticket, while close and contact timestamps may still be recalculated for statistics."
+  ESC-R04: "escalation_at is the earliest still-open deadline among first_response_escalation_at, update_escalation_at and close_escalation_at; completed first-response and close deadlines are excluded."
+  ESC-R05: "The first-response deadline is ticket creation time plus first_response_time business minutes and becomes empty once first_response_at exists."
+  ESC-R06: "With response_time, the update deadline starts at the last customer contact only while the agent has not responded; with update_time it starts at the last agent contact or ticket creation time."
+  ESC-R07: "The close deadline is ticket creation time plus solution_time business minutes and becomes empty once close_at exists."
+  ESC-R08: "Periods spent in states flagged ignore_escalation are reconstructed from ticket state history and excluded as breaks from business-time elapsed calculations."
+  ESC-R09: "Elapsed statistics are stored in minutes and their diff fields are SLA target minutes minus elapsed minutes, so a negative diff means the target was missed."
+  ESC-R10: "Update statistics keep the longest measured timespan: a non-forced recalculation does not replace an existing value with a smaller or empty one."
+  ESC-R11: "The escalation processor scans tickets with escalation_at up to 15 minutes in the future in batches of 500; past deadlines produce escalation events and future deadlines produce escalation_warning events."
+  ESC-R12: "A daily event lock is unique per lock type, activator, ticket, related object and date, so time-based consumers can run only once per day for that combination even across racing transactions."
+  ESC-R13: "Changing escalation_at deletes escalation and escalation_warning locks, changing pending_time deletes reminder locks, and locks older than one week are deleted by cleanup."
+  ESC-R14: "Changes to an SLA's condition, calendar, first_response_time, update_time or solution_time, destroying an SLA, or changing relevant calendar data enqueue a rebuild of open tickets."
+  ESC-R15: "A nil, zero or negative SLA time span produces no deadline for that measurement."
+use_cases:
+  ESC-UC01:
+    priority: P1
+    story: System calculates initial escalation deadlines for a new SLA-backed ticket
+    rules: [ESC-R04, ESC-R05, ESC-R07, ESC-R15]
+    acceptance:
+      - "Given a 24/7 calendar SLA with 60 minutes first response and 180 minutes solution time, when a ticket is created, then first-response and close deadlines are set and escalation_at is the first-response deadline"
+      - "Given an SLA without solution_time, when the ticket is calculated, then no close deadline is scheduled"
+  ESC-UC02:
+    priority: P1
+    story: System warns before escalation and escalates after the deadline passes
+    rules: [ESC-R11]
+    acceptance:
+      - "Given escalation_at is 10 minutes in the future, when the processor runs, then an escalation_warning event is produced"
+      - "Given escalation_at is in the past, when the processor runs, then an escalation event is produced"
+  ESC-UC03:
+    priority: P1
+    story: Time-based automation runs at most once per ticket and activator in a day
+    rules: [ESC-R12, ESC-R13]
+    acceptance:
+      - "Given a trigger already locked for a ticket and activator today, when the same event is processed again, then the lock prevents a second execution"
+      - "Given escalation_at changed after the lock was created, when the ticket is saved, then escalation locks for that ticket are removed"
+  ESC-UC04:
+    priority: P2
+    story: Agent response completes first-response measurement with a positive or negative diff
+    rules: [ESC-R05, ESC-R09]
+    acceptance:
+      - "Given a 60-minute first-response target and a response after 30 business minutes, when calculation runs, then first_response_in_min is 30 and the diff is 30"
+      - "Given the response occurs after 90 business minutes, when calculation runs, then the diff is -30"
+  ESC-UC05:
+    priority: P2
+    story: Administrator changes an SLA and open tickets are recalculated
+    rules: [ESC-R01, ESC-R14]
+    acceptance:
+      - "Given an open ticket matched to an SLA, when the SLA solution_time changes, then a rebuild job recalculates the open ticket with forced calculation"
+      - "Given a closed ticket, when the rebuild job runs, then its escalation_at is not changed"
+  ESC-UC06:
+    priority: P3
+    story: Ticket spends time in pending states without consuming business escalation time
+    rules: [ESC-R08]
+    acceptance:
+      - "Given a ticket entered an ignore_escalation state for two hours, when elapsed statistics are calculated, then those two hours are treated as a break"
+edge_cases:
+  - "SLA is removed after deadlines were already stored -> ESC-R02"
+  - "Escalation is exactly at the 15-minute warning boundary -> ESC-R11"
+  - "Two scheduler processes race to create the same daily lock -> ESC-R12"
+  - "Ticket state history is incomplete because it existed before history recording -> ESC-R08"
+  - "Existing longest update interval would be shortened by a later non-forced recalculation -> ESC-R10"

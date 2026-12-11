@@ -1,0 +1,114 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: users
+prefix: USR
+summary: User accounts and moderation - account status is a state machine from pending through active/confirmed to suspended/deleted, roles grant moderator/administrator powers, and moderator blocks restrict API access until expiry or revocation.
+patterns: [state-machine, rbac-matrix]
+pattern_details:
+  state-machine:
+    roles:
+      context: User
+      states: [pending, active, confirmed, suspended, deleted]
+      events: [activate, confirm, unconfirm, suspend, unsuspend]
+    evidence: ["app/models/user.rb"]
+    note: "aasm column :status with guarded event transitions and spam-scoring hooks"
+  rbac-matrix:
+    roles:
+      actors: [User]
+      roles: [administrator, moderator, importer]
+      matrix: [app/abilities/ability.rb, app/abilities/api_ability.rb]
+      grants: [UserRole ALL_ROLES]
+    evidence: ["app/models/user_role.rb", "app/abilities/ability.rb", "app/abilities/api_ability.rb", "app/controllers/user_roles_controller.rb"]
+    note: "CanCan abilities grant moderator/administrator powers per role; API scopes gate OAuth writes"
+entities:
+  User:
+    - id
+    - email
+    - display_name
+    - status
+    - data_public
+    - terms_agreed
+    - created_at
+  UserRole:
+    - user_id
+    - role
+  UserBlock:
+    - id
+    - user_id
+    - creator_id
+    - reason
+    - ends_at
+    - needs_view
+    - deactivates_at
+    - revoker_id
+  UserMute:
+    - user_id
+    - muted_user_id
+states:
+  User: pending -> active -> confirmed -> active | pending -> suspended -> active | any -> deleted
+permissions:
+  anonymous: [register, read_public]
+  user: [use_api, preferences, follow, message]
+  moderator: [create_block, revoke_block, manage_moderation_zones]
+  administrator: [assign_roles, manage_users]
+rules:
+  USR-R01: A new account starts pending; activation moves it to active and email confirmation moves pending, active or suspended accounts to confirmed.
+  USR-R02: Confirmed accounts can be unconfirmed back to active, re-enabling spam scoring.
+  USR-R03: Suspension is allowed from pending, active or confirmed and returns to active on unsuspend; suspending closes the user's open issues.
+  USR-R04: Only users in active or confirmed status count as active for write permissions; pending and suspended users are read-only.
+  USR-R05: Map writes additionally require the user to have agreed to the current terms.
+  USR-R06: After each save a non-confirmed user's spam score is evaluated and the account is auto-suspended when it exceeds the configured threshold.
+  USR-R07: Moderator and administrator powers come from user role assignments created only by administrators.
+  USR-R08: A user block requires a moderator creator, a reason of at most 10000 characters, an end time and a configured duration period.
+  USR-R09: A block flagged needs_view requires moderator review, forbids a deactivation date and stays active until revoked.
+  USR-R10: A block is active while it needs review or its end time is in the future; revoking sets end and deactivation to now, clears needs_view and records the revoking moderator.
+  USR-R11: Any active block makes authenticated API calls fail with forbidden, including a distinct error for zero-hour blocks.
+  USR-R12: Only moderators or administrators may create or revoke blocks; a moderator may update only blocks they created, revoked or that are active.
+use_cases:
+  USR-UC01:
+    priority: P1
+    story: New user registers and confirms email
+    rules:
+      - USR-R01
+      - USR-R04
+    acceptance:
+      - "Given a new registration, when the account is activated then email-confirmed, then status is confirmed and write permissions are granted"
+      - "Given a pending account, when it calls a write endpoint, then access is denied"
+  USR-UC02:
+    priority: P1
+    story: System auto-suspends a spammy account
+    rules:
+      - USR-R06
+      - USR-R03
+    acceptance:
+      - "Given a non-confirmed user whose spam score exceeds the threshold after a save, when the check runs, then the account is suspended and open issues are closed"
+  USR-UC03:
+    priority: P1
+    story: Moderator blocks an abusive mapper
+    rules:
+      - USR-R08
+      - USR-R09
+      - USR-R11
+      - USR-R12
+    acceptance:
+      - "Given a moderator, when they create a block with a duration, then the user cannot call the API until ends_at and the block appears in their received list"
+      - "Given a blocked user, when they authenticate to the API, then requests fail with forbidden"
+  USR-UC04:
+    priority: P2
+    story: Moderator revokes a mistaken block
+    rules:
+      - USR-R10
+    acceptance:
+      - "Given an active block, when a moderator revokes it, then ends_at and deactivates_at become now, needs_view clears and the revoker is recorded"
+      - "Given a needs_view block, when revoked, then the user regains API access immediately"
+  USR-UC05:
+    priority: P3
+    story: Administrator grants moderator role
+    rules:
+      - USR-R07
+    acceptance:
+      - "Given an administrator, when a user role is created for a user, then that user gains moderator abilities such as hiding notes and diary entries"
+edge_cases:
+  - "Block durations come from a configured hour-based period list including a zero-hour instant block -> USR-R08"
+  - "needs_view blocks have no deactivation date by validation and require human review -> USR-R09"
+  - "Account deletion is a status transition that keeps all data intact -> USR-R03"

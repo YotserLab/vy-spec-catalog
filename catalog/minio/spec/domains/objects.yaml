@@ -1,0 +1,93 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: objects
+prefix: OBJ
+summary: Object read/write/delete, versioning semantics, multipart uploads, object lock and conditional requests.
+patterns: [repository]
+pattern_details:
+  repository:
+    roles:
+      repository: ObjectLayer
+      implementations: [erasureServerPools, xlStorageBackend]
+      domain: [Bucket, ObjectVersion, MultipartUpload]
+    evidence: ["cmd/object-api-interface.go", "cmd/erasure-server-pool.go", "cmd/erasure-multipart.go"]
+    note: "ObjectLayer interface abstracts bucket/object/multipart persistence over the erasure-coded xl backend"
+entities:                   # Entity: [fields]
+  Object: [bucket, name, etag, size, contentType, metadata, versionId, deleteMarker]
+  ObjectVersion: [versionId, isLatest, deleteMarker, size, modTime, retention, legalHold]
+  MultipartUpload: [id, bucket, object, initiatedAt, partsCount, checksumType]
+  ObjectPart: [uploadId, partNumber, etag, size, checksum]
+  ObjectRetention: [mode, retainUntilDate]
+  LegalHold: [status]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  ObjectVersion: "latest -> noncurrent ; latest -> deleted (delete marker) ; deleted -> purged"
+  MultipartUpload: "initiated -> completed | aborted"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  root_admin: [put_object, get_object, delete_object, put_object_retention, put_legal_hold, bypass_governance]
+  iam_user: [put_object, get_object, delete_object, put_object_retention, put_legal_hold, bypass_governance]
+  service_account: [put_object, get_object, delete_object, put_object_retention, put_legal_hold, bypass_governance]
+  anonymous: [get_object, list_objects]
+rules:
+  OBJ-R01: GET or HEAD on a missing object returns NoSuchKey with HTTP 404, on a missing versionId returns VersionNotFound, and on a missing bucket returns NoSuchBucket.
+  OBJ-R02: With versioning enabled, every PUT creates a new version and DELETE without versionId adds a delete marker that hides all prior versions until they are purged.
+  OBJ-R03: DELETE with an explicit versionId permanently removes that single version; once every version and delete marker is gone the object disappears from listings.
+  OBJ-R04: With versioning suspended, a new PUT overwrites the current version in place and is stored under the reserved versionId "null" while older versions are retained.
+  OBJ-R05: Multipart upload parts are numbered from 1 to 10000 and each part is at most 5 GiB except the last; CompleteMultipartUpload assembles parts in ascending part-number order.
+  OBJ-R06: The ETag of a multipart-completed object is derived from part checksums with a "-N" suffix and does not equal the MD5 of the whole object.
+  OBJ-R07: Multipart uploads support Create, UploadPart, UploadPartCopy, Complete, Abort and List operations; aborted uploads disappear from ListMultipartUploads but their parts may linger until lifecycle expiry.
+  OBJ-R08: Object retention mode Compliance forbids overwrite or delete by any principal, including the root user, until RetainUntilDate, and the mode and retention period can never be shortened.
+  OBJ-R09: Object retention mode Governance allows early delete or overwrite only when the request carries the governance-bypass header and the caller holds the BypassGovernanceRetention permission; without bypass the retention cannot be shortened.
+  OBJ-R10: Legal hold ON blocks overwrite and delete of that version regardless of retention until an authorized caller sets it OFF, and setting it requires the PutObjectLegalHold permission.
+  OBJ-R11: Setting object retention requires object lock to be enabled on the bucket and the PutObjectRetention permission; objects may inherit the bucket default retention and legal hold unless overridden.
+  OBJ-R12: Conditional headers If-Match, If-None-Match and If-Modified-Since on GET/HEAD and the PUT precondition variants reject the request with 412 PreconditionFailed when the ETag or timestamp does not match.
+  OBJ-R13: Presigned URLs embed the credential signature and expiry in the query string; requests outside the signed parameters or after expiry fail authentication.
+  OBJ-R14: "Object metadata directives on copy: REPLACE resets user metadata and system headers, COPY preserves them, and the stored ETag differs from the source unless explicitly preserved."
+  OBJ-R15: GET supports HTTP Range requests returning 206 Partial Content for the requested byte range.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  OBJ-UC01:
+    priority: P1
+    story: Client uploads and downloads an object
+    rules: [OBJ-R01, OBJ-R15]
+    acceptance:
+      - "Given an existing object, when GET with a Range header is sent, then only that byte range is returned with 206"
+      - "Given a missing object, when GET is sent, then NoSuchKey with 404 is returned"
+  OBJ-UC02:
+    priority: P1
+    story: Client performs a multipart upload of a large file
+    rules: [OBJ-R05, OBJ-R06, OBJ-R07]
+    acceptance:
+      - "Given 3 parts uploaded under one uploadId, when CompleteMultipartUpload is called with ascending part numbers, then a single object is assembled"
+      - "Given a part number greater than 10000, when UploadPart is called, then it is rejected"
+  OBJ-UC03:
+    priority: P1
+    story: Client deletes objects in a versioned bucket
+    rules: [OBJ-R02, OBJ-R03, OBJ-R04]
+    acceptance:
+      - "Given versioning enabled and an object with 2 versions, when DELETE without versionId is called, then a delete marker is added and GET returns 404"
+      - "Given a specific versionId, when DELETE is called with it, then only that version is permanently removed"
+  OBJ-UC04:
+    priority: P1
+    story: Client stores an object under compliance retention
+    rules: [OBJ-R08, OBJ-R10, OBJ-R11]
+    acceptance:
+      - "Given an object in Compliance mode before RetainUntilDate, when DELETE is attempted by root, then it is rejected with ObjectLocked"
+      - "Given legal hold ON, when DELETE is attempted after retention expiry, then it is still rejected"
+  OBJ-UC05:
+    priority: P2
+    story: Client overwrites a governance-locked object with bypass
+    rules: [OBJ-R09]
+    acceptance:
+      - "Given Governance retention not yet expired, when PUT carries the bypass header and caller has the permission, then the overwrite succeeds"
+      - "Given the same request without the bypass permission, when the overwrite is attempted, then it is rejected with access denied"
+  OBJ-UC06:
+    priority: P2
+    story: Client uses presigned URLs and conditional GETs
+    rules: [OBJ-R12, OBJ-R13]
+    acceptance:
+      - "Given a presigned URL past its expiry, when GET is sent, then authentication fails"
+      - "Given If-None-Match matching the current ETag, when GET is sent, then 412 is returned"
+edge_cases:                 # "situation -> OBJ-R01" (each one points to a rule)
+  - "Delete versioned object then GET without versionId -> OBJ-R02"
+  - "Legal hold ON combined with expired retention -> OBJ-R10"
+  - "Governance bypass header sent by caller lacking the permission -> OBJ-R09"
+  - "Conditional PUT against object whose ETag does not match -> OBJ-R12"

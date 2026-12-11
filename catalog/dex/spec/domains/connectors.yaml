@@ -1,0 +1,121 @@
+domain: connectors
+prefix: CON
+summary: Upstream identity provider connectors, the local password database, credential verification, group filtering and per-connector grant restrictions.
+patterns: [strategy, factory]
+pattern_details:
+  strategy:
+    roles:
+      strategy: [PasswordConnector, CallbackConnector, SAMLConnector, RefreshConnector]
+      impls: [ldap, saml, oidc, oauth, github, gitlab, google, linkedin, microsoft, gitea, keystone, authproxy, atlassiancrowd, bitbucketcloud, openshift, mock]
+    evidence: ["connector/connector.go", "connector/"]
+    note: "each provider type implements the password, callback, SAML or refresh interface behind one Connector contract"
+  factory:
+    roles:
+      factory: ConnectorsConfig
+      products: [ConnectorConfig, Connector]
+    evidence: ["server/connector.go", "connector/connector.go"]
+    note: "built-in connector types map to config factories; each ConnectorConfig.Open builds the live connector"
+entities:
+  Connector:
+  - id
+  - type
+  - name
+  - resource_version
+  - config
+  - grant_types
+  Password:
+  - email
+  - hash
+  - hash_from_env
+  - username
+  - name
+  - preferred_username
+  - email_verified
+  - user_id
+  - groups
+states:
+  Connector: defined -> resolved -> serving | failed
+  Password: stored -> authenticating -> active | revoked
+permissions:
+  connector_admin:
+  - create_connector
+  - update_connector
+  - delete_connector
+  - list_connectors
+  - create_password
+  - update_password
+  - delete_password
+  - list_passwords
+  end_user:
+  - authenticate_via_connector
+rules:
+  CON-R01: Connector types come from a fixed registry - local password DB, ldap, oidc, oauth, saml (with a samlExperimental alias), github, gitlab, google, microsoft, linkedin, gitea, openshift, keystone, authproxy, atlassian-crowd, bitbucket-cloud and test mocks.
+  CON-R02: A connector implements one mechanism - PasswordConnector for username+password login, CallbackConnector for OAuth2-style redirects, or SAMLConnector for the HTTP POST binding - and may additionally implement RefreshConnector to re-read identity on refresh.
+  CON-R03: Requested OIDC scopes translate to connector scopes - offline_access asks the upstream for a refresh token and groups asks for group claims.
+  CON-R04: A connector's grantTypes restricts which grants it may serve; empty allows all of authorization_code, refresh_token, implicit, password, device_code and token-exchange.
+  CON-R05: A client's allowedConnectors restricts which connectors it may authenticate through; empty allows all, and both checks run on every token request so tightened config revokes future use.
+  CON-R06: Local password login looks up accounts by case-insensitive email and verifies bcrypt hashes whose cost must be at least the bcrypt default and at most 16.
+  CON-R07: Static connectors, static passwords and static clients shadow stored entries with the same id/email, are preferred on reads, and reject every write.
+  CON-R08: A user who authenticates upstream but belongs to none of the connector's required groups is rejected with HTTP 403 and a generic not-in-required-groups page.
+  CON-R09: Connectors distinguish upstream unavailability (retryable server error) from credential rejection (access_denied or invalid_grant) so clients do not retry bad credentials forever.
+  CON-R10: When the upstream reports the user deleted or disabled, refresh returns invalid_grant so the client performs a fresh login instead of retrying.
+  CON-R11: ConnectorData (upstream tokens and claims needed for refresh and upstream logout) is never exposed to end users, clients or the API.
+  CON-R12: The browser session stores only the connector's LogoutSessionData, never the full connector data, so upstream credentials stay out of the session record.
+  CON-R13: Opened connector instances are cached by ID and reopened when the stored resourceVersion changes; a connector whose config fails to resolve is unavailable.
+  CON-R14: The local password connector's refresh rejects tokens whose user was deleted or whose stored UserID no longer matches the email's current UserID, mapping both to a user-revoked error.
+  CON-R15: Email is the password account's identifier and is treated case-insensitively; storage backends that cannot store '@' or '.' in IDs must map it.
+use_cases:
+  CON-UC01:
+    priority: P1
+    story: End user logs in through a federated connector
+    rules:
+    - CON-R02
+    - CON-R03
+    - CON-R08
+    acceptance:
+    - Given an OIDC connector and a user in a required group, when the callback returns a valid identity, then the login is finalized and the flow continues to consent
+    - Given a user in none of the required groups, when authentication succeeds upstream, then the user sees a 403 not-in-required-groups page
+    - Given a SAML connector, when the IdP POSTs a response whose InResponseTo does not match the auth request, then authentication fails
+  CON-UC02:
+    priority: P1
+    story: End user logs in with a local password account
+    rules:
+    - CON-R06
+    - CON-R14
+    - CON-R15
+    acceptance:
+    - Given a stored bcrypt hash with acceptable cost and the correct password, when the user submits the login form, then an identity with the stored groups is produced
+    - Given a wrong password or unknown email, when the user submits the form, then the form re-renders with an error and no session is created
+    - Given the password was deleted after a refresh token was issued, when the client refreshes, then the grant returns invalid_grant
+  CON-UC03:
+    priority: P2
+    story: Operator restricts which connectors a client and a grant may use
+    rules:
+    - CON-R04
+    - CON-R05
+    acceptance:
+    - Given a client with allowedConnectors naming only connector A, when a request arrives with connector_id B, then the authorization request is rejected
+    - Given a connector whose grantTypes excludes password, when a password grant targets it, then the token endpoint rejects the request
+  CON-UC04:
+    priority: P2
+    story: Client uses the resource owner password grant against the configured password connector
+    rules:
+    - CON-R02
+    - CON-R09
+    acceptance:
+    - Given oauth2.passwordConnector configured, when a client posts username and password with openid scope, then tokens are issued on success and access_denied on bad credentials
+    - Given the password connector is an OAuth-style connector, when the password grant is attempted, then the request fails as an invalid connector type
+  CON-UC05:
+    priority: P3
+    story: Operations team diagnoses upstream IdP outages
+    rules:
+    - CON-R09
+    - CON-R10
+    acceptance:
+    - Given the upstream IdP is unreachable during refresh, when the client retries, then the server returns a retryable error rather than invalid_grant
+    - Given the upstream reports the user disabled, when the client refreshes, then invalid_grant prompts a new login
+edge_cases:
+- Refresh token reuse after upstream token expiry -> connector falls back to cached identity under sessions, else calls Refresh with stored connector data -> CON-R09, CON-R10
+- Email reused by a different userID after password deletion -> refresh rejected as user-revoked -> CON-R14
+- Static config entry collides with a stored entry -> static value wins on reads, writes fail -> CON-R07
+- Connector config edited while running -> resourceVersion change triggers reopen -> CON-R13

@@ -1,0 +1,156 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "Node.js + Fastify REST API with Prisma ORM over PostgreSQL"
+  client: "Next.js web application in the same turbo monorepo"
+  auth: "Session tokens plus optional SSO provider configuration"
+  email: "IMAP polling with imap/mailparser libs and SMTP outbound via nodemailer-style transports"
+  integrations: "Outbound HTTP webhooks with HMAC secret signing"
+decisions:
+  D01:
+    decision: "Single Fastify API monolith with Prisma schema as the data layer"
+    because: "a typed Prisma schema keeps the helpdesk model consistent and self-hosting simple"
+    rejected: "microservices split per domain"
+    accepted_loss: "all domains share one deployable unit and database"
+    revisit_when: "ticket volume or mailbox count outgrows a single API process"
+  D02:
+    decision: "Inbound email via IMAP polling instead of push"
+    because: "customer mailboxes only expose pull access; polling UNSEEN messages is the only reliable intake"
+    rejected: "requiring customers to configure inbound email webhooks"
+    accepted_loss: "new tickets from email arrive with polling latency"
+    revisit_when: "mailbox count makes polling intervals too slow"
+  D03:
+    decision: "Role-based permissions as union of role grants gated by a config flag"
+    because: "admins bypass checks while agents get namespaced permissions only when roles_active is on (ACC-R03, ACC-R04)"
+    rejected: "per-user permission lists without roles"
+    accepted_loss: "coarse-grained permissions until roles are enabled"
+    revisit_when: "customers need per-user overrides beyond role unions"
+data_model:
+  User:
+    fields: [id, name, email, password, image, emailVerified, isAdmin, language, notify_ticket_created, notify_ticket_status_changed, notify_ticket_comments, notify_ticket_assigned, firstLogin, external_user, out_of_office, out_of_office_message, out_of_office_start, out_of_office_end, teamId]
+    relations:
+    - {to: Team, kind: many-to-one, via: teamId}
+    - {to: Session, kind: one-to-many, via: userId}
+    - {to: Ticket, kind: one-to-many, via: userId}
+    - {to: Ticket, kind: one-to-many, via: createdBy}
+    - {to: Comment, kind: one-to-many, via: userId}
+    - {to: TicketFile, kind: one-to-many, via: userId}
+    - {to: TimeTracking, kind: one-to-many, via: userId}
+    - {to: Notes, kind: one-to-many, via: userId}
+    - {to: Todos, kind: one-to-many, via: userId}
+    - {to: notifications, kind: one-to-many, via: userId}
+    - {to: Webhooks, kind: one-to-many, via: createdBy}
+  Role:
+    fields: [id, name, description, permissions, isDefault]
+    relations: []
+  Team:
+    fields: [id, name]
+    relations:
+    - {to: User, kind: one-to-many, via: teamId}
+    - {to: Ticket, kind: one-to-many, via: teamId}
+  Session:
+    fields: [id, sessionToken, userId, expires, userAgent, ipAddress, apiKey]
+    relations:
+    - {to: User, kind: many-to-one, via: userId}
+  Config:
+    fields: [id, notifications, sso_provider, sso_active, roles_active, feature_previews, first_time_setup, encryption_key]
+    relations: []
+  Client:
+    fields: [id, name, email, contactName, number, notes, active, createdAt, updatedAt]
+    relations:
+    - {to: Ticket, kind: one-to-many, via: clientId}
+    - {to: TimeTracking, kind: one-to-many, via: clientId}
+  Webhooks:
+    fields: [id, name, url, type, active, secret, createdBy]
+    relations:
+    - {to: User, kind: many-to-one, via: createdBy}
+  EmailQueue:
+    fields: [id, name, username, password, hostname, tls, active, teams, serviceType]
+    relations:
+    - {to: Imap_Email, kind: one-to-many, via: emailQueueId}
+  Imap_Email:
+    fields: [id, from, subject, body, text, html, emailQueueId]
+    relations:
+    - {to: EmailQueue, kind: many-to-one, via: emailQueueId}
+  Email:
+    fields: [id, active, user, pass, secure, host, reply, port, serviceType]
+    relations: []
+  emailTemplate:
+    fields: [id, html, type]
+    relations: []
+  notifications:
+    fields: [id, read, text, userId, ticketId]
+    relations:
+    - {to: User, kind: many-to-one, via: userId}
+    - {to: Ticket, kind: many-to-one, via: ticketId}
+  Notes:
+    fields: [id, title, note, Favourited, createdBy, userId, createdAt, updatedAt]
+    relations:
+    - {to: User, kind: many-to-one, via: userId}
+  Todos:
+    fields: [id, text, done, createdBy, userId, createdAt, updatedAt]
+    relations:
+    - {to: User, kind: many-to-one, via: userId}
+  Ticket:
+    fields: [id, Number, title, detail, name, email, note, priority, status, type, isComplete, hidden, locked, fromImap, following, createdBy, teamId, userId, clientId, linked]
+    relations:
+    - {to: Team, kind: many-to-one, via: teamId}
+    - {to: User, kind: many-to-one, via: userId}
+    - {to: User, kind: many-to-one, via: createdBy}
+    - {to: Client, kind: many-to-one, via: clientId}
+    - {to: Comment, kind: one-to-many, via: ticketId}
+    - {to: TicketFile, kind: one-to-many, via: ticketId}
+    - {to: TimeTracking, kind: one-to-many, via: ticketId}
+    - {to: notifications, kind: one-to-many, via: ticketId}
+  Comment:
+    fields: [id, text, public, reply, replyEmail, edited, editedAt, previous, userId, ticketId]
+    relations:
+    - {to: Ticket, kind: many-to-one, via: ticketId}
+    - {to: User, kind: many-to-one, via: userId}
+  TicketFile:
+    fields: [id, filename, path, mime, encoding, size, ticketId, userId]
+    relations:
+    - {to: Ticket, kind: many-to-one, via: ticketId}
+    - {to: User, kind: many-to-one, via: userId}
+  TimeTracking:
+    fields: [id, title, comment, time, userId, clientId, ticketId]
+    relations:
+    - {to: Ticket, kind: many-to-one, via: ticketId}
+    - {to: User, kind: many-to-one, via: userId}
+    - {to: Client, kind: many-to-one, via: clientId}
+contracts:
+  rest-api:
+    kind: http
+    producer: tickets
+    consumers: [peppermint web client]
+    idempotency: "ticket numbers are autoincrement; creates are validated and duplicates rejected by unique constraints"
+    rules: [TKT-R01, TKT-R02, CLI-R01, NTE-R02]
+  outbound-webhooks:
+    kind: http
+    producer: integrations
+    consumers: [customer webhook endpoints]
+    idempotency: "each event fires once per active webhook of the matching type; Discord URLs get a user-agent header"
+    rules: [INT-R01, INT-R02, INT-R03]
+  imap-intake:
+    kind: job
+    producer: integrations
+    consumers: [tickets]
+    idempotency: "only UNSEEN messages from today are fetched and marked seen after processing"
+    on_failure: "failed fetches are retried on the next poll; messages are not marked seen until processed"
+    rules: [INT-R04, INT-R05, INT-R06, INT-R07]
+  outbound-email:
+    kind: job
+    producer: integrations
+    consumers: [SMTP server]
+    idempotency: "one email per event per recipient gated by per-user notification flags"
+    on_failure: "failed sends are retried by the mail queue; undeliverable addresses are logged"
+    rules: [INT-R08, INT-R09, INT-R11, INT-R12]
+external:
+- peppermint web client
+- IMAP mail servers
+- SMTP server
+- customer webhook endpoints
+- OAuth/SSO providers
+structure:
+- apps/api: Fastify REST API with Prisma schema and route modules
+- apps/client: Next.js helpdesk frontend
+- apps/api/src/prisma: database schema and migrations

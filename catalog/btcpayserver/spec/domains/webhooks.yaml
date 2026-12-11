@@ -1,0 +1,96 @@
+domain: webhooks
+prefix: WH
+summary: Store webhook subscriptions that deliver signed event notifications with retry and manual redelivery.
+patterns: [observer, embedded-queue, plugin-architecture]
+pattern_details:
+  observer:
+    roles:
+      subject: EventAggregator
+      listeners: [InvoiceTriggerProvider, PayoutTriggerProvider, PaymentRequestTriggerProvider, PendingTransactionTriggerProvider]
+    evidence: ["BTCPayServer/Plugins/Webhooks/WebhookTriggerProvider.cs", "BTCPayServer/Plugins/Webhooks/TriggerProviders/"]
+    note: "trigger providers subscribe to domain events and map them to webhook deliveries"
+  embedded-queue:
+    roles:
+      producer: WebhookSender
+      runner: WebhookProviderHostedService
+      jobs: [CleanupWebhookDeliveriesTask]
+    evidence: ["BTCPayServer/Plugins/Webhooks/WebhookSender.cs", "BTCPayServer/Plugins/Webhooks/HostedServices/WebhookProviderHostedService.cs", "BTCPayServer/Plugins/Webhooks/HostedServices/CleanupWebhookDeliveriesTask.cs"]
+    note: "deliveries are enqueued in-process and sent with automatic redelivery and payload pruning"
+  plugin-architecture:
+    roles:
+      plugin: WebhooksPlugin
+      contract: IBTCPayServerPlugin
+      hooks: [WebhookTriggerProvider]
+    evidence: ["BTCPayServer/Plugins/Webhooks/WebhooksPlugin.cs", "BTCPayServer.Abstractions/Contracts/IBTCPayServerPlugin.cs"]
+    note: "webhooks ship as a plugin module, not core code"
+entities:
+  WebhookSubscription:
+  - id
+  - store_id
+  - url
+  - secret
+  - active
+  - automatic_redelivery
+  - authorized_events
+  WebhookDelivery:
+  - id
+  - webhook_id
+  - event_type
+  - event_payload
+  - status
+  - http_code
+  - error_message
+  - delivery_time
+  - is_redelivery
+  - original_delivery_id
+states: 'na: deliveries record a terminal result status (HttpSuccess, HttpError, Failed) rather than a lifecycle'
+permissions:
+  store_user:
+  - view_webhooks
+  - modify_webhooks
+  api_client:
+  - view_webhooks
+  - modify_webhooks
+rules:
+  WH-R01: Webhook subscriptions belong to a store and authorize either all events or an explicit list of event types.
+  WH-R02: Invoice, payment request, payout and pending-transaction events are published to matching active subscriptions of the event's
+    store.
+  WH-R03: Each delivery is an HTTP POST of the JSON event body with a BTCPay-Sig header carrying the hex HMAC-SHA256 of the body keyed by
+    the subscription secret.
+  WH-R04: A delivery is recorded HttpSuccess on a 2xx response, HttpError on any other HTTP status and Failed on transport errors.
+  WH-R05: Automatic redelivery retries failed deliveries on 5xx, 408, 429 or missing HTTP code with delays of 10 seconds, 1 minute then 10
+    minutes repeated, only while automatic redelivery is enabled.
+  WH-R06: Deliveries for the same subscription are processed serially so events arrive in emission order.
+  WH-R07: Manual redelivery creates a new delivery for the same event marked as redelivery referencing the original delivery.
+  WH-R08: Stored delivery request payloads are pruned to the event type to bound storage of sensitive payload data.
+  WH-R09: Subscription secrets are capped at 64 characters and the subscription must be active for events to be delivered.
+use_cases:
+  WH-UC01:
+    priority: P1
+    story: Invoice event triggers signed webhook delivery
+    rules:
+    - WH-R02
+    - WH-R03
+    - WH-R04
+    acceptance:
+    - "Given an active subscription authorized for invoice events, when an invoice is paid, then a POST with BTCPay-Sig signature is sent"
+    - "Given the endpoint returns 500, when delivery completes, then status is HttpError and retry is scheduled"
+  WH-UC02:
+    priority: P2
+    story: Failed delivery is automatically retried
+    rules:
+    - WH-R05
+    acceptance:
+    - "Given automatic redelivery enabled, when a delivery fails with 503, then a redelivery is attempted after 10 seconds"
+    - "Given a delivery fails with 400, when evaluated, then no automatic retry occurs"
+  WH-UC03:
+    priority: P3
+    story: Merchant manually redelivers an event
+    rules:
+    - WH-R07
+    acceptance:
+    - "Given a past delivery, when redelivered manually, then a new delivery is created referencing the original"
+edge_cases:
+  - "Subscription deactivated between enqueue and send -> WH-R09"
+  - "Event not in authorized list -> WH-R01"
+  - "Concurrent events same subscription -> WH-R06"

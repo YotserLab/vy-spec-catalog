@@ -1,0 +1,144 @@
+domain: flows
+prefix: FLW
+summary: Automation flows that trigger on item events, cron schedules, webhooks, manual calls or other flows and
+  execute chained operations whose resolve or reject paths pick the next step.
+patterns: [observer, command, embedded-queue]
+pattern_details:
+  observer:
+    roles:
+      subject: Emitter
+      listeners: [FlowManager]
+    evidence: ["api/src/flows.ts", "api/src/emitter.ts"]
+    note: "event-triggered flows subscribe via emitter.onFilter/onAction and unsubscribe on flow delete"
+  command:
+    roles:
+      invoker: FlowManager
+      commands: OperationHandler
+      registry: operations
+    evidence: ["api/src/flows.ts", "api/src/operations/", "app/src/operations/"]
+    note: "operation rows store type+options+resolve/reject edges; FlowManager maps type to a registered OperationHandler"
+  embedded-queue:
+    roles:
+      scheduler: scheduleSynchronizedJob
+      jobs: [schedule-triggered flows, retention, metrics, oauth-cleanup, tus]
+    evidence: ["api/src/utils/schedule.ts", "api/src/schedules/"]
+    note: "cron-triggered flows and maintenance jobs run inside the API process"
+entities:
+  Flow:
+  - id
+  - name
+  - icon
+  - color
+  - description
+  - status
+  - trigger
+  - options
+  - operation
+  - accountability
+  - folder
+  Operation:
+  - id
+  - name
+  - key
+  - type
+  - position_x
+  - position_y
+  - options
+  - resolve
+  - reject
+  - flow
+states:
+  Flow: inactive -> active -> inactive | inactive_license -> deleted
+  Operation: chained -> resolved | rejected
+permissions:
+  admin:
+  - create_flow
+  - update_flow
+  - delete_flow
+  - trigger_manual_flow
+  app_user:
+  - trigger_manual_flow
+  public:
+  - call_webhook_flow
+rules:
+  FLW-R01: Flow triggers are exactly event, schedule, operation, webhook and manual, and a flow must be status
+    active to be registered.
+  FLW-R02: An event trigger of type filter intercepts and may alter the payload before write, while type action
+    observes after the fact; scope items.create, items.update or items.delete requires selecting collections.
+  FLW-R03: A schedule trigger registers a cron job only when the cron expression validates; invalid expressions
+    are warned and skipped.
+  FLW-R04: A manual trigger requires authentication, requires the target collection to be in the flow options
+    collections, requires a non-empty keys array unless requireSelection is off, and non-admin callers must have
+    read permission on the collection and each key.
+  FLW-R05: A webhook trigger exposes an HTTP endpoint whose method defaults to GET, may run asynchronously
+    returning immediately, and GET responses are cacheable unless disabled.
+  FLW-R06: An operation-triggered flow is called by another flow's operation and unknown flow ids warn and return
+    null; unknown webhook or manual flow ids are rejected.
+  FLW-R07: Each operation runs with its options templated over the keyed data, its result is stored under its own
+    key and copied to $last, and a success follows the resolve edge while a failure follows the reject edge.
+  FLW-R08: An operation result must be JSON-serializable or it counts as a failure; undefined values become null
+    so later templating keeps working.
+  FLW-R09: When a filter-typed event flow, or a non-async manual or webhook flow with error_on_reject, ends on a
+    reject, the last error is thrown back to the caller.
+  FLW-R10: Flow accountability is null, activity or all; activity logs a run row per execution and all also stores
+    the steps and keyed data as a revision with env values and secret keys redacted.
+  FLW-R11: Operation results in the $env context only expose variables in FLOWS_ENV_ALLOW_LIST, and options of
+    log and AI operations are redacted before logging.
+  FLW-R12: Changes to a flow reload the manager through the bus; reloads are queued, retried twice on failure and
+    never leave the manager empty because flows are read before unloading.
+  FLW-R13: Deleting a flow nulls resolve and reject pointers of its operations before cascade deletion, so no
+    dangling foreign keys remain.
+  FLW-R14: 'The return option picks what a manual or webhook call answers: $all returns the keyed data map, a
+    path returns that value, and the default is $last.'
+use_cases:
+  FLW-UC01:
+    priority: P1
+    story: Admin builds a flow reacting to item events
+    rules:
+    - FLW-R01
+    - FLW-R02
+    - FLW-R07
+    - FLW-R09
+    acceptance:
+    - Given an active flow on items.create filter, when an item is created, then the flow can alter the payload
+      before it is stored
+    - Given the last operation rejects in a filter flow, when it finishes, then the original mutation is aborted
+    - Given an operation result that is not serializable, when it runs, then the flow takes the reject edge
+  FLW-UC02:
+    priority: P1
+    story: Staff triggers a manual flow on selected items
+    rules:
+    - FLW-R04
+    - FLW-R14
+    acceptance:
+    - Given a manual flow limited to collection articles, when a call targets another collection, then it is
+      rejected
+    - Given requireSelection on and an empty keys array, when the flow is triggered, then it is rejected
+    - Given a non-admin without read permission on one of the keys, when the flow is triggered, then it is
+      rejected
+    - Given a successful run, when the flow returns, then the caller gets the value at the configured return
+      path or the last operation result
+  FLW-UC03:
+    priority: P1
+    story: External system calls a webhook flow
+    rules:
+    - FLW-R05
+    - FLW-R14
+    acceptance:
+    - Given a webhook flow without a method, when it is called via GET, then it executes and answers the return
+      value
+    - Given an async webhook flow, when it is called, then it responds immediately without the result
+  FLW-UC04:
+    priority: P2
+    story: Flow execution is tracked
+    rules:
+    - FLW-R10
+    - FLW-R11
+    acceptance:
+    - Given accountability all, when the flow runs, then an activity row and a revision holding steps and data
+      are recorded with secrets redacted
+    - Given accountability null, when the flow runs, then nothing is logged
+edge_cases:
+- A flow left pointing at a missing operation type logs a warning and stops rather than crashing -> FLW-R07
+- A flow edit during a pending reload reads the newest version when the queue reaches it -> FLW-R12
+- A cron string that fails validation leaves the flow unloaded but editable -> FLW-R03

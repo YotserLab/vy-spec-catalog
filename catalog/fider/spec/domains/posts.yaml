@@ -1,0 +1,94 @@
+domain: posts
+prefix: PST
+summary: Feedback posts with per-tenant numbering, staff responses, duplicate merging, full-text search and moderation approval.
+patterns: [mediator, command]
+pattern_details:
+  mediator:
+    roles:
+      bus: bus
+      messages: [query.GetPostByID, query.SearchPosts, cmd.AddNewPost, cmd.SetPostResponse]
+      handlers: [postgres.Service]
+    evidence: ["app/pkg/bus/bus.go", "app/services/sqlstore/postgres/postgres.go", "app/services/sqlstore/postgres/post.go"]
+    note: "all post reads and writes are dispatched through the bus to sqlstore handlers"
+  command:
+    roles:
+      invoker: web.Context
+      commands: [cmd.AddNewPost, cmd.UpdatePost, cmd.SetPostResponse, cmd.ApprovePost]
+      queue: worker.Task
+    evidence: ["app/models/cmd/", "app/pkg/worker/worker.go", "app/tasks/status_change.go"]
+    note: "post operations are cmd structs dispatched via the bus or enqueued as background tasks"
+entities:
+  Post: [id, number, title, slug, description, created_at, user_id, status, response, response_date, response_user_id, original_id, is_approved, language, tenant_id]
+  PostResponse: [text, responded_at, user_id, original_post_id]
+states:
+  Post: "open -> started | planned | completed | declined | duplicate | deleted ; any non-deleted -> deleted (admin only)"
+permissions:
+  anonymous: [read]
+  visitor: [read, create, edit_own, vote, comment]
+  collaborator: [read, create, edit, set_response, assign_tags, moderate]
+  administrator: [read, create, edit, set_response, assign_tags, moderate, delete]
+rules:
+  PST-R01: Post title is required after whitespace normalization, must be 10 to 100 characters and its slug must be unique within the tenant; duplicate titles are rejected.
+  PST-R02: Creating a post requires an authenticated user; status starts as open and the number is assigned sequentially per tenant.
+  PST-R03: Post authors can edit title and description only within 1 hour of creation; collaborators and administrators can edit at any time.
+  PST-R04: Only collaborators and administrators can change post status to open, started, planned, completed or declined; each change stores response text, responder and timestamp.
+  PST-R05: Marking a post as duplicate requires an existing original post different from itself; all votes on the duplicate are transferred to the original.
+  PST-R06: A post referenced as the original of a duplicate cannot be deleted; deletion sets status to deleted and removes the post's notifications.
+  PST-R07: Votes are only counted on posts whose status allows voting; completed, declined and duplicate posts silently ignore vote add and remove.
+  PST-R08: Vote and comment counts aggregate approved, non-deleted comments and all votes respectively, with separate 30-day recent counters used for trending.
+  PST-R09: Post search uses full-text matching with prefix terms, filters by status set, tags and my-votes flag, defaults to open/started/planned statuses and defaults limit to 30.
+  PST-R10: The trending view ranks posts by a weighted score of recent votes and comments decayed by post age; other views sort by id, votes, comments or response date.
+  PST-R11: When tenant moderation is enabled, posts by untrusted visitors are created unapproved and hidden from everyone except their author and staff.
+  PST-R12: Post language is auto-detected from title and description to select the full-text search configuration, falling back to simple when detection fails.
+  PST-R13: A post accepts up to 3 image attachments of at most 5 MB each; attachments can be added or removed on update within the same limits.
+  PST-R14: When tag creation at post time is enabled, visitors may only attach public tags; collaborators may attach any tag.
+  PST-R15: Posts with status deleted never appear in listings, search results, feeds or single-post views.
+use_cases:
+  PST-UC01:
+    priority: P1
+    story: Visitor submits a feature request
+    rules: [PST-R01, PST-R02, PST-R11]
+    acceptance:
+      - "Given an authenticated visitor on a moderated site, when submitting a post titled with enough descriptive text, then it is created with status open and is_approved false"
+      - "Given a title shorter than 10 characters after normalization, when submitting, then validation fails on title"
+      - "Given a title whose slug already exists, when submitting, then validation fails as duplicate"
+  PST-UC02:
+    priority: P1
+    story: Staff responds to a post marking it planned
+    rules: [PST-R04]
+    acceptance:
+      - "Given a collaborator, when setting status planned with response text, then status, response, responder and timestamp are stored"
+      - "Given a visitor, when calling the status endpoint, then it is forbidden"
+  PST-UC03:
+    priority: P1
+    story: Staff marks a post as duplicate of another
+    rules: [PST-R05, PST-R06]
+    acceptance:
+      - "Given post A with 5 votes and original post B, when A is marked duplicate of B, then A shows status duplicate linked to B and B gains the 5 votes"
+      - "Given post B is referenced as original, when admin tries to delete B, then it is rejected"
+  PST-UC04:
+    priority: P2
+    story: Author edits own post within the hour
+    rules: [PST-R03]
+    acceptance:
+      - "Given a post created 30 minutes ago by the author, when edited, then title and description update"
+      - "Given a post created 2 hours ago by a non-staff author, when edited, then it is forbidden"
+  PST-UC05:
+    priority: P2
+    story: Visitor searches posts by keyword and status
+    rules: [PST-R09, PST-R10]
+    acceptance:
+      - "Given the query dark mode, when searching, then only approved posts matching the full-text terms are returned ranked by relevance"
+      - "Given no status filter, when listing, then only open, started and planned posts appear sorted by trending score"
+  PST-UC06:
+    priority: P3
+    story: Admin deletes an unwanted post
+    rules: [PST-R06, PST-R15]
+    acceptance:
+      - "Given an administrator, when deleting a post not referenced as original, then its status becomes deleted and it disappears from all listings"
+edge_cases:
+  - "Editing a post title to one that slugifies identically to another post is rejected -> PST-R01"
+  - "Marking a post duplicate of itself is rejected -> PST-R05"
+  - "Setting status duplicate through the generic response endpoint is rejected; the dedicated duplicate flow must be used -> PST-R04"
+  - "A post whose language cannot be detected falls back to the simple tsvector config for search -> PST-R12"
+  - "NoTagsOnly combined with tag filters is ignored because the conditions would contradict -> PST-R09"

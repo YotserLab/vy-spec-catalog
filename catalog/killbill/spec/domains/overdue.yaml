@@ -1,0 +1,117 @@
+domain: overdue
+prefix: ODU
+summary: Configurable overdue state machine that evaluates unpaid invoices, blocks accounts, toggles auto-invoicing and optionally cancels subscriptions.
+patterns: [state-machine, observer, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      context: "OverdueStateApplicator / overdue calculator"
+      states: ["configured", "evaluated", "applied", "reevaluated", "cleared"]
+    evidence: ["overdue/src/main/java/org/killbill/billing/overdue/applicator/OverdueStateApplicator.java", "overdue/src/main/java/org/killbill/billing/overdue/calculator/"]
+  observer:
+    roles:
+      subject: "invoice/payment bus events"
+      listeners: ["OverdueListener"]
+    evidence: ["overdue/src/main/java/org/killbill/billing/overdue/listener/OverdueListener.java", "overdue/src/main/java/org/killbill/billing/overdue/listener/OverdueDispatcher.java"]
+    note: "overdue reevaluation triggered by invoice and payment state-change events"
+  embedded-queue:
+    roles:
+      producer: "OverdueCheckPoster / OverdueAsyncBusPoster"
+      queue: "overdue notification keys"
+      consumer: "OverdueCheckNotifier / OverdueAsyncBusNotifier"
+    evidence: ["overdue/src/main/java/org/killbill/billing/overdue/notification/"]
+entities:
+  OverdueStateSet:
+  - name
+  - initial_reevaluation_interval
+  - states
+  - clear_state
+  OverdueState:
+  - name
+  - condition
+  - auto_reevaluation_interval
+  - block_changes
+  - disable_entitlement_and_changes_blocked
+  - subscription_cancellation_policy
+  - is_clear_state
+  BillingState:
+  - account_id
+  - number_of_unpaid_invoices
+  - balance_of_unpaid_invoices
+  - date_of_earliest_unpaid_invoice
+  - response_for_last_failed_payment
+  - tags
+states:
+  OverdueState: configured -> evaluated -> applied -> reevaluated -> cleared
+permissions:
+  billing_admin:
+  - upload_overdue_config
+  - clear_overdue_state
+  api_integrator:
+  - query_overdue_state
+  - set_overdue_enforcement_off_tag
+rules:
+  ODU-R01: Overdue states are defined in a per-tenant XML configuration as an ordered set with conditions, reevaluation intervals, blocking flags and a mandatory clear state.
+  ODU-R02: "The billing state is computed from unpaid invoices: count, total balance, earliest unpaid invoice date, last failed payment response and account control tags."
+  ODU-R03: A state condition matches when all configured thresholds hold, including days since earliest unpaid invoice, unpaid invoice count, unpaid balance, last failed payment response and control tag inclusion or exclusion.
+  ODU-R04: States are evaluated in configured order and the first matching condition wins; when none matches the clear state applies.
+  ODU-R05: Applying a state stores an account blocking state whose flags come from the state config; disable-entitlement states also block billing.
+  ODU-R06: Entering a billing-blocking overdue state adds the AUTO_INVOICING_OFF tag to the account and leaving it removes the tag.
+  ODU-R07: Every state change posts an overdue change event carrying previous and next state names plus blocked and unblocked billing flags.
+  ODU-R08: The next reevaluation notification is scheduled at the earlier of the state's reevaluation interval and the next time-based threshold date.
+  ODU-R09: A state with no time-based reevaluation interval schedules no further overdue check.
+  ODU-R10: Reaching the clear state clears all scheduled overdue check notifications for the account.
+  ODU-R11: A state configured with subscription cancellation policy IMMEDIATE or END_OF_TERM cancels every non-add-on entitlement of the account.
+  ODU-R12: The OVERDUE_ENFORCEMENT_OFF account tag disables overdue processing for that account.
+use_cases:
+  ODU-UC01:
+    priority: P1
+    story: System escalates an account through overdue states as invoices stay unpaid
+    rules:
+    - ODU-R01
+    - ODU-R02
+    - ODU-R03
+    - ODU-R04
+    - ODU-R07
+    acceptance:
+    - Given an account with an unpaid invoice older than the first threshold, when overdue evaluation runs, then the first matching state is applied and an overdue change event is posted
+    - Given all invoices are paid, when evaluation runs, then the clear state applies
+  ODU-UC02:
+    priority: P1
+    story: Overdue escalation blocks billing and pauses invoicing
+    rules:
+    - ODU-R05
+    - ODU-R06
+    - ODU-R08
+    acceptance:
+    - Given a state that disables entitlement and blocks billing, when it is applied, then an account blocking state is stored and AUTO_INVOICING_OFF is added
+    - Given the account returns to a non-blocking state, when it is applied, then AUTO_INVOICING_OFF is removed and unpaid invoices are processed
+  ODU-UC03:
+    priority: P2
+    story: Overdue escalation cancels subscriptions at end of term
+    rules:
+    - ODU-R11
+    acceptance:
+    - Given a state with END_OF_TERM cancellation policy, when it is applied, then all non-add-on entitlements are cancelled with END_OF_TERM policy and add-ons cascade
+  ODU-UC04:
+    priority: P2
+    story: Billing admin exempts an account from overdue enforcement
+    rules:
+    - ODU-R12
+    acceptance:
+    - Given an account tagged OVERDUE_ENFORCEMENT_OFF, when overdue evaluation runs, then no state change is applied for that account
+  ODU-UC05:
+    priority: P3
+    story: System schedules the next overdue check at the right time
+    rules:
+    - ODU-R08
+    - ODU-R09
+    - ODU-R10
+    acceptance:
+    - Given a state with a reevaluation interval shorter than the next time threshold, when the state is applied, then the next check is scheduled at the interval
+    - Given the clear state, when it is applied, then pending overdue notifications are cleared
+edge_cases:
+- No unpaid invoices -> ODU-R04
+- Condition without time component -> ODU-R09
+- State re-applied with same name -> ODU-R07
+- Overdue enforcement disabled by tag -> ODU-R12

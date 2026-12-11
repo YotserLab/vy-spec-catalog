@@ -1,0 +1,81 @@
+domain: scrobbling
+prefix: SCR
+summary: Play counting, external scrobble submission, per-service buffering and per-user scrobble filters.
+patterns: [ports-and-adapters, embedded-queue]
+pattern_details:
+  ports-and-adapters:
+    roles:
+      port: core\scrobbler\Scrobbler
+      adapters: [adapters\lastfm, adapters\listenbrainz]
+    evidence: ["core/scrobbler/interfaces.go", "adapters/lastfm/client.go", "adapters/listenbrainz/client.go"]
+    note: "external scrobble services plug in behind the Scrobbler port selected per user"
+  embedded-queue:
+    roles:
+      queue: core\scrobbler\BufferedScrobbler
+      workers: [core\scrobbler\nowPlayingWorker, core\scrobbler\playbackReportWorker]
+      store: persistence\ScrobbleBufferRepository
+    evidence: ["core/scrobbler/buffered_scrobbler.go", "core/scrobbler/nowplaying_worker.go", "core/scrobbler/playbackreport_worker.go"]
+    note: "scrobbles buffered in DB and flushed by in-process workers with retry"
+entities:
+  Scrobble:
+    - id
+    - media_file_id
+    - user_id
+    - submission_time
+  ScrobbleEntry:
+    - id
+    - service
+    - user_id
+    - play_time
+    - enqueue_time
+    - media_file_id
+    - media_file
+states: 'na: scrobbles and buffer entries are append-only records processed asynchronously; no lifecycle states'
+permissions:
+  listener:
+    - submit_own_scrobbles
+    - enable_scrobbling_per_player
+    - configure_scrobble_filter
+  admin:
+    - manage_scrobble_services
+rules:
+  SCR-R01: A scrobble record stores the media file id, the user id and the submission timestamp.
+  SCR-R02: Outbound scrobbles are buffered per service and per user with play time and enqueue time, then processed in order via next and dequeue operations.
+  SCR-R03: A stopped playback only counts as a scrobble when the stop position reaches the threshold of the smaller of 50 percent of track duration and 240 seconds.
+  SCR-R04: Reaching the scrobble threshold increments the play count even when external scrobbling is disabled for that player.
+  SCR-R05: An external scrobble is dispatched only when the player's scrobble-enabled flag is true and the track artist is not the unknown-artist placeholder.
+  SCR-R06: A user's ScrobbleFilter criteria excludes matching tracks from external scrobblers while still counting plays; evaluation failures fail open.
+  SCR-R07: Now-playing reports are forwarded to scrobblers the user is authorized for.
+  SCR-R08: Plugin scrobblers are wrapped in buffered scrobblers that resolve the current plugin instance lazily through a loader.
+  SCR-R09: Manual scrobble submissions with submission=true are recorded directly with their own timestamp.
+  SCR-R10: Buffered entries can be discarded per service, and queue length is observable for monitoring.
+use_cases:
+  SCR-UC01:
+    priority: P1
+    story: Listener finishes a track and it scrobbles
+    rules: [SCR-R03, SCR-R04, SCR-R05]
+    acceptance:
+      - "Given a 3-minute track stopped at 2 minutes, when playback stops, then it scrobbles because the position exceeds the threshold"
+      - "Given a 10-minute track stopped at 3 minutes, when playback stops, then it does not scrobble because 3 minutes is below the 240-second cap threshold"
+      - "Given a player with scrobbling disabled, when the threshold is reached, then the play count increments but no external scrobble is sent"
+      - "Given a track by the unknown artist, when the threshold is reached, then no external scrobble is dispatched"
+  SCR-UC02:
+    priority: P1
+    story: Listener excludes genres from scrobbling
+    rules: [SCR-R06, SCR-R09]
+    acceptance:
+      - "Given a ScrobbleFilter matching jazz tracks, when a jazz track finishes, then its play count increments but external scrobblers skip it"
+      - "Given a ScrobbleFilter that fails to parse, when a track finishes, then scrobbling proceeds unfiltered"
+      - "Given a manual submission, when accepted, then a scrobble is recorded with the given submission time"
+  SCR-UC03:
+    priority: P2
+    story: System processes the scrobble buffer
+    rules: [SCR-R02, SCR-R08, SCR-R10]
+    acceptance:
+      - "Given queued entries for a service and user, when the worker runs, then entries are dispatched in enqueue order and dequeued"
+      - "Given a plugin scrobbler that is replaced, when the next entry processes, then the loader resolves the current instance"
+      - "Given a failing service, when entries are discarded for it, then its pending queue is cleared"
+edge_cases:
+- The scrobble verdict is computed before incPlay mutates fields the filter reads -> SCR-R06
+- A late stop for a different track must not end the current playback session -> PBK-R07
+- Unknown-artist tracks never reach external scrobblers but still count plays -> SCR-R05

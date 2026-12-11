@@ -1,0 +1,155 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP 8 / Symfony 6 application; controllers delegate to services, Doctrine ORM repositories and voters"
+  api: "FOSRestBundle JSON API sharing the same permission voters as the web UI; Nelmio ApiDoc documents endpoints"
+  persistence: "Doctrine ORM over MySQL/MariaDB, PostgreSQL or SQLite; migrations via doctrine-migrations-bundle"
+  frontend: "Twig templates with Stimulus/Bootstrap (Tabler) and webpack-encore assets"
+  events: "Symfony EventDispatcher pre/post domain events around timesheet and invoice mutations inside DB transactions"
+decisions:
+  D01:
+    decision: "Store begin/end as instants plus a per-record timezone and a separate date_tz calendar day"
+    because: "NF01 and TSH rules require durations and statistics to respect the user's local day across DST changes"
+    rejected: "a single naive local datetime column without timezone"
+    accepted_loss: "every timesheet query must consider both instant and local-day columns"
+    revisit_when: "a timezone-free reporting mode is introduced"
+  D02:
+    decision: "Resolve prices through a four-level rate lookup (activity, project, customer, user) scored per record"
+    because: "RAT-R03 to RAT-R08 require deterministic rate resolution with fixed-rate, internal-rate and weekday-factor variants"
+    rejected: "a single global hourly rate per user"
+    accepted_loss: "rate rows multiply per level; resolution must be re-run when record fields change (RAT-R09)"
+    revisit_when: "rate expressions beyond flat amounts and weekday factors are needed"
+  D03:
+    decision: "Emit Symfony domain events and run mutations inside repository transactions that roll back on validation failure"
+    because: "NF04 requires atomic writes where validation errors leave no partial state and listeners observe committed intent"
+    rejected: "fire-and-forget event emission outside the transaction"
+    accepted_loss: "event listeners share the request transaction and must not block on external I/O"
+    revisit_when: "a plugin needs guaranteed post-commit asynchronous processing"
+  D04:
+    decision: "Generate invoices from a template plus model inside a DB transaction, marking included timesheets exported atomically"
+    because: "BIL-R09 and LOC rules require exported records to become immutable in the same operation that creates the invoice"
+    rejected: "a separate batch job that marks records after invoice creation"
+    accepted_loss: "large invoice batches run synchronously in the request or a single worker"
+    revisit_when: "invoice volume requires chunked asynchronous generation"
+data_model:
+  User:
+    fields: [id, username, email, alias, roles, enabled, timezone, language, memberships, preferences, color]
+    relations:
+      - {to: TeamMember, kind: one-to-many, via: memberships}
+      - {to: UserPreference, kind: one-to-many, via: preferences}
+  Team:
+    fields: [id, name, members, customers, projects, activities]
+    relations:
+      - {to: TeamMember, kind: one-to-many, via: members}
+      - {to: Customer, kind: many-to-many, via: customers}
+      - {to: Project, kind: many-to-many, via: projects}
+      - {to: Activity, kind: many-to-many, via: activities}
+  TeamMember:
+    fields: [id, team_id, user_id, teamlead]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  RolePermission:
+    fields: [role, permission, allowed]
+  Invoice:
+    fields: [id, invoice_number, customer_id, user_id, created_at, status, currency, vat, due_days, due_date, payment_date, invoice_filename, comment, subtotal, total, tax]
+    relations:
+      - {to: Customer, kind: many-to-one, via: customer_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  InvoiceTemplate:
+    fields: [id, name, title, company, address, vat_id, contact, payment_details, due_days, vat, renderer, calculator, number_generator, language]
+  InvoiceModel:
+    fields: [customer, template, invoice_date, due_date, entries, invoice_number]
+    relations:
+      - {to: Customer, kind: many-to-one, via: customer}
+      - {to: InvoiceTemplate, kind: many-to-one, via: template}
+  LockdownSettings:
+    fields: [period_start, period_end, grace_period_end]
+  TimesheetLockState:
+    fields: [exported, project_locked_until, in_lockdown_period]
+  ActivityRate:
+    fields: [id, activity_id, user_id, rate, internal_rate, is_fixed]
+    relations:
+      - {to: Activity, kind: many-to-one, via: activity_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  ProjectRate:
+    fields: [id, project_id, user_id, rate, internal_rate, is_fixed]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  CustomerRate:
+    fields: [id, customer_id, user_id, rate, internal_rate, is_fixed]
+    relations:
+      - {to: Customer, kind: many-to-one, via: customer_id}
+      - {to: User, kind: many-to-one, via: user_id}
+  UserPreference:
+    fields: [name, value]
+  WorkingTime:
+    fields: [id, user_id, date, expected, actual, approved_by, approved_at, original_expected]
+    relations:
+      - {to: User, kind: many-to-one, via: user_id}
+      - {to: User, kind: many-to-one, via: approved_by}
+  Customer:
+    fields: [id, name, number, company, country, currency, timezone, vat_id, email, homepage, visible, billable, budget, time_budget, budget_type, invoice_text, invoice_template, teams]
+    relations:
+      - {to: InvoiceTemplate, kind: many-to-one, via: invoice_template}
+      - {to: Team, kind: many-to-many, via: teams}
+      - {to: Project, kind: one-to-many, via: id}
+      - {to: CustomerRate, kind: one-to-many, via: id}
+      - {to: Invoice, kind: one-to-many, via: id}
+  Project:
+    fields: [id, name, customer_id, order_number, order_date, start, end, locked_until, global_activities, visible, billable, budget, time_budget, budget_type, teams]
+    relations:
+      - {to: Customer, kind: many-to-one, via: customer_id}
+      - {to: Team, kind: many-to-many, via: teams}
+      - {to: Activity, kind: one-to-many, via: id}
+      - {to: ProjectRate, kind: one-to-many, via: id}
+      - {to: Timesheet, kind: one-to-many, via: id}
+  Activity:
+    fields: [id, name, project_id, number, visible, billable, budget, time_budget, budget_type, teams]
+    relations:
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: Team, kind: many-to-many, via: teams}
+      - {to: ActivityRate, kind: one-to-many, via: id}
+      - {to: Timesheet, kind: one-to-many, via: id}
+  Tag:
+    fields: [id, name, color]
+  Timesheet:
+    fields: [id, user, activity_id, project_id, begin, end, timezone, date_tz, duration, break, description, rate, internal_rate, fixed_rate, hourly_rate, billable, billable_mode, category, exported]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+      - {to: Activity, kind: many-to-one, via: activity_id}
+      - {to: Project, kind: many-to-one, via: project_id}
+      - {to: TimesheetMeta, kind: one-to-many, via: id}
+  TimesheetMeta:
+    fields: [id, timesheet_id, name, value, visible]
+    relations:
+      - {to: Timesheet, kind: many-to-one, via: timesheet_id}
+contracts:
+  kimai-json-api:
+    kind: http
+    producer: timesheets
+    consumers: ["API clients"]
+    idempotency: "na: REST mutations are caller-driven; personal API tokens authenticate as the owning user (ACC-R10)"
+    rules: "TSH-R01 TSH-R10 TSH-R12 ACC-R02 ACC-R10"
+  timesheet-domain-events:
+    kind: event
+    producer: timesheets
+    consumers: [billing, locking]
+    idempotency: "pre/post events fire once per mutation inside the same transaction"
+    on_failure: "a listener exception rolls back the enclosing repository transaction (NF04)"
+    rules: "TSH-R13 LOC-R08 BIL-R09"
+  invoice-generation:
+    kind: job
+    producer: billing
+    consumers: ["SMTP mail server"]
+    idempotency: "invoice numbers are unique; regenerating an existing number fails (BIL-R03)"
+    on_failure: "the invoice record is not persisted and included timesheets stay unexported for retry"
+    rules: "BIL-R03 BIL-R04 BIL-R06 BIL-R09 BIL-R11"
+  export-marking:
+    kind: http
+    producer: timesheets
+    consumers: [billing, "API clients"]
+    idempotency: "export marking is idempotent per row; already-exported rows are skipped unless un-export permission applies"
+    rules: "TSH-R14 LOC-R08 BIL-R09 BIL-R12"
+external: ["API clients", "SMTP mail server", "LDAP directory"]
+structure: "src/ Kimai bundle layout: Controller -> Service/Repository (Doctrine) -> Entity, with src/API for the JSON API and templates/ for Twig"

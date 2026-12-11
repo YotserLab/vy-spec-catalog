@@ -1,0 +1,67 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: splits
+prefix: SPL
+summary: "Split lifecycle and storage: staged/published/deleted states, the self-describing .split file format, object-storage backends, garbage collection grace periods and delete tasks."
+patterns: [state-machine, ports-and-adapters]
+pattern_details:
+  state-machine:
+    roles:
+      context: Split
+      states: [Staged, Published, MarkedForDeletion]
+    evidence: ["quickwit-metastore/src/split_metadata.rs", "quickwit-index-management/src/garbage_collection.rs"]
+    note: "split lifecycle staged -> published -> marked for deletion before GC removes it"
+  ports-and-adapters:
+    roles:
+      port: quickwit-storage Storage trait
+      adapters: [S3-compatible object storage, Azure Blob, OpenDAL, local file, RAM]
+    evidence: ["quickwit-storage/src/storage.rs", "quickwit-storage/src/object_storage/", "quickwit-storage/src/opendal_storage/", "quickwit-storage/src/local_file_storage.rs", "quickwit-storage/src/ram_storage.rs"]
+    note: "split files are stored behind the Storage trait with pluggable object-store backends"
+entities:                   # Entity: [fields]
+  Split: [split_id, index_uid, state, num_docs, time_range, parent_split_ids, delete_opstamp]
+  SplitFile: [footer, hotcache, bundle_ranges, trailer]
+  DeleteTask: [opstamp, query, splits_applied]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Split: "staged -> published -> marked_for_deletion -> deleted"
+  DeleteTask: "created -> applied_to_splits"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  cluster_operator: [configure_storage, run_gc]
+  index_admin: [create_delete_task]
+rules:
+  SPL-R01: Every file in storage must be registered in the metastore; a split moves staged -> published -> marked_for_deletion and is physically removed only after a grace period.
+  SPL-R02: A .split file is a self-contained bundle of Tantivy index files plus Quickwit metadata, closed by a footer holding JSON bundle ranges, a hotcache section and length prefixes.
+  SPL-R03: "An optional fixed-size footer trailer (magic QWFT) lets readers locate the footer from the object tail; writers keep the legacy format unless QW_ENABLE_SPLIT_FOOTER_TRAILER=true."
+  SPL-R04: Readers must accept splits both with and without the trailer; the trailer rolls out only after all readers are upgraded.
+  SPL-R05: Storage backends abstract object stores behind a common trait covering S3-compatible, Azure Blob, Google Cloud Storage, local filesystem and in-memory RAM storage.
+  SPL-R06: The janitor garbage-collects splits marked for deletion only after a grace period of 32 minutes by default, so in-flight queries can finish.
+  SPL-R07: Staged splits are garbage-collected after a 24-hour grace period to recover from failed uploads.
+  SPL-R08: "A delete task targets an index with a search query and a monotonically increasing opstamp per index; splits record the last applied delete opstamp."
+  SPL-R09: Applying a delete task rewrites matching splits and stamps them with the task opstamp; splits created afterwards inherit the latest opstamp so new deletes reapply correctly.
+  SPL-R10: Retention evaluation is driven by the janitor on each state refresh using the index retention policy schedule.
+  SPL-R11: Splits carry a time range in metadata so search can prune splits outside start_timestamp/end_timestamp without opening them.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  SPL-UC01:
+    priority: P1
+    story: Published splits are searchable and safely deleted later
+    rules: [SPL-R01, SPL-R06]
+    acceptance:
+      - "Given a published split, when it is marked for deletion, then it stays in storage for the grace period before physical removal"
+      - "Given a running scroll query, when the grace period elapses, then the split is still available because deletion waits 32 minutes"
+  SPL-UC02:
+    priority: P1
+    story: Client deletes documents matching a query from an index
+    rules: [SPL-R08, SPL-R09]
+    acceptance:
+      - "Given a delete task with query Q, when applied to a split, then matching docs are removed and the split records the task opstamp"
+      - "Given a split created after the task, when indexed, then its delete_opstamp already reflects the latest task"
+  SPL-UC03:
+    priority: P2
+    story: Operator stores splits on a chosen object-store backend
+    rules: [SPL-R02, SPL-R05]
+    acceptance:
+      - "Given an index root URI on S3, Azure, GCS, local disk or RAM, when splits publish, then files land on that backend through the storage trait"
+      - "Given a split file, when opened, then the footer alone provides the offsets needed to read every bundled file"
+edge_cases:
+  - "A reader without metastore metadata can locate the footer via the last 16 bytes trailer, but legacy splits need a backward walk through length prefixes -> SPL-R03"
+  - "Enabling the footer trailer before upgrading all readers makes older Quickwit versions fail to open new splits -> SPL-R04"
+  - "Delete tasks are not retroactive to already-published splits until the delete pipeline rewrites them; new splits inherit the opstamp at creation -> SPL-R09"

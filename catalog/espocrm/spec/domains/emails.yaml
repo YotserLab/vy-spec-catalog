@@ -1,0 +1,96 @@
+domain: emails
+prefix: EML
+summary: Email composition, sending account resolution, per-user read and folder state, IMAP fetching with filters, inbound group email processing, auto-reply and case creation.
+patterns: [state-machine, observer, polymorphic-relation, embedded-queue, plugin-architecture]
+pattern_details:
+  observer:
+    roles:
+      subject: Email
+      listeners: [Hooks\Common\WebSocketNewEmail, Hooks\Common\Stream, FieldProcessing\Email\*]
+    evidence: ["application/Espo/Core/Hooks/Common/", "application/Espo/Core/FieldProcessing/Email/"]
+  embedded-queue:
+    roles:
+      scheduler: Core\Job\CronUtil
+      queue: QueueProcessor
+      jobs: [imap_fetch_job, smtp_dispatch]
+    evidence: ["application/Espo/Core/Job/", "catalog spec contracts"]
+  plugin-architecture:
+    roles:
+      host: Core\HookManager
+      hookPoint: "beforeSave/afterSave"
+      plugins: [Hooks\Email\*, RecordHooks\*]
+    evidence: ["application/Espo/Core/HookManager.php", "application/Espo/Modules/Crm/Hooks/"]
+  polymorphic-relation:
+    roles:
+      holders: [Email, EmailFilter]
+      field: "parent (type,id)"
+      resolver: "Hooks/*/ParentLink"
+entities:
+  Email: [id, name, subject, fromAddress, fromName, to, cc, bcc, replyTo, body, bodyPlain, isHtml, status, messageId, messageIdInternal, inReplyTo, parent, folderId, groupFolder, isRead, isImportant, inTrash, inArchive, attachments, users, sentBy, assignedUserId, teams, createdAt, modifiedAt, deleted]
+  EmailAccount: [id, name, emailAddress, status, host, port, username, security, monitoredFolders, fetchSince, keepOnServer, userId, createdAt, deleted]
+  InboundEmail: [id, name, emailAddress, status, monitoredFolders, assignToUser, team, teams, addAllTeamUsers, createCase, caseDistribution, reply, replyEmailTemplate, replyFromAddress, replyToAddress, sentFolder, excludeFromReply, groupEmailFolder, createdAt, deleted]
+  EmailFilter: [id, name, order, action, emailAccount, inboundEmail, isGlobal, parentType, parentId, createdAt, deleted]
+  EmailFolder: [id, name, order, userId, createdAt, deleted]
+  EmailTemplate: [id, name, subject, body, bodyPlain, isHtml, oneOff, attachments, parent, createdAt, modifiedAt, deleted]
+  EmailAddress: [id, lower, name, invalid, optOut, createdAt, deleted]
+states:
+  Email: "Draft -> Sending -> Sent | Failed | Archived"
+permissions:
+  sales_agent: [create, read, edit, send, move_to_folder]
+  support_agent: [create, read, edit, send]
+  admin: [configure_accounts, configure_inbound, configure_filters]
+  system: [fetch_imap, import_message, apply_filters, send_auto_reply, create_case_from_email]
+rules:
+  EML-R01: "Email status options are fixed as Draft, Sending, Sent, Archived and Failed with customization disabled, defaulting to Archived; sending an email whose status is Archived, Sent or Being-Imported is rejected."
+  EML-R02: "Sending an email with an empty To address silently reverts the record to Draft and raises a bad-request error instead of attempting delivery."
+  EML-R03: "The sending from-address is resolved in order: the user's personal email account when the address belongs to the user, then a group account permitting that address, then the shared system outbound address; sending from an address the user cannot use is forbidden."
+  EML-R04: "Per-user email state is stored on the users link columns inTrash, inArchive, isRead and folderId, so one user can trash or file an email without affecting other users' copies."
+  EML-R05: "Inbound messages are matched to existing threads through messageId, inReplyTo and reference headers; imported emails link replies and set the replied link on the original message."
+  EML-R06: "An email account that is not active for fetching raises an error and is skipped, and each monitored IMAP folder name is converted from UTF-8 to UTF7-IMAP before selection."
+  EML-R07: "Fetch data per account and folder stores uidValidity and last uid so a changed uidValidity or a reset fetch-since date refetches messages instead of skipping them."
+  EML-R08: "Email filters are evaluated in order for each fetched message; matching filters can move the message to a folder, mark it read or important, or skip importing entirely, and global filters apply to personal accounts of all users."
+  EML-R09: "When an inbound group account has createCase enabled and the fetched email is not already threaded under an existing case, a new case is created with the email as original email, distributed by caseDistribution: direct assignment to the configured user, round-robin or least-busy among team users."
+  EML-R10: "When an inbound account has reply enabled, an auto-reply email built from replyEmailTemplate is sent once per sender thread using replyFromAddress and replyFromName, and the account can be excluded from reply recipient addresses."
+  EML-R11: "Bounced mass-email deliveries are recognized from VERP envelope addresses encoding the queue item id and recorded as hard or soft bounces; hard-bounced email addresses are marked invalid on the shared EmailAddress record."
+  EML-R12: "The shared EmailAddress record carries invalid and opt-out flags applied across all entities using that address, and email addresses are stored lowercase-normalized for matching."
+  EML-R13: "Email templates render with parent record placeholders, and mass or template-driven sending copies template attachments onto the composed email."
+  EML-R14: "Fetched group-account emails are distributed to team users through the users link when addAllTeamUsers is enabled, otherwise only to the assigned user, and group folders apply shared folder state."
+use_cases:
+  EML-UC01:
+    priority: P1
+    story: Support agent sends a reply from the shared support address
+    rules: [EML-R01, EML-R02, EML-R03]
+    acceptance:
+      - "Given the support address is a group account the agent can use, when the agent sends, then the group account SMTP parameters are used"
+      - "Given an empty To, when send is attempted, then the email is silently saved back as Draft and the request fails"
+  EML-UC02:
+    priority: P1
+    story: Group inbox email becomes a case distributed to the team
+    rules: [EML-R09, EML-R14]
+    acceptance:
+      - "Given createCase with Round-Robin distribution, when an unrelated new email arrives, then a case is created and assigned to the next team user in rotation"
+      - "Given the email is threaded under an existing case, when it is fetched, then no new case is created"
+  EML-UC03:
+    priority: P1
+    story: Personal mailbox fetch applies user filters
+    rules: [EML-R06, EML-R07, EML-R08]
+    acceptance:
+      - "Given a filter that skips messages from a sender, when matching mail is fetched, then it is not imported into the CRM"
+      - "Given unchanged uidValidity, when fetching repeats, then only messages after the last stored uid are imported"
+  EML-UC04:
+    priority: P2
+    story: Two users file the same group email independently
+    rules: [EML-R04]
+    acceptance:
+      - "Given a group email visible to two users, when one user moves it to trash, then the other user still sees it in their inbox"
+  EML-UC05:
+    priority: P2
+    story: Customer receives one auto-reply per thread
+    rules: [EML-R10]
+    acceptance:
+      - "Given reply enabled with a template, when the first email of a thread arrives, then exactly one auto-reply is sent"
+edge_cases:
+  - "uidValidity changes on the IMAP server -> EML-R07"
+  - "from-address belongs neither to user nor to any group account nor system -> EML-R03"
+  - "filter action targets a folder that no longer exists -> EML-R08"
+  - "mass email hard bounce arrives for an already-deleted queue item -> EML-R11"

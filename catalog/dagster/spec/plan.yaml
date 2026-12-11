@@ -1,0 +1,193 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Python framework (dagster core) with user code loaded via gRPC code locations"
+  api: "GraphQL webserver/UI for runs, assets, schedules and sensors"
+  orchestration: "Daemon evaluating schedules, sensors and automation conditions into run requests"
+  storage: "Pluggable run/event log storage (SQLite default, Postgres for production)"
+  compute: "Pluggable executors and run launchers (in-process, multiprocess, Celery or container-based)"
+decisions:
+  D01:
+    decision: "Assets, jobs, ops and graphs share one dependency-graph model rather than separate pipeline types"
+    because: "AST-R01 to AST-R12 and JOB-R01 to JOB-R13 define a single acyclic graph where assets are declarative outputs and jobs are executable units"
+    rejected: "Separate DSLs for batch pipelines vs asset graphs"
+    accepted_loss: "Conceptual overhead: users must learn assets, checks, sources and jobs as one model"
+    revisit_when: "A workload class cannot be expressed as assets plus ops"
+  D02:
+    decision: "Schedules, sensors and automation conditions are code-defined declarations evaluated by a daemon tick, not imperative scripts"
+    because: "SCH-R01, SEN-R01 and AUT-R04 give declarative triggers with persisted cursors and idempotent run keys (NF02)"
+    rejected: "Cron calling CLI commands or imperative polling loops"
+    accepted_loss: "Trigger logic is constrained to the condition/operand expression language"
+    revisit_when: "Operators need triggers the expression language cannot express"
+  D03:
+    decision: "Run and event log storage is pluggable with SQLite for dev and Postgres/MySQL for production"
+    because: "constraints allow sqlite/postgres; a storage interface keeps single-node dev zero-dependency"
+    rejected: "Mandating an external database for every deployment"
+    accepted_loss: "SQLite mode is not suitable for concurrent production daemons"
+    revisit_when: "Storage backends beyond SQL are needed (e.g. warehouse-native event logs)"
+  D04:
+    decision: "Run requests carry run keys so duplicate ticks and retries are idempotently skipped"
+    because: "NF02 and SCH-R07/SEN-R05 require at-most-once launch semantics across daemon restarts"
+    rejected: "Timestamp-only deduplication or best-effort launch"
+    accepted_loss: "Callers must generate stable run keys; collisions silently skip launches"
+    revisit_when: "Workloads need guaranteed at-least-once launch with external dedup"
+  D05:
+    decision: "Partition mappings decouple upstream and downstream partitions definitions instead of requiring identical partitioning"
+    because: "PAR-R06 and PAR-R08 let assets with different time windows or key sets backfill correctly"
+    rejected: "Requiring all assets in a backfill to share one partitions definition"
+    accepted_loss: "Mapping functions add a layer users must understand and test"
+    revisit_when: "Mapping coverage proves insufficient for common reshaping cases"
+data_model:
+  AssetKey:
+    fields: [path, module]
+    relations: []
+  AssetSpec:
+    fields: [key, deps, kinds, partitioning, freshness, automation, metadata, description]
+    relations:
+      - {to: AssetKey, kind: many-to-one, via: key}
+      - {to: AssetKey, kind: many-to-many, via: deps}
+  AssetsDefinition:
+    fields: [specs, node_def, resource_defs, can_subset, backfill_policy]
+    relations:
+      - {to: AssetSpec, kind: one-to-many, via: specs}
+  AssetCheckSpec:
+    fields: [key, asset_keys, blocking, description]
+    relations:
+      - {to: AssetKey, kind: many-to-one, via: key}
+      - {to: AssetKey, kind: many-to-many, via: asset_keys}
+  SourceAsset:
+    fields: [key, observation_fn, resource_defs]
+    relations:
+      - {to: AssetKey, kind: many-to-one, via: key}
+  AutomationCondition:
+    fields: [expression, asset_key, evaluation_state]
+    relations:
+      - {to: AssetKey, kind: many-to-one, via: asset_key}
+  AutomationOperand:
+    fields: [kind, asset_key, parameters]
+    relations:
+      - {to: AssetKey, kind: many-to-one, via: asset_key}
+  AutomationDecision:
+    fields: [asset_key, action, reason, timestamp]
+    relations:
+      - {to: AssetKey, kind: many-to-one, via: asset_key}
+  AssetDaemonCursor:
+    fields: [key, last_evaluation_timestamp, serialized_state]
+    relations:
+      - {to: AssetKey, kind: many-to-one, via: key}
+  Job:
+    fields: [name, graph_def, config_mapping, tags, op_selection]
+    relations:
+      - {to: Graph, kind: many-to-one, via: graph_def}
+  Graph:
+    fields: [name, dependency_structure, input_defs, output_defs]
+    relations: []
+  Op:
+    fields: [name, compute_fn, input_defs, output_defs, retry_policy, hooks, required_resource_keys]
+    relations: []
+  Step:
+    fields: [key, op, inputs, outputs, status]
+    relations:
+      - {to: Op, kind: many-to-one, via: op}
+  Run:
+    fields: [run_id, job_name, status, run_config, tags, ops, assets]
+    relations:
+      - {to: Job, kind: many-to-one, via: job_name}
+  Resource:
+    fields: [key, resource_fn, config_schema, required]
+    relations: []
+  Hook:
+    fields: [name, hook_fn, target]
+    relations: []
+  PartitionsDefinition:
+    fields: [partition_type, keys_or_schedule, timezone, start, end]
+    relations: []
+  PartitionKey:
+    fields: [key, partitions_def]
+    relations:
+      - {to: PartitionsDefinition, kind: many-to-one, via: partitions_def}
+  PartitionKeyRange:
+    fields: [start_key, end_key, partitions_def]
+    relations:
+      - {to: PartitionsDefinition, kind: many-to-one, via: partitions_def}
+  PartitionMapping:
+    fields: [downstream_def, upstream_def, map_fn]
+    relations:
+      - {to: PartitionsDefinition, kind: many-to-one, via: downstream_def}
+      - {to: PartitionsDefinition, kind: many-to-one, via: upstream_def}
+  Backfill:
+    fields: [id, job_name, partition_keys, status, partitions_def]
+    relations:
+      - {to: Job, kind: many-to-one, via: job_name}
+      - {to: PartitionsDefinition, kind: many-to-one, via: partitions_def}
+  ScheduleDefinition:
+    fields: [name, cron_string, execution_timezone, target, default_status, tags]
+    relations:
+      - {to: Job, kind: many-to-one, via: target}
+  PartitionedConfig:
+    fields: [partitions_def, run_config_for_partition_key, tags_for_partition_key]
+    relations:
+      - {to: PartitionsDefinition, kind: many-to-one, via: partitions_def}
+  RunRequest:
+    fields: [run_key, job_name, run_config, tags, partition_key, asset_selection]
+    relations:
+      - {to: Job, kind: many-to-one, via: job_name}
+  SensorDefinition:
+    fields: [name, tick_fn, target, minimum_interval_seconds, default_status]
+    relations:
+      - {to: Job, kind: many-to-one, via: target}
+  SensorContext:
+    fields: [cursor, last_run_key, instance, resources]
+    relations: []
+  SensorTick:
+    fields: [sensor_name, status, timestamp, run_requests, skip_reason, error]
+    relations:
+      - {to: SensorDefinition, kind: many-to-one, via: sensor_name}
+contracts:
+  graphql-run-launch:
+    kind: http
+    producer: Dagster UI
+    consumers: [jobs]
+    idempotency: "Run config is validated against the job schema before launch; run keys deduplicate retries (JOB-R03)"
+    rules: [JOB-R03, JOB-R08, JOB-R09]
+  schedule-daemon-tick:
+    kind: job
+    producer: schedules
+    consumers: [jobs]
+    idempotency: "Run keys make repeated ticks skip already-launched runs (SCH-R07, NF02)"
+    on_failure: "A raising tick is recorded as a failed evaluation and retried next interval (SCH-R08)"
+    rules: [SCH-R01, SCH-R02, SCH-R03, SCH-R04, SCH-R07, SCH-R08, SCH-R10]
+  sensor-daemon-tick:
+    kind: job
+    producer: sensors
+    consumers: [jobs]
+    idempotency: "Cursor persistence plus run keys make ticks resumable and launches deduplicated (SEN-R02, SEN-R05)"
+    on_failure: "Tick exceptions are recorded with the error and retried on the next interval (SEN-R06)"
+    rules: [SEN-R01, SEN-R02, SEN-R03, SEN-R04, SEN-R05, SEN-R06, SEN-R10]
+  automation-daemon-tick:
+    kind: job
+    producer: automation
+    consumers: [assets]
+    idempotency: "Decisions differing from last materialization state are the only ones that request runs (AUT-R05, NF04)"
+    on_failure: "Evaluation errors are recorded as tick errors and retried next tick (AUT-R12)"
+    rules: [AUT-R04, AUT-R05, AUT-R07, AUT-R11, AUT-R12]
+  backfill-launch:
+    kind: job
+    producer: partitions
+    consumers: [jobs]
+    idempotency: "One run per partition key or range; cancel stops new launches but lets in-flight runs finish (PAR-R07, PAR-R10)"
+    on_failure: "A failed partition run marks the backfill failed once no progress is possible (PAR-R12)"
+    rules: [PAR-R07, PAR-R08, PAR-R09, PAR-R10, PAR-R12]
+  asset-materialization-events:
+    kind: event
+    producer: assets
+    consumers: [automation, Event Log Storage]
+    idempotency: "Materializations are recorded once per asset evaluation; automation dedupes overlapping decisions (AUT-R11)"
+    on_failure: "Event write failures surface as run errors; the asset result is not silently lost"
+    rules: [AST-R08, AST-R11, AUT-R02, AUT-R05]
+external:
+  - Dagster UI
+  - Dagster Webserver (GraphQL)
+  - User Code Location (gRPC)
+  - Event Log Storage
+  - Run Launchers / Executors
+structure: "Python package dagster/: core definitions, _daemon, _core, graphql; webserver React app; grpc server for code locations"

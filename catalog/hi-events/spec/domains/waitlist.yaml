@@ -1,0 +1,102 @@
+domain: waitlist
+prefix: WLT
+summary: Waitlist for sold-out or waitlist-enabled products where entries queue by position, organizers or the system offer reserved orders with an expiry, and completion or cancellation resolves the entry.
+patterns: [repository, state-machine, observer, soft-delete]
+pattern_details:
+  repository:
+    roles:
+      port: WaitlistEntryRepositoryInterface
+      impl: WaitlistEntryRepository
+      binder: RepositoryServiceProvider
+    evidence: ["backend/app/Repository/Interfaces/WaitlistEntryRepositoryInterface.php", "backend/app/Repository/Eloquent/WaitlistEntryRepository.php", "backend/app/Providers/RepositoryServiceProvider.php"]
+  state-machine:
+    roles:
+      entity: WaitlistEntry
+      enum: WaitlistEntryStatus
+      states: [WAITING, OFFERED, PURCHASED, CANCELLED, OFFER_EXPIRED]
+    evidence: ["backend/app/DomainObjects/Status/WaitlistEntryStatus.php"]
+  observer:
+    roles:
+      subject: [CapacityChangedEvent, OrderStatusChangedEvent, OccurrenceCancelledEvent]
+      listeners: [ProcessWaitlistOnCapacityAvailableListener, ResolveWaitlistEntryOnOrderCompletedListener, CancelWaitlistEntriesOnOccurrenceCancelledListener]
+    evidence: ["backend/app/Events/CapacityChangedEvent.php", "backend/app/Listeners/Waitlist/"]
+    note: "queued listeners drive waitlist processing off capacity and order events"
+  soft-delete:
+    roles:
+      entity: WaitlistEntry
+      trait: SoftDeletes
+    evidence: ["backend/app/Models/WaitlistEntry.php"]
+entities:
+  WaitlistEntry:
+  - id
+  - event_id
+  - product_price_id
+  - event_occurrence_id
+  - email
+  - first_name
+  - last_name
+  - status
+  - position
+  - offer_token
+  - offered_at
+  - offer_expires_at
+  - order_id
+  - cancel_token
+  - locale
+states:
+  WaitlistEntry: 'waiting -> offered | cancelled | offer_expired; offered -> purchased when its order completes; cancelled offered orders revert to waiting'
+permissions:
+  organizer:
+  - view
+  - offer
+  - cancel
+  buyer:
+  - join
+  - cancel_own
+rules:
+  WLT-R01: A waitlist entry is only accepted when the product has waitlist enabled, is on public sale and is not a seated product.
+  WLT-R02: At most one active entry (waiting or offered) may exist per normalized email, event, product price and occurrence; duplicates are rejected.
+  WLT-R03: Each entry receives a sequential position per product price and occurrence, and entries are offered in position order.
+  WLT-R04: Offering entries creates a reserved order for the entry's quantity and marks the entry offered with a random offer token and an expiry equal to the earlier of the waitlist offer timeout (default 12 hours) and the order's reserved_until.
+  WLT-R05: Before each offer, live availability is recomputed without cache per occurrence; entries whose occurrence became ineligible or sold out are skipped.
+  WLT-R06: "A periodic job expires offered entries past offer_expires_at: the bound reserved order is deleted or abandoned, the entry becomes offer_expired and capacity is released."
+  WLT-R07: Completing the offered order marks the entry purchased; cancelling that order reverts the entry to waiting and clears its offer fields.
+  WLT-R08: An organizer can offer the next waiting entries in bulk or offer a specific entry, but only from waiting or offer_expired status.
+  WLT-R09: A buyer can cancel their own entry using the cancel token; cancellation frees nothing but removes them from future offers.
+  WLT-R10: Waitlist offer emails carry the offer token and session needed to complete checkout before expiry.
+use_cases:
+  WLT-UC01:
+    priority: P1
+    story: Buyer joins the waitlist for a sold-out product
+    rules: [WLT-R01, WLT-R02, WLT-R03]
+    acceptance:
+    - Given a sold-out waitlist-enabled product, when the buyer joins, then an entry is created at the next position and a confirmation is sent
+    - Given an active entry for the same email and price, when the buyer joins again, then it is rejected as duplicate
+  WLT-UC02:
+    priority: P1
+    story: Organizer offers freed capacity to the next entries
+    rules: [WLT-R04, WLT-R05]
+    acceptance:
+    - Given 3 freed units and 5 waiting entries, when the organizer offers, then the first 3 entries become offered with reserved orders and expiry
+    - Given an entry whose occurrence was cancelled, when offering runs, then that entry is skipped
+  WLT-UC03:
+    priority: P1
+    story: Offer expires unused and capacity returns to the pool
+    rules: [WLT-R06]
+    acceptance:
+    - Given an offered entry past its expiry, when the job runs, then the entry becomes offer_expired, its reserved order is removed and the unit is sellable again
+  WLT-UC04:
+    priority: P2
+    story: Buyer completes purchase from a waitlist offer
+    rules: [WLT-R04, WLT-R07]
+    acceptance:
+    - Given an offered entry, when the buyer completes checkout before expiry, then the order completes and the entry becomes purchased
+    - Given the same order cancelled afterwards, when cancellation runs, then the entry returns to waiting
+  WLT-UC05:
+    priority: P2
+    story: Buyer cancels their waitlist entry
+    rules: [WLT-R09]
+    acceptance:
+    - Given a waiting entry, when the buyer cancels with the token, then the entry is cancelled and never offered
+
+edge_cases: []

@@ -1,0 +1,132 @@
+domain: orders
+prefix: ORD
+summary: Order numbering, quantity-driven status derivation, invoices, shipments, refunds, cancellation, stock reservation and overdue reminders.
+patterns: [state-machine, polymorphic-relation, composite, observer, command]
+pattern_details:
+  state-machine:
+    roles:
+      subjects: [Order, Invoice, DownloadableLinkPurchased]
+      states: [pending, pending_payment, processing, completed, canceled, closed, fraud, paid, overdue, refunded, available, expired]
+      guards: OrderRepository quantity-derived status computation
+    evidence: ["packages/Webkul/Sales/src/Models/Order.php", "packages/Webkul/Sales/src/Repositories/OrderRepository.php"]
+    note: "order status derived from item qty_invoiced/shipped/canceled/refunded; named STATUS_* constants"
+  polymorphic-relation:
+    roles:
+      holder: Order
+      targets: [customer, channel]
+      mechanism: morphTo
+    evidence: ["packages/Webkul/Sales/src/Models/Order.php", "packages/Webkul/Sales/src/Models/Invoice.php"]
+    note: "order/invoice customer and channel relations are morphTo so Concord can substitute the model"
+  composite:
+    roles:
+      composite: OrderItem
+      children: children()
+      node: parent_id
+    evidence: ["packages/Webkul/Sales/src/Models/OrderItem.php"]
+    note: "parent/child order items for configurable and bundle products"
+  observer:
+    roles:
+      subjects: order lifecycle
+      events: [checkout.order.save.*, checkout.order.orderitem.save.*, sales.order.cancel.*, sales.order.update-status.*]
+      listeners: [GenerateInvoice and other package listeners]
+    evidence: ["packages/Webkul/Sales/src/Repositories/OrderRepository.php", "packages/Webkul/Payment/src/Listeners/GenerateInvoice.php", "packages/Webkul/Payment/src/Providers/EventServiceProvider.php"]
+    note: "before/after event pairs around order save, cancel and status updates"
+  command:
+    roles:
+      command: InvoiceOverdueCron artisan command
+      scheduler: cron
+      payload: overdue invoice reminders
+    evidence: ["packages/Webkul/Core/src/Console/Commands/InvoiceOverdueCron.php"]
+    note: "scheduled command sends overdue invoice reminders"
+entities:
+  Order: [id, increment_id, status, channel_id, customer_id, is_guest, cart_id, coupon_code, applied_cart_rule_ids, grand_total, base_grand_total, order_currency_code, base_currency_code]
+  OrderItem: [id, order_id, parent_id, product_id, type, qty_ordered, qty_invoiced, qty_shipped, qty_canceled, qty_refunded, price, base_price, tax_amount, discount_amount]
+  OrderPayment: [id, order_id, method]
+  OrderAddress: [id, order_id, address_type]
+  Invoice: [id, increment_id, order_id, state, total_qty, grand_total, reminders, next_reminder_at]
+  InvoiceItem: [id, invoice_id, order_item_id, parent_id, qty, price, tax_amount, discount_amount]
+  Shipment: [id, order_id, total_qty, total_weight, carrier_title, track_number, inventory_source_id, inventory_source_name]
+  ShipmentItem: [id, shipment_id, order_item_id, qty, weight]
+  Refund: [id, order_id, state, total_qty, adjustment_refund, adjustment_fee, shipping_amount, grand_total]
+  RefundItem: [id, refund_id, order_item_id, parent_id, qty]
+  OrderTransaction: [id, order_id, payment_method, amount, status, type]
+  DownloadableLinkPurchased: [id, order_item_id, product_id, status, downloads_bought, downloads_used]
+states:
+  Order: "pending -> processing -> completed | pending_payment -> processing | canceled | closed | fraud"
+  Invoice: "pending -> paid | pending_payment -> paid | overdue | refunded"
+  DownloadableLinkPurchased: "pending -> available -> expired"
+permissions:
+  admin: [view, invoice, ship, refund, cancel, comment]
+  customer: [view_own, cancel_own, download_links]
+  system: [derive_status, reserve_inventory, send_overdue_reminders]
+rules:
+  ORD-R01: "Order statuses are pending, pending_payment, processing, completed, canceled, closed and fraud, and the status is rederived from item quantities after every invoice, shipment, refund and cancellation."
+  ORD-R02: "An order is canceled when canceled quantity equals ordered, closed when refunded plus canceled cover ordered, completed when invoiced plus canceled cover ordered and shipped covers invoiced, and processing otherwise."
+  ORD-R03: "Order and invoice numbers come from a sequencer producing prefix, zero-padded next id and suffix, each configurable per document type with a pluggable generator class."
+  ORD-R04: "Item remaining quantities are qty_to_invoice = ordered minus invoiced minus canceled, qty_to_ship (stockable only) = ordered minus shipped minus refunded minus canceled, qty_to_cancel = ordered minus canceled minus invoiced, and qty_to_refund = invoiced minus refunded."
+  ORD-R05: "Invoicing, shipping, cancellation and refund are allowed only while some item still permits the action and the order status is neither closed nor fraud."
+  ORD-R06: "Invoice creation caps each item at qty_to_invoice, pro-rates tax and discount per unit, and defaults the invoice to paid state."
+  ORD-R07: "Shipping amount, shipping tax and shipping discount are charged on the first invoice of an order only; subsequent invoices zero them."
+  ORD-R08: "Non-stockable items that show a quantity box have their inventory deducted at invoice time instead of shipment time."
+  ORD-R09: "Shipment creation caps quantity at qty_to_ship, decrements the chosen inventory source and the channel ordered-inventory floored at zero, and flips the order to pending_payment while an open invoice exists."
+  ORD-R10: "Cancellation releases reserved ordered-inventory, returns shipped stockable quantities to the shipment's inventory source, and expires purchased downloadable links on the item."
+  ORD-R11: "A refund caps item quantity at qty_to_refund, pro-rates tax and discount, returns stockable quantities to inventory, and computes its total as items plus tax plus shipping plus adjustment refund minus adjustment fee minus discount."
+  ORD-R12: "An order is refundable while any item has refundable quantity or the invoiced total minus refunded minus adjustment fees remains positive."
+  ORD-R13: "Invoice states are pending, pending_payment, paid, overdue and refunded; overdue invoices receive reminder emails on a daily schedule until the configured reminder limit, spaced by the configured interval."
+  ORD-R14: "An order item snapshotting a no-cancellation policy cannot be canceled by a customer, while an admin force-cancel overrides the policy."
+  ORD-R15: "Order placement reserves stock by incrementing channel ordered-inventory after checking availability across the channel's enabled sources, and insufficient stock aborts placement without retry."
+use_cases:
+  ORD-UC01:
+    priority: P1
+    story: Admin invoices and then ships an order fully
+    rules: [ORD-R02, ORD-R04, ORD-R06, ORD-R07, ORD-R09]
+    acceptance:
+      - "Given an order with stockable items, when an invoice for all quantities is created, then item quantities are invoiced and the invoice carries the order shipping amount"
+      - "Given a second invoice for remaining items, when totals collect, then shipping charges are zero on it"
+      - "Given all items invoiced and shipped, when the shipment is created, then the order status becomes completed"
+  ORD-UC02:
+    priority: P1
+    story: Customer cancels a pending order
+    rules: [ORD-R02, ORD-R04, ORD-R05, ORD-R10]
+    acceptance:
+      - "Given a pending order with uninvoiced items, when the customer cancels, then reserved ordered-inventory is released and status becomes canceled"
+      - "Given a closed order, when cancel is requested, then it is refused"
+  ORD-UC03:
+    priority: P1
+    story: Admin refunds a shipped item with an adjustment fee
+    rules: [ORD-R02, ORD-R04, ORD-R11, ORD-R12]
+    acceptance:
+      - "Given a shipped stockable item, when a refund with adjustment fee is created, then the fee reduces the refund total and stock returns to inventory"
+      - "Given every item refunded or canceled, when the refund completes, then the order becomes closed"
+  ORD-UC04:
+    priority: P2
+    story: Shipment is created before the invoice
+    rules: [ORD-R09]
+    acceptance:
+      - "Given an order with an open invoice, when a shipment is created, then the order status becomes pending_payment"
+  ORD-UC05:
+    priority: P2
+    story: Overdue invoice reminders run on schedule
+    rules: [ORD-R13]
+    acceptance:
+      - "Given an overdue invoice under the reminder limit, when the daily run executes, then a reminder is queued and next_reminder_at advances by the interval"
+      - "Given an invoice that reached the reminder limit, when the run executes, then no reminder is sent"
+  ORD-UC06:
+    priority: P2
+    story: Customer cannot cancel a booking-flagged item but admin can
+    rules: [ORD-R14, ORD-R05]
+    acceptance:
+      - "Given an order item flagged non-cancelable, when the customer cancels, then the item is refused"
+      - "Given the same item, when an admin force-cancels, then the cancellation proceeds"
+  ORD-UC07:
+    priority: P3
+    story: Order placement fails on exhausted stock
+    rules: [ORD-R15]
+    acceptance:
+      - "Given availability minus already-ordered below the requested quantity with back orders off, when placement runs, then the order rolls back without retry"
+edge_cases:
+  - "Refund includes only an adjustment with no items -> ORD-R12"
+  - "Second invoice must not double-charge shipping -> ORD-R07"
+  - "Cancel after partial shipment -> ORD-R10"
+  - "Refund of a non-stockable item -> ORD-R11"
+  - "Concurrent orders race for remaining stock -> ORD-R15"

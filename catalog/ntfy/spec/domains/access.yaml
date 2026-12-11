@@ -1,0 +1,166 @@
+domain: access
+prefix: ACC
+summary: Users, roles, ACL grants with wildcard patterns, topic reservations, access tokens, tiers and per-visitor rate limits.
+patterns: [ports-and-adapters, cache, decorator, observer]
+pattern_details:
+  ports-and-adapters:
+    roles:
+      port: user.Manager
+      adapters: [manager_sqlite, manager_postgres]
+    evidence: ["user/manager.go", "user/manager_sqlite.go", "user/manager_postgres.go", "db/types.go"]
+    note: "user/ACL/token persistence behind the Manager interface with per-backend implementations"
+  cache:
+    roles:
+      cache: accessCache
+      source: ACL grants table
+      key: username + topic
+    evidence: ["user/access_cache.go"]
+    note: "in-memory ACL lookup cache reloaded periodically and on AccessChange diffs"
+  decorator:
+    roles:
+      decorator: [limitRequests, authorizeTopic, ensureUser, ensureAdmin]
+      wrapped: handleFunc
+    evidence: ["server/server_middleware.go", "server/server.go"]
+    note: "HTTP handlers wrapped by middleware closures for rate limits, auth and ACL checks"
+  observer:
+    roles:
+      subject: user.Manager
+      listeners: [broadcastAccessChanged]
+    evidence: ["user/manager.go", "user/types.go", "server/server_admin.go"]
+    note: "AccessWrittenFunc callback notifies cluster peers to reload their access caches after ACL writes"
+entities:
+  User:
+  - id
+  - name
+  - hash
+  - role
+  - tier_id
+  - sync_topic
+  - provisioned
+  Grant:
+  - id
+  - username
+  - topic_pattern
+  - read
+  - write
+  - provisioned
+  Token:
+  - token
+  - token_hash
+  - user_id
+  - label
+  - last_access
+  - last_origin
+  - expires
+  - provisioned
+  Tier:
+  - id
+  - code
+  - name
+  - messages_limit
+  - messages_expiry_duration
+  - emails_limit
+  - calls_limit
+  - reservations_limit
+  - attachment_file_size_limit
+  - attachment_total_size_limit
+  - attachment_expiry_duration
+  - attachment_bandwidth_limit
+  Reservation:
+  - username
+  - topic
+  - everyone_permission
+  Visitor:
+  - key
+  - ip
+  - user_id
+  - subscription_count
+states:
+  Token: issued -> used -> expired | deleted ; provisioned -> locked
+  User: active -> deleted ; provisioned -> config_locked
+  Reservation: created -> released
+permissions:
+  admin:
+  - manage_users
+  - manage_access_entries
+  - manage_tiers
+  - bypass_acl
+  user:
+  - manage_own_tokens
+  - reserve_topics
+  - manage_own_account
+  - grant_own_access
+  anonymous:
+  - publish_per_acl
+  - subscribe_per_acl
+rules:
+  ACC-R01: Roles are admin, user and anonymous; an admin bypasses every ACL check, and anonymous requests evaluate as the everyone principal.
+  ACC-R02: A permission is read, write, read-write or deny-all over a topic pattern that may contain a single trailing-style wildcard; deny-all grants nothing.
+  ACC-R03: ACL lookup picks the grant whose pattern matches the topic, preferring the user's own grant over everyone, a longer pattern over a shorter one, and write over read at equal length; if nothing matches, the server's default access applies.
+  ACC-R04: A user always has full access to their own sync topic, regardless of the server default access.
+  ACC-R05: A reservation grants the owner read-write on the topic plus a second everyone-level entry, and creating one is rejected when other users already hold grants on the topic or the reservation limit is reached.
+  ACC-R06: Access tokens are 32-character strings with a tk_ prefix, stored only as SHA-256 hashes, carrying a label, expiry, last-access timestamp and origin; only a bounded number (60) is kept per user.
+  ACC-R07: An expired or unknown token fails authentication, while a valid token records its last-access time and origin IP asynchronously.
+  ACC-R08: Users and tokens created from server provisioning are marked provisioned and cannot be changed or deleted through the API.
+  ACC-R09: Passwords are hashed with bcrypt at cost 10, and authentication runs a dummy hash comparison on failure paths to blunt timing attacks.
+  ACC-R10: The network API cannot create or change admin users; the role field is only honored on the local admin socket.
+  ACC-R11: 'Each visitor is rate limited per kind with a token bucket plus a daily counter: requests burst 60 refilling every 5 s, subscription slots 30, topic creation 100/min, emails 16/hour, account actions 6/day and auth failures 30/min.'
+  ACC-R12: Hitting a limit returns HTTP 429 with Retry-After plus RateLimit-Policy and RateLimit headers carrying quota, window, remaining and reset values.
+  ACC-R13: A tier bundles message, email, call, reservation and attachment limits that replace visitor defaults for the user, and changing a user's tier revalidates the reservation count against the new limit.
+  ACC-R14: A user-management action that would drop the reservation count below an existing count is rejected rather than truncating reservations.
+  ACC-R15: A visitor flagged for subscriber rate limiting on a UnifiedPush topic shifts publish limits to the topic's rate visitor instead of the publisher.
+use_cases:
+  ACC-UC01:
+    priority: P1
+    story: Admin locks a topic to a specific user
+    rules:
+    - ACC-R01
+    - ACC-R02
+    - ACC-R03
+    acceptance:
+    - Given an everyone-deny default and a read-write grant for user alice on topic alerts, when alice publishes, then it succeeds and anonymous publishes are rejected
+    - Given grants on alerts* and alerts-prod, when a request hits alerts-prod, then the longer matching pattern wins
+    - Given no matching grant and default read-write, when anyone publishes, then default access allows it
+  ACC-UC02:
+    priority: P1
+    story: User issues and uses an access token
+    rules:
+    - ACC-R06
+    - ACC-R07
+    - ACC-R08
+    acceptance:
+    - Given a new token request with a label and expiry, when it is created, then the full token is returned once and only its hash is stored
+    - Given an expired token, when it is presented, then authentication fails as if no token existed
+    - Given a provisioned token, when the user tries to delete it via the API, then the change is rejected
+  ACC-UC03:
+    priority: P1
+    story: Anonymous publisher is throttled
+    rules:
+    - ACC-R11
+    - ACC-R12
+    acceptance:
+    - Given a visitor who exhausted the request bucket, when they publish again, then the response is 429 with Retry-After and RateLimit headers
+    - Given a burst of auth failures beyond 30/min, when they continue, then the visitor accumulates ban weight at double rate
+  ACC-UC04:
+    priority: P2
+    story: User reserves a topic name
+    rules:
+    - ACC-R05
+    acceptance:
+    - Given a topic with no existing grants, when a user reserves it, then they get read-write and everyone gets the configured entry
+    - Given a topic already granted to another user, when a reservation is attempted, then it is rejected
+    - Given a user at their tier's reservation limit, when they reserve another topic, then it is rejected
+  ACC-UC05:
+    priority: P2
+    story: Admin assigns a tier and limits change
+    rules:
+    - ACC-R13
+    - ACC-R14
+    acceptance:
+    - Given a tier with a 5-reservation limit and a user holding 7, when the admin applies the tier, then the change is rejected
+    - Given a user moved to a tier, when their limits are read, then tier values replace the visitor defaults
+edge_cases:
+- A grant pattern ending in a wildcard is stored with a SQL-compatible pattern, not a regex -> ACC-R03
+- The everyone username is a real principal whose grants apply to anonymous requests -> ACC-R03
+- An admin created over the network API silently loses the admin role; only the admin socket honors it -> ACC-R10
+- A token that was never used reports neither last_access nor last_origin -> ACC-R06

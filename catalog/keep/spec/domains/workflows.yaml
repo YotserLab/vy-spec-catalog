@@ -1,0 +1,96 @@
+domain: workflows
+prefix: WFL
+summary: YAML-defined automation workflows with alert and incident triggers, steps, conditions, foreach, throttling and actions.
+patterns: [singleton, factory, strategy, builder, embedded-queue]
+pattern_details:
+  singleton:
+    roles:
+      singleton: [WorkflowManager, WorkflowStore]
+    evidence: ["keep/workflowmanager/workflowmanager.py"]
+    note: "WorkflowManager.get_instance uses double-checked locking; WorkflowStore is a shared singleton too"
+  factory:
+    roles:
+      factory: [ConditionFactory, ThrottleFactory, ActionsFactory]
+      products: [BaseCondition, BaseThrottle, Action]
+    evidence: ["keep/conditions/condition_factory.py", "keep/throttles/throttle_factory.py", "keep/actions/actions_factory.py"]
+    note: "type strings map to condition/throttle/action classes loaded via importlib"
+  strategy:
+    roles:
+      context: Step
+      strategy: BaseCondition
+      impls: [AssertCondition, ThresholdCondition, StddevCondition]
+    evidence: ["keep/conditions/", "keep/step/step.py"]
+    note: "each step condition type is an interchangeable BaseCondition implementation"
+  builder:
+    roles:
+      builder: Parser
+      director: workflow_yaml
+      product: Workflow
+    evidence: ["keep/parser/parser.py"]
+    note: "parse assembles Workflow by _parse_providers, _parse_steps and _parse_actions stages"
+  embedded-queue:
+    roles:
+      queue: [WorkflowScheduler, arq]
+      worker: ThreadPoolExecutor
+    evidence: ["keep/workflowmanager/workflowscheduler.py"]
+    note: "workflow executions are scheduled and run inside the app on a thread-pool scheduler mainloop"
+entities:
+  Workflow: [id, tenantId, name, description, revision, workflowRaw, isDisabled, isDeleted, interval, provisioned, provisionedFile]
+  WorkflowVersion: [workflowId, revision, workflowRaw, isValid, isCurrent, updatedBy, updatedAt]
+  WorkflowExecution: [id, workflowId, workflowRevision, tenantId, status, started, triggeredBy, executionNumber, error, executionTime]
+  WorkflowToAlertExecution: [workflowId, workflowExecutionId, alertFingerprint, eventId, workflowStatus]
+states:
+  WorkflowExecution: "running -> success | error | providers_not_configured"
+permissions:
+  admin: [create, edit, delete, disable, run, provision]
+  noc: [read, run]
+  workflow-key: [run]
+rules:
+  WFL-R01: A workflow is a YAML document with id, description, triggers, steps and actions; the raw YAML is stored verbatim.
+  WFL-R02: An alert trigger evaluates its CEL expression (legacy filters are converted to CEL) against each ingested alert; a trigger without filters or cel always matches.
+  WFL-R03: only_on_change and severity_changed trigger options skip the run when none of the listed fields changed versus the previous alert of the same fingerprint.
+  WFL-R04: An incident trigger runs the workflow only for the listed incident events (for example created or updated).
+  WFL-R05: Steps run sequentially in declared order; continue=false stops the workflow after a successful step and continue_on_error=true keeps going after a step failure.
+  WFL-R06: A step or action with foreach iterates over context items, zipping multiple paths when several are declared.
+  WFL-R07: Each step may declare named conditions (threshold, assert, stddev); all conditions are evaluated and their results stored in the context before the run decision.
+  WFL-R08: A step may declare a throttle; one_until_resolved suppresses the action while the previous run's alert is still unresolved.
+  WFL-R09: A step may declare on_failure retry with a count and interval applied when the step errors.
+  WFL-R10: The concurrency strategy decides same-fingerprint overlap - nonparallel skips, nonparallel_with_retry re-queues for the next cycle, parallel always runs.
+  WFL-R11: Every workflow edit creates a new WorkflowVersion revision; only valid revisions execute and the latest is marked current.
+  WFL-R12: Disabled or deleted workflows are never scheduled or run.
+  WFL-R13: Provisioned workflows are loaded from files, are read-only via the API and record their provisioned file.
+  WFL-R14: A workflow may declare an interval so the scheduler runs it periodically even without triggers.
+  WFL-R15: Each execution records status, start time, trigger source, logs, error and a per-timeslot execution number; a failed first execution emails the creator once.
+use_cases:
+  WFL-UC01:
+    priority: P1
+    story: Member creates a workflow that notifies Slack on critical alerts
+    rules: [WFL-R01, WFL-R02, WFL-R07]
+    acceptance:
+      - "Given a workflow YAML with an alert trigger filtering severity critical, when a matching alert arrives, then the workflow is queued to run"
+      - "Given a non-matching alert, when it arrives, then the workflow does not run"
+  WFL-UC02:
+    priority: P1
+    story: Workflow sends one notification per incident until resolved
+    rules: [WFL-R08, WFL-R10]
+    acceptance:
+      - "Given a previous run whose alert is still unresolved, when the workflow triggers again, then the throttled action is skipped"
+      - "Given the previous alert resolved, when the workflow triggers, then the action runs again"
+  WFL-UC03:
+    priority: P1
+    story: Admin edits a workflow and rolls back via revisions
+    rules: [WFL-R11, WFL-R12]
+    acceptance:
+      - "Given an existing workflow, when it is edited, then a new revision is stored and marked current"
+      - "Given a disabled workflow, when an alert arrives, then it does not run"
+  WFL-UC04:
+    priority: P2
+    story: Scheduled workflow runs on its interval
+    rules: [WFL-R14, WFL-R15]
+    acceptance:
+      - "Given a workflow with interval 60, when the scheduler ticks, then an execution is recorded with triggered_by interval"
+edge_cases:
+  - "Trigger CEL fails to compile or evaluate -> WFL-R02"
+  - "Step fails without continue_on_error -> WFL-R05"
+  - "Same fingerprint overlapping runs -> WFL-R10"
+  - "Workflow file deleted on disk -> WFL-R13"

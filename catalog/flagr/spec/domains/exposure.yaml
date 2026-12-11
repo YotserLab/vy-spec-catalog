@@ -1,0 +1,103 @@
+domain: exposure
+prefix: EXP
+summary: Client-reported impression logging with per-row validation, batch limits and triple-gated async recording.
+patterns: [ports-and-adapters, composite, singleton]
+pattern_details:
+  ports-and-adapters:
+    roles:
+      port: DataRecorder
+      adapters: [kafkaRecorder, kinesisRecorder, pubsubRecorder, datarRecorder]
+      factory: GetDataRecorder
+    evidence: ["pkg/handler/data_recorder.go", "pkg/handler/data_recorder_kafka.go", "pkg/handler/data_recorder_kinesis.go", "pkg/handler/data_recorder_pubsub.go", "pkg/handler/data_recorder_datar.go"]
+    note: "recorder implementations selected by RecorderType config; AsyncRecord carries both eval and exposure rows"
+  composite:
+    roles:
+      composite: fanOutRecorder
+      leaf: [kafkaRecorder, kinesisRecorder, pubsubRecorder, datarRecorder]
+      component: DataRecorder
+    evidence: ["pkg/handler/data_recorder.go"]
+    note: "fanOutRecorder broadcasts AsyncRecord to every configured recorder"
+  singleton:
+    roles:
+      instance: singletonDataRecorder
+      accessor: GetDataRecorder
+    evidence: ["pkg/handler/data_recorder.go"]
+    note: "sync.Once builds the recorder graph once per process"
+entities:
+  Exposure:
+  - flag_id
+  - flag_key
+  - variant_id
+  - variant_key
+  - entity_id
+  - entity_type
+  - entity_context
+  - flag_snapshot_id
+  - timestamp
+  ExposureRowError:
+  - index
+  - message
+  DataRecord:
+  - flag_id
+  - flag_key
+  - flag_snapshot_id
+  - variant_id
+  - variant_key
+  - entity_id
+  - entity_type
+  - entity_context
+  - timestamp
+  - record_source
+states:
+  Exposure: received -> validated -> accepted | row_rejected
+  DataRecord: gated -> queued -> recorded | dropped
+permissions:
+  api_client:
+  - post_exposures
+  - read_recorded_stream
+rules:
+  EXP-R01: POST exposures requires a non-empty exposures array; an empty or missing body is rejected with 400.
+  EXP-R02: A batch larger than the configured exposure batch size (default 100) is rejected with 400.
+  EXP-R03: Each exposure row requires entityID; invalid rows are reported per-row in the errors array with their index while valid rows still process and the response stays 200.
+  EXP-R04: An exposure resolves its flag by flagID or flagKey and its variant by variantID or variantKey; rows that cannot resolve are rejected per-row.
+  EXP-R05: Exposure does not re-run segment constraints; entityContext is recorded verbatim as impression attributes.
+  EXP-R06: An accepted exposure increments loggedCount only when the resolved flag has dataRecordsEnabled and the global recorder gates pass; otherwise it is accepted but not counted as logged.
+  EXP-R07: Recorded rows are tagged recordSource exposure for impressions and evaluation for server evaluations, sharing the same record frame and sinks.
+  EXP-R08: A record is only emitted when the global recorder is enabled, the configured recorder type is active and the flag has dataRecordsEnabled true; all three gates are required.
+  EXP-R09: When recording gates are closed, valid exposure requests still return 200 with loggedCount 0, meaning accepted rather than written.
+use_cases:
+  EXP-UC01:
+    priority: P1
+    story: Client reports that a user saw an experiment surface
+    rules:
+    - EXP-R03
+    - EXP-R04
+    - EXP-R05
+    - EXP-R07
+    acceptance:
+    - Given an evaluation assigned variantKey on, when the client renders the surface and posts an exposure with the same flag and variant identifiers, then an exposure row is queued for recording
+    - Given an exposure row missing entityID, when the batch is posted, then that row appears in errors with its index and the rest are processed
+  EXP-UC02:
+    priority: P1
+    story: Operator enables impression recording for one flag only
+    rules:
+    - EXP-R06
+    - EXP-R08
+    - EXP-R09
+    acceptance:
+    - Given recorder enabled globally and flag A has dataRecordsEnabled true while flag B does not, when exposures arrive for both, then only flag A rows are recorded and loggedCount reflects only those
+    - Given the global recorder is disabled, when valid exposures arrive, then the response is 200 with loggedCount 0
+  EXP-UC03:
+    priority: P2
+    story: Client flushes exposures on page unload
+    rules:
+    - EXP-R01
+    - EXP-R02
+    - EXP-R03
+    acceptance:
+    - Given 150 queued exposures with default configuration, when the client posts them in one request, then the request is rejected for exceeding the batch size
+    - Given exposures split into batches of 100, when each batch posts, then per-row errors are isolated to their batch
+edge_cases:
+- Exposure for a deleted or unknown flag -> per-row rejection, batch still 200 (EXP-R04)
+- loggedCount 0 with HTTP 200 means gates closed, not failure (EXP-R09)
+- Exposure never re-evaluates constraints -> impression may differ from a fresh eval (EXP-R05)

@@ -1,0 +1,96 @@
+domain: cluster
+prefix: CLU
+summary: Server Raft replication, Serf gossip membership, WAN federation across datacenters, read consistency modes and autopilot server health.
+patterns: [event-sourcing, command, state, observer]
+pattern_details:
+  event-sourcing:
+    roles:
+      log: raft
+      applier: FSM
+      store: "state.Store (memdb)"
+    evidence: ["agent/consul/fsm/fsm.go", "agent/consul/fsm/commands_ce.go", "agent/consul/fsm/snapshot.go"]
+    note: "every write commits through the raft log and is replayed via FSM.Apply"
+  command:
+    roles:
+      invoker: raft
+      command: "commands map[structs.MessageType]unboundCommand"
+      receiver: FSM
+    evidence: ["agent/consul/fsm/fsm.go", "agent/consul/fsm/commands_ce.go"]
+    note: "raft entries dispatched through the registered command apply table"
+  state:
+    roles:
+      context: Server
+      states: [StatusAlive, StatusLeaving, StatusFailed, StatusLeft, RaftLeader, RaftFollower]
+    evidence: ["agent/consul/autopilot.go", "agent/consul/server_serf.go", "agent/consul/client_serf.go"]
+    note: "serf membership status and raft role drive server behavior"
+  observer:
+    roles:
+      subject: [serfLAN, serfWAN]
+      listeners: [autopilot, EventPublisher, serfFilter]
+    evidence: ["agent/consul/autopilot.go", "agent/consul/autopilotevents/", "agent/consul/serf_filter.go"]
+    note: "membership events feed autopilot health tracking and event streams"
+entities:
+  Server:
+  - name
+  - address
+  - datacenter
+  - role
+  - raft_state
+  - serf_status
+  Client:
+  - node_id
+  - node
+  - address
+  - datacenter
+  - serf_status
+  Datacenter:
+  - name
+  - leader
+  - servers
+  - clients
+  AutopilotState:
+  - healthy
+  - failure_tolerance
+  - leader
+states:
+  Server: follower -> candidate -> leader | nonvoter
+  Client: alive -> leaving -> left | failed
+permissions:
+  operator: [join_cluster, leave_cluster, read_operator_health, force_leave]
+  service_owner: [read_nodes, read_status]
+rules:
+  CLU-R01: Servers replicate all catalog state through Raft; only the leader applies writes and followers apply committed entries.
+  CLU-R02: Agents join the LAN gossip ring via Serf; servers also join the WAN gossip ring for cross-datacenter federation.
+  CLU-R03: Each datacenter runs an independent Raft cluster; WAN gossip shares the service catalog between datacenters while KV stays local.
+  CLU-R04: Write requests on followers are forwarded to the leader; stale reads may be served locally without forwarding.
+  CLU-R05: Read consistency modes allow stale, default or consistent reads, and blocking queries wait on min query index up to a max wait.
+  CLU-R06: Autopilot promotes and demotes Raft voters and removes failed servers once they exceed the last-contact threshold.
+  CLU-R07: Cluster health reports healthy flag and failure tolerance equal to absorbable server failures.
+  CLU-R08: Bootstrap requires bootstrap_expect or retry_join addresses before servers elect a Raft leader.
+  CLU-R09: Serf member status alive, leaving, left or failed drives catalog membership and autopilot decisions.
+  CLU-R10: Raft snapshots and restores provide disaster recovery for catalog and KV state.
+use_cases:
+  CLU-UC01:
+    priority: P1
+    story: Operator bootstraps a 3-server datacenter
+    rules: [CLU-R01, CLU-R08, CLU-R09]
+    acceptance:
+      - "Given 3 servers with bootstrap_expect 3, when they gossip and elect a leader, then the cluster reports healthy"
+  CLU-UC02:
+    priority: P2
+    story: Client reads with stale consistency for speed
+    rules: [CLU-R04, CLU-R05]
+    acceptance:
+      - "Given a follower server, when a stale read arrives, then it serves local state without leader contact"
+  CLU-UC03:
+    priority: P2
+    story: Second datacenter joins via WAN federation
+    rules: [CLU-R02, CLU-R03]
+    acceptance:
+      - "Given a second DC with retry_join_wan, when it joins WAN gossip, then catalog state replicates across DCs"
+edge_cases:
+  - "follower write -> CLU-R04"
+  - "consistent read waits for leader -> CLU-R05"
+  - "blocking query timeout -> CLU-R05"
+  - "failed server past threshold -> CLU-R06"
+  - "node leaves serf -> CLU-R09"

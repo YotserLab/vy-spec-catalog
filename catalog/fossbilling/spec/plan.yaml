@@ -1,0 +1,181 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "PHP >= 8.3 custom application (src/) with Symfony 7.4 components and a module system in src/modules"
+  database: "Doctrine ORM/DBAL; pdo_mysql (MySQL/MariaDB) default, pdo_pgsql and pdo_sqlite supported"
+  jobs: "cron.php CLI entry driven by system cron; Symfony Messenger/event-dispatcher for invoice event journal"
+  api: "REST-style endpoints plus ipn.php for payment gateway callbacks; Twig templates and hash-gated guest access"
+  email: "Symfony Mailer over SMTP for invoices, reminders and ticket notifications"
+  deploy: "Docker image and DDEV for development; single-server PHP deployment"
+decisions:
+  D01:
+    decision: "Product types map to service modules that own provisioning hooks"
+    because: "Each product type (hosting, VPS, domain) has different activate/suspend/cancel semantics; a module per type keeps lifecycle logic cohesive"
+    rejected: "A single generic provisioning pipeline - cannot express per-type side effects and locks"
+    accepted_loss: "Order lifecycle depends on module availability; unknown types cannot provision"
+    revisit_when: "Service types converge enough to share a common provisioning contract"
+  D02:
+    decision: "Invoice numbers are claimed from a system counter inside the issuance transaction"
+    because: "Sequential legal numbering must be atomic with issuance and never client-supplied (see NF03)"
+    rejected: "Client-provided or post-commit numbering - gaps, duplicates and races under concurrency"
+    accepted_loss: "Issuance transactions hold counter locks briefly"
+    revisit_when: "Multi-datacenter issuance makes a single counter a bottleneck"
+  D03:
+    decision: "Refunds are modeled as linked credit-note invoices rather than mutating the original"
+    because: "Issued invoices are legal documents; a credit note preserves the audit trail while returning money (see INV-R08)"
+    rejected: "Editing or deleting the paid invoice - destroys the fiscal record"
+    accepted_loss: "Refund reporting must join credit notes to originals"
+    revisit_when: "Regulatory changes require credit notes to carry additional structured fields"
+  D04:
+    decision: "Renewal invoicing is quote-based: cron collects expiring orders, merges by key and refuses issuance if the order set changed"
+    because: "Prices and eligibility may change between quote and issue; the quote check prevents billing a stale set (see INV-R13, ORD-R12)"
+    rejected: "Issuing directly from expiring orders - risks billing orders that were canceled or repriced meanwhile"
+    accepted_loss: "Renewal batch can abort and retry on the next cron run"
+    revisit_when: "Renewal volume makes aborted batches frequent"
+  D05:
+    decision: "Lifecycle mutations run under row or named locks with database transactions"
+    because: "Cron, gateway IPN callbacks and admin actions race on the same orders and invoices (see NF02)"
+    rejected: "Optimistic checks without locks - double-apply of payments, suspensions and provisioning"
+    accepted_loss: "Lock contention serializes some concurrent operations"
+    revisit_when: "Lock wait times appear in production metrics"
+data_model:
+  Client:
+    fields: ["id: int", "email: string", "password_hash: string", "name: string", "first_name: string", "last_name: string", "company: string", "status: string", "currency: string", "group_ids: list", "taxable: bool", "document_number: string", "custom_fields: json", "email_approved: bool"]
+    relations: [{to: ClientGroupMembership, kind: one-to-many, via: client_id}, {to: ClientBalance, kind: one-to-many, via: client_id}, {to: ClientPasswordReset, kind: one-to-many, via: client_id}, {to: Order, kind: one-to-many, via: client_id}, {to: Invoice, kind: one-to-many, via: client_id}, {to: Transaction, kind: one-to-many, via: client_id}, {to: Subscription, kind: one-to-many, via: client_id}, {to: PayGatewayCustomer, kind: one-to-many, via: client_id}, {to: SupportTicket, kind: one-to-many, via: client_id}, {to: InvoiceCredit, kind: one-to-many, via: client_id}]
+  ClientGroup:
+    fields: ["id: int", "name: string", "description: string"]
+    relations: [{to: ClientGroupMembership, kind: one-to-many, via: group_id}]
+  ClientGroupMembership:
+    fields: ["client_id: int", "group_id: int"]
+    relations: [{to: Client, kind: many-to-one, via: client_id}, {to: ClientGroup, kind: many-to-one, via: group_id}]
+  ClientBalance:
+    fields: ["id: int", "client_id: int", "type: string", "amount: decimal", "description: string"]
+    relations: [{to: Client, kind: many-to-one, via: client_id}]
+  ClientPasswordReset:
+    fields: ["id: int", "client_id: int", "hash: string", "ip: string", "created_at: datetime"]
+    relations: [{to: Client, kind: many-to-one, via: client_id}]
+  Product:
+    fields: ["id: int", "title: string", "slug: string", "description: string", "type: string", "status: string", "active: bool", "hidden: bool", "is_addon: bool", "setup: string", "category_id: int", "form_id: int", "unit: string", "stock_control: bool", "quantity_in_stock: int", "suspension_grace_days: int", "allow_quantity_select: bool", "plugin: string", "config: json"]
+    relations: [{to: ProductPayment, kind: one-to-many, via: product_id}, {to: Order, kind: one-to-many, via: product_id}, {to: CartProduct, kind: one-to-many, via: product_id}, {to: PayGatewayProduct, kind: one-to-many, via: product_id}]
+  ProductPayment:
+    fields: ["id: int", "product_id: int", "type: string", "once_price: decimal", "once_setup_price: decimal"]
+    relations: [{to: Product, kind: many-to-one, via: product_id}, {to: ProductPaymentPeriod, kind: one-to-many, via: product_payment_id}]
+  ProductPaymentPeriod:
+    fields: ["id: int", "product_payment_id: int", "code: string", "price: decimal", "setup_price: decimal", "enabled: bool", "sort_order: int"]
+    relations: [{to: ProductPayment, kind: many-to-one, via: product_payment_id}]
+  Promo:
+    fields: ["id: int", "code: string", "type: string", "value: decimal", "recurring: bool", "once_per_client: bool", "max_uses: int", "used: int", "start_at: datetime", "end_at: datetime", "client_groups: list", "stacking: string"]
+    relations: [{to: Order, kind: one-to-many, via: promo_id}, {to: Cart, kind: one-to-many, via: promo_id}]
+  Order:
+    fields: ["id: int", "client_id: int", "product_id: int", "form_id: int", "promo_id: int", "promo_recurring: bool", "promo_used: bool", "group_id: int", "group_master: bool", "invoice_option: string", "title: string", "currency: string", "unpaid_invoice_id: int", "service_id: int", "service_type: string", "period: string", "quantity: int", "unit: string", "price: decimal", "discount: decimal", "status: string", "config: json", "expires_at: datetime", "suspended_at: datetime"]
+    relations: [{to: Client, kind: many-to-one, via: client_id}, {to: Product, kind: many-to-one, via: product_id}, {to: Promo, kind: many-to-one, via: promo_id}, {to: Invoice, kind: many-to-one, via: unpaid_invoice_id}, {to: OrderMeta, kind: one-to-many, via: order_id}, {to: OrderStatus, kind: one-to-many, via: order_id}, {to: ClientOrderCancelRequest, kind: one-to-many, via: order_id}, {to: Subscription, kind: one-to-many, via: rel_id}]
+  OrderMeta:
+    fields: ["id: int", "order_id: int", "name: string", "value: string"]
+    relations: [{to: Order, kind: many-to-one, via: order_id}]
+  OrderStatus:
+    fields: ["id: int", "order_id: int", "status: string", "notes: string"]
+    relations: [{to: Order, kind: many-to-one, via: order_id}]
+  ClientOrderCancelRequest:
+    fields: ["id: int", "order_id: int", "client_id: int", "type: string", "reason: string", "status: string"]
+    relations: [{to: Order, kind: many-to-one, via: order_id}, {to: Client, kind: many-to-one, via: client_id}]
+  Cart:
+    fields: ["id: int", "session_id: string", "currency_id: int", "promo_id: int"]
+    relations: [{to: CartProduct, kind: one-to-many, via: cart_id}, {to: Promo, kind: many-to-one, via: promo_id}]
+  CartProduct:
+    fields: ["id: int", "cart_id: int", "product_id: int", "config: json", "price: decimal"]
+    relations: [{to: Cart, kind: many-to-one, via: cart_id}, {to: Product, kind: many-to-one, via: product_id}]
+  Invoice:
+    fields: ["id: int", "client_id: int", "serie: string", "nr: string", "hash: string", "currency: string", "currency_rate: decimal", "credit: decimal", "base_income: decimal", "base_refund: decimal", "base_refund_tax: decimal", "refund: decimal", "status: string", "issued: bool", "subscription_payment_draft: bool", "credit_note_for_invoice_id: int", "debit_note_for_invoice_id: int", "replaces_invoice_id: int", "replaced_by_invoice_id: int", "gateway_id: int", "taxname: string", "taxrate: decimal", "due_at: datetime", "reminded_at: datetime", "paid_at: datetime", "hash_expires_at: datetime"]
+    relations: [{to: Client, kind: many-to-one, via: client_id}, {to: PayGateway, kind: many-to-one, via: gateway_id}, {to: Invoice, kind: many-to-one, via: credit_note_for_invoice_id}, {to: InvoiceItem, kind: one-to-many, via: invoice_id}, {to: InvoiceEvent, kind: one-to-many, via: invoice_id}, {to: Transaction, kind: one-to-many, via: invoice_id}, {to: InvoiceCredit, kind: one-to-many, via: invoice_id}]
+  InvoiceItem:
+    fields: ["id: int", "invoice_id: int", "rel_id: int", "type: string", "task: string", "status: string", "title: string", "price: decimal", "quantity: int", "unit: string", "taxed: bool"]
+    relations: [{to: Invoice, kind: many-to-one, via: invoice_id}]
+  InvoiceEvent:
+    fields: ["id: int", "invoice_id: int", "type: string", "extra: json"]
+    relations: [{to: Invoice, kind: many-to-one, via: invoice_id}]
+  InvoiceCredit:
+    fields: ["id: int", "client_id: int", "invoice_id: int", "amount: decimal"]
+    relations: [{to: Invoice, kind: many-to-one, via: invoice_id}, {to: Client, kind: many-to-one, via: client_id}]
+  Transaction:
+    fields: ["id: int", "invoice_id: int", "client_id: int", "gateway_id: int", "txn_id: string", "type: string", "status: string", "txn_status: string", "amount: decimal", "currency: string", "created_at: datetime", "updated_at: datetime"]
+    relations: [{to: Invoice, kind: many-to-one, via: invoice_id}, {to: Client, kind: many-to-one, via: client_id}, {to: PayGateway, kind: many-to-one, via: gateway_id}]
+  PayGateway:
+    fields: ["id: int", "title: string", "plugin: string", "environment: string", "visibility: string"]
+    relations: [{to: PayGatewayProduct, kind: one-to-many, via: gateway_id}, {to: Transaction, kind: one-to-many, via: gateway_id}, {to: GatewayChargeAttempt, kind: one-to-many, via: gateway_id}, {to: GatewayRefundAttempt, kind: one-to-many, via: gateway_id}, {to: PayGatewayCustomer, kind: one-to-many, via: gateway_id}, {to: Subscription, kind: one-to-many, via: gateway_id}]
+  PayGatewayProduct:
+    fields: ["id: int", "gateway_id: int", "product_id: int"]
+    relations: [{to: PayGateway, kind: many-to-one, via: gateway_id}, {to: Product, kind: many-to-one, via: product_id}]
+  GatewayChargeAttempt:
+    fields: ["id: int", "invoice_id: int", "gateway_id: int", "status: string", "provider_object_id: string"]
+    relations: [{to: Invoice, kind: many-to-one, via: invoice_id}, {to: PayGateway, kind: many-to-one, via: gateway_id}]
+  GatewayRefundAttempt:
+    fields: ["id: int", "invoice_id: int", "gateway_id: int", "status: string", "fingerprint: string", "refund_id: int"]
+    relations: [{to: Invoice, kind: many-to-one, via: invoice_id}, {to: PayGateway, kind: many-to-one, via: gateway_id}]
+  PayGatewayCustomer:
+    fields: ["id: int", "client_id: int", "gateway_id: int", "token: string"]
+    relations: [{to: Client, kind: many-to-one, via: client_id}, {to: PayGateway, kind: many-to-one, via: gateway_id}]
+  Subscription:
+    fields: ["id: int", "client_id: int", "gateway_id: int", "sid: string", "rel_type: string", "rel_id: int", "period: string", "amount: decimal", "currency: string", "status: string"]
+    relations: [{to: Client, kind: many-to-one, via: client_id}, {to: PayGateway, kind: many-to-one, via: gateway_id}, {to: Order, kind: many-to-one, via: rel_id}]
+  SupportTicket:
+    fields: ["id: int", "client_id: int", "support_helpdesk_id: int", "subject: string", "status: string", "priority: string", "rel_status: string", "hash: string"]
+    relations: [{to: Client, kind: many-to-one, via: client_id}, {to: Helpdesk, kind: many-to-one, via: support_helpdesk_id}, {to: SupportTicketMessage, kind: one-to-many, via: ticket_id}, {to: SupportTicketNote, kind: one-to-many, via: ticket_id}, {to: SupportTicketSecret, kind: one-to-many, via: ticket_id}]
+  SupportTicketMessage:
+    fields: ["id: int", "ticket_id: int", "client_id: int", "content: string", "is_admin: bool", "created_at: datetime"]
+    relations: [{to: SupportTicket, kind: many-to-one, via: ticket_id}, {to: Client, kind: many-to-one, via: client_id}, {to: SupportTicketMessageRating, kind: one-to-many, via: message_id}]
+  SupportTicketNote:
+    fields: ["id: int", "ticket_id: int", "admin_id: int", "content: string"]
+    relations: [{to: SupportTicket, kind: many-to-one, via: ticket_id}]
+  SupportTicketMessageRating:
+    fields: ["id: int", "message_id: int", "rating: int"]
+    relations: [{to: SupportTicketMessage, kind: many-to-one, via: message_id}]
+  SupportTicketSecret:
+    fields: ["id: int", "ticket_id: int", "kind: string", "value: string", "expires_at: datetime"]
+    relations: [{to: SupportTicket, kind: many-to-one, via: ticket_id}]
+  Helpdesk:
+    fields: ["id: int", "title: string", "priority: string", "close_after: int"]
+    relations: [{to: SupportTicket, kind: one-to-many, via: support_helpdesk_id}]
+contracts:
+  gateway_ipn_callback:
+    kind: http
+    producer: Payment gateway providers
+    consumers: [gateways]
+    idempotency: "Receipts are deduplicated by provider object id so replays do not double-record payments"
+    on_failure: "Unmatched or invalid callbacks are rejected without state change; clearing settlement revalidates amount and status atomically"
+    rules: [GAT-R02, GAT-R03, GAT-R04, GAT-R06]
+  invoice_email_delivery:
+    kind: job
+    producer: invoices
+    consumers: [SMTP mail server]
+    idempotency: "Reminders are claimed atomically via reminded_at at most once per day per invoice"
+    on_failure: "Failed sends are retried by cron; issued invoices remain accessible via hash links"
+    rules: [INV-R12, INV-R13, INV-R14]
+  renewal_invoicing_batch:
+    kind: job
+    producer: orders
+    consumers: [invoices]
+    idempotency: "Renewal quotes refuse issuance if the collected order set changed since quoting"
+    on_failure: "A stale quote aborts the batch; the next cron run re-collects expiring orders"
+    rules: [INV-R13, ORD-R09, ORD-R12]
+  order_lifecycle_dispatch:
+    kind: job
+    producer: orders
+    consumers: [products]
+    idempotency: "Lifecycle actions run under a per-order lock and are no-ops on already-active orders unless forced"
+    on_failure: "Failed setup marks the order failed_setup for retry instead of leaving it stuck"
+    rules: [ORD-R06, ORD-R07, ORD-R10]
+  ticket_guest_access:
+    kind: http
+    producer: support
+    consumers: [Guest hash-link visitor]
+    idempotency: "Ticket and invoice access is gated by unique hashes with computed expiration"
+    on_failure: "Expired or invalid hashes return no access; guest creation is rate limited per IP"
+    rules: [SUP-R02, SUP-R03, INV-R14]
+external:
+  - Payment gateway providers
+  - SMTP mail server
+  - Guest hash-link visitor
+  - Service modules (hosting, VPS, domain registrar, downloadable)
+structure:
+  - src/ (core app: Api, cron.php, ipn.php, index.php, di.php)
+  - src/modules (per-feature modules), src/core (Db, Events, Container)
+  - frontend/ (admin theme), data/ (migrations, seeds), tests/

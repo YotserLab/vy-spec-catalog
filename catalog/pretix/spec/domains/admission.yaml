@@ -1,0 +1,180 @@
+domain: admission
+prefix: ADM
+summary: Check-in lists and scan validation for entries and exits, custom admission rules, and seat-level allocation
+  with seat holds and distancing.
+patterns: [observer, plugin-architecture]
+pattern_details:
+  observer:
+    roles:
+      subject: Checkin
+      listeners: [pretix.plugins.webcheckin, pretix.plugins.autocheckin]
+    evidence: ["src/pretix/base/signals.py", "src/pretix/base/models/checkin.py"]
+    note: "checkin_created/checkin_annulled EventPluginSignals notify plugins on checkin creation and annulment"
+  plugin-architecture:
+    roles:
+      registry: pretix.base.signals
+      signals: [register_ticket_outputs, register_notification_types]
+      impls: [pretix.plugins]
+    evidence: ["src/pretix/base/signals.py", "src/pretix/plugins/"]
+    note: "plugins extend check-in outputs and notification types via signals"
+entities:
+  CheckinList:
+  - id
+  - event_id
+  - subevent_id
+  - name
+  - all_products
+  - limit_products
+  - include_pending
+  - addon_match
+  - allow_entry_after_exit
+  - allow_multiple_entries
+  - consider_tickets_used
+  - ignore_in_statistics
+  - exit_all_at
+  - rules
+  Checkin:
+  - id
+  - position_id
+  - list_id
+  - type
+  - successful
+  - error_reason
+  - datetime
+  - created
+  - device_id
+  - gate_id
+  - nonce
+  - forced
+  - force_sent
+  - auto_checked_in
+  Seat:
+  - id
+  - event_id
+  - subevent_id
+  - seat_guid
+  - zone_name
+  - row_name
+  - seat_label
+  - product_id
+  - blocked
+  SeatingPlan:
+  - id
+  - organizer_id
+  - name
+  - layout
+  SeatCategoryMapping:
+  - id
+  - event_id
+  - subevent_id
+  - layout_category
+  - product_id
+states:
+  Checkin: 'scan -> successful entry|exit | failed(error_reason)'
+  Seat: 'free -> held(cart|voucher) -> sold(pending|paid order) | blocked'
+permissions:
+  device:
+  - scan_entry
+  - scan_exit
+  - force_scan_offline
+  organizer:
+  - manage_lists
+  - perform_checkin
+  - manage_seating
+  api_client:
+  - perform_checkin
+  - manage_lists
+rules:
+  ADM-R01: A check-in is of type entry or exit; failed scans are also recorded with successful false and one of the
+    documented error reasons.
+  ADM-R02: Check-in requires a non-canceled position of a paid order, or a pending order only when it is
+    valid_if_pending or the list include_pending flag is set and unpaid orders are accepted.
+  ADM-R03: A scan is rejected when the position is blocked, the order still awaits approval, the ticket validity
+    window valid_from/valid_until does not cover an entry scan, the product is not on the list, or the subevent does
+    not match the list.
+  ADM-R04: An entry scan is allowed when no check-in exists on the list, all previous scans on the list are exits, or
+    allow_entry_after_exit is set and the last scan was an exit; allow_multiple_entries accepts repeated entries.
+  ADM-R05: Repeating a scan with the same nonce is silently ignored, making device uploads idempotent.
+  ADM-R06: Forced scans record forced and force_sent so offline-granted entries that would have failed online remain
+    distinguishable.
+  ADM-R07: Custom list rules are a whitelisted JSON-logic subset whose top level must be a comparison, and/or, and a
+    scan is rejected with reason rules when evaluation is false or fails.
+  ADM-R08: Questions flagged ask_during_checkin must be answered at scan time unless the check-in is forced or the
+    device does not support questions.
+  ADM-R09: exit_all_at automatically creates exit check-ins for every position still inside at that instant and then
+    reschedules itself to the same time on the next day in the event timezone.
+  ADM-R10: A check-in on a list counts the ticket as used for customer cancellation and change restrictions only when
+    the list's consider_tickets_used flag is set.
+  ADM-R11: A seat is available only when it is not blocked (unless the sales channel may use blocked seats), no
+    pending or paid order position references it, no unexpired cart holds it and no valid voucher is bound to it.
+  ADM-R12: With seating_minimal_distance above zero, a seat is unavailable when any sold, held or vouchered seat lies
+    within that distance, optionally restricted to the same row.
+  ADM-R13: SeatCategoryMapping assigns layout categories of the seating plan to products per event or subevent, and a
+    seat can only be sold with its mapped product.
+  ADM-R14: A voucher bound to a seat holds it exclusively until the voucher is redeemed or expires.
+  ADM-R15: Scanning a base ticket can auto-check-in its add-on position only when the list has addon_match and exactly
+    one matching add-on exists; ambiguous matches are rejected.
+use_cases:
+  ADM-UC01:
+    priority: P1
+    story: Attendee is admitted by scanning their ticket at the entrance
+    rules:
+    - ADM-R01
+    - ADM-R02
+    - ADM-R03
+    - ADM-R04
+    acceptance:
+    - Given a paid order position on the list, when the device scans it, then a successful entry check-in is recorded
+    - Given the same ticket already checked in and re-entry not allowed, when it is scanned again, then it is
+      rejected as already redeemed
+  ADM-UC02:
+    priority: P1
+    story: Device uploads scans recorded offline
+    rules:
+    - ADM-R05
+    - ADM-R06
+    acceptance:
+    - Given a batch upload repeating a nonce already stored, when it is processed, then no duplicate check-in is
+      created
+    - Given an offline scan that violated a rule and was forced, when it is uploaded, then the check-in is stored
+      flagged as forced
+  ADM-UC03:
+    priority: P2
+    story: List rejects tickets outside a custom admission window
+    rules:
+    - ADM-R07
+    acceptance:
+    - Given a rule requiring entry before a cutoff time, when a ticket is scanned after it, then the scan is rejected
+      with reason rules
+  ADM-UC04:
+    priority: P2
+    story: Everyone is checked out automatically at closing time
+    rules:
+    - ADM-R09
+    acceptance:
+    - Given a list with exit_all_at, when the time passes, then exit check-ins are created for all positions inside
+      and the next day's auto-checkout is scheduled
+  ADM-UC05:
+    priority: P2
+    story: Buyer selects a seat that another cart meanwhile took
+    rules:
+    - ADM-R11
+    acceptance:
+    - Given a seat held by an unexpired cart, when another buyer tries to order it, then the seat is reported
+      unavailable
+  ADM-UC06:
+    priority: P3
+    story: Distanced seating blocks neighbors of a sold seat
+    rules:
+    - ADM-R12
+    - ADM-R13
+    acceptance:
+    - Given minimal distance seating, when a seat is sold, then adjacent seats within the distance become
+      unavailable
+edge_cases:
+- Pending order scanned on a list without include_pending -> ADM-R02
+- Exit scan followed by re-entry on a re-entry-allowed list -> ADM-R04
+- Rule evaluation throws an error -> ADM-R07
+- Two different add-ons match a scanned base ticket -> ADM-R15
+- Seat voucher expires, releasing the seat for sale -> ADM-R14
+- Check-in on a statistics-ignored list still counts as usage -> ADM-R10

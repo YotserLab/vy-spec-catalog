@@ -1,0 +1,59 @@
+domain: sessions
+prefix: SES
+summary: Session creation, access token minting with jitter, refresh token rotation with grace window, theft detection classification and anti-CSRF enforcement.
+entities:
+  Session: [sessionHandle, userId, recipeUserId, userDataInJWT, userDataInDatabase, expiry, refreshTokenHash2, prevRefreshTokenHash2, refreshTokenRotatedAt, useStaticKey]
+  RefreshToken: [token, sessionHandle, expiry, createdTime, parentRefreshTokenHash1, parentRefreshTokenHash2, antiCsrfToken]
+  AccessToken: [token, sessionHandle, userId, refreshTokenHash1, expiry, userData, antiCsrfToken, version]
+states:
+  Session: "created -> refreshed -> expired_or_revoked"
+permissions:
+  backend_sdk: [create_session, refresh_session, verify_session, revoke_session]
+rules:
+  SES-R01: "Access tokens default to 3600 seconds of validity and refresh tokens default to 100 days (144000 minutes) of validity, configurable per tenant."
+  SES-R02: "Every freshly minted access token has its validity randomly shortened by a jitter fraction of at most 0.25 with a default of 0.05."
+  SES-R03: "Session handles are random UUIDs, and sessions of non-default tenants carry the tenant ID as a suffix on the handle."
+  SES-R04: "User data placed in the JWT payload may not contain any protected claim of the access token version in use; such payloads are rejected before the session row is written."
+  SES-R05: "Session creation for SQL storage inserts the session row under the same user lock that account link and unlink operations take, inside one transaction, so a session created concurrently with an unlink cannot survive it."
+  SES-R06: "When anti-CSRF is enabled and the stored refresh token carries an anti-CSRF token, refresh requires a matching anti-CSRF value and rejects mismatches as unauthorised."
+  SES-R07: "Every successful refresh rotates the refresh token: the previous double hash becomes the stored previous hash, the rotation timestamp is updated and a brand new refresh token is returned."
+  SES-R08: "A presented token matching the stored previous hash within the rotation grace window is re-rotated rather than rejected, but the original session expiry is preserved; the grace period defaults to 30 seconds and is configurable from 0 to 300 seconds."
+  SES-R09: "Refresh token reuse outside the grace window is classified as RECENT_PREV when the token matches the previous hash, ORPHANED_BRANCH when it is a child of a displaced previous token, and STALE_LINEAGE otherwise."
+  SES-R10: "STALE_LINEAGE reuse always raises token theft detection; RECENT_PREV and ORPHANED_BRANCH raise theft detection unless the tenant recent-token-reuse behaviour is configured to downgrade them to an unauthorised error."
+  SES-R11: "A refresh for a session missing from storage or past its expiry is rejected as unauthorised before any rotation occurs."
+  SES-R12: "The signing key mode, static or dynamic, is persisted on the session row, and a refresh requesting a different mode updates the row so subsequent access tokens use the requested key type."
+  SES-R13: "Access token validity overrides passed at session creation or refresh are validated per tenant and out-of-range values are rejected."
+  SES-R14: "Successful session creation and refresh record activity events used for last-active tracking, with the refresh event subject to throttling."
+  SES-R15: "The tokens returned to callers carry external user IDs resolved through user ID mapping, while storage rows use SuperTokens internal IDs."
+use_cases:
+  SES-UC01:
+    priority: P1
+    story: Backend creates a session for a signed-in user
+    rules: [SES-R01, SES-R02, SES-R04, SES-R15]
+    acceptance:
+      - "Given default config, when a session is created, then the access token validity is at most 3600 seconds minus jitter"
+      - "Given a JWT payload containing a protected claim, when creation is attempted, then it is rejected before any row is written"
+  SES-UC02:
+    priority: P1
+    story: Refresh rotation keeps concurrent retries working
+    rules: [SES-R07, SES-R08]
+    acceptance:
+      - "Given a refresh token rotated one second ago, when the previous token is presented within the grace window, then a new token pair is returned preserving session expiry"
+      - "Given default config, when the grace period is read, then it is 30 seconds"
+  SES-UC03:
+    priority: P1
+    story: Stolen refresh token replay is detected
+    rules: [SES-R09, SES-R10]
+    acceptance:
+      - "Given a token outside the lineage, when presented, then STALE_LINEAGE theft detection is raised"
+      - "Given a previous token replayed after the grace window with downgrade behaviour configured, when presented, then an unauthorised error is raised instead of theft detection"
+  SES-UC04:
+    priority: P2
+    story: Account unlink cannot leave surviving sessions
+    rules: [SES-R05]
+    acceptance:
+      - "Given an unlink in progress, when a session creation races it, then the session is either created against the resolved identity or caught by the unlink revocation"
+edge_cases:
+  - "Session row deleted or expired before refresh -> SES-R11 unauthorised"
+  - "Anti-CSRF mismatch -> SES-R06 unauthorised"
+  - "useStaticKey flip during refresh -> SES-R12 row updated"

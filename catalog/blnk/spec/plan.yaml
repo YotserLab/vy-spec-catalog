@@ -1,0 +1,186 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go"
+  architecture: "single deployable binary exposing a REST API plus worker processes (blnk start / blnk workers)"
+  persistence: "PostgreSQL via embedded migrations; Redis + asynq for queues"
+  api: "REST/JSON API authenticated by scoped API keys"
+  arithmetic: "big integers scaled by per-transaction precision (NF01)"
+decisions:
+  D01:
+    decision: "Balances keep committed, credit, debit, inflight and queued aggregates side by side"
+    because: "holds must reduce spendable funds without moving money, and available balance is derived by subtraction (LDGR-R04, LDGR-R05)"
+    rejected: "a single mutable balance field per account"
+    accepted_loss: "every balance read must aggregate several columns correctly"
+    revisit_when: "a ledger model without holds is needed"
+  D02:
+    decision: "Amounts are big integers scaled by per-transaction precision, with precise_amount accepted directly"
+    because: "avoids binary floating point drift in monetary math (NF01, TXN-R03)"
+    rejected: "float64 amounts with rounding at display time"
+    accepted_loss: "callers must understand precision scaling"
+    revisit_when: "a fixed global precision is mandated"
+  D03:
+    decision: "Go modular monolith with PostgreSQL persistence and Redis/asynq queues, shipped as Docker images"
+    because: "matches upstream deployment shape and keeps one binary for API and workers (NF04, constraints.infra_allowed)"
+    rejected: "splitting into independently deployed services"
+    accepted_loss: "worker and API scale together in one artifact"
+    revisit_when: "throughput demands separate API and worker scaling profiles"
+  D04:
+    decision: "Balance mutations serialize per balance row with optimistic version checks inside database transactions"
+    because: "concurrent transactions on the same balance must not lose updates (NF02, LDGR-R06)"
+    rejected: "read-modify-write without version checks"
+    accepted_loss: "high contention on a hot balance serializes writers"
+    revisit_when: "per-balance sharding is required"
+data_model:
+  Ledger:
+    fields: ["id: uuid", "ledger_id: string public id", "name: string", "created_at: timestamp", "meta_data: json"]
+    relations:
+      - {to: Account, kind: one-to-many, via: ledger_id}
+      - {to: Balance, kind: one-to-many, via: ledger_id}
+  Account:
+    fields: ["account_id: string public id", "name: string", "number: string", "bank_name: string", "currency: string", "balance_id: ref", "identity_id: ref", "ledger_id: ref"]
+    relations:
+      - {to: Ledger, kind: many-to-one, via: ledger_id}
+      - {to: Balance, kind: many-to-one, via: balance_id}
+      - {to: Identity, kind: many-to-one, via: identity_id}
+  Balance:
+    fields: ["balance_id: string public id", "ledger_id: ref", "identity_id: ref", "currency: string", "balance: int", "credit_balance: int", "debit_balance: int", "inflight_balance: int", "inflight_credit_balance: int", "inflight_debit_balance: int", "queued_debit_balance: int", "queued_credit_balance: int", "version: int", "indicator: string", "inflight_expires_at: timestamp"]
+    relations:
+      - {to: Ledger, kind: many-to-one, via: ledger_id}
+      - {to: Identity, kind: many-to-one, via: identity_id}
+      - {to: Transaction, kind: one-to-many, via: source}
+      - {to: InflightTransaction, kind: one-to-many, via: source}
+      - {to: BalanceHold, kind: one-to-many, via: balance_id}
+      - {to: BalanceMonitor, kind: one-to-many, via: balance_id}
+  Transaction:
+    fields: ["transaction_id: string public id", "parent_transaction: ref", "source: ref", "destination: ref", "amount: int", "precise_amount: int", "precision: int", "currency: string", "reference: string", "description: string", "status: enum", "hash: string", "allow_overdraft: bool", "overdraft_limit: decimal", "inflight: bool", "atomic: bool", "effective_date: date", "scheduled_for: timestamp", "meta_data: json", "created_at: timestamp"]
+    relations:
+      - {to: Transaction, kind: many-to-one, via: parent_transaction}
+      - {to: Balance, kind: many-to-one, via: source}
+      - {to: Balance, kind: many-to-one, via: destination}
+      - {to: TransactionDistribution, kind: one-to-many, via: transaction_id}
+      - {to: BulkTransactionItem, kind: one-to-many, via: transaction_id}
+      - {to: ReconciliationMatch, kind: one-to-many, via: internal_transaction_id}
+  TransactionDistribution:
+    fields: ["identifier: string", "distribution: value", "transaction_id: ref", "precise_distribution: int"]
+    relations:
+      - {to: Transaction, kind: many-to-one, via: transaction_id}
+  InflightTransaction:
+    fields: ["transaction_id: ref", "parent_transaction: ref", "source: ref", "destination: ref", "amount: int", "precise_amount: int", "currency: string", "reference: string", "status: enum", "inflight_expires_at: timestamp", "inflight_commit_date: timestamp", "meta_data: json"]
+    relations:
+      - {to: Transaction, kind: many-to-one, via: parent_transaction}
+      - {to: Balance, kind: many-to-one, via: source}
+      - {to: Balance, kind: many-to-one, via: destination}
+  BalanceHold:
+    fields: ["balance_id: ref", "inflight_balance: int", "inflight_credit_balance: int", "inflight_debit_balance: int"]
+    relations:
+      - {to: Balance, kind: many-to-one, via: balance_id}
+  BulkTransactionBatch:
+    fields: ["batch_id: string public id", "status: enum", "transactions: list", "inflight: bool", "atomic: bool", "run_async: bool", "created_at: timestamp"]
+    relations:
+      - {to: BulkTransactionItem, kind: one-to-many, via: batch_id}
+  BulkTransactionItem:
+    fields: ["transaction_id: ref", "batch_id: ref", "status: enum", "error: string"]
+    relations:
+      - {to: BulkTransactionBatch, kind: many-to-one, via: batch_id}
+      - {to: Transaction, kind: many-to-one, via: transaction_id}
+  ExternalTransaction:
+    fields: ["id: uuid", "amount: decimal", "reference: string", "currency: string", "description: string", "date: date", "source: string"]
+    relations:
+      - {to: ReconciliationMatch, kind: one-to-many, via: external_transaction_id}
+  MatchingRule:
+    fields: ["rule_id: uuid", "name: string", "description: string", "criteria: list"]
+    relations:
+      - {to: MatchingCriteria, kind: one-to-many, via: criteria}
+  MatchingCriteria:
+    fields: ["field: string", "operator: enum", "value: string", "pattern: string", "allowable_drift: decimal"]
+    relations: []
+  Reconciliation:
+    fields: ["reconciliation_id: string public id", "upload_id: string", "status: enum", "matched_transactions: list", "unmatched_transactions: list", "is_dry_run: bool", "started_at: timestamp", "completed_at: timestamp"]
+    relations: []
+  ReconciliationMatch:
+    fields: ["external_transaction_id: ref", "internal_transaction_id: ref", "status: enum"]
+    relations:
+      - {to: ExternalTransaction, kind: many-to-one, via: external_transaction_id}
+      - {to: Transaction, kind: many-to-one, via: internal_transaction_id}
+  Identity:
+    fields: ["identity_id: string public id", "identity_type: enum", "organization_name: string", "category: string", "first_name: string", "last_name: string", "other_names: string", "gender: string", "email_address: string", "phone_number: string", "nationality: string", "street: string", "country: string", "state: string", "post_code: string", "city: string", "dob: date", "meta_data: json", "created_at: timestamp"]
+    relations:
+      - {to: TokenizedField, kind: one-to-many, via: identity_id}
+      - {to: Account, kind: one-to-many, via: identity_id}
+      - {to: Balance, kind: one-to-many, via: identity_id}
+      - {to: ApiKey, kind: one-to-many, via: owner_id}
+  TokenizedField:
+    fields: ["identity_id: ref", "field: string", "token: string"]
+    relations:
+      - {to: Identity, kind: many-to-one, via: identity_id}
+  ApiKey:
+    fields: ["api_key_id: uuid", "key: string", "name: string", "owner_id: ref", "scopes: list", "expires_at: timestamp", "last_used_at: timestamp", "is_revoked: bool", "revoked_at: timestamp"]
+    relations:
+      - {to: Identity, kind: many-to-one, via: owner_id}
+  WebhookEndpoint:
+    fields: ["callback_url: string", "event: string"]
+    relations: []
+  BalanceMonitor:
+    fields: ["monitor_id: uuid", "balance_id: ref", "description: string", "callback_url: string", "condition: string", "trigger: enum", "condition_state: bool"]
+    relations:
+      - {to: Balance, kind: many-to-one, via: balance_id}
+contracts:
+  balances_api:
+    kind: http
+    producer: ledgers
+    consumers: ["blnk api clients"]
+    idempotency: "na: request/response reads and creates"
+    rules: [LDGR-R04, LDGR-R05, LDGR-R08]
+  transactions_api:
+    kind: http
+    producer: transactions
+    consumers: ["blnk api clients"]
+    idempotency: "Applied transactions carry a deterministic hash for integrity and idempotent handling (TXN-R10)"
+    rules: [TXN-R01, TXN-R02, TXN-R04, TXN-R06, TXN-R08, TXN-R12]
+  inflight_api:
+    kind: http
+    producer: inflight
+    consumers: ["blnk api clients"]
+    idempotency: "Commit and void actions are idempotent per action id (HOLD-R08)"
+    rules: [HOLD-R01, HOLD-R02, HOLD-R03, HOLD-R09, HOLD-R11]
+  bulk_batch_queue:
+    kind: queue
+    producer: bulk
+    consumers: ["blnk worker"]
+    idempotency: "Async batches are tracked by batch_id; per-item results are stable across retries (BULK-R04, BULK-R07)"
+    on_failure: "Atomic batches compensate already-applied items within a scaled rollback budget; non-atomic batches report per-item errors (BULK-R02, BULK-R03, BULK-R08)"
+    rules: [BULK-R02, BULK-R03, BULK-R04, BULK-R06, BULK-R07]
+  scheduled_hold_jobs:
+    kind: job
+    producer: inflight
+    consumers: ["blnk worker"]
+    idempotency: "Expiry resolves placeholder legs to real inflight legs and voids idempotently so balance is never released twice (HOLD-R05, HOLD-R07)"
+    on_failure: "Failed expiry runs are retried by the scheduler; holds stay reserved until resolved"
+    rules: [HOLD-R05, HOLD-R06, HOLD-R07, HOLD-R08]
+  webhook_delivery:
+    kind: event
+    producer: platform
+    consumers: ["webhook consumers"]
+    idempotency: "Events are named per transaction status and delivered asynchronously; at-least-once semantics with status-named payloads (PLAT-R03)"
+    on_failure: "Delivery failures are retried by the queue worker rather than blocking the transaction (PLAT-R04)"
+    rules: [PLAT-R03, PLAT-R04]
+  monitor_alerts:
+    kind: http
+    producer: platform
+    consumers: ["webhook consumers"]
+    idempotency: "Edge-triggered monitors fire once per condition flip; level-triggered fire while the condition holds (PLAT-R06)"
+    rules: [PLAT-R05, PLAT-R06, PLAT-R07, PLAT-R08]
+  reconciliation_api:
+    kind: http
+    producer: reconciliation
+    consumers: ["blnk api clients"]
+    idempotency: "Dry-run reconciliations compute matches without mutating transaction metadata; runs resume by last processed id (RECON-R05, RECON-R08)"
+    rules: [RECON-R02, RECON-R03, RECON-R04, RECON-R05, RECON-R08]
+external:
+  - "postgresql"
+  - "redis"
+  - "asynq queue"
+  - "blnk api clients"
+  - "blnk worker"
+  - "webhook consumers"
+structure: "na: upstream Go package layout (api/, database/, cmd/) mirrored from blnkledger/blnk"

@@ -1,0 +1,94 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: manufacturing
+prefix: MFG
+summary: Bill of materials defining finished goods and component quantities, and work orders that consume raw materials, track operations and produce finished goods.
+patterns: [composite, state-machine, embedded-queue]
+pattern_details:
+  composite:
+    roles:
+      composite: BOMTree
+      component: BOMItem
+    evidence: ["erpnext/manufacturing/doctype/bom/bom.py"]
+    note: "multi-level BOMs explode into a uniform BOMTree of sub-BOM nodes; cycles raise BOMRecursionError"
+  state-machine:
+    roles:
+      entity: WorkOrder
+      resolver: StatusService
+      states: [Not Started, In Process, Completed, Stopped, Closed, Cancelled]
+    evidence: ["erpnext/manufacturing/doctype/work_order/work_order.py", "erpnext/manufacturing/doctype/work_order/services/status.py"]
+    note: "update_status/get_status recompute work order status from production quantities, guarded by Stopped/Closed"
+  embedded-queue:
+    roles:
+      broker: "frappe.enqueue"
+      jobs: [BOMUpdateLog.update_cost, resume_bom_cost_update_jobs]
+    evidence: ["erpnext/manufacturing/doctype/bom_update_log/bom_update_log.py", "erpnext/hooks.py"]
+    note: "BOM cost updates run as enqueued background jobs; a cron handler resumes stalled ones"
+entities:                   # Entity: [fields]
+  BillOfMaterials: [name, item, item_name, quantity, uom, company, is_active, is_default, with_operations, raw_material_cost, cost_allocation_per, exploded_items, docstatus]
+  BOMItem: [item_code, item_name, qty, uom, rate, source_warehouse, is_phantom_item]
+  WorkOrder: [name, production_item, bom_no, qty, produced_qty, item_code, sales_order, planned_start_date, planned_end_date, actual_start_date, actual_end_date, status, wip_warehouse, fg_warehouse, batch_size, docstatus]
+  WorkOrderOperation: [operation, workstation, time_in_mins, completed_qty, status]
+  JobCard: [work_order, operation, workstation, expected_start_date, expected_end_date, status]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  BillOfMaterials: "Draft -> Submitted | Cancelled"
+  WorkOrder: "Draft -> Submitted | Not Started -> In Process | Stock Reserved | Stock Partially Reserved -> Completed | Stopped -> Closed | Cancelled"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  production_user: [create, read, update, submit, cancel, update_status]
+  admin: [configure_manufacturing]
+  system: [post_stock_entries]
+rules:
+  MFG-R01: "A Bill of Materials requires a finished-goods item, positive output quantity, unit of measure and company, and component rows with item, quantity and rate or valuation source."
+  MFG-R02: "Only one submitted, active BOM is the default for an item at a time; submitting a BOM without an explicit default makes it default when it is the only active one, and cancelling deactivates it and promotes the next default."
+  MFG-R03: "BOM explosion expands phantom sub-assemblies into their own components so downstream documents see the full raw-material requirement, unless do_not_explode is set."
+  MFG-R04: "Finished-goods cost allocation between the main item and secondary items must total exactly 100 percent, and secondary items cost cannot exceed raw material cost."
+  MFG-R05: "A submitted Work Order cannot be raised against an item template, quantity to manufacture must be greater than zero, and batch size cannot be negative."
+  MFG-R06: "Work Order submit requires work-in-progress and finished-goods target warehouses and planned dates where the planned end cannot precede the planned start nor the actual end the actual start."
+  MFG-R07: "Work Order status is derived: Submitted orders start Not Started, move to In Process or Stock Reserved/Stock Partially Reserved as materials are transferred, become Completed when produced quantity meets the completion rule, and can be Stopped, Closed or Cancelled only through explicit transitions."
+  MFG-R08: "Completion may be measured as Manufactured Qty plus Process Loss Qty or Manufactured Qty alone, per the work order setting complete_work_order_based_on."
+  MFG-R09: "Materials are transferred against either the Work Order or individual Job Cards per transfer_material_against, and raw-material consumption posts stock ledger entries against the WIP warehouse."
+  MFG-R10: "Finished goods requiring batch or serial numbers cannot be produced until the item settings enable batch creation or a serial number series."
+  MFG-R11: "A Stopped Work Order cannot be cancelled until it is resumed, and a Closed Work Order cannot be stopped or reopened."
+  MFG-R12: "Work Order operations require a positive operation time, and Job Cards track time logs per workstation for labor costing."
+  MFG-R13: "A Work Order linked to a sales order updates the order's production linkage, and manufacture-type material requests must be submitted before work orders can be raised from them."
+  MFG-R14: "Component quantities in a BOM can be set as percentages of output when the formulation option is enabled, except when producing per operation where rows derive from operation BOMs."
+  MFG-R15: "Subcontracted or customer-provided items flagged on BOM rows are excluded from normal raw-material valuation cost allocation."
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  MFG-UC01:
+    priority: P1
+    story: Production user defines a BOM for a finished good
+    rules: [MFG-R01, MFG-R04]
+    acceptance:
+      - "Given a BOM with zero output quantity, when submitted, then validation fails"
+      - "Given secondary items whose cost allocation does not total 100 percent, when validated, then submission is rejected"
+  MFG-UC02:
+    priority: P1
+    story: Production user creates and completes a work order
+    rules: [MFG-R05, MFG-R06, MFG-R07, MFG-R08]
+    acceptance:
+      - "Given a work order without WIP and FG warehouses, when submitted, then submission is rejected"
+      - "Given produced quantity meeting the completion rule, when status recomputes, then the work order becomes Completed"
+  MFG-UC03:
+    priority: P1
+    story: Production user transfers raw materials to the work order
+    rules: [MFG-R09, MFG-R13]
+    acceptance:
+      - "Given a submitted work order, when material is transferred against it, then stock ledger entries consume components into the WIP warehouse"
+  MFG-UC04:
+    priority: P2
+    story: Production user manages BOM defaults
+    rules: [MFG-R02, MFG-R03]
+    acceptance:
+      - "Given two active BOMs for one item, when one is submitted as default, then the other loses default and the item's default_bom points to it"
+      - "Given a BOM with a phantom sub-assembly, when exploded, then component requirements include the sub-assembly's own components"
+  MFG-UC05:
+    priority: P3
+    story: Production user stops and resumes a work order
+    rules: [MFG-R11]
+    acceptance:
+      - "Given a stopped work order, when cancelled, then cancellation is rejected until the order is resumed"
+edge_cases:                 # "situation -> MFG-R01" (each one points to a rule)
+  - "Work order on item template -> MFG-R05"
+  - "Cancelled BOM still referenced by other BOMs -> MFG-R02"
+  - "Percentage formulation combined with per-operation production -> MFG-R14"
+  - "Finished good needing batch without batch settings -> MFG-R10"

@@ -1,0 +1,126 @@
+domain: agents
+prefix: AGT
+summary: Agent model contract, type registry, options validation, scheduling, lifecycle flags, execution locks, dry-run and agent logs.
+patterns: [plugin-architecture, factory, template-method, embedded-queue]
+pattern_details:
+  plugin-architecture:
+    roles:
+      base: Agent
+      registry: AssignableTypes
+      plugins: [Agents::WebsiteAgent, Agents::RssAgent, Agents::TriggerAgent, Agents::WebhookAgent, Agents::SchedulerAgent, Agents::CommanderAgent]
+    evidence: ["app/concerns/assignable_types.rb", "app/models/agent.rb", "app/models/agents/"]
+    note: "load_types_in \"Agents\" scans app/models/agents/*.rb into a TYPES registry; class flags (cannot_receive_events!, cannot_be_scheduled!, can_dry_run) declare each type's capabilities"
+  factory:
+    roles:
+      factory: AssignableTypes::ClassMethods#build_for_type
+      products: [Agents::WebsiteAgent, Agents::RssAgent, Agents::TriggerAgent]
+    evidence: ["app/concerns/assignable_types.rb"]
+    note: "build_for_type constantizes the valid type column value and instantiates it, falling back to the base class for unknown types"
+  template-method:
+    roles:
+      abstract: Agent
+      concrete: [Agents::WebsiteAgent, Agents::RssAgent, Agents::TriggerAgent]
+    evidence: ["app/models/agent.rb"]
+    note: "framework calls check/receive/receive_web_request/default_options/working? uniformly; subclasses override the lifecycle hooks and validate_options"
+  embedded-queue:
+    roles:
+      jobs: [AgentCheckJob, AgentReceiveJob, AgentPropagateJob, AgentReemitJob, AgentRunScheduleJob, AgentCleanupExpiredJob]
+      scheduler: HuginnScheduler
+      backend: delayed_job
+    evidence: ["app/jobs/", "lib/huginn_scheduler.rb", "app/concerns/long_runnable.rb"]
+    note: "ActiveJob jobs run on delayed_job inside the app; LongRunnable streams run as supervised threads"
+entities:
+  Agent:
+  - id
+  - type
+  - name
+  - options
+  - memory
+  - schedule
+  - disabled
+  - deactivated
+  - keep_events_for
+  - propagate_immediately
+  - last_checked_event_id
+  - events_count
+  - last_check_at
+  - last_receive_at
+  - last_event_at
+  - last_error_log_at
+  AgentLog:
+  - id
+  - agent_id
+  - message
+  - level
+  - inbound_event_id
+  - outbound_event_id
+states:
+  Agent: created -> enabled -> disabled -> enabled | deactivated
+permissions:
+  owner:
+  - create_agent
+  - update_agent
+  - disable_agent
+  - delete_agent
+  - dry_run_agent
+  - view_agent_logs
+  admin:
+  - deactivate_user_agents
+rules:
+  AGT-R01: An agent requires a name and an owner; its type must be one of the registered agent classes and cannot change after creation.
+  AGT-R02: "Each agent type declares capabilities via class flags: cannot_be_scheduled, cannot_receive_events, cannot_create_events, can_control_other_agents, can_dry_run and no_bulk_receive."
+  AGT-R03: A schedulable agent's schedule must be one of the fixed SCHEDULES values (every_Nm/h/d, named hours, noon, midnight, 1am-11pm or never); unschedulable agents always have schedule nil.
+  AGT-R04: keep_events_for must be one of the retention schedule values in seconds, where 0 means events never expire.
+  AGT-R05: Agent sources, receivers, controllers, control_targets and scenarios must all be owned by the same user as the agent.
+  AGT-R06: A non-global service assigned to an agent must be owned by the agent's user.
+  AGT-R07: Disabled or deactivated agents are skipped by both scheduled checks and event propagation.
+  AGT-R08: disable! saves without validations so an agent with now-invalid options can still be turned off.
+  AGT-R09: Every check and receive job runs under a per-agent advisory execution lock with timeout AGENT_EXECUTION_LOCK_TIMEOUT (default 30s).
+  AGT-R10: An exception inside check or receive is logged to the agent's logs at error level and re-raised so the job fails.
+  AGT-R11: On create, last_checked_event_id is set to the current maximum event id so existing history is not replayed.
+  AGT-R12: Changing keep_events_for rewrites expires_at for all of the agent's events in bulk.
+  AGT-R13: Agents with missing gem dependencies are unavailable and skipped by jobs until dependencies are met.
+  AGT-R14: Dry-run requires can_dry_run; it runs check or receive in readonly mode collecting would-be events, memory and logs without persisting anything.
+  AGT-R15: Agent logs keep at most the configured length (default 200) newest entries, messages are scrubbed of invalid bytes and truncated to 10,000 characters; level >= 4 updates last_error_log_at.
+use_cases:
+  AGT-UC01:
+    priority: P1
+    story: Owner creates and schedules an agent
+    rules: [AGT-R01, AGT-R02, AGT-R03]
+    acceptance:
+    - "Given a valid type and schedule, when the owner saves the agent, then it is created enabled"
+    - "Given a type that cannot be scheduled, when saved, then schedule is forced to nil"
+    - "Given an invalid schedule string, when saved, then validation rejects it"
+  AGT-UC02:
+    priority: P1
+    story: Scheduler triggers agent checks
+    rules: [AGT-R07, AGT-R09, AGT-R10]
+    acceptance:
+    - "Given an enabled agent on a schedule, when the scheduler runs, then an AgentCheckJob is enqueued"
+    - "Given a disabled agent, when the scheduler runs, then no job is enqueued for it"
+    - "Given the agent is already executing, when a second job arrives, then it waits on the execution lock or fails on timeout"
+  AGT-UC03:
+    priority: P1
+    story: Owner dry-runs an agent before enabling it
+    rules: [AGT-R14]
+    acceptance:
+    - "Given a dry-runnable agent, when the owner runs dry-run with an event, then receive executes without saving and returns collected events and log"
+    - "Given a non-dry-runnable agent, when dry-run is attempted, then it raises that dry-run is unsupported"
+  AGT-UC04:
+    priority: P2
+    story: Owner disables a broken agent
+    rules: [AGT-R08]
+    acceptance:
+    - "Given an agent whose options no longer validate, when the owner disables it, then the save succeeds without validations"
+  AGT-UC05:
+    priority: P2
+    story: Events expire per agent retention
+    rules: [AGT-R04, AGT-R12]
+    acceptance:
+    - "Given keep_events_for of 1 day, when an event is created, then expires_at is set 1 day out"
+    - "Given keep_events_for changed from forever to 7 days, when saved, then all existing events get expires_at recomputed"
+edge_cases:
+- Cloning an agent generates a unique 'name (n)' -> AGT-R01
+- A check job enqueued twice with deduplicate skips the duplicate -> AGT-R09
+- Log messages that are not strings are inspected before storage -> AGT-R15
+- Events older than retention are deleted by the periodic cleanup job -> AGT-R04

@@ -1,0 +1,106 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Python 3 service exposing a v1 HTTP API via Falcon/Starlette ASGI adapters"
+  database: "PostgreSQL + PostGIS as the single datastore; ICU tokenizer and osm2pgsql feed the import pipeline"
+  import: "CLI-driven osm2pgsql import of .osm.pbf extracts into placex tables"
+  replication: "sequence-tracked diff replication with capped batch sizes and an indexing flag"
+  api: "read-only HTTP endpoints: /search, /reverse, /lookup, /details, /status"
+decisions:
+  D01:
+    decision: "All geocoding state lives in one PostgreSQL/PostGIS database populated offline; the HTTP layer is strictly read-only"
+    because: "query latency must stay low and predictable; writes only happen through import and replication jobs (NF01, constraints.infra_forbidden)"
+    rejected: "serving queries from a separate search engine index"
+    accepted_loss: "freshness is bounded by replication lag and indexing progress"
+    revisit_when: "replication lag exceeds acceptable freshness for a deployment"
+  D02:
+    decision: "Import is a staged CLI pipeline (osm2pgsql load, indexing, partitioning) resumable per stage"
+    because: "planet-scale imports take hours; operators need restartable stages instead of one monolithic run (IMP-R02, IMP-R04)"
+    rejected: "single transactional import of the whole planet file"
+    accepted_loss: "a failed import leaves partially loaded tables until rerun"
+    revisit_when: "staged import cannot satisfy memory or time budgets"
+  D03:
+    decision: "Replication applies capped-size diff batches tracked by a single import_status row holding sequence id and indexed flag"
+    because: "continuous updates must be resumable and observable; one status row is the single source of truth (NF03, REP-R04)"
+    rejected: "applying diffs directly without sequence tracking"
+    accepted_loss: "query results can lag the latest OSM state until indexing completes"
+    revisit_when: "multi-region replication needs per-shard status tracking"
+  D04:
+    decision: "Freeze mode drops update-only tables so the database serves pure read queries"
+    because: "read-only replicas and archival deployments save storage and simplify backups (IMP-R09)"
+    rejected: "keeping update tables on read-only instances"
+    accepted_loss: "frozen databases can never resume replication without reimport"
+    revisit_when: "a deployment needs freeze/unfreeze cycles without reimport"
+data_model:
+  Place:
+    fields: [place_id, osm_type, osm_id, class, type, name, address, extratags, geometry]
+    relations:
+      - {to: SearchResult, kind: one-to-many, via: place_id}
+      - {to: ReverseResult, kind: one-to-many, via: place_id}
+  ImportRun:
+    fields: [osm_files, threads, reverse_only, no_partitions, no_updates, stage]
+    relations:
+      - {to: ImportStatus, kind: one-to-one, via: "import_status row written by the run"}
+  ImportStatus:
+    fields: [lastimportdate, sequence_id, indexed]
+    relations:
+      - {to: ReplicationState, kind: one-to-one, via: sequence_id}
+      - {to: DiffBatch, kind: one-to-many, via: "sequence range tracking"}
+  ReplicationState:
+    fields: [sequence_id, lastimportdate, indexed]
+    relations:
+      - {to: DiffBatch, kind: one-to-many, via: "sequence_from/sequence_to"}
+  DiffBatch:
+    fields: [sequence_from, sequence_to, size_kb]
+    relations:
+      - {to: ReplicationState, kind: many-to-one, via: "sequence range"}
+  SearchResult:
+    fields: [place_id, osm_type, osm_id, display_name, lat, lon, category, type, rank, boundingbox]
+    relations:
+      - {to: Place, kind: many-to-one, via: place_id}
+  ReverseResult:
+    fields: [place_id, osm_type, osm_id, display_name, lat, lon, category, rank, boundingbox]
+    relations:
+      - {to: Place, kind: many-to-one, via: place_id}
+contracts:
+  search_api:
+    kind: http
+    producer: search
+    consumers: [api_client, reverse_proxy]
+    idempotency: "search is a pure read; identical queries return identical results until the dataset changes (SRC-R01, SRC-R04)"
+    rules: [SRC-R01, SRC-R03, SRC-R05, SRC-R07, SRC-R09]
+  reverse_api:
+    kind: http
+    producer: reverse
+    consumers: [api_client]
+    idempotency: "reverse lookup is deterministic per (lat, lon, zoom); results only change when underlying places change (REV-R02, REV-R05)"
+    rules: [REV-R01, REV-R02, REV-R04, REV-R06, REV-R08]
+  place_details_api:
+    kind: http
+    producer: places
+    consumers: [api_client]
+    idempotency: "lookup/details resolve by stable place_id/osm identity; unknown ids return not-found without side effects (PLS-R02, PLS-R05)"
+    rules: [PLS-R01, PLS-R02, PLS-R04, PLS-R06, PLS-R08]
+  osm_import:
+    kind: job
+    producer: import
+    consumers: [places, search, reverse]
+    idempotency: "import is resumable per stage; rerunning the same extract converges to the same placex state (IMP-R01, IMP-R03)"
+    on_failure: "failed stages leave import_status at the last completed stage; operators rerun the failed stage without reimporting everything (IMP-R04, IMP-R07)"
+    rules: [IMP-R01, IMP-R02, IMP-R03, IMP-R04, IMP-R07]
+  replication_sync:
+    kind: job
+    producer: replication
+    consumers: [places, import]
+    idempotency: "diff batches apply in sequence order and update the single import_status row atomically with indexing flag (REP-R03, REP-R05)"
+    on_failure: "oversized diff batches are split to the size cap; a failed batch is retried from the recorded sequence id (REP-R02, REP-R06, REP-R08)"
+    rules: [REP-R01, REP-R02, REP-R03, REP-R05, REP-R06, REP-R08]
+external:
+  - api_client
+  - reverse_proxy
+  - osm_data_source
+  - osm2pgsql_tool
+structure:
+  - "src/nominatim_api/: HTTP endpoints"
+  - "src/nominatim_db/: import and replication pipeline"
+  - "lib-sql/, lib-lua/: SQL functions and Lua helpers"
+  - "settings/, data/: configuration and import styles"

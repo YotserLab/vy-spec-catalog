@@ -1,0 +1,130 @@
+domain: transactions
+prefix: TXN
+summary: Single ledger transactions moving value between balances with splits, refunds, voids, precision, overdraft limits and scheduled effective dates.
+patterns: [state-machine, value-object, outbox, repository]
+pattern_details:
+  state-machine:
+    roles:
+      context: Transaction
+      states: [StatusQueued, StatusApplied, StatusRejected, StatusInflight, StatusCommit, StatusVoid]
+    evidence: ["transaction.go", "transaction_inflight.go"]
+    note: "status string constants gate queueing, apply, commit, void and reject transitions"
+  value-object:
+    roles:
+      types: [PreciseAmount, Distribution]
+      helpers: [CalculateDistributionsPrecise]
+    evidence: ["model/transaction.go"]
+    note: "amounts are big.Int minor units with per-transaction precision; distributions split without rounding loss"
+  outbox:
+    roles:
+      record: LineageOutbox
+      producer: PrepareLineageOutbox
+      consumer: ProcessLineageFromOutbox
+    evidence: ["lineage_outbox.go", "database/lineage.go"]
+    note: "lineage work persisted as outbox rows and processed after commit"
+  repository:
+    roles:
+      ports: [IDataSource, transaction]
+      adapter: Datasource
+    evidence: ["database/repository.go", "database/transaction.go"]
+entities:
+  Transaction:
+  - transaction_id
+  - parent_transaction
+  - source
+  - destination
+  - amount
+  - precise_amount
+  - precision
+  - currency
+  - reference
+  - description
+  - status
+  - hash
+  - allow_overdraft
+  - overdraft_limit
+  - inflight
+  - atomic
+  - effective_date
+  - scheduled_for
+  - meta_data
+  - created_at
+  TransactionDistribution:
+  - identifier
+  - distribution
+  - transaction_id
+  - precise_distribution
+states:
+  Transaction: queued -> applied | scheduled | rejected | inflight
+permissions:
+  api_developer:
+  - post_transaction
+  - void_transaction
+  - refund_transaction
+  - preview_transaction
+  finance_ops:
+  - query_transactions
+  platform_admin:
+  - configure_transaction_processing
+rules:
+  TXN-R01: A transaction moves a positive amount from a source balance to a destination balance, or credits a destination when source is omitted.
+  TXN-R02: The transaction currency must match the currency of both source and destination balances; mismatches are rejected.
+  TXN-R03: Amounts are converted to precise_amount using the transaction precision; callers may supply precise_amount directly for exact values.
+  TXN-R04: A transaction is accepted only if the source balance covers the amount after subtracting inflight and queued debit balances, unless overdraft applies.
+  TXN-R05: When allow_overdraft is set with overdraft_limit 0 the balance check is skipped entirely; otherwise the post-transaction balance may not go below the negated overdraft limit.
+  TXN-R06: Transactions can split across multiple destinations via distributions expressed as percentages, fixed amounts or "left" remainder, and must allocate exactly.
+  TXN-R07: A transaction may carry an effective_date that backdates or schedules when it counts toward balances; scheduled_for queues deferred execution.
+  TXN-R08: Applied transactions can be refunded, which creates a new reversal transaction copying the original; the original is never modified and a second full refund is rejected.
+  TXN-R09: Dry-run and preview modes compute the resulting balances and splits without persisting anything.
+  TXN-R10: Each applied transaction gets a deterministic hash used for integrity checks and idempotent handling.
+  TXN-R11: Transaction metadata is an arbitrary JSON map stored with the transaction for integrator use.
+  TXN-R12: Rejected transactions record a machine-readable rejection reason (for example insufficient funds or overdraft limit) instead of failing silently.
+use_cases:
+  TXN-UC01:
+    priority: P1
+    story: Developer posts a payment between two balances
+    rules:
+    - TXN-R01
+    - TXN-R02
+    - TXN-R04
+    acceptance:
+    - Given source balance 100 USD and destination balance 0 USD, when a 40 USD transaction is posted, then source becomes 60 and destination becomes 40
+    - Given a EUR transaction against USD balances, when posted, then it is rejected with a currency mismatch
+    - Given source balance 10 with an inflight debit of 8, when a 5 USD debit is posted, then it is rejected for insufficient funds
+  TXN-UC02:
+    priority: P1
+    story: Developer posts a split payout to multiple destinations
+    rules:
+    - TXN-R06
+    - TXN-R03
+    acceptance:
+    - Given a 100 USD transaction split 60% to A and "left" to B, when posted, then A receives 60 and B receives 40
+    - Given distributions that do not sum to the total, when posted, then the transaction is rejected
+  TXN-UC03:
+    priority: P1
+    story: Developer refunds an applied transaction
+    rules:
+    - TXN-R08
+    acceptance:
+    - Given an applied 25 USD transaction, when it is refunded, then a reversal transaction of 25 USD is created and balances are restored
+    - Given a transaction already fully refunded, when refunded again, then it is rejected as already refunded
+  TXN-UC04:
+    priority: P2
+    story: Developer allows controlled overdraft on a merchant balance
+    rules:
+    - TXN-R05
+    acceptance:
+    - Given a balance of 0 with allow_overdraft and overdraft_limit 50, when a 30 debit posts, then the balance becomes -30
+    - Given overdraft_limit 50, when a 60 debit posts on balance 0, then it is rejected exceeding the overdraft limit
+  TXN-UC05:
+    priority: P2
+    story: Developer previews a transaction before committing
+    rules:
+    - TXN-R09
+    acceptance:
+    - Given a valid transaction, when dry-run is requested, then the resulting source and destination balances are returned without persisting
+edge_cases:
+- Currency mismatch between transaction and balances -> TXN-R02
+- Debit exceeding balance minus inflight holds -> TXN-R04
+- Split distributions not summing to total -> TXN-R06
+- Refund of already refunded transaction -> TXN-R08

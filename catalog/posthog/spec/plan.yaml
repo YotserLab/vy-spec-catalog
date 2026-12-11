@@ -1,0 +1,212 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Django (Python) services inside a monorepo products/ tree"
+  event_store: "ClickHouse columnar store for events; person properties synced to PostgreSQL"
+  metadata_store: "PostgreSQL for organizations, projects, environments, flags, experiments, insights and cohorts"
+  ingestion: "Kafka topics between capture endpoints and downstream consumers"
+  async: "Celery workers plus a Rust plugin-server for CDP destinations"
+  sdk: "client SDKs (posthog-js, posthog-python) calling capture and flag endpoints"
+decisions:
+  D01:
+    decision: "Store raw events and queryable person data in ClickHouse while keeping product metadata in PostgreSQL"
+    because: "NF02 requires a columnar event store for analytics queries; constraints.requires_clickhouse and requires_postgres sanction both databases"
+    rejected: "a single relational database for events and metadata"
+    accepted_loss: "two stores must be kept consistent via sync pipelines"
+    revisit_when: "ClickHouse is replaced by another columnar engine upstream"
+  D02:
+    decision: "Route captured events through Kafka topics before person, plugin and archival consumers"
+    because: "NF01 deduplication and constraints.requires_kafka make the broker the ingestion backbone that decouples producers from consumers"
+    rejected: "synchronous fan-out inside the capture request"
+    accepted_loss: "Kafka becomes a mandatory operational component of self-hosting"
+    revisit_when: "a lighter queue satisfies the same decoupling guarantees"
+  D03:
+    decision: "Resolve distinct_id to person profiles asynchronously on the event pipeline rather than at capture time"
+    because: "NF02 keeps capture latency low while persons, cohorts and flags consume the resolved stream"
+    rejected: "synchronous person resolution inside the capture endpoint"
+    accepted_loss: "a brief window where events exist before their person profile is updated"
+    revisit_when: "real-time personalization needs synchronous resolution"
+  D04:
+    decision: "Evaluate feature flags deterministically from versioned flag rules and a stable bucketing identifier"
+    because: "NF03 requires identical results for the same identifier and flag version across clients and server evaluations"
+    rejected: "random or time-dependent bucketing at evaluation time"
+    accepted_loss: "flag changes require a version bump to take effect consistently"
+    revisit_when: "gradual rollout semantics change upstream"
+  D05:
+    decision: "Fall back to batch calculation for cohorts that exceed realtime limits instead of blocking ingestion"
+    because: "NF04 keeps large dynamic cohorts from stalling the event pipeline"
+    rejected: "always computing cohort membership synchronously at query time"
+    accepted_loss: "very large cohorts have delayed membership freshness"
+    revisit_when: "streaming cohort engines remove the size threshold"
+data_model:
+  Organization:
+    fields: [id, name, slug, is_active, is_not_active_reason, plugins_access_level, members]
+    relations:
+      - {to: Project, kind: one-to-many, via: organization}
+      - {to: Environment, kind: one-to-many, via: organization}
+      - {to: OrganizationMembership, kind: one-to-many, via: organization}
+  Project:
+    fields: [id, organization, name, product_description]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: Environment, kind: one-to-many, via: project}
+  Environment:
+    fields: [id, organization, project, name, api_token, parent_team]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: Project, kind: many-to-one, via: project}
+      - {to: Environment, kind: many-to-one, via: parent_team}
+      - {to: Event, kind: one-to-many, via: team}
+      - {to: Person, kind: one-to-many, via: team}
+      - {to: FeatureFlag, kind: one-to-many, via: team}
+      - {to: Insight, kind: one-to-many, via: team}
+      - {to: Cohort, kind: one-to-many, via: team}
+      - {to: Experiment, kind: one-to-many, via: team}
+      - {to: TeamMembership, kind: one-to-many, via: team}
+  OrganizationMembership:
+    fields: [organization, user, level, joined_at, invited_by]
+    relations:
+      - {to: Organization, kind: many-to-one, via: organization}
+      - {to: TeamMembership, kind: one-to-many, via: organization_membership}
+  TeamMembership:
+    fields: [team, organization_membership, level]
+    relations:
+      - {to: Environment, kind: many-to-one, via: team}
+      - {to: OrganizationMembership, kind: many-to-one, via: organization_membership}
+  PersonalApiKey:
+    fields: [user, scopes, label]
+    relations:
+      - {to: CaptureRequest, kind: one-to-many, via: token}
+  Person:
+    fields: [id, uuid, team, properties, is_identified, version, last_seen_at, is_deleted]
+    relations:
+      - {to: Environment, kind: many-to-one, via: team}
+      - {to: DistinctId, kind: one-to-many, via: person_id}
+      - {to: PersonOverride, kind: one-to-many, via: person_id}
+      - {to: CohortPeople, kind: one-to-many, via: person_id}
+      - {to: Event, kind: one-to-many, via: person_id}
+  DistinctId:
+    fields: [distinct_id, person_id, team]
+    relations:
+      - {to: Person, kind: many-to-one, via: person_id}
+      - {to: Environment, kind: many-to-one, via: team}
+  PersonOverride:
+    fields: [person_id, properties]
+    relations:
+      - {to: Person, kind: many-to-one, via: person_id}
+  Event:
+    fields: [uuid, team, event, distinct_id, properties, timestamp, elements_hash, person_id]
+    relations:
+      - {to: Environment, kind: many-to-one, via: team}
+      - {to: Person, kind: many-to-one, via: person_id}
+  CaptureRequest:
+    fields: [token, batch, distinct_id, event, properties, timestamp, sent_at]
+    relations:
+      - {to: Environment, kind: many-to-one, via: token}
+  Cohort:
+    fields: [id, team, name, type, kind, groups, is_static, is_calculating, version, pending_version, last_calculation, deleted, created_by]
+    relations:
+      - {to: Environment, kind: many-to-one, via: team}
+      - {to: CohortPeople, kind: one-to-many, via: id}
+  CohortPeople:
+    fields: [cohort_id, person_id, version]
+    relations:
+      - {to: Cohort, kind: many-to-one, via: cohort_id}
+      - {to: Person, kind: many-to-one, via: person_id}
+  FeatureFlag:
+    fields: [id, team, key, name, filters, active, archived, deleted, evaluation_runtime, bucketing_identifier, ensure_experience_continuity, has_encrypted_payloads, version]
+    relations:
+      - {to: Environment, kind: many-to-one, via: team}
+      - {to: FlagEvaluationContext, kind: one-to-many, via: id}
+      - {to: Experiment, kind: one-to-many, via: key}
+  FlagEvaluationContext:
+    fields: [feature_flag, name, evaluation_tags]
+    relations:
+      - {to: FeatureFlag, kind: many-to-one, via: feature_flag}
+  Experiment:
+    fields: [id, team, name, feature_flag, variants, metrics, metrics_secondary, exposure_cohort, holdout, start_date, end_date, status, conclusion, version, feature_flag_rule_id, deleted]
+    relations:
+      - {to: Environment, kind: many-to-one, via: team}
+      - {to: FeatureFlag, kind: many-to-one, via: feature_flag}
+      - {to: Cohort, kind: many-to-one, via: exposure_cohort}
+      - {to: ExperimentMetricResult, kind: one-to-many, via: experiment}
+      - {to: ExperimentTimeseriesRecalculation, kind: one-to-many, via: experiment}
+  ExperimentMetricResult:
+    fields: [experiment, metric_uuid, query_from, status]
+    relations:
+      - {to: Experiment, kind: many-to-one, via: experiment}
+      - {to: Insight, kind: many-to-one, via: metric_uuid}
+  ExperimentTimeseriesRecalculation:
+    fields: [experiment, metric_uuid, fingerprint, status]
+    relations:
+      - {to: Experiment, kind: many-to-one, via: experiment}
+      - {to: Insight, kind: many-to-one, via: metric_uuid}
+  Insight:
+    fields: [id, team, name, derived_name, description, filters, query, query_metadata, short_id, favorited, refreshing, deleted, created_by, last_modified_at, last_modified_by]
+    relations:
+      - {to: Environment, kind: many-to-one, via: team}
+      - {to: DashboardTile, kind: one-to-many, via: id}
+  DashboardTile:
+    fields: [dashboard, insight, layouts]
+    relations:
+      - {to: Insight, kind: many-to-one, via: insight}
+contracts:
+  event_capture:
+    kind: http
+    producer: "PostHog SDK client libraries"
+    consumers: [events]
+    idempotency: "batch retries are deduplicated by event uuid per NF01"
+    rules: [EVT-R01, EVT-R03, EVT-R06, EVT-R10]
+  person_resolution:
+    kind: event
+    producer: events
+    consumers: [persons, cohorts]
+    idempotency: "person-on-events processing is idempotent per event uuid and distinct_id"
+    on_failure: "failed person events retry through Kafka; capture is never blocked by resolution failures"
+    rules: [PRS-R01, PRS-R04, PRS-R07, EVT-R05]
+  flag_evaluation:
+    kind: http
+    producer: "PostHog SDK client libraries"
+    consumers: [feature-flags]
+    idempotency: "evaluation is deterministic per bucketing identifier and flag version per NF03"
+    rules: [FFL-R01, FFL-R03, FFL-R06, FFL-R10]
+  cohort_calculation:
+    kind: job
+    producer: cohorts
+    consumers: [cohorts, persons]
+    idempotency: "recalculation is versioned; only the pending version becomes current on success"
+    on_failure: "failed calculations keep the previous version active and mark the cohort failed for retry"
+    rules: [COH-R02, COH-R05, COH-R08, COH-R12]
+  experiment_evaluation:
+    kind: job
+    producer: experiments
+    consumers: [experiments, insights, events]
+    idempotency: "metric results are recomputed per fingerprint; duplicate recalculations converge to the same result"
+    on_failure: "a failed recalculation marks the metric result status=failed and retries on the next cycle"
+    rules: [EXP-R03, EXP-R06, EXP-R09, EXP-R13]
+  insight_query_api:
+    kind: http
+    producer: insights
+    consumers: [insights, events]
+    idempotency: "saved insights are re-evaluated on demand against current event data"
+    rules: [INS-R01, INS-R04, INS-R08, INS-R12]
+  organization_management:
+    kind: http
+    producer: organizations
+    consumers: [organizations, events, feature-flags, insights]
+    idempotency: "membership and project changes are transactional; tokens are rotated without invalidating in-flight captures"
+    rules: [ORG-R01, ORG-R04, ORG-R08, ORG-R12]
+external:
+  - "PostHog SDK client libraries"
+  - "ClickHouse"
+  - "PostgreSQL"
+  - "Redis"
+  - "Kafka"
+  - "Celery workers"
+  - "object storage (S3/MinIO) for exports and long-term event storage"
+  - "plugin-server (Rust) for CDP destinations"
+structure:
+  - "posthog/: Django project settings, API routers and shared apps"
+  - "products/: per-product Django apps (events, persons, feature_flags, experiments, insights, organizations)"
+  - "frontend/: React SPA served by the Django app"
+  - "services/: Rust plugin-server, snapshot worker and other services"
+  - "docker-compose*.yml and helm/: self-hosted deployment definitions"

@@ -1,0 +1,108 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Django 6 + Django REST Framework (Python), server-rendered templates plus JSON API"
+  db: "SQLite by default (data/db.sqlite3); PostgreSQL via LD_DB_ENGINE=postgres; Huey task queue backed by SQLite"
+  background: "Huey queued tasks for favicons, previews, metadata, HTML snapshots and web archive (NF01-NF03)"
+  auth: "local password, OIDC (mozilla-django-oidc) or trusted auth proxy; API bearer tokens"
+  storage: "local filesystem for snapshots, favicons and preview images under the data dir"
+decisions:
+  D01:
+    decision: "Bookmark uniqueness is enforced on a normalized URL per owner that strips tracking parameters and fragments"
+    because: "NF04 and BK-R01/R02 require deduplication so re-saving a link updates instead of duplicating; normalization lives in a stored field for indexed lookups"
+    rejected: "exact-URL uniqueness or client-side dedup only (rejected: tracking params and fragments would defeat dedup; server must be authoritative)"
+    accepted_loss: "distinct URLs that differ only in tracking params collapse; rare false merges possible"
+    revisit_when: "users report legitimate distinct pages being merged"
+  D02:
+    decision: "All background work runs as Huey tasks with up to 5 exponential-backoff retries and a global lock for HTML snapshots"
+    because: "NF01-NF03 require queueing, retries and serialization; single-file HTML snapshotting cannot run in parallel (NF02)"
+    rejected: "synchronous asset generation in request path (rejected: would make bookmark saves slow and block on remote fetches)"
+    accepted_loss: "assets appear asynchronously; failures are silent after retries and need manual refresh"
+    revisit_when: "asset staleness complaints or queue backlog under heavy use"
+  D03:
+    decision: "Sharing is a per-bookmark flag gated by owner profile flags, evaluated per request with 404-not-403 for missing content"
+    because: "NF05 and SH-R01..R03 need per-request visibility checks that do not leak bookmark existence to unauthorized users"
+    rejected: "ACL tables per bookmark or public-by-default sharing (rejected: SH rules keep sharing owner-controlled and simple)"
+    accepted_loss: "sharing granularity is all-or-nothing per bookmark; no per-user share lists"
+    revisit_when: "users need targeted sharing to specific users"
+  D04:
+    decision: "REST API uses named, revocable per-user bearer tokens in addition to session auth"
+    because: "AC-R02 requires token auth for extensions and scripts; named tokens allow selective revocation"
+    rejected: "single shared API key or OAuth-only access (rejected: AC-R02 needs per-user named revocable tokens; OIDC is optional)"
+    accepted_loss: "tokens are bearer credentials; a leaked token grants full user access until revoked"
+    revisit_when: "a security requirement for scoped/short-lived tokens emerges"
+data_model:
+  User:
+    fields: [id, username]
+    relations:
+      - {to: UserProfile, kind: one-to-one, via: user}
+      - {to: ApiToken, kind: one-to-many, via: user}
+      - {to: FeedToken, kind: one-to-many, via: user}
+      - {to: Bookmark, kind: one-to-many, via: owner}
+      - {to: BookmarkBundle, kind: one-to-many, via: owner}
+      - {to: Tag, kind: one-to-many, via: owner}
+  UserProfile:
+    fields: [user, enable_sharing, enable_public_sharing]
+    relations:
+      - {to: User, kind: one-to-one, via: user}
+  ApiToken:
+    fields: [key, user, name]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+  FeedToken:
+    fields: [key, user]
+    relations:
+      - {to: User, kind: many-to-one, via: user}
+  GlobalSettings:
+    fields: [landing_page, guest_profile_user]
+    relations: []
+  Bookmark:
+    fields: [id, url, url_normalized, title, description, notes, unread, is_archived, shared, web_archive_snapshot_url, favicon_file, preview_image_file, date_added, date_modified, owner]
+    relations:
+      - {to: User, kind: many-to-one, via: owner}
+      - {to: BookmarkAsset, kind: one-to-many, via: bookmark}
+  BookmarkAsset:
+    fields: [id, bookmark, file, file_size, asset_type, content_type, display_name, status, gzip]
+    relations:
+      - {to: Bookmark, kind: many-to-one, via: bookmark}
+  BookmarkBundle:
+    fields: [id, name, search, any_tags, all_tags, excluded_tags, filter_unread, filter_shared, order, owner]
+    relations:
+      - {to: User, kind: many-to-one, via: owner}
+  Tag:
+    fields: [id, name, date_added, owner]
+    relations:
+      - {to: User, kind: many-to-one, via: owner}
+contracts:
+  rest_api:
+    kind: http
+    producer: bookmarks
+    consumers: ["browser extension", "bookmarklet clients", "external API clients"]
+    idempotency: "create deduplicates on url_normalized per owner; edit to an already-bookmarked URL is rejected (BK-R01, BK-R11)"
+    rules: [BK-R01, BK-R02, BK-R07, BK-R08, BK-R10, BK-R15, AC-R02]
+  asset_pipeline:
+    kind: queue
+    producer: assets
+    consumers: ["web.archive.org", "bookmarked sites", "favicon services"]
+    idempotency: "pending BookmarkAsset rows are the unit of work; completed assets are not recreated unless force update (AS-R02, AS-R04)"
+    on_failure: "tasks retry up to 5 times with exponential backoff from 15s; final failure leaves status=failure and empty snapshot URL with synthesized fallback (AS-R03, NF03)"
+    rules: [AS-R01, AS-R02, AS-R03, AS-R04, AS-R06, AS-R07, AS-R09]
+  feeds:
+    kind: http
+    producer: sharing
+    consumers: ["RSS readers"]
+    idempotency: "feed tokens are stable per user; feed content reflects current shared bookmarks (SH-R04..SH-R09)"
+    rules: [SH-R01, SH-R02, SH-R04, SH-R05, SH-R06]
+  authentication:
+    kind: http
+    producer: access
+    consumers: ["OIDC identity provider", "trusted auth proxy", "Django session clients"]
+    idempotency: "OIDC/proxy login provisions or logs in the mapped user idempotently per request (AC-R03, AC-R04)"
+    rules: [AC-R02, AC-R03, AC-R04, AC-R05, AC-R07, AC-R09]
+  internal_admin:
+    kind: screen
+    producer: access
+    consumers: [superuser]
+    idempotency: "GlobalSettings is a singleton; second instance creation is rejected (AC-R06)"
+    rules: [AC-R06, AC-R10]
+external: ["web.archive.org", "bookmarked sites", "favicon services", "browser extension", "bookmarklet clients", "external API clients", "RSS readers", "OIDC identity provider", "trusted auth proxy", "Django session clients", "superuser"]
+structure: "na: cataloged spec, not a source tree; upstream is a Django project (bookmarks/ app, siteroot settings, supervisord for uwsgi+worker)"

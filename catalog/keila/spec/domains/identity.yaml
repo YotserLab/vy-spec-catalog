@@ -1,0 +1,80 @@
+domain: identity
+prefix: IDT
+summary: User accounts, group/role/permission model, activation and credential-change tokens, per-project API keys and auth event audit log.
+patterns: [rbac-matrix, category-tree, embedded-queue]
+pattern_details:
+  rbac-matrix:
+    roles:
+      actors: [user, api_key]
+      resolver: Keila.Auth
+      matrix: [Keila.Auth.Role, Keila.Auth.Permission, Keila.Auth.RolePermission, Keila.Auth.UserGroupRole]
+    evidence: ["lib/keila/auth/auth.ex", "lib/keila/auth/schemas/role_permission.ex", "lib/keila/auth/schemas/user_group_roles.ex"]
+    note: "permission = role x group membership x permission, resolved with is_inherited walking parent groups"
+  category-tree:
+    roles:
+      node: Keila.Auth.Group
+      traversal: Keila.Auth.Group.with_children
+    evidence: ["lib/keila/auth/schemas/group.ex", "lib/keila/auth/auth.ex"]
+    note: "self-referencing parent_id/children with recursive CTE; role permissions inherit down the tree"
+  embedded-queue:
+    roles:
+      queue: system
+      jobs: [Keila.Auth.EventPruner]
+    evidence: ["lib/keila/auth/event_pruner.ex", "config/config.exs"]
+    note: "Oban cron prunes auth event audit rows"
+entities:
+  User: [email, password_hash, given_name, family_name, locale, activated_at]
+  Group: [name, parent]
+  Role: [name, permissions, inherited]
+  Permission: [name]
+  Token: [scope, user_id, expires_at]
+  ApiKey: [user_id, project_id, name]
+  AuthEvent: [type, user_id, actor_id, ip, data]
+states:
+  User: pending_activation -> active -> deleted
+permissions:
+  user:
+  - manage_own_account
+  - manage_own_api_keys
+  admin:
+  - administer_groups
+  - administer_roles
+  - administer_permissions
+  - administer_users
+  api_client: [na: API keys grant project-scoped access, not identity administration]
+rules:
+  IDT-R01: Signup requires email, password and names; the account stays pending until activated via the emailed single-use token.
+  IDT-R02: Activation, email-change and password-reset flows use scoped tokens that are deleted when consumed.
+  IDT-R03: Users belong to groups; permissions are resolved through roles attached to group memberships with inheritance toward parent groups.
+  IDT-R04: The administer_keila permission gates instance-level administration separate from project permissions.
+  IDT-R05: API keys are created per user per project, named optionally, and authenticate API requests scoped to that project.
+  IDT-R06: Auth events of types such as signup, login, api key creation and deletion are recorded with user, actor, IP and data.
+  IDT-R07: Email change requires a token-verified confirmation before the new address takes effect.
+  IDT-R08: Groups form a hierarchy; permission checks walk inherited role permissions up the group tree.
+use_cases:
+  IDT-UC01:
+    priority: P1
+    story: User signs up and activates the account
+    rules: [IDT-R01, IDT-R02]
+    acceptance:
+    - Given signup data, when the activation email link is used, then the user becomes active and the token is consumed
+    - Given an already used token, when activation is retried, then it fails
+  IDT-UC02:
+    priority: P1
+    story: User creates a project API key
+    rules: [IDT-R05, IDT-R06]
+    acceptance:
+    - Given an active user and project, when an API key is created, then it authenticates requests for that project only
+    - Given key creation, when it happens, then an auth event is logged
+  IDT-UC03:
+    priority: P2
+    story: Admin manages groups and roles
+    rules: [IDT-R03, IDT-R04, IDT-R08]
+    acceptance:
+    - Given a role with a permission in a parent group, when a member of a child group checks it, then the permission resolves via inheritance
+    - Given a user without administer_keila, when admin endpoints are called, then access is denied
+edge_cases:
+  - "Expired or reused token -> IDT-R02"
+  - "Unactivated user login -> IDT-R01"
+  - "API key for another project -> IDT-R05"
+  - "Circular group hierarchy -> IDT-R08 bounded by tree recursion"

@@ -1,0 +1,134 @@
+domain: permissions
+prefix: PER
+summary: Role-based permissions with all/own variants, per-item role restrictions cascading up the parent chain and a
+  materialized joint-permission cache used by every content query.
+patterns: [rbac-matrix, cache]
+pattern_details:
+  rbac-matrix:
+    roles:
+      actors: [Role, RolePermission]
+      resolver: [EntityPermissionEvaluator, PermissionApplicator, MassEntityPermissionEvaluator]
+      matrix: [RolePermission, EntityPermission, JointPermission]
+    evidence: ["app/Permissions/EntityPermissionEvaluator.php", "app/Permissions/PermissionApplicator.php", "app/Permissions/Models/"]
+    note: "permission = role x action x all/own scope plus per-item role restrictions evaluated up the parent chain"
+  cache:
+    roles:
+      cache: JointPermission
+      builder: JointPermissionBuilder
+      rebuilders: [rebuildForEntity, rebuildForRole, rebuildForAll]
+    evidence: ["app/Permissions/JointPermissionBuilder.php", "app/Permissions/Models/JointPermission.php", "app/Entities/Tools/PermissionsUpdater.php"]
+    note: "effective access denormalized into joint_permissions, rebuilt per entity/role on change"
+entities:
+  Role:
+  - id
+  - display_name
+  - system_name
+  - external_auth_id
+  - mfa_enforced
+  RolePermission:
+  - id
+  - name
+  User:
+  - id
+  - email
+  - system_name
+  - external_auth_id
+  - last_activity_at
+  EntityPermission:
+  - restrictable_type
+  - restrictable_id
+  - role_id
+  - action
+  JointPermission:
+  - role_id
+  - entity_type
+  - entity_id
+  - action
+  - status
+  - owner_id
+  - has_permission
+  - has_permission_own
+states: 'na: access is evaluated via cached joint-permission rows rather than entity status'
+permissions:
+  admin:
+  - bypass_all_checks
+  - manage_roles
+  - manage_restrictions
+  editor:
+  - apply_own_permissions
+  guest:
+  - view_public_content
+rules:
+  PER-R01: Content permissions exist per entity type and action pair in all and own variants, such as book-view-all and
+    book-view-own, covering view, create, update and delete.
+  PER-R02: The own variant grants access only when the user's id equals the entity owner id.
+  PER-R03: A user with the admin system role passes every permission check unconditionally.
+  PER-R04: An item-level restriction stores for each role whether that role may view or update the item, plus an
+    everyone-else fallback choice of inherit, allow or deny.
+  PER-R05: Evaluating item restrictions walks the parent chain page to chapter to book; the first configured
+    everyone-else fallback met decides, while a role grant anywhere in the chain still overrides that fallback.
+  PER-R06: A role whose permission variant is own is never granted access by an item restriction unless the user owns
+    the entity.
+  PER-R07: Effective access is materialized into joint-permission rows carrying role, entity, action, status, owner and
+    grant flags, rebuilt per entity whenever the entity or its restrictions change.
+  PER-R08: Rebuilding joint permissions walks parent entities, loads all roles, combines role permissions with item
+    restrictions and deletes stale rows for the entity.
+  PER-R09: Every entity listing, count and search result is filtered through joint permissions joined to the acting
+    user's roles.
+  PER-R10: The guest user gains access through the public role only when the app-public setting enables public access.
+  PER-R11: Creating a role copies the entity-item restrictions of an existing role when cloning is requested.
+  PER-R12: Deleting an entity cascades to its item restrictions and its joint-permission rows, and changing the public
+    role or entity rebuilds the affected rows.
+use_cases:
+  PER-UC01:
+    priority: P1
+    story: Editor sees only what roles and restrictions allow
+    rules:
+    - PER-R01
+    - PER-R02
+    - PER-R07
+    - PER-R09
+    acceptance:
+    - Given an editor with book-view-all, when they list books, then every non-draft book appears
+    - Given an editor with only book-view-own, when they list books, then just books they own appear
+    - Given a book with a deny restriction for their role, when they list books, then it is hidden
+  PER-UC02:
+    priority: P1
+    story: Item restrictions cascade through the parent chain
+    rules:
+    - PER-R04
+    - PER-R05
+    acceptance:
+    - Given a page under a book restricted to role X, when a member of role X opens it, then access is granted
+    - Given the same page, when a member of another role opens it, then access is denied
+    - Given a page whose own item sets allow-all, when the book denies role Y but the page grants role Y, then role Y
+      can access the page
+  PER-UC03:
+    priority: P1
+    story: Admin is never blocked
+    rules:
+    - PER-R03
+    acceptance:
+    - Given any restriction combination, when the admin checks a permission, then it always returns allowed
+  PER-UC04:
+    priority: P2
+    story: Guest browses a public wiki
+    rules:
+    - PER-R10
+    acceptance:
+    - Given public access enabled, when a guest requests a published book, then it loads like any authorized user
+    - Given public access disabled, when a guest requests a book, then they are asked to authenticate
+  PER-UC05:
+    priority: P2
+    story: Admin clones a role to seed restrictions
+    rules:
+    - PER-R11
+    - PER-R12
+    acceptance:
+    - Given an existing role used in item restrictions, when the admin clones it, then a new role is created and the
+      item restrictions referencing the source role are copied
+    - Given an entity is deleted, when cleanup runs, then its restrictions and joint-permission rows disappear
+edge_cases:
+- A user holding several roles is granted if any role grants the permission -> PER-R09
+- A deny fallback set on a parent can still be overridden by a role grant on the child -> PER-R05
+- An owner whose role only has own-variants still accesses entities they own -> PER-R02

@@ -1,0 +1,126 @@
+# Technical plan for Medusa (spec_version 2). Business rules stay in domains/.
+stack:
+  api: "Node.js/TypeScript Medusa server exposing module services and workflows"
+  database: "PostgreSQL via MikroORM per module"
+  cache_and_queue: "Redis with BullMQ workers and the Medusa cache module"
+  modules: "Modular monolith packages (cart, inventory, fulfillment, region) linked through module links"
+  admin: "Separate React admin dashboard app"
+decisions:
+  D01:
+    decision: "Cart completion is a single workflow that creates the order, reserves inventory and authorizes payment in a fixed order"
+    because: "NF02 serializes concurrent completions with a cart-keyed lock; ordering payment authorization last reduces compensation risk (CRT-R12, CRT-R14)."
+    rejected: "Independent per-module calls would allow partial checkouts without compensation."
+    accepted_loss: "The workflow couples cart, order, inventory and payment steps in one orchestration path."
+    revisit_when: "Checkout needs to support payment methods that must be authorized before order creation."
+  D02:
+    decision: "Inventory quantities are derived from per-location levels; reserved_quantity only changes through reservation lifecycle operations"
+    because: "INV-R03 and INV-R05 forbid direct edits of reserved quantities and aggregate fields, keeping stock math consistent."
+    rejected: "Editable aggregate counters drift from level rows under concurrency."
+    accepted_loss: "Every availability read aggregates location levels."
+    revisit_when: "Inventory volume demands precomputed aggregates with reconciliation jobs."
+  D03:
+    decision: "Fulfillment and shipping providers are pluggable interfaces whose configuration rows are synchronized, not hard-coded"
+    because: "FUL-R05 and FUL-R14 require provider-backed price calculation and config-synced provider rows."
+    rejected: "Hard-coding carrier integrations blocks operator customization."
+    accepted_loss: "Provider behavior must be validated defensively at call time."
+    revisit_when: "A provider contract stabilizes enough to be inlined."
+  D04: "Regions are the currency and automatic-tax boundary; country assignment is a replacement operation guarded by uniqueness (REG-R03 to REG-R07)"
+data_model:
+  Cart:
+    fields: ["id: uuid pk", "region_id: uuid fk", "customer_id: uuid fk nullable", "sales_channel_id: uuid fk", "email: string", "currency_code: char(3)", "locale: string", "shipping_address: json", "billing_address: json", "metadata: json", "completed_at: timestamp nullable", "subtotal: decimal", "total: decimal", "tax_total: decimal", "discount_total: decimal", "discount_subtotal: decimal", "credit_line_total: decimal", "shipping_subtotal: decimal", "shipping_tax_total: decimal"]
+    relations:
+      - {to: Region, kind: many-to-one, via: region_id}
+      - {to: LineItem, kind: one-to-many, via: cart_id}
+      - {to: ShippingMethod, kind: one-to-many, via: cart_id}
+  LineItem:
+    fields: ["id: uuid pk", "cart_id: uuid fk", "variant_id: uuid fk", "product_id: uuid fk", "quantity: decimal", "unit_price: decimal", "raw_unit_price: decimal", "requires_shipping: boolean", "is_discountable: boolean", "is_giftcard: boolean", "is_tax_inclusive: boolean", "is_custom_price: boolean", "metadata: json", "adjustments: json", "tax_lines: json"]
+    relations:
+      - {to: Cart, kind: many-to-one, via: cart_id}
+      - {to: ReservationItem, kind: one-to-many, via: line_item_id}
+  ShippingMethod:
+    fields: ["id: uuid pk", "cart_id: uuid fk", "shipping_option_id: uuid fk", "amount: decimal", "raw_amount: decimal", "is_tax_inclusive: boolean", "data: json", "tax_lines: json", "adjustments: json"]
+    relations:
+      - {to: Cart, kind: many-to-one, via: cart_id}
+      - {to: ShippingOption, kind: many-to-one, via: shipping_option_id}
+  PaymentSession:
+    fields: ["id: uuid pk", "provider_id: string", "status: enum", "amount: decimal", "currency_code: char(3)"]
+  FulfillmentSet:
+    fields: ["id: uuid pk", "name: string", "type: string", "metadata: json"]
+    relations:
+      - {to: ServiceZone, kind: one-to-many, via: fulfillment_set_id}
+  ServiceZone:
+    fields: ["id: uuid pk", "name: string", "fulfillment_set_id: uuid fk", "geo_zones: json"]
+    relations:
+      - {to: FulfillmentSet, kind: many-to-one, via: fulfillment_set_id}
+      - {to: GeoZone, kind: one-to-many, via: service_zone_id}
+      - {to: ShippingOption, kind: one-to-many, via: service_zone_id}
+  GeoZone:
+    fields: ["id: uuid pk", "type: enum country|province|city|postal_expression", "country_code: string", "province_code: string", "city: string", "postal_expression: string", "service_zone_id: uuid fk", "metadata: json"]
+    relations:
+      - {to: ServiceZone, kind: many-to-one, via: service_zone_id}
+  ShippingOption:
+    fields: ["id: uuid pk", "name: string", "price_type: enum flat_rate|calculated", "data: json", "metadata: json", "service_zone_id: uuid fk", "shipping_profile_id: uuid fk", "provider_id: string", "type_id: string", "rules: json"]
+    relations:
+      - {to: ServiceZone, kind: many-to-one, via: service_zone_id}
+      - {to: ShippingMethod, kind: one-to-many, via: shipping_option_id}
+      - {to: Fulfillment, kind: one-to-many, via: shipping_option_id}
+  Fulfillment:
+    fields: ["id: uuid pk", "location_id: uuid fk", "shipping_option_id: uuid fk", "provider_id: string", "packed_at: timestamp nullable", "shipped_at: timestamp nullable", "delivered_at: timestamp nullable", "canceled_at: timestamp nullable", "data: json", "requires_shipping: boolean", "items: json", "labels: json", "delivery_address: json", "metadata: json", "marked_shipped_by: string", "created_by: string"]
+    relations:
+      - {to: ShippingOption, kind: many-to-one, via: shipping_option_id}
+  InventoryItem:
+    fields: ["id: uuid pk", "sku: string unique", "origin_country: string", "hs_code: string", "mid_code: string", "material: string", "unit_of_measure: string", "weight: decimal", "length: decimal", "height: decimal", "width: decimal", "requires_shipping: boolean", "description: text", "title: string", "thumbnail: string", "metadata: json", "stocked_quantity: int", "reserved_quantity: int"]
+    relations:
+      - {to: InventoryLevel, kind: one-to-many, via: inventory_item_id}
+      - {to: ReservationItem, kind: one-to-many, via: inventory_item_id}
+  InventoryLevel:
+    fields: ["id: uuid pk", "inventory_item_id: uuid fk", "location_id: uuid fk", "stocked_quantity: int", "reserved_quantity: int", "incoming_quantity: int", "available_quantity: int", "metadata: json"]
+    relations:
+      - {to: InventoryItem, kind: many-to-one, via: inventory_item_id}
+  ReservationItem:
+    fields: ["id: uuid pk", "inventory_item_id: uuid fk", "line_item_id: uuid fk", "location_id: uuid fk", "quantity: int", "allow_backorder: boolean", "external_id: string", "description: string", "created_by: string", "metadata: json"]
+    relations:
+      - {to: InventoryItem, kind: many-to-one, via: inventory_item_id}
+      - {to: LineItem, kind: many-to-one, via: line_item_id}
+  Region:
+    fields: ["id: uuid pk", "name: string", "currency_code: char(3)", "automatic_taxes: boolean", "metadata: json", "created_at: timestamp", "updated_at: timestamp", "deleted_at: timestamp nullable"]
+    relations:
+      - {to: Country, kind: one-to-many, via: region_id}
+      - {to: Cart, kind: one-to-many, via: region_id}
+  Country:
+    fields: ["iso_2: char(2) pk", "iso_3: char(3)", "num_code: int", "name: string", "display_name: string", "region_id: uuid fk nullable"]
+    relations:
+      - {to: Region, kind: many-to-one, via: region_id}
+contracts:
+  cart_completion:
+    kind: http
+    producer: carts
+    consumers: [regions, inventory, fulfillments]
+    idempotency: "A completed cart returns the existing linked order instead of creating a duplicate; concurrent completions serialize on a cart-keyed lock"
+    rules: [CRT-R06, CRT-R07, CRT-R08, CRT-R09, CRT-R10, CRT-R11, CRT-R12, CRT-R13]
+  inventory_reservation:
+    kind: event
+    producer: carts
+    consumers: [inventory]
+    idempotency: "Reservations are created atomically per item and location; updating applies only the quantity delta"
+    on_failure: "Checkout compensation cancels an authorized payment or refunds a captured one unless another order is being completed (CRT-R14)"
+    rules: [CRT-R12, INV-R06, INV-R07, INV-R08, INV-R09]
+  shipping_option_pricing:
+    kind: http
+    producer: shipping-provider
+    consumers: [fulfillments]
+    idempotency: "Only calculated shipping options are priced; submitting non-calculated options rejects the whole validation batch"
+    rules: [FUL-R04, FUL-R05]
+  fulfillment_provider_call:
+    kind: http
+    producer: fulfillments
+    consumers: [shipping-provider]
+    idempotency: "Provider rows are config-synced; canceling a fulfillment is idempotent and skipped once shipped or delivered"
+    rules: [FUL-R06, FUL-R07, FUL-R08, FUL-R09, FUL-R14]
+external:
+  - payment-provider
+  - shipping-provider
+  - notification-provider
+  - storefront
+  - admin-dashboard
+structure: "na: spec mirrors the upstream pnpm/Turbo monorepo packages layout; no new target layout is prescribed"

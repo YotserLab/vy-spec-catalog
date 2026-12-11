@@ -1,0 +1,85 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: indexes
+prefix: IDX
+summary: "Index lifecycle and parameter rules: AUTOINDEX defaults per vector data type, supported index types per field type, metric types, HNSW parameter bounds and scalar index selection."
+patterns: [strategy, state-machine]
+pattern_details:
+  strategy:
+    roles:
+      context: AutoIndexConfig
+      strategy: AutoIndexTypeName
+      impls: [HNSW, IVF_FLAT, IVF_SQ8, DISKANN, SCALAR_INVERTED_INDEX]
+    evidence: ["pkg/util/paramtable/autoindex_param.go", "internal/util/indexparamcheck/auto_index_checker.go"]
+    note: "AUTOINDEX resolves the concrete index type and parameters from the vector data type and deployment"
+  state-machine:
+    roles:
+      context: SegmentIndex
+      states: [Unissued, Retry, InProgress, Finished]
+      engine: datacoord index service
+    evidence: ["internal/datacoord/index/meta.go", "internal/datacoord/index/inspector.go"]
+    note: "segment index builds move through IndexState values tracked by datacoord"
+entities:
+  Index:
+    - field_name
+    - index_type
+    - metric_type
+    - params
+    - build_state
+  VectorField:
+    - data_type
+    - dimension
+states:
+  Index: creating -> building -> ready -> dropped
+permissions:
+  api_client:
+    - create_index
+    - drop_index
+    - list_indexes
+rules:
+  IDX-R01: AUTOINDEX on a FloatVector field resolves to HNSW_SQ on CPU builds (M 18, efConstruction 240, sq_type SQ4U, refine FP16, metric COSINE) and to GPU_CAGRA on CUDA builds.
+  IDX-R02: AUTOINDEX on an IntVector field resolves to HNSW with M 18, efConstruction 240 and metric COSINE.
+  IDX-R03: AUTOINDEX on a BinaryVector field resolves to BIN_IVF_FLAT with nlist 1024 and metric HAMMING.
+  IDX-R04: AUTOINDEX on a SparseFloatVector field resolves to SPARSE_INVERTED_INDEX with metric IP; the BM25 metric is an alternative for text-like sparse vectors.
+  IDX-R05: Metric types are validated per data type — FloatVector supports L2, IP and COSINE, SparseFloatVector supports IP and BM25, BinaryVector supports HAMMING and JACCARD, and IntVector supports L2, IP, COSINE and MaxSim variants.
+  IDX-R06: "HNSW parameters are bounded: M between 1 and 2048 and efConstruction between 1 and the maximum integer; out-of-range values are rejected."
+  IDX-R07: TEXT fields require an explicit NGRAM index; AUTOINDEX and other scalar index types are rejected for TEXT.
+  IDX-R08: Scalar auto-index (disabled by default) picks an index type per data type — bool, int, float, timestamptz and others get configured defaults — when the client omits index_type or uses AUTOINDEX.
+  IDX-R09: Supported vector index types include AUTOINDEX, HNSW, HNSW_SQ, IVF_FLAT, IVF_SQ8, IVF_PQ, FLAT, DISKANN, GPU_CAGRA, SPARSE_INVERTED_INDEX, SPARSE_WAND and BIN_IVF_FLAT/BIN_FLAT.
+  IDX-R10: Scalar index types include BITMAP, BITMAP_SLICING, INVERTED, STL_SORT, TRI and BST variants; an unrecognized index type is rejected before reaching coordinators.
+  IDX-R11: Index parameters are validated against per-type constraints before the task is accepted; invalid param maps or unknown keys fail fast at the proxy.
+  IDX-R12: Indexes may be created or dropped on a loaded collection; builds run asynchronously and search uses whatever index state is ready.
+  IDX-R13: Geoshape fields are indexed with an RTREE index for geo queries; JSON fields support scalar indexes with optional cast type/function parameters.
+  IDX-R14: Each vector field may carry its own index configuration; a collection with multiple vector fields requires the multiple-vector-fields feature.
+use_cases:
+  IDX-UC01:
+    priority: P1
+    story: Client creates a vector index with explicit HNSW params
+    rules: [IDX-R05, IDX-R06, IDX-R09]
+    acceptance:
+      - "Given a FloatVector field, when creating an HNSW index with M 16 and metric COSINE, then the index is accepted"
+      - "Given M 3000, when creating the index, then it is rejected as out of range"
+      - "Given metric_type HAMMING on a FloatVector field, when creating the index, then it is rejected"
+  IDX-UC02:
+    priority: P1
+    story: Client relies on AUTOINDEX for a float vector field
+    rules: [IDX-R01, IDX-R11]
+    acceptance:
+      - "Given AUTOINDEX on a FloatVector field, when the index is created, then it resolves to HNSW_SQ with the configured defaults"
+  IDX-UC03:
+    priority: P2
+    story: Client builds an NGRAM index on a TEXT field
+    rules: [IDX-R07, IDX-R10]
+    acceptance:
+      - "Given a TEXT field, when creating an AUTOINDEX, then it is rejected and NGRAM is required"
+      - "Given a VarChar field, when creating an NGRAM index with ngram params, then text search works"
+  IDX-UC04:
+    priority: P2
+    story: Client enables scalar auto-indexing for filter fields
+    rules: [IDX-R08]
+    acceptance:
+      - "Given scalar auto-index enabled, when creating a collection with int and bool fields, then default bitmap/inverted indexes are chosen per type"
+edge_cases:
+  - "Unsupported metric for data type -> IDX-R05"
+  - "HNSW param out of bounds -> IDX-R06"
+  - "AUTOINDEX on TEXT field -> IDX-R07"

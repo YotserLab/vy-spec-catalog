@@ -1,0 +1,85 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  budget_engine: "TypeScript loot-core running over an embedded SQLite budget file (better-sqlite3) inside Electron/web clients"
+  crdt: "packages/crdt CRDT message layer with hybrid-logical timestamps and protobuf sync messages"
+  sync_server: "Express 5 + better-sqlite3 self-hostable sync server owning file registry, encryption metadata and sharing"
+  api: "budget-file REST API authenticated by file-scoped API keys"
+  clients: "desktop (Electron), web and mobile clients applying CRDT messages locally"
+decisions:
+  D01:
+    decision: "Sync budget files with CRDT messages deduplicated by hybrid-logical timestamps instead of a central relational store"
+    because: "NF04: the app is local-first; CRDT sync lets offline clients merge changes without a server-side transaction log"
+    rejected: "central PostgreSQL database as the source of truth with client polling"
+    accepted_loss: "conflict resolution is automatic but field-level semantics live in the message layer"
+    revisit_when: "multi-user contention on the same file becomes common enough to need operational transforms"
+  D02:
+    decision: "Treat the budget file as the tenant boundary; sync-server access is enforced per file owner and explicit grants"
+    because: "NF03: there is no global user tenancy; each .zip budget file owns its data and access list"
+    rejected: "single shared database with row-level tenancy"
+    accepted_loss: "cross-file queries and admin tooling are impossible by design"
+    revisit_when: "a hosted multi-file management layer is introduced"
+  D03:
+    decision: "Store and compute all money as integer cents, converting decimals only at API boundaries"
+    because: "NF01 avoids float drift in balances, splits and budget amounts"
+    rejected: "float dollars end to end"
+    accepted_loss: "every boundary must remember to convert units"
+    revisit_when: "a currency without two decimals is supported"
+  D04:
+    decision: "Apply multi-entity mutations inside one CRDT message group so sync stays consistent"
+    because: "NF02: transaction splits, mirrored transfers and category moves must arrive atomically on remote clients"
+    rejected: "one message per row mutation"
+    accepted_loss: "message groups are larger and message application is all-or-nothing per group"
+    revisit_when: "group sizes exceed practical message limits"
+data_model:
+  Account: {fields: [id, name, offbudget, closed, sort_order, last_reconciled, account_group_id, bank, bank_id, bank_name, mask, official_name, balance_current, balance_available, balance_limit, account_sync_source, last_sync, bank_sync_status], relations: [{to: AccountGroup, kind: many-to-one, via: account_group_id}]}
+  AccountGroup: {fields: [id, name, hidden, sort_order]}
+  CategoryGroup: {fields: [id, name, is_income, hidden, sort_order]}
+  Category: {fields: [id, name, cat_group, is_income, hidden, sort_order], relations: [{to: CategoryGroup, kind: many-to-one, via: cat_group}]}
+  BudgetAmount: {fields: [month, category, amount, goal, long_goal, carryover], relations: [{to: Category, kind: many-to-one, via: category}]}
+  BudgetMonthState: {fields: [month, buffered]}
+  Transaction: {fields: [id, account, payee, category, amount, date, notes, cleared, reconciled, imported_id, imported_payee, is_parent, is_child, parent_id, transfer_id, sort_order, schedule, raw_synced_data, starting_balance_flag], relations: [{to: Account, kind: many-to-one, via: account}, {to: Payee, kind: many-to-one, via: payee}, {to: Category, kind: many-to-one, via: category}, {to: Transaction, kind: many-to-one, via: parent_id}, {to: Transaction, kind: many-to-one, via: transfer_id}]}
+  Payee: {fields: [id, name, transfer_acct]}
+  ImportedTransaction: {fields: [amount, date, payee_name, notes, imported_id, cleared, raw, subtransactions]}
+  Rule: {fields: [id, stage, conditions_op, conditions, actions, tombstone]}
+  BudgetFile: {fields: [id, name, group_id, owner, deleted, sync_version, encrypt_meta, encrypt_key_id, encrypt_salt, encrypt_test]}
+  FileAccess: {fields: [file_id, user_id], relations: [{to: BudgetFile, kind: many-to-one, via: file_id}]}
+  SyncMessage: {fields: [timestamp, is_encrypted, content]}
+contracts:
+  crdt_sync_push:
+    kind: http
+    producer: sync
+    consumers: [accounts, budgets, transactions, reconciliation, rules]
+    rules: [SYN-R01, SYN-R02, SYN-R03, SYN-R04, SYN-R05, SYN-R06, SYN-R07, SYN-R08]
+  crdt_message_stream:
+    kind: event
+    producer: sync
+    consumers: [sync]
+    idempotency: "messages deduplicated by hybrid-logical timestamp; replays are no-ops"
+    on_failure: "failed message groups are retried by the client; server rejects invalid payloads without touching state"
+    rules: [SYN-R09, SYN-R10, SYN-R11, SYN-R12, SYN-R13]
+  import_reconcile:
+    kind: http
+    producer: reconciliation
+    consumers: [transactions, rules]
+    rules: [REC-R01, REC-R02, REC-R03, REC-R04, REC-R05, REC-R06, REC-R07, REC-R08, TRX-R05, RUL-R01]
+  rules_engine_apply:
+    kind: job
+    producer: transactions
+    consumers: [rules, reconciliation]
+    on_failure: "a failing rule leaves the transaction unchanged and surfaces the error to the user"
+    rules: [RUL-R01, RUL-R02, RUL-R03, RUL-R04, RUL-R05, RUL-R06, RUL-R07, RUL-R08, TRX-R07, TRX-R08]
+  bank_sync_link:
+    kind: http
+    producer: accounts
+    consumers: [reconciliation, transactions]
+    rules: [ACC-R09, ACC-R10, ACC-R11, ACC-R12, REC-R09, REC-R10, REC-R11, REC-R12, REC-R13]
+external:
+  - "self-hostable Actual sync server (Express + SQLite)"
+  - "desktop, web and mobile clients"
+  - "bank-sync providers (SimpleFIN, GoCardless, Pluggy and similar)"
+  - "file import sources (OFX, QIF, CSV)"
+structure:
+  - "packages/loot-core: budget engine and SQLite schema"
+  - "packages/crdt: CRDT sync protocol and protobuf messages"
+  - "packages/sync-server: self-hostable file registry and sync endpoint"
+  - "packages/desktop-*, packages/mobile-client: clients"

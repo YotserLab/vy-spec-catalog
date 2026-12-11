@@ -1,0 +1,156 @@
+domain: reservations
+prefix: RSV
+summary: Ticket reservation lifecycle from creation through payment deadline, expiry, cancellation, waiting
+  queue and admin reservation requests.
+patterns: [state-machine, observer, embedded-queue, plugin-architecture, repository]
+pattern_details:
+  state-machine:
+    roles:
+      subject: "TicketReservation.TicketReservationStatus"
+      states: [PENDING, IN_PAYMENT, EXTERNAL_PROCESSING_PAYMENT, WAITING_EXTERNAL_CONFIRMATION, CUSTOM_OFFLINE_PAYMENT, OFFLINE_PAYMENT, DEFERRED_OFFLINE_PAYMENT, FINALIZING, OFFLINE_FINALIZING, COMPLETE, STUCK, CANCELLED, CREDIT_NOTE_ISSUED]
+      finalizer: ReservationFinalizer
+    evidence: ["src/main/java/alfio/model/TicketReservation.java", "src/main/java/alfio/manager/ReservationFinalizer.java", "src/main/java/alfio/manager/TicketReservationManager.java"]
+    note: "explicit status enum walks the reservation through payment, finalization, stuck and cancelled outcomes"
+  observer:
+    roles:
+      publisher: ApplicationEventPublisher
+      events: [FinalizeReservation, CleanupReservations, InvalidateAccess]
+      listeners: [EventReservationManager, SubscriptionReservationManager]
+    evidence: ["src/main/java/alfio/manager/TicketReservationManager.java", "src/main/java/alfio/manager/EventReservationManager.java"]
+    note: "reservation finalize/expiry/invalidate fan out as Spring application events"
+  embedded-queue:
+    roles:
+      queue: admin_job_queue
+      executors: [ReservationJobExecutor, RetryFailedReservationConfirmationExecutor, AssignTicketToSubscriberJobExecutor]
+      jobs: [RETRY_RESERVATION_CONFIRMATION, ASSIGN_TICKETS_TO_SUBSCRIBERS]
+    evidence: ["src/main/java/alfio/repository/system/AdminJobQueueRepository.java", "src/main/java/alfio/job/executor/"]
+    note: "reservation jobs are DB rows claimed with SELECT ... FOR UPDATE SKIP LOCKED"
+  plugin-architecture:
+    roles:
+      hooks: [handleReservationConfirmation, handleReservationValidation, handleReservationsExpired, handleReservationsCancelled, handleWaitingQueueSubscription, handleStuckReservations, handleReservationEmailCustomText]
+      registry: ExtensionManager
+    evidence: ["src/main/java/alfio/manager/ExtensionManager.java"]
+    note: "extensions hook reservation confirmation, expiry, cancellation, waiting-queue and stuck-reservation events"
+  repository:
+    roles:
+      repositories: [TicketRepository, TicketReservationRepository, WaitingQueueSubscriptionRepository]
+      locking: [selectTicketInCategoryForUpdate, selectTicketInCategoryForUpdateSkipLocked]
+    evidence: ["src/main/java/alfio/repository/TicketRepository.java"]
+    note: "npjt @QueryRepository interfaces claim tickets atomically with FOR UPDATE / FOR UPDATE SKIP LOCKED"
+entities:
+  TicketReservation:
+  - id
+  - event_id
+  - status
+  - validity
+  - creation_timestamp
+  - confirmation_timestamp
+  - full_name
+  - first_name
+  - last_name
+  - email
+  - billing_address
+  - payment_method
+  - promo_code_discount_id
+  - user_language
+  - customer_reference
+  - src_price_cts
+  - final_price_cts
+  - vat_cts
+  - discount_cts
+  - currency_code
+  - invoice_number
+  - invoice_requested
+  WaitingQueueSubscription:
+  - id
+  - event_id
+  - email
+  - full_name
+  - subscription_type
+  - selected_category_id
+  - status
+  - reservation_id
+  AdminReservationRequest:
+  - id
+  - event_id
+  - status
+  - reservation_id
+  - expires
+states:
+  TicketReservation: pending -> in_payment | external_processing_payment | waiting_external_confirmation | custom_offline_payment | offline_payment | deferred_offline_payment -> finalizing | offline_finalizing -> complete | stuck | cancelled | credit_note_issued
+  WaitingQueueSubscription: waiting -> pending -> acquired | expired | cancelled
+  AdminReservationRequest: pending -> success | error
+permissions:
+  attendee:
+  - create
+  - update_own
+  - subscribe_waiting_queue
+  organizer:
+  - cancel
+  - view_all
+  - extend
+  - create_admin_request
+  staff:
+  - view_pending_payments
+rules:
+  RSV-R01: A reservation is created only if enough tickets can be atomically reserved; otherwise creation
+    fails with a not-enough-tickets error and nothing is persisted.
+  RSV-R02: A reservation validity is set to creation time plus the configured reservation timeout in minutes
+    (default 25); waiting-queue reservations use a separate timeout in hours (default 4).
+  RSV-R03: Pending reservations past their validity are cancelled by a periodic job and their tickets,
+    special prices and additional services are released back to free.
+  RSV-R04: An expired or cancelled reservation marks its tickets expired/cancelled, releases promo code usage
+    and bound special price codes, and deletes purchase-context field values.
+  RSV-R05: A reservation status is one of pending, in_payment, external_processing_payment,
+    waiting_external_confirmation, custom_offline_payment, offline_payment, deferred_offline_payment,
+    finalizing, offline_finalizing, complete, stuck, cancelled or credit_note_issued.
+  RSV-R06: A reservation cannot proceed to payment when no payment method is applicable to its ticket
+    categories.
+  RSV-R07: The reservation stores total price components (source, final, VAT, discount in cents) computed at
+    creation so later price or discount changes do not affect it.
+  RSV-R08: Waiting queue subscriptions are of type pre_sales or sold_out; pre_sales subscriptions are only
+    accepted when pre-registration is enabled, sold_out only when no seats are available.
+  RSV-R09: The waiting queue job distributes freed seats to waiting subscribers in order, pre-reserving tickets
+    and creating their reservation before the general public when sales have not started.
+  RSV-R10: Organizer-created admin reservation requests are processed asynchronously with status pending and
+    become success with a reservation id or error; the request itself expires after a configured time.
+  RSV-R11: A reservation can be looked up by full id or a partial id provided by the attendee.
+use_cases:
+  RSV-UC01:
+    priority: P1
+    story: Attendee reserves tickets and pays within the deadline
+    rules:
+    - RSV-R01
+    - RSV-R02
+    - RSV-R05
+    - RSV-R06
+    - RSV-R07
+    acceptance:
+    - Given a category with enough free tickets, when the attendee submits a reservation request, then a
+      pending reservation with computed totals and a validity deadline is created
+    - Given the reservation deadline passes unpaid, when the cleanup job runs, then the reservation is
+      cancelled and tickets return to free
+  RSV-UC02:
+    priority: P1
+    story: Attendee joins the waiting queue when tickets are sold out
+    rules:
+    - RSV-R08
+    - RSV-R09
+    acceptance:
+    - Given a sold-out event with waiting queue enabled, when a visitor subscribes with name and email, then a
+      waiting subscription is stored and confirmation email sent
+    - Given a ticket is released later, when the queue job runs, then the earliest subscriber gets a
+      pre-reserved ticket and reservation
+  RSV-UC03:
+    priority: P2
+    story: Organizer requests a reservation on behalf of an attendee
+    rules:
+    - RSV-R10
+    acceptance:
+    - Given an organizer submits an admin reservation request, when processing succeeds, then the request
+      becomes success and a reservation exists with an expiry
+edge_cases:
+- Two attendees race for the last ticket -> RSV-R01
+- Payment method removed between cart and checkout -> RSV-R06
+- Waiting queue subscription duplicated -> RSV-R08 (dedupe by unique key)
+- Reservation expires while in offline payment review -> RSV-R03

@@ -1,0 +1,95 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: inventory
+prefix: STK
+summary: "Warehouse operations: transfers between locations, stock moves with reservation, quants availability, lots and backorders."
+patterns: [state-machine, strategy, observer]
+pattern_details:
+  state-machine:
+    roles:
+      context: StockPicking
+      states: [draft, waiting, confirmed, assigned, done, cancel]
+    evidence: ["addons/stock/models/stock_picking.py", "addons/stock/models/stock_move.py"]
+    note: "picking state computed from move states; moves drive reservation"
+  strategy:
+    roles:
+      context: StockRule
+      strategy: procure_method action
+      impls: [_run_make_to_stock, _run_make_to_order, _run_pull, _run_buy]
+    evidence: ["addons/stock/models/stock_rule.py"]
+    note: "procurement dispatches to _run_<action> methods per rule action"
+  observer:
+    roles:
+      subject: StockPicking
+      listeners: [mail.thread mixin]
+    evidence: ["addons/mail/models/mail_thread.py", "addons/stock/models/stock_picking.py"]
+    note: "state and tracking changes notify followers"
+entities:                   # Entity: [fields]
+  StockPicking: [name, picking_type_id, location_id, location_dest_id, state, move_ids, move_line_ids, scheduled_date, date_done, partner_id, origin]
+  StockMove: [picking_id, product_id, product_uom_qty, quantity, state, location_id, location_dest_id, product_uom, lot_ids, package_id, origin_returned_move_id]
+  StockMoveLine: [move_id, product_id, qty_done, location_id, location_dest_id, lot_id, package_id, result_package_id, owner_id]
+  StockQuant: [product_id, location_id, lot_id, package_id, owner_id, quantity, reserved_quantity, inventory_quantity]
+  StockLot: [name, product_id, ref, expiration_date]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  StockPicking: "Draft -> Waiting -> Waiting Another Operation | Confirmed Waiting -> Ready -> Done | Cancelled"
+  StockMove: "New -> Waiting Another Move | Waiting -> Partially Available -> Available -> Done | Cancelled"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  stock_user: [create, read, update, confirm, assign, validate, cancel]
+  warehouse_manager: [configure_picking_types, inventory_adjust]
+  system: [create_moves, reserve_stock]
+rules:
+  STK-R01: "A stock picking moves through Draft, Waiting, Confirmed, Assigned and Done states computed from its moves; cancelled is terminal and done pickings are immutable."
+  STK-R02: "Confirming a picking creates the stock moves demanded by its source document (sale order, purchase order or manual operation) with product, quantity, unit of measure and source and destination locations."
+  STK-R03: "Assignment reserves available quantities in stock quants per product, location, lot, package and owner; reservation reduces available quantity without removing stock."
+  STK-R04: "A picking becomes Ready when reservation policy allows: all products reserved for wait-all policies or at least one for as-soon-as-possible policies."
+  STK-R05: "Validating a picking sets each move's done quantity, posts the stock valuation and accounting entries, and marks the picking done; zero done quantities default to the demanded quantity."
+  STK-R06: "When only part of the demand is fulfilled, a backorder picking is created for the remaining quantity unless the picking type forbids backorders."
+  STK-R07: "Each stock move tracks demand quantity versus done quantity and progresses New, Waiting, Partially Available, Available and Done independently of sibling moves."
+  STK-R08: "Lot-tracked and serial-tracked products require lot or serial selection on move lines; picking types decide whether new lots are created during the operation or only existing lots may be used."
+  STK-R09: "Picking types define operation kinds such as receipts, deliveries and internal transfers with default source and destination locations, reservation method and backorder policy."
+  STK-R10: "Internal transfers create paired moves between warehouses, and return pickings link back to the original transfer through return move references."
+  STK-R11: "Inventory adjustments and scrap operations post quant corrections through dedicated picking or adjustment flows rather than editing quants directly."
+  STK-R12: "Validation sanity checks reject empty pickings and pickings where all moves have zero done quantity, and require lot or serial numbers on move lines when the picking type uses lots."
+  STK-R13: "Owner and package dimensions isolate consigned or packaged stock so reservation only counts quantities available under matching dimensions."
+  STK-R14: "Multi-step routes can chain pickings so one operation's output feeds the next operation's input through intermediate locations."
+  STK-R15: "Transfers linked to sales or purchase orders update the order line delivered or received quantities, which feed the document-level delivery and receipt statuses."
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  STK-UC01:
+    priority: P1
+    story: Stock user ships a customer delivery
+    rules: [STK-R02, STK-R03, STK-R05, STK-R15]
+    acceptance:
+      - "Given a confirmed sale order, when the delivery picking is confirmed and assigned, then quantities are reserved in quants"
+      - "Given a ready picking with done quantities, when validated, then the picking becomes done and delivered quantities update the order"
+  STK-UC02:
+    priority: P1
+    story: Stock user partially ships an order
+    rules: [STK-R06]
+    acceptance:
+      - "Given a picking where only half the demand is done, when validated with backorders enabled, then a backorder picking is created for the remainder"
+      - "Given a picking type with create_backorder never, when partially validated, then no backorder is created"
+  STK-UC03:
+    priority: P1
+    story: Stock user receives a vendor shipment
+    rules: [STK-R02, STK-R10]
+    acceptance:
+      - "Given a confirmed purchase order, when the receipt picking is validated, then received quantities update the order lines"
+  STK-UC04:
+    priority: P2
+    story: Stock user handles lot-tracked products
+    rules: [STK-R08, STK-R13]
+    acceptance:
+      - "Given a lot-tracked product move without lot selection, when validated, then validation fails"
+      - "Given consigned stock under a different owner, when reserving for an internal delivery, then the consigned quantity is not reserved"
+  STK-UC05:
+    priority: P2
+    story: Stock user transfers stock between warehouses
+    rules: [STK-R09, STK-R10, STK-R14]
+    acceptance:
+      - "Given an internal transfer picking type, when a transfer is confirmed, then paired moves link source and destination locations"
+edge_cases:                 # "situation -> STK-R01" (each one points to a rule)
+  - "Validate picking with zero done quantities -> STK-R05"
+  - "Partial validation on never-backorder type -> STK-R06"
+  - "Move line done quantity above demand -> STK-R12"
+  - "Expired lot on receipt -> STK-R08"
+  - "Reservation across owner boundary -> STK-R13"

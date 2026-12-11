@@ -1,0 +1,80 @@
+domain: schedules
+prefix: SCH
+summary: On-call schedules made of dated shifts with rotations, overrides and iCal export, plus gap and empty-shift detection.
+patterns: [adapter, cache, soft-delete]
+pattern_details:
+  adapter:
+    roles:
+      adapter: IcalProxy
+      adaptee: [RecurringIcalEventsAdapter, AmixrRecurringIcalEventsAdapter]
+      target: IcalService
+    evidence: ["engine/apps/schedules/ical_events/proxy/ical_proxy.py", "engine/apps/schedules/ical_events/adapter/"]
+    note: "iCal expansion delegated to interchangeable adapters behind the IcalService interface"
+  cache:
+    roles:
+      cache: [cached_ical_file_primary, cached_ical_file_overrides, cached_ical_final_schedule]
+      refresher: refresh_ical_files task
+    evidence: ["engine/apps/schedules/models/on_call_schedule.py", "engine/apps/schedules/tasks/refresh_ical_files.py", "engine/apps/schedules/ical_utils.py"]
+    note: "rendered iCal payloads memoized on the schedule and invalidated by refresh/drop tasks"
+  soft-delete:
+    roles:
+      entity: CustomOnCallShift
+      flag: updated_shift chain / until truncation
+    evidence: ["engine/apps/schedules/models/custom_on_call_shift.py"]
+    note: "started shifts are soft-deleted (until truncated to now) while unstarted ones hard-delete and relink the rotation"
+entities:
+  OnCallSchedule: [id, publicPrimaryKey, organizationId, teamId, name, timeZone, slackChannelId, slackUserGroupId, notifyOnCallShiftFreq, mentionOnCallStart, mentionOnCallNext, notifyEmptyOnCall, hasGaps, gapsReportSentAt, hasEmptyShifts, emptyShiftsReportSentAt]
+  CustomOnCallShift: [id, publicPrimaryKey, organizationId, teamId, scheduleId, name, timeZone, source, type, start, duration, rotationStart, frequency, interval, until, weekStart, byDay, byMonth, byMonthday, users, rollingUsers, startRotationFromUserIndex, priorityLevel, updatedShiftId]
+  ScheduleEvent: [start, end, users, priorityLevel]
+states:
+  CustomOnCallShift: "created -> ended_early | superseded"
+permissions:
+  org_admin: [create, read, update, delete, manage_shifts, preview]
+  team_admin: [create, read, update, delete, manage_shifts, preview]
+  member: [read]
+rules:
+  SCH-R01: An on-call schedule belongs to an organization, may belong to a team, and exposes a unique public key.
+  SCH-R02: Schedule variants exist for web-managed, iCal-imported and calendar-driven schedules, sharing the same shift model.
+  SCH-R03: "A shift has one of four types: single event, recurrent event, rolling-users rotation, or override; overrides replace underlying coverage for their window."
+  SCH-R04: Recurrent shifts support hourly, daily, weekly and monthly frequencies with interval, until, week start and iCal-style by-day, by-month and by-monthday rules.
+  SCH-R05: Rolling-users shifts rotate a queue of user groups starting at start_rotation_from_user_index and rotation_start; each rotation slot assigns one group.
+  SCH-R06: The final schedule resolves rotations and overrides into concrete events sorted by start time, merging overlapping intervals.
+  SCH-R07: Editing a started web shift soft-deletes it by truncating until to the current time; for override shifts the duration is also shortened to match.
+  SCH-R08: Deleting a shift that is not yet started removes it hard and relinks the updated_shift chain of the schedule.
+  SCH-R09: Schedules cache primary and overrides iCal files and regenerate the final schedule iCal whenever shifts change.
+  SCH-R10: A background check scans the next N days for coverage gaps and empty shifts and sends a report at most once per schedule per report date.
+  SCH-R11: "Empty on-call notification mode selects who is told about empty slots: all channel members, the person from the previous slot, or a plain informational message."
+  SCH-R12: Shift swap requests are applied when computing final events, annotating affected users with the swap request reference.
+  SCH-R13: Shift times are interpreted in the shift or schedule time zone and normalized to UTC for storage and iCal export.
+  SCH-R14: A schedule quality report computes per-user on-call duration and a balance score over a date range.
+use_cases:
+  SCH-UC01:
+    priority: P1
+    story: Admin creates a weekly rolling-users rotation covering 24/7
+    rules: [SCH-R01, SCH-R03, SCH-R05, SCH-R06, SCH-R13]
+    acceptance:
+      - "Given three user groups and a weekly rotation, when shifts are resolved, then each week slot is assigned to the next group in rotation"
+      - "Given an override shift overlapping the rotation, when the final schedule is computed, then the override users take precedence in that window"
+  SCH-UC02:
+    priority: P1
+    story: Admin deletes a shift that already started
+    rules: [SCH-R07]
+    acceptance:
+      - "Given a started web shift, when it is deleted, then the shift keeps existing with until truncated to now instead of being removed"
+      - "Given an override shift started in the past, when it is deleted, then its duration is shortened to end at now"
+  SCH-UC03:
+    priority: P2
+    story: Admin previews a shift before saving
+    rules: [SCH-R06]
+    acceptance:
+      - "Given an unsaved rotation, when preview is requested, then concrete schedule events are returned without persisting anything"
+  SCH-UC04:
+    priority: P2
+    story: System detects uncovered days in a schedule
+    rules: [SCH-R10, SCH-R11]
+    acceptance:
+      - "Given a schedule with a gap tomorrow, when the gap check runs, then a report is sent and gapsReportSentAt prevents a duplicate report the same day"
+edge_cases:
+  - "Override shift shorter than remaining duration when deleted mid-flight -> SCH-R07"
+  - "Rotation whose user queue repeats across interval boundaries -> SCH-R05"
+  - "Shift spanning DST transition in its own time zone -> SCH-R13"

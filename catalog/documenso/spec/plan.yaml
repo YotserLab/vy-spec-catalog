@@ -1,0 +1,110 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  app: "TypeScript monorepo; React Router app (apps/remix) with tRPC routers (packages/trpc) behind a Hono adapter"
+  orm: "Prisma schema and migrations (packages/prisma)"
+  database: "PostgreSQL"
+  pdf: "Server-side PDF composition and cryptographic sealing for signed documents and certificates"
+  email: "Transactional email provider abstraction for signing links and reminders"
+decisions:
+  D01:
+    decision: "Prisma schema-first models on PostgreSQL as the single system of record"
+    because: "Envelope, recipient, field and audit rows share transactions; Prisma migrations keep schema reviewable (NF01 requires transactional status re-validation)"
+    rejected: "Document-store or per-envelope file storage as primary state"
+    accepted_loss: "PDF binaries live in object storage referenced by rows, not in the DB"
+    revisit_when: "Document volume demands a dedicated blob pipeline"
+  D02:
+    decision: "tRPC typed routers shared between React Router loaders and API consumers"
+    because: "One typed contract removes client/server drift for envelope and signing operations"
+    rejected: "Separate REST + generated client stacks"
+    accepted_loss: "tRPC couples clients to the TypeScript server; OpenAPI needs trpc-to-openapi"
+    revisit_when: "Non-TypeScript clients become first-class consumers"
+  D03:
+    decision: "Every state-changing envelope operation locks the row and re-validates status inside one transaction"
+    because: "Concurrent sign/reject/cancel races must not double-complete an envelope (NF01)"
+    rejected: "Check-then-act status updates outside a transaction"
+    accepted_loss: "Lock contention on hot envelopes; mitigated by short transactions"
+    revisit_when: "never expected; correctness beats throughput here"
+  D04:
+    decision: "Append-only audit log capturing actor name, email, user id, IP and user agent per event"
+    because: "Signed documents need a legally defensible trail; the log feeds the completion certificate (NF02, NF03)"
+    rejected: "Mutable audit fields or audit data reconstructed after the fact"
+    accepted_loss: "Audit table grows unboundedly; needs archival strategy"
+    revisit_when: "Audit retention requirements exceed Postgres comfort zone"
+data_model:
+  Envelope:
+    fields: [id, secondaryId, externalId, type, title, status, source, visibility, signatureLevel, qrToken, userId, teamId, folderId, completedAt, deletedAt, createdAt, updatedAt]
+    relations:
+      - {to: EnvelopeItem, kind: one-to-many, via: envelopeId}
+      - {to: Recipient, kind: one-to-many, via: envelopeId}
+      - {to: Field, kind: one-to-many, via: envelopeId}
+      - {to: DocumentAuditLog, kind: one-to-many, via: envelopeId}
+  EnvelopeItem:
+    fields: [id, title, order, documentDataId, envelopeId]
+    relations:
+      - {to: Envelope, kind: many-to-one, via: envelopeId}
+  DocumentMeta:
+    fields: [id, subject, message, timezone, dateFormat, redirectUrl, signingOrder, distributionMethod, language, typedSignatureEnabled, uploadSignatureEnabled, drawSignatureEnabled]
+    relations: []
+  Recipient:
+    fields: [id, envelopeId, email, name, token, role, signingOrder, readStatus, signingStatus, sendStatus, sentAt, signedAt, expiresAt, lastReminderSentAt, nextReminderAt, reminderCount, rejectionReason]
+    relations:
+      - {to: Envelope, kind: many-to-one, via: envelopeId}
+  Field:
+    fields: [id, secondaryId, envelopeId, envelopeItemId, recipientId, type, page, positionX, positionY, width, height, customText, inserted]
+    relations:
+      - {to: Envelope, kind: many-to-one, via: envelopeId}
+      - {to: EnvelopeItem, kind: many-to-one, via: envelopeItemId}
+      - {to: Recipient, kind: many-to-one, via: recipientId}
+      - {to: Signature, kind: one-to-many, via: fieldId}
+  Signature:
+    fields: [id, created, recipientId, fieldId, signatureImageAsBase64, typedSignature]
+    relations:
+      - {to: Recipient, kind: many-to-one, via: recipientId}
+      - {to: Field, kind: many-to-one, via: fieldId}
+  DocumentAuditLog:
+    fields: [id, envelopeId, createdAt, type, data, name, email, userId, userAgent, ipAddress]
+    relations:
+      - {to: Envelope, kind: many-to-one, via: envelopeId}
+contracts:
+  trpc_api:
+    kind: http
+    producer: envelopes
+    consumers: [api clients]
+    idempotency: "envelope mutations are transactional upserts; status transitions are guarded by row locks (NF01)"
+    on_failure: "na: synchronous request/response"
+    rules: [ENV-R01, ENV-R04, ENV-R07, RCP-R01]
+  public_signing_portal:
+    kind: http
+    producer: recipients
+    consumers: [signing recipients]
+    idempotency: "signing token is single-recipient; repeated submits after completion are rejected"
+    on_failure: "na: synchronous request/response"
+    rules: [RCP-R02, RCP-R04, SGN-R01, SGN-R05]
+  completion_sealing:
+    kind: job
+    producer: signing
+    consumers: [audit, envelopes]
+    idempotency: "sealing is keyed by envelope id; reruns regenerate the same signed PDF + certificate deterministically"
+    on_failure: "sealing job retries; envelope stays completed until sealed artifact exists"
+    rules: [SGN-R08, SGN-R10, AUD-R01, ENV-R09]
+  reminder_scheduler:
+    kind: job
+    producer: recipients
+    consumers: [email delivery service]
+    idempotency: "nextReminderAt gates each send; reminderCount increments per attempt"
+    on_failure: "failed send leaves nextReminderAt unchanged so the next tick retries"
+    rules: [RCP-R06, RCP-R08]
+  audit_append:
+    kind: event
+    producer: envelopes
+    consumers: [audit]
+    idempotency: "one audit row per domain event inside the same transaction as the mutation"
+    on_failure: "audit write failure rolls back the mutation; no unaudited state changes"
+    rules: [AUD-R01, AUD-R02, AUD-R05]
+external:
+  - api clients
+  - signing recipients
+  - email delivery service
+  - csc/tsp provider
+  - pdf rendering library
+structure: "apps/remix (react router app), apps/openpage-api, packages/{prisma,trpc,signing,lib}"

@@ -1,0 +1,209 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Django 5 application with django-scopes tenant isolation"
+  database: "PostgreSQL"
+  cache_and_queue: "Redis as cache, Celery broker and Channels layer"
+  realtime: "Django Channels over Redis"
+  frontend: "Vue 3 single-page client"
+decisions:
+  D01:
+    decision: "Single Django codebase combining CFP and the pretix-derived ticket shop"
+    because: "NF01: django-scopes wraps every event-owned query so both modules share one tenant boundary"
+    rejected: "separate CFP and shop services"
+    accepted_loss: "one deployable for all event functionality"
+    revisit_when: "a module needs independent scaling or release cadence"
+  D02:
+    decision: "Redis-backed Celery workers for background jobs"
+    because: "constraints.infra_allowed lists Celery workers; mail, imports and scheduled checks must not run in the request path"
+    rejected: "synchronous in-request background work"
+    accepted_loss: "an extra broker dependency (Redis)"
+    revisit_when: "job volume outgrows a single worker pool"
+  D03:
+    decision: "Quota availability recomputed under row locks during order placement"
+    because: "NF03 prevents overselling under concurrent purchases"
+    rejected: "optimistic quota counters without locking"
+    accepted_loss: "order placement serializes on quota rows"
+    revisit_when: "lock contention becomes measurable at peak sales"
+  D04:
+    decision: "Django Channels for realtime updates"
+    because: "live order, check-in and CFP state needs push; Channels reuses the same Redis infrastructure"
+    rejected: "client polling only"
+    accepted_loss: "an additional realtime layer to operate"
+    revisit_when: "realtime features are dropped"
+data_model:
+  Submission:
+    fields: ["id: uuid", "event_id: uuid FK Event", "title: string", "abstract: text", "state: enum", "pending_state: enum", "submission_type: enum", "content_locale: string", "user_locale: string"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: Review, kind: one-to-many, via: submission_id}
+      - {to: SpeakerInvitation, kind: one-to-many, via: submission_id}
+      - {to: SpeakerVoucher, kind: one-to-many, via: submission_id}
+  Review:
+    fields: ["id: uuid", "submission_id: uuid FK Submission", "phase_id: uuid FK ReviewPhase", "user_id: uuid", "score: float", "text: text", "internal: bool"]
+    relations:
+      - {to: Submission, kind: many-to-one, via: submission_id}
+      - {to: ReviewPhase, kind: many-to-one, via: phase_id}
+  ReviewPhase:
+    fields: ["id: uuid", "event_id: uuid FK Event", "name: string", "start: datetime", "end: datetime", "active: bool", "can_change_submission_state: bool"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: Review, kind: one-to-many, via: phase_id}
+  SpeakerInvitation:
+    fields: ["id: uuid", "event_id: uuid FK Event", "email: string", "submission_id: uuid FK Submission"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: Submission, kind: many-to-one, via: submission_id}
+  SpeakerVoucher:
+    fields: ["id: uuid", "event_id: uuid FK Event", "submission_id: uuid FK Submission", "product_id: uuid FK Product", "voucher_id: uuid FK Voucher"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: Submission, kind: many-to-one, via: submission_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: Voucher, kind: many-to-one, via: voucher_id}
+  Event:
+    fields: ["id: uuid", "name: string", "slug: string unique", "date_from: datetime", "date_to: datetime", "timezone: string", "locale: string", "is_public: bool", "test_mode: bool", "organizer_id: uuid FK Organizer"]
+    relations:
+      - {to: Organizer, kind: many-to-one, via: organizer_id}
+      - {to: Team, kind: one-to-many, via: event permissions}
+      - {to: Submission, kind: one-to-many, via: event_id}
+      - {to: ReviewPhase, kind: one-to-many, via: event_id}
+      - {to: Order, kind: one-to-many, via: event_id}
+      - {to: Product, kind: one-to-many, via: event_id}
+      - {to: Quota, kind: one-to-many, via: event_id}
+      - {to: Voucher, kind: one-to-many, via: event_id}
+      - {to: CheckinList, kind: one-to-many, via: event_id}
+  Organizer:
+    fields: ["id: uuid", "name: string", "slug: string unique", "email: string"]
+    relations:
+      - {to: Event, kind: one-to-many, via: organizer_id}
+      - {to: Team, kind: one-to-many, via: organizer_id}
+  Team:
+    fields: ["id: uuid", "organizer_id: uuid FK Organizer", "name: string", "all_events: bool", "can_change_teams: bool", "can_change_event_settings: bool", "can_change_cfp_settings: bool", "can_change_schedules: bool", "can_change_tickets: bool", "can_change_vouchers: bool", "can_change_checkin_lists: bool", "can_change_releases: bool", "can_change_notifications: bool"]
+    relations:
+      - {to: Organizer, kind: many-to-one, via: organizer_id}
+      - {to: TeamInvite, kind: one-to-many, via: team_id}
+  TeamInvite:
+    fields: ["id: uuid", "team_id: uuid FK Team", "email: string", "state: enum"]
+    relations:
+      - {to: Team, kind: many-to-one, via: team_id}
+  Order:
+    fields: ["id: uuid", "code: string", "event_id: uuid FK Event", "status: enum", "email: string", "customer_id: uuid", "secret: string", "datetime: datetime", "expires: datetime", "total: decimal", "testmode: bool", "require_approval: bool", "valid_if_pending: bool", "cancellation_date: datetime"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: OrderPosition, kind: one-to-many, via: order_id}
+      - {to: OrderPayment, kind: one-to-many, via: order_id}
+      - {to: OrderRefund, kind: one-to-many, via: order_id}
+      - {to: OrderFee, kind: one-to-many, via: order_id}
+  OrderPosition:
+    fields: ["id: uuid", "order_id: uuid FK Order", "item_id: uuid FK Product", "variation_id: uuid", "price: decimal", "secret: string", "canceled: bool", "blocked: bool", "voucher_id: uuid FK Voucher", "attendee_name: string", "attendee_email: string"]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Product, kind: many-to-one, via: item_id}
+      - {to: Voucher, kind: many-to-one, via: voucher_id}
+      - {to: Checkin, kind: one-to-many, via: position_id}
+  OrderPayment:
+    fields: ["id: uuid", "order_id: uuid FK Order", "state: enum", "amount: decimal", "payment_provider: string"]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  OrderRefund:
+    fields: ["id: uuid", "order_id: uuid FK Order", "state: enum", "amount: decimal", "payment_provider: string"]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  OrderFee:
+    fields: ["id: uuid", "order_id: uuid FK Order", "fee_type: enum", "value: decimal", "tax_rate: decimal"]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  CartPosition:
+    fields: ["id: uuid", "cart_id: string", "event_id: uuid FK Event", "item_id: uuid FK Product", "expires: datetime"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: Product, kind: many-to-one, via: item_id}
+  WaitingListEntry:
+    fields: ["id: uuid", "event_id: uuid FK Event", "email: string", "product_id: uuid FK Product"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+  Product:
+    fields: ["id: uuid", "event_id: uuid FK Event", "name: string", "product_type: enum", "position: int", "price: decimal", "admission: bool", "available_from: datetime", "available_until: datetime"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: OrderPosition, kind: one-to-many, via: item_id}
+      - {to: Quota, kind: many-to-many, via: products}
+  Quota:
+    fields: ["id: uuid", "event_id: uuid FK Event", "name: string", "size: int", "closed: bool", "products: json"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: Product, kind: many-to-many, via: products}
+  Voucher:
+    fields: ["id: uuid", "event_id: uuid FK Event", "code: string", "max_usages: int", "redeemed: int", "valid_until: datetime", "block_quota: bool", "allow_ignore_quota: bool", "price_mode: enum", "value: decimal"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: OrderPosition, kind: one-to-many, via: voucher_id}
+      - {to: SpeakerVoucher, kind: one-to-many, via: voucher_id}
+  CheckinList:
+    fields: ["id: uuid", "event_id: uuid FK Event", "name: string", "all_products: bool", "limit_products: json", "include_pending: bool", "allow_entry_after_exit: bool", "allow_multiple_entries: bool", "limit_one_checkin_per_day: bool", "limit_one_checkin_per_gate: bool"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: Checkin, kind: one-to-many, via: checkin_list_id}
+  Checkin:
+    fields: ["id: uuid", "position_id: uuid FK OrderPosition", "checkin_list_id: uuid FK CheckinList", "datetime: datetime", "nonce: string", "type: enum"]
+    relations:
+      - {to: OrderPosition, kind: many-to-one, via: position_id}
+      - {to: CheckinList, kind: many-to-one, via: checkin_list_id}
+contracts:
+  event_management_api:
+    kind: http
+    producer: events
+    consumers: [cfp, shop, tickets]
+    idempotency: "team permissions gate every event mutation; repeated settings writes converge to the same state"
+    rules: [EVT-R01, EVT-R02, EVT-R03, EVT-R04, EVT-R05]
+  cfp_submission_api:
+    kind: http
+    producer: cfp
+    consumers: ["Eventyay web client", "Speaker portal"]
+    idempotency: "submission state changes validate against the next-state map (NF04) and are rejected when invalid"
+    rules: [CFP-R01, CFP-R02, CFP-R03, CFP-R04, CFP-R05]
+  order_placement_event:
+    kind: event
+    producer: shop
+    consumers: [tickets]
+    idempotency: "positions reserve quota under row locks (NF03); a failed order releases its reservations"
+    on_failure: "order placement rolls back atomically; no partial quota consumption remains"
+    rules: [ORD-R01, ORD-R02, ORD-R03, ORD-R04, ORD-R05, TKT-R01, TKT-R02]
+  payment_webhook:
+    kind: http
+    producer: "Payment provider"
+    consumers: [shop]
+    idempotency: "webhook delivery is deduplicated by provider event id; order payment state converges"
+    rules: [ORD-R06, ORD-R07, ORD-R08]
+  checkin_scan_api:
+    kind: http
+    producer: tickets
+    consumers: ["Door scanner terminal"]
+    idempotency: "each scan stores entry/exit with nonce (NF05); replays of the same nonce do not double-count"
+    rules: [TKT-R03, TKT-R04, TKT-R05, TKT-R06]
+  review_notification_job:
+    kind: job
+    producer: cfp
+    consumers: ["Email server"]
+    idempotency: "phase transitions notify each reviewer once per phase"
+    on_failure: "failed mail leaves the phase transition committed; notification retries next run"
+    rules: [CFP-R06, CFP-R07, CFP-R08]
+  order_status_job:
+    kind: job
+    producer: shop
+    consumers: ["Email server"]
+    idempotency: "pending orders expire by their expires timestamp; each expiry notice sends once"
+    on_failure: "expired pending orders are re-evaluated on the next run"
+    rules: [ORD-R09, ORD-R10, ORD-R11]
+external:
+  - "Eventyay web client"
+  - "Speaker portal"
+  - "Payment provider"
+  - "Email server"
+  - "Door scanner terminal"
+  - "PostgreSQL"
+  - "Redis"
+structure:
+  - "eventyay/ Django apps (cfp, presale, base)"
+  - "spec/domains/ per bounded context"

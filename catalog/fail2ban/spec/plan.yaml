@@ -1,0 +1,131 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Python 3 daemon (fail2ban-server) with per-jail threads"
+  database: "SQLite for log positions, ban history and bantime state"
+  log_sources: "log files and systemd journal via LogSource backends"
+  client: "fail2ban-client line protocol over a unix socket"
+  actions: "shell command families loaded from action.d with tag substitution"
+decisions:
+  D01:
+    decision: "Per-jail filter and action threads feeding a per-jail queue"
+    because: "NF01 decouples failure detection from banning so a slow action cannot stall log processing"
+    rejected: "single-threaded scan-and-ban loop"
+    accepted_loss: "one thread pair per enabled jail"
+    revisit_when: "jail count makes thread overhead measurable"
+  D02:
+    decision: "SQLite persistence for read positions, ban history and bantime increment state"
+    because: "NF02 resumes log reads after restart, NF03 requires the database for bantime.increment and NF04 bounds growth via dbpurgeage"
+    rejected: "in-memory state only"
+    accepted_loss: "bantime.increment and restore are unavailable without dbfile"
+    revisit_when: "ban volume exceeds what SQLite handles comfortably"
+  D03:
+    decision: "Layered configuration: jail.conf, jail.local, jail.d, filter.d, action.d"
+    because: "distribution defaults stay untouched while local and drop-in overrides compose predictably"
+    rejected: "single monolithic config file"
+    accepted_loss: "configuration resolution order must be documented and tested"
+    revisit_when: "never; layering is the upstream contract"
+  D04:
+    decision: "Actions executed as shell command families with tag substitution"
+    because: "action.d files integrate arbitrary firewalls and notification tools without code changes (A03)"
+    rejected: "compiled per-firewall action plugins"
+    accepted_loss: "command correctness of third-party action files is out of scope"
+    revisit_when: "a first-party action API replaces shell execution"
+data_model:
+  Jail:
+    fields: ["name: string unique", "enabled: bool", "backend: enum", "logpath: string", "journalmatch: string", "filter: string", "actions: list", "findtime: duration", "maxretry: int", "bantime: duration", "ban_extra: string", "ignoreip: list", "datepattern: string", "maxlines: int", "usedns: enum"]
+    relations:
+      - {to: Action, kind: one-to-many, via: actions}
+  FailTicket:
+    fields: ["ip: string", "time: datetime", "attempt: int", "retry: int", "matches: list"]
+    relations:
+      - {to: BanTicket, kind: one-to-one, via: ip}
+  BanTicket:
+    fields: ["ip: string", "time: datetime", "bantime: duration", "ban_count: int", "attempt: int", "restored: bool"]
+    relations:
+      - {to: FailTicket, kind: one-to-one, via: ip}
+  FailRegex:
+    fields: ["pattern: regex", "groups: list", "name: string"]
+    relations: []
+  IgnoreRegex:
+    fields: ["pattern: regex"]
+    relations: []
+  DateDetector:
+    fields: ["templates: list", "timezone: string"]
+    relations: []
+  LogSource:
+    fields: ["kind: enum file|systemd", "path: string", "journalmatch: string", "position: int"]
+    relations:
+      - {to: Jail, kind: many-to-one, via: logpath}
+  Action:
+    fields: ["name: string", "jail: string FK Jail", "families: list", "commands: dict", "started: bool"]
+    relations:
+      - {to: Jail, kind: many-to-one, via: jail}
+      - {to: ActionInfo, kind: one-to-many, via: name}
+  ActionInfo:
+    fields: ["ip: string", "failures: int", "matches: list", "time: datetime", "bantime: duration"]
+    relations:
+      - {to: Action, kind: many-to-one, via: name}
+  Configuration:
+    fields: ["global_conf: path", "jail_conf: path", "jail_local: path", "jail_d: dir", "filter_d: dir", "action_d: dir"]
+    relations:
+      - {to: Jail, kind: one-to-many, via: jail_conf}
+  Database:
+    fields: ["fail2banDb: path", "jails: table", "logs: table", "bans: table", "bips: table"]
+    relations:
+      - {to: BanTicket, kind: one-to-many, via: bans}
+      - {to: Jail, kind: one-to-many, via: jails}
+  SocketCommand:
+    fields: ["name: string", "args: list", "result: string"]
+    relations: []
+contracts:
+  filter_to_ban_event:
+    kind: event
+    producer: filters
+    consumers: [bans]
+    idempotency: "each matched line produces one FailTicket; ignore regexes suppress before counting"
+    on_failure: "a dropped FailTicket only delays counting; the log position still advances per FLT rules"
+    rules: [FLT-R01, FLT-R02, FLT-R03, FLT-R04, BAN-R01, BAN-R02, BAN-R03]
+  jail_work_queue:
+    kind: queue
+    producer: jails
+    consumers: [actions]
+    idempotency: "queue entries carry the ban/unban command once; action start/stop are idempotent families"
+    on_failure: "a failed action command is logged and the ban stays recorded for retry/status"
+    rules: [JAI-R01, JAI-R02, JAI-R03, ACT-R01, ACT-R02, ACT-R03, ACT-R04]
+  ban_action_job:
+    kind: job
+    producer: bans
+    consumers: [actions]
+    idempotency: "ban and unban commands run once per ticket; bantime expiry emits a single unban"
+    on_failure: "action failure is logged with the ticket; the ban remains in the database for inspection"
+    rules: [BAN-R04, BAN-R05, BAN-R06, BAN-R07, BAN-R08, ACT-R05, ACT-R06]
+  client_socket_api:
+    kind: http
+    producer: operations
+    consumers: ["fail2ban-client"]
+    idempotency: "status queries are read-only; mutating commands validate arguments before dispatch"
+    rules: [OPS-R01, OPS-R02, OPS-R03, OPS-R04, OPS-R05]
+  database_persistence_job:
+    kind: job
+    producer: operations
+    consumers: ["SQLite database"]
+    idempotency: "positions, bans and bips upserts converge to the latest state; dbpurgeage bounds history"
+    on_failure: "persistence failure degrades bantime.increment and restore with a logged warning (NF03)"
+    rules: [OPS-R06, OPS-R07, OPS-R08, OPS-R09, OPS-R10]
+  config_reload_job:
+    kind: job
+    producer: operations
+    consumers: [jails, filters, actions]
+    idempotency: "reload re-reads layered config and restarts only changed jails"
+    on_failure: "invalid config is rejected and the running configuration stays active"
+    rules: [JAI-R04, JAI-R05, JAI-R06, JAI-R07, OPS-R01]
+external:
+  - "fail2ban-client"
+  - "systemd journal"
+  - "SQLite database"
+  - "iptables/nftables"
+  - "fail2ban-regex"
+structure:
+  - "fail2ban/ server, client, server/async command modules"
+  - "config/ jail.conf, filter.d, action.d"
+  - "spec/domains/ per bounded context"

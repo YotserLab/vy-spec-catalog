@@ -1,0 +1,83 @@
+domain: signing
+prefix: SGN
+summary: Field insertion, recipient completion, rejection and the final sealing of the signed PDF.
+patterns: [state-machine, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      context: Field
+      states: [placed, inserted, prefilled]
+      related: [Recipient.signingStatus, Envelope.status]
+    evidence: ["packages/prisma/schema.prisma", "packages/lib/server-only/field/", "packages/lib/server-only/document/complete-document-with-token.ts"]
+    note: "field inserted flag is reversible until envelope sealing"
+  embedded-queue:
+    roles:
+      producer: JobClient
+      jobs: [SEAL_DOCUMENT, SEAL_DOCUMENT_SWEEP]
+      handlers: [jobs/definitions/internal/seal-document.handler.ts, jobs/definitions/internal/seal-document-sweep.handler.ts]
+    evidence: ["packages/lib/jobs/client.ts", "packages/lib/jobs/definitions/internal/seal-document.ts", "packages/lib/jobs/definitions/internal/seal-document-sweep.ts"]
+    note: "final PDF sealing and certificate generation run as queued jobs after last signature"
+entities:
+  Field: [id, secondaryId, envelopeId, envelopeItemId, recipientId, type, page, positionX, positionY, width, height, customText, inserted]
+  Signature: [id, created, recipientId, fieldId, signatureImageAsBase64, typedSignature]
+states:
+  Field: "placed -> inserted (inserted is reversible by the recipient until completion) | prefilled"
+permissions:
+  signer: [insert_field, uninsert_field, complete, reject]
+  sender: [place_field, reassign_field]
+rules:
+  SGN-R01: Field types are exactly SIGNATURE, FREE_SIGNATURE, INITIALS, NAME, EMAIL, DATE, TEXT, NUMBER, RADIO, CHECKBOX and DROPDOWN.
+  SGN-R02: Field positions use 1-based page numbers with decimal x, y, width and height coordinates relative to the page.
+  SGN-R03: A recipient can only complete a document in PENDING status; attempting on a draft, completed, rejected or cancelled document returns a typed error with status 400.
+  SGN-R04: Completion is idempotent per recipient - a duplicate or retried completion of an already signed recipient raises RECIPIENT_ALREADY_SIGNED which the router resolves idempotently instead of double-signing.
+  SGN-R05: A recipient who has rejected the document can never complete it afterwards.
+  SGN-R06: When document or recipient access auth requires two-factor authentication, completion without a validated 2FA proof is rejected as unauthorized.
+  SGN-R07: Uninserted DATE fields of the completing recipient are auto-inserted with the completion date during finalization.
+  SGN-R08: Rejecting requires the document to be PENDING and the recipient to still be NOT_SIGNED; rejection records a mandatory reason and marks the recipient REJECTED.
+  SGN-R09: The document is sealed when every non-CC recipient is signed or any recipient has rejected; a rejection during sealing produces a rejected document with a rejection stamp on the PDF.
+  SGN-R10: Sealing embeds all inserted field values into the PDF, cryptographically signs the final document and generates the completion certificate with the audit trail.
+  SGN-R11: When the document allows dictating the next signer, the completing recipient may provide the name and email of the next recipient.
+  SGN-R12: Each signature field produces at most one Signature row because the signature-field link is unique per field.
+use_cases:
+  SGN-UC01:
+    priority: P1
+    story: Signer fills all required fields and completes the document
+    rules: [SGN-R03, SGN-R07, SGN-R12]
+    acceptance:
+      - "Given a pending document, when the signer inserts all required fields and completes, then the recipient becomes SIGNED"
+      - "Given an uninserted date field, when the signer completes, then the date field is auto-inserted with the completion date"
+  SGN-UC02:
+    priority: P1
+    story: Signer rejects the document with a reason
+    rules: [SGN-R08, SGN-R09]
+    acceptance:
+      - "Given a pending document, when the signer rejects with a reason, then the recipient is REJECTED and sealing produces a rejected document"
+      - "Given an already signed recipient, when rejection is attempted, then it fails because the recipient already actioned the document"
+  SGN-UC03:
+    priority: P1
+    story: Last signer completion triggers the sealed final document
+    rules: [SGN-R09, SGN-R10]
+    acceptance:
+      - "Given all other recipients signed, when the last signer completes, then the envelope becomes COMPLETED with a signed PDF and certificate"
+  SGN-UC04:
+    priority: P2
+    story: Signer completes with enforced two-factor authentication
+    rules: [SGN-R06]
+    acceptance:
+      - "Given required 2FA and no validation proof, when the signer completes, then it is rejected as unauthorized"
+  SGN-UC05:
+    priority: P2
+    story: Retried completion request does not corrupt state
+    rules: [SGN-R04]
+    acceptance:
+      - "Given a completion request retried after success, when it arrives again, then it resolves without duplicating signatures"
+  SGN-UC06:
+    priority: P3
+    story: Signer dictates the next recipient
+    rules: [SGN-R11]
+    acceptance:
+      - "Given dictation enabled, when the signer completes providing a new email, then the next signer is created with that email"
+edge_cases:
+  - "Stale signing page submitting after the document was deleted yields NOT_FOUND instead of a 500 -> SGN-R03"
+  - "Rejection racing the final completion re-validates status inside the envelope lock -> SGN-R09"
+  - "Recipient rejecting after they already signed is impossible -> SGN-R08"

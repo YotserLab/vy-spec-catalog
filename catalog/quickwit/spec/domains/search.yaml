@@ -1,0 +1,70 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: search
+prefix: SRC
+summary: "Distributed search: root-leaf query execution, query language and filters, sorting semantics, aggregations, pagination and the scroll API."
+patterns: [mediator, cache]
+pattern_details:
+  mediator:
+    roles:
+      mediator: root search node
+      colleagues: [leaf nodes, search job placer, collectors]
+    evidence: ["quickwit-search/src/root.rs", "quickwit-search/src/leaf.rs", "quickwit-search/src/invoker.rs", "quickwit-search/src/collector.rs", "quickwit-search/src/search_job_placer.rs"]
+    note: "root parses the query and fans out to leaves, merging partial results"
+  cache:
+    roles:
+      cache: leaf cache / storage cache layer
+      source: leaf search responses and split footers
+    evidence: ["quickwit-search/src/leaf_cache.rs", "quickwit-search/src/storage_cache_layer_tests.rs", "quickwit-storage/src/split_cache/"]
+    note: "leaf responses and split metadata are cached with retention scoring"
+entities:                   # Entity: [fields]
+  SearchRequest: [query, index_ids, start_timestamp, end_timestamp, start_offset, max_hits, sort_by, aggs]
+  SearchResponse: [hits, num_hits, elapsed_time_micros]
+  ScrollContext: [ulid, split_metadatas, partial_doc_cache, start_offset]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  ScrollContext: "created -> paged -> expired"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  search_client: [search_index, scroll_search, aggregate]
+rules:
+  SRC-R01: Search follows a root-leaf pattern where root nodes parse the query, fan out to leaf nodes that search their assigned splits in parallel, and merge partial results at the root.
+  SRC-R02: Queries support a Lucene-like query language over fields, plus start_timestamp/end_timestamp filters in seconds that enable split-level time pruning.
+  SRC-R03: max_hits defaults to 20 and start_offset skips leading hits; each leaf returns its top start_offset+max_hits documents so the root can merge correctly.
+  SRC-R04: 'Multi-index search accepts comma-separated index IDs or glob patterns matching the regex ^[a-zA-Z*][a-zA-Z0-9-_.\*]{0,254}$ without consecutive asterisks.'
+  SRC-R05: "sort_by accepts one or two fast fields or BM25 _score; sorting is descending by default and a leading hyphen reverses it."
+  SRC-R06: Documents missing a sort field always sort after documents that have one, regardless of ascending or descending order.
+  SRC-R07: Equal-sort documents are tie-broken by GlobalDocId composed of SplitId, SegmentId and DocId in the same direction as the first sort field.
+  SRC-R08: Without sort_by, results come back in descending GlobalDocId order, effectively showing the most recently created splits first.
+  SRC-R09: Aggregation requests in the aggs parameter compute metrics over matching documents and are merged across leaves like hits.
+  SRC-R10: "The scroll API returns a _scroll id encoding a ULID, start offset, page size and search_after key; contexts are replicated on up to 2 servers via rendezvous hashing."
+  SRC-R11: Scroll results are consistent with the index state at the original request because the context pins the split list, and the scroll lifetime is capped at 30 minutes without extension.
+  SRC-R12: A scroll page is served from a cached batch of partial hit addresses when available, otherwise a new leaf search runs using search_after.
+  SRC-R13: Leaf nodes cache split data on local disk to avoid re-downloading splits across queries.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  SRC-UC01:
+    priority: P1
+    story: Client searches an index with a query and gets ranked hits
+    rules: [SRC-R01, SRC-R02, SRC-R03, SRC-R05]
+    acceptance:
+      - "Given an index with published splits, when a field query runs, then matching docs return ordered by score or requested sort"
+      - "Given max_hits 20 default, when a query matches more docs, then only the top 20 are returned with num_hits reporting the total"
+      - "Given start_timestamp and end_timestamp, when set, then only splits overlapping the range are searched"
+  SRC-UC02:
+    priority: P1
+    story: Client pages deep into results with the scroll API
+    rules: [SRC-R10, SRC-R11, SRC-R12]
+    acceptance:
+      - "Given a search with scroll enabled, when _scroll id is posted repeatedly, then successive pages return without re-running the full query each time"
+      - "Given 30 minutes elapsed, when another scroll call arrives, then the context is expired and the call fails"
+      - "Given a partial-doc cache miss, when a page is requested, then leaves run a search_after query for that page"
+  SRC-UC03:
+    priority: P2
+    story: Client sorts and aggregates across fast fields
+    rules: [SRC-R05, SRC-R06, SRC-R07, SRC-R09]
+    acceptance:
+      - "Given sort_by=-timestamp, when results return, then newest documents come first with missing values last"
+      - "Given two docs equal on the sort field, when ordered, then GlobalDocId breaks the tie deterministically"
+      - "Given an aggs request, when the query completes, then aggregation buckets are merged across all leaves"
+edge_cases:
+  - "Scroll has no way to re-emit a lost page after a network error; the next call returns the following page -> SRC-R11"
+  - "Deleting servers within the 30-minute scroll window can break in-flight scrolls because contexts rely on replication without repair -> SRC-R10"
+  - "Exact hit counts disable split-pruning optimizations for sorted queries; lower-bound counts would be needed to exploit them -> SRC-R08"

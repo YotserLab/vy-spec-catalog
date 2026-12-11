@@ -1,0 +1,68 @@
+domain: traces
+prefix: TRC
+summary: "Trace and span ingestion (OTLP and REST), span attributes, session grouping, search and deletion."
+patterns: [ports-and-adapters, cache]
+pattern_details:
+  ports-and-adapters:
+    roles:
+      core: Trace/Span persistence
+      adapters: [OTLP gRPC decoder, REST spans router]
+      target: Span/Trace tables
+    evidence: ["src/phoenix/server/grpc_server.py", "src/phoenix/trace/otel.py", "src/phoenix/server/api/routers/v1/spans.py"]
+    note: "OTLP protobuf spans and REST JSON payloads are decoded by separate adapters into the same span model"
+  cache:
+    roles:
+      cache: span/trace search caches
+      source: ingestion writes
+      key: project-scoped queries
+    evidence: ["src/phoenix/db/trace_aggregates.py", "src/phoenix/db/session_aggregates.py"]
+    note: "trace and session aggregates precompute rollups for search and stats reads"
+entities:
+  Trace: [id, trace_id, project_rowid, project_session_rowid, start_time, end_time, latency_ms]
+  Span: [id, span_id, trace_rowid, parent_id, name, span_kind, start_time, end_time, attributes, events, status_code, status_message, token counts]
+  ProjectSession: [id, session_id, project_id, start_time, end_time]
+  SpanCost: [id, span_rowid, trace_rowid, model_id, total_cost, total_tokens]
+states:
+  Trace: "ingested -> searchable -> deleted by retention or API"
+  ProjectSession: "created -> aggregated -> deleted (cascades to traces)"
+permissions:
+  instrumented_app: [export OTLP spans and traces]
+  api_client: [query spans/traces, create spans via REST, delete spans/traces]
+  viewer: [search and inspect traces, spans and sessions]
+  member: [annotate and delete traces within permissions]
+  system: [run retention deletion jobs]
+rules:
+  TRC-R01: "Traces are unique by trace_id and belong to a project; a trace derives from its spans' time range and links to a project session when session attributes are present."
+  TRC-R02: "Spans carry span_id unique per database (conflicts ignored on SQLite), parent_id, name, span_kind, start/end times, attributes dict, events list and status_code restricted to OK, ERROR or UNSET."
+  TRC-R03: "OTLP spans are accepted at the telemetry endpoint and normalized into Phoenix span attributes; REST endpoints also accept span creation directly."
+  TRC-R04: "Session identity comes from span attributes (session.id); ProjectSession rows are unique by session_id per deployment and group that session's traces."
+  TRC-R05: "LLM-relevant attributes include model name, token counts (prompt/completion), input/output values with mime types, user id, metadata and retrieval documents; cumulative token counts roll up to the trace."
+  TRC-R06: "Span kinds follow OpenInference conventions (LLM, TOOL, RETRIEVER, EMBEDDING, AGENT, CHAIN) inferred from OTLP attributes during conversion."
+  TRC-R07: "Span search supports filters on attributes, time range, status and sort fields with cursor-based pagination; a deprecated unpaginated list endpoint remains for compatibility."
+  TRC-R08: "Deleting a span or trace removes it and cascades to its annotations, costs and experiment run links; session deletion cascades to its traces."
+  TRC-R09: "SpanCost rows are computed per span from the generative model registry and token prices, storing prompt/completion cost and token detail rows."
+use_cases:
+  TRC-UC01:
+    priority: P1
+    story: Instrumented app exports an OTLP trace
+    rules: [TRC-R01, TRC-R02, TRC-R03, TRC-R06]
+    acceptance:
+      - "Given OTLP spans with session.id, when exported, then a trace and project session are created and searchable"
+      - "Given duplicate span_id on re-export, when inserted on SQLite, then the conflict is ignored"
+  TRC-UC02:
+    priority: P1
+    story: User searches spans by attribute filter
+    rules: [TRC-R05, TRC-R07]
+    acceptance:
+      - "Given spans with user.id attribute, when filtered by that user, then matching spans are returned with a next cursor"
+  TRC-UC03:
+    priority: P2
+    story: Costs are computed for LLM spans
+    rules: [TRC-R09]
+    acceptance:
+      - "Given a span with model name and token counts, when costs are computed, then SpanCost rows record prompt and completion cost"
+edge_cases:
+  - "Span without parent -> TRC-R02"
+  - "Session deleted -> TRC-R08"
+  - "Duplicate span export -> TRC-R02"
+  - "Unknown model for pricing -> TRC-R09"

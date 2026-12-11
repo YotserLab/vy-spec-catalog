@@ -1,0 +1,79 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: photos
+prefix: PHO
+summary: Photo indexing lifecycle - media type detection, capture date, quality score, labels and soft deletion.
+patterns: [soft-delete]
+pattern_details:
+  soft-delete:
+    roles:
+      entity: Photo
+      flag: DeletedAt
+      marker: PhotoQuality = -1 for unindexed
+    evidence: ["internal/entity/photo.go"]
+    note: "photos carry DeletedAt and PhotoQuality; trashing sets deleted_at and quality -1 instead of removing the row"
+entities:                   # Entity: [fields]
+  Photo: [uid, uuid, takenAt, takenSrc, photoType, typeSrc, title, titleSrc, caption, favorite, private, scan, stack, placeId, cellId, country, year, month, day, quality, faces, indexedAt, checkedAt, deletedAt]
+  File: [uid, photoUid, fileName, fileType, fileRoot, fileSidecar, fileMissing, fileHash, fileSize]
+  Details: [cameraId, lensId, iso, exposure, focalLength, resolution, duration]
+  Duplicate: [fileName, fileRoot, fileHash, fileSize, modTime]
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Photo: "new (IndexedAt null) -> indexed ; indexed -> reindexed ; indexed -> deleted"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  owner: [index, edit, delete, favorite, set_private]
+  user: [index_own_scope, view_shared, edit_own]
+  guest: [view_shared]
+  api_client: [read, upload, write_scoped]
+rules:
+  PHO-R01: Each Photo links to one or more File records; FileRoot "/" holds originals, "sidecar" generated derivatives, "import" the import folder and "samples" bundled samples.
+  PHO-R02: PhotoType is a main media type (image, video, RAW); SetMediaType only upgrades to a type with higher source priority and records the winning source in TypeSrc.
+  PHO-R03: TakenAt is resolved from trusted EXIF or filename metadata first, then file modification time, then estimation; TakenSrc records which source won.
+  PHO-R04: PhotoQuality is a heuristic review score - favorite adds 3, trusted capture date or location adds 1, pre-2008 or high-resolution adds 1, non-screenshot adds 1 - and is recomputed on every index.
+  PHO-R05: IndexedAt is set once when indexing completes and is never reset; CheckedAt is refreshed on re-checks without touching IndexedAt.
+  PHO-R06: Deleting a photo sets DeletedAt (soft delete) so it disappears from queries; purge removes the index entry and remaining sidecar files.
+  PHO-R07: Exact duplicates are recorded in the duplicates table keyed by file name, root, content hash, size and mod time; re-indexing skips files already known.
+  PHO-R08: Burst or related shots can be grouped via PhotoStack; the stacked representative is the best-quality non-sidecar original.
+  PHO-R09: Vision labels are generated only when the photo has no model-generated labels or regeneration is forced; labels with zero probability or deleted labels are skipped.
+  PHO-R10: "Favorite, Private and Scan flags alter visibility and processing: private photos are hidden from shared and public views, scan marks documents for OCR-style review."
+  PHO-R11: Vision tasks (labels, faces, NSFW detection, captions) are scheduled through config filters; captions are generated only when ShouldGenerateCaption passes.
+  PHO-R12: Folder albums are auto-created per subdirectory of originals; re-indexing repairs stale collision titles while preserving user-custom titles.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  PHO-UC01:
+    priority: P1
+    story: Indexer scans originals folder and creates photo entries
+    rules: [PHO-R01, PHO-R03, PHO-R05]
+    acceptance:
+      - "Given a JPEG in originals/subdir with EXIF date, when indexed, then a Photo exists with TakenAt from EXIF and IndexedAt set"
+      - "Given the same file re-indexed, when it is checked again, then CheckedAt updates but IndexedAt stays unchanged"
+  PHO-UC02:
+    priority: P1
+    story: Indexer detects media type and quality
+    rules: [PHO-R02, PHO-R04]
+    acceptance:
+      - "Given a RAW file, when indexed, then PhotoType becomes raw and a JPEG sidecar derivative is generated"
+      - "Given a favorite high-res photo, when quality is recomputed, then PhotoQuality reflects the heuristic score"
+  PHO-UC03:
+    priority: P1
+    story: User deletes a photo from the library
+    rules: [PHO-R06]
+    acceptance:
+      - "Given an indexed photo, when the user deletes it, then DeletedAt is set and it no longer appears in listings"
+      - "Given a purged photo, when cleanup runs, then its index entry and sidecar files are removed"
+  PHO-UC04:
+    priority: P2
+    story: Indexer generates AI labels for new photos
+    rules: [PHO-R09, PHO-R11]
+    acceptance:
+      - "Given a photo with no labels, when vision runs, then classify labels are attached"
+      - "Given a photo already having model labels and no force flag, when vision runs, then labels are not regenerated"
+  PHO-UC05:
+    priority: P2
+    story: Re-import of the same file is deduplicated
+    rules: [PHO-R07]
+    acceptance:
+      - "Given a file already indexed with the same hash, when it is imported again, then it is recorded as duplicate and skipped"
+edge_cases:                 # "situation -> PHO-R01" (each one points to a rule)
+  - "RAW file whose embedded preview outranks the converted JPEG -> PHO-R02"
+  - "Photo with only manual labels still eligible for vision regeneration -> PHO-R09"
+  - "Stacked burst where best frame is a sidecar -> PHO-R08"
+  - "Private photo requested through a shared album link -> PHO-R10"

@@ -1,0 +1,141 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:                      # layer: choice (only what is decided)
+  language: "Python (Airflow 3.x core in airflow-core)"
+  backend: "separate scheduler, API server, dag processor, triggerer and worker components"
+  database: "SQLAlchemy metadata DB on PostgreSQL or MySQL; SQLite for local development"
+  execution: "executor abstraction; CeleryExecutor over a Redis or RabbitMQ broker, or the local executor"
+  security: "FAB-based RBAC plus short-lived per-task-instance JWTs (NF03)"
+  config: "connections, variables and secrets resolved through ordered secret backends at render time"
+decisions:                  # D01: "decision (why)" string, or dict (spec_version 2):
+  D01:
+    decision: "Dag files are parsed in dedicated Dag processor processes that publish serialized Dag documents"
+    because: "NF04 keeps arbitrary user code out of the scheduler loop so a bad Dag cannot stall scheduling"
+    rejected: "parsing Dag files inside the scheduler process"
+    accepted_loss: "scheduling sees Dags only after the processor publishes them; parse latency adds lag"
+    revisit_when: "processor throughput becomes the scheduling bottleneck at very large Dag counts"
+  D02:
+    decision: "Split the system into scheduler, API server, dag processor, triggerer and worker components"
+    because: "NF03 and NF04 require workers and the triggerer to reach the API with scoped JWTs instead of the metadata database"
+    rejected: "a single monolithic process holding all roles"
+    accepted_loss: "more moving parts and JWT plumbing between every component"
+    revisit_when: "small single-node deployments need a bundled mode"
+  D03:
+    decision: "Schedulers coordinate through row locking on the metadata database"
+    because: "SCH-R10 prevents two schedulers from scheduling the same task instance without a dedicated coordination service"
+    rejected: "a separate leader-election or locking service"
+    accepted_loss: "the metadata DB is the coordination point and a scaling ceiling"
+    revisit_when: "multi-scheduler scale-out makes DB row-lock contention measurable"
+  D04:
+    decision: "Bound concurrency with pools, max_active_runs, max_active_tasks and the scheduler parallelism setting"
+    because: "NF01 caps running task instances so workers and downstream systems are not flooded"
+    rejected: "unbounded task execution"
+    accepted_loss: "tasks wait in scheduled state when slots are exhausted"
+    revisit_when: "queue wait times exceed task durations in production workloads"
+data_model:                 # Entity (from domains): {fields: [...], relations: [{to, kind, via}]}
+  Connection:
+    fields: [conn_id, conn_type, host, schema, login, password, port, extra]
+  Variable:
+    fields: [key, val, description]
+  SecretBackend:
+    fields: [name, backend_type, priority]
+  DagModel:
+    fields: [dag_id, fileloc, schedule_timetable, is_paused, is_active, max_active_tasks, max_active_runs, description]
+    relations:
+    - {to: SerializedDag, kind: one-to-one, via: dag_id}
+    - {to: DagRun, kind: one-to-many, via: dag_id}
+  DagRun:
+    fields: [dag_id, run_id, run_type, state, logical_date, data_interval_start, data_interval_end, start_date, end_date]
+    relations:
+    - {to: DagModel, kind: many-to-one, via: dag_id}
+    - {to: TaskInstance, kind: one-to-many, via: run_id}
+  SerializedDag:
+    fields: [dag_id, dag_hash, data, created_at]
+    relations:
+    - {to: DagModel, kind: many-to-one, via: dag_id}
+  SchedulerJob:
+    fields: [job_id, hostname, latest_heartbeat, state]
+  ExecutorQueue:
+    fields: [executor_name, queued_count, running_count]
+  DagFileProcessor:
+    fields: [fileloc, last_processed, bundle_name, bundle_version]
+  User:
+    fields: [username, email, is_active, roles]
+    relations:
+    - {to: Role, kind: many-to-many, via: roles}
+  Role:
+    fields: [name, permissions]
+    relations:
+    - {to: Permission, kind: many-to-many, via: permissions}
+  Permission:
+    fields: [resource, action]
+  Team:
+    fields: [name, users]
+    relations:
+    - {to: User, kind: many-to-many, via: users}
+  Token:
+    fields: [subject, dag_id, task_id, run_id, expiry]
+    relations:
+    - {to: User, kind: many-to-one, via: subject}
+    - {to: TaskInstance, kind: many-to-one, via: run_id}
+  TaskInstance:
+    fields: [dag_id, task_id, run_id, map_index, try_number, state, pool, queue, priority_weight, max_tries, retry_delay, start_date, end_date, hostname, next_method, next_kwargs]
+    relations:
+    - {to: DagRun, kind: many-to-one, via: run_id}
+    - {to: Pool, kind: many-to-one, via: pool}
+    - {to: XCom, kind: one-to-many, via: run_id}
+  Pool:
+    fields: [name, slots, include_deferred, description]
+  XCom:
+    fields: [dag_id, task_id, run_id, key, value]
+    relations:
+    - {to: TaskInstance, kind: many-to-one, via: run_id}
+contracts:                  # "name": "text -> RULE" or dict {kind, producer, consumers, ...}
+  dag_file_processing:
+    kind: queue
+    producer: scheduler
+    consumers: [dags]
+    idempotency: "each fileloc is parsed once per change; identical Dag content produces the same serialized document"
+    on_failure: "a Dag file that raises produces an import error record and leaves the previous serialized Dag untouched"
+    rules: [SCH-R03, DAG-R10, DAG-R14]
+  dag_run_scheduling:
+    kind: queue
+    producer: dags
+    consumers: [scheduler]
+    idempotency: "the timetable plus run_id uniqueness make run creation idempotent per schedule tick"
+    on_failure: "paused or over-limit Dags defer run creation; nothing is lost, the next iteration retries"
+    rules: [DAG-R02, DAG-R04, DAG-R06, DAG-R07, SCH-R01, SCH-R05]
+  task_dispatch:
+    kind: queue
+    producer: scheduler
+    consumers: [tasks]
+    idempotency: "row locking on the metastore prevents two schedulers dispatching the same task instance"
+    on_failure: "a task instance whose heartbeat exceeds the timeout is marked failed and rescheduled"
+    rules: [SCH-R04, SCH-R06, SCH-R10, TSK-R05, TSK-R15]
+  deferred_task_resume:
+    kind: event
+    producer: tasks
+    consumers: [scheduler]
+    idempotency: "a deferred instance resumes once when its trigger fires or reports a terminal event"
+    on_failure: "a missed trigger leaves the instance deferred until the triggerer reports again; it never runs twice"
+    rules: [TSK-R13, TSK-R14, SCH-R09]
+  secret_and_variable_resolution:
+    kind: http
+    producer: connections
+    consumers: [tasks]
+    idempotency: "resolution is deterministic per key through the ordered backend chain at render time"
+    rules: [CON-R03, CON-R05, CON-R09, CON-R11]
+  jwt_scoped_execution:
+    kind: http
+    producer: security
+    consumers: [tasks, scheduler]
+    idempotency: "each task gets a fresh short-lived JWT scoped to its task instance; replayed tokens expire"
+    rules: [SEC-R05, SEC-R06, SEC-R08, SEC-R10]
+external:
+- "metadata database (PostgreSQL/MySQL) shared by all components"
+- "Celery broker (Redis or RabbitMQ) for the Celery executor"
+- "secrets backends such as environment variables, metastore or vault-style stores"
+- "external systems reached through connections (databases, APIs, cloud services)"
+structure:                   # main folders/files (optional)
+- "airflow-core/src/airflow: scheduler, API server, dag processor, triggerer, jobs"
+- "airflow-core/src/airflow/api: execution API and security"
+- "airflow-core/src/airflow/serialization: serialized Dag documents"

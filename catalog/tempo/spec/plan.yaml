@@ -1,0 +1,183 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Go modules under modules/ (distributor, blockbuilder, querier, frontend, generator, storage, overrides) run as an all-in-one binary or separate processes"
+  receivers: "embedded OpenTelemetry Collector receiver shim accepting OTLP gRPC/HTTP, Jaeger thrift/grpc and Zipkin (ING-R01)"
+  storage: "object storage backends local filesystem, S3, GCS, Azure and S3 Express holding Parquet blocks plus a per-tenant block index (STB-R03, STB-R05, STB-R09)"
+  wal: "local Parquet WAL on block-builder nodes for unflushed writeable blocks (STB-R01)"
+  transport: "Kafka between distributor and block-builders in microservices mode; in-process handoff in monolithic mode (ING-R08)"
+  query_engine: "TraceQL parser and parquet-based search executed by queriers, fanned out by the query-frontend (QRY-R02, QRY-R03, QRY-R06)"
+  metrics_output: "metrics-generator remote-writes derived Prometheus metrics to a configured endpoint (GEN-R05)"
+  deployment: "Helm charts under operations/helm and a single binary for all-in-one mode"
+  tenancy: "X-Scope-OrgID header propagated to every module; runtime overrides via the overrides module (TEN-R01, TEN-R03)"
+decisions:
+  D01:
+    decision: "Traces are buffered in per-tenant writeable blocks with a local WAL before being sealed into Parquet complete blocks on object storage"
+    because: "high-volume ingestion needs durable buffering and columnar storage that queries can scan without listing objects (STB-R01, STB-R02, STB-R03)"
+    rejected: "writing each trace directly to object storage or a relational database"
+    accepted_loss: "recent traces are only searchable after block flush; live traces need a separate store"
+    revisit_when: "live-trace latency or block flush cost becomes user-visible"
+  D02:
+    decision: "The distributor hashes trace IDs onto block-builder partitions, using Kafka as the transport in distributed deployments"
+    because: "partitioning spreads write load and isolates tenants per constraints.infra_allowed, and the constraints allow self-hosted Kafka for the distributor-to-block-builder hop (ING-R08, TEN-R05)"
+    rejected: "a single shared write queue for all tenants"
+    accepted_loss: "an extra broker dependency in distributed mode; monolithic mode avoids it entirely"
+    revisit_when: "Kafka operational cost outweighs partition isolation benefits"
+  D03:
+    decision: "Search and metrics queries fan out from a query-frontend to queriers that read Parquet blocks located via the per-tenant index"
+    because: "read limits and query budgets (NF03) need a single place to split and bound work, and the tenant index avoids full backend listings (STB-R05, QRY-R06, QRY-R09)"
+    rejected: "querying object storage directly from every client"
+    accepted_loss: "two read paths: blocks for history and the live store for recent traces"
+    revisit_when: "live-store and block data diverge beyond acceptable lag"
+  D04:
+    decision: "Per-tenant configuration is delivered as runtime override documents reloaded without restart, validated before activation"
+    because: "ingestion, read, compaction and generator limits differ per tenant and must change without redeploys (TEN-R03, TEN-R04, NF01)"
+    rejected: "restarting the cluster or editing static config per tenant"
+    accepted_loss: "invalid override documents are rejected wholesale; partial application is not supported"
+    revisit_when: "operators need per-field partial overrides"
+data_model:
+  PushRequest:
+    fields: [tenant_id, traces, protocol]
+    relations:
+    - {to: Trace, kind: one-to-many, via: traces}
+    - {to: Tenant, kind: many-to-one, via: tenant_id}
+  Trace:
+    fields: [trace_id, root_span, spans, tenant_id]
+    relations:
+    - {to: Span, kind: one-to-many, via: spans}
+    - {to: Tenant, kind: many-to-one, via: tenant_id}
+    - {to: WriteableBlock, kind: many-to-one, via: tenant_id}
+  Span:
+    fields: [span_id, trace_id, name, start_time, end_time, attributes, status]
+    relations:
+    - {to: Trace, kind: many-to-one, via: trace_id}
+  BlockBuilderRing:
+    fields: [partitions, replication_factor, healthy_count]
+    relations:
+    - {to: WriteableBlock, kind: one-to-many, via: partitions}
+  IngestionLimiter:
+    fields: [rate_limit_bytes, burst_size_bytes, max_traces]
+    relations:
+    - {to: Tenant, kind: many-to-one, via: tenant_id}
+  GeneratorInstance:
+    fields: [tenant_id, ring_member, active_series, active_entities]
+    relations:
+    - {to: Tenant, kind: many-to-one, via: tenant_id}
+    - {to: Processor, kind: one-to-many, via: tenant_id}
+  Processor:
+    fields: [processor_type, config, span_filter]
+    relations:
+    - {to: MetricSeries, kind: one-to-many, via: processor_type}
+    - {to: GeneratorInstance, kind: many-to-one, via: tenant_id}
+  MetricSeries:
+    fields: [name, labels, value, timestamp]
+    relations: []
+  RemoteWriteQueue:
+    fields: [endpoint, retry_state, queue_size]
+    relations:
+    - {to: Processor, kind: many-to-one, via: endpoint}
+  TraceQLQuery:
+    fields: [expression, start, end, mode, limit]
+    relations:
+    - {to: QueryFrontend, kind: many-to-one, via: mode}
+    - {to: Tenant, kind: many-to-one, via: tenant_id}
+  QueryFrontend:
+    fields: [shards, cache, query_budget]
+    relations:
+    - {to: Querier, kind: one-to-many, via: shards}
+    - {to: TraceQLQuery, kind: one-to-many, via: id}
+  Querier:
+    fields: [block_fetchers, parquet_engine]
+    relations:
+    - {to: CompleteBlock, kind: many-to-one, via: block_fetchers}
+    - {to: LiveTraceStore, kind: one-to-one, via: id}
+  LiveTraceStore:
+    fields: [recent_traces, tenant_scope]
+    relations:
+    - {to: Trace, kind: one-to-many, via: recent_traces}
+    - {to: Tenant, kind: many-to-one, via: tenant_scope}
+  SearchAttributes:
+    fields: [name, type, scope]
+    relations:
+    - {to: Tenant, kind: many-to-one, via: scope}
+  WriteableBlock:
+    fields: [tenant_id, trace_count, wal_position, encoding]
+    relations:
+    - {to: Tenant, kind: many-to-one, via: tenant_id}
+    - {to: CompleteBlock, kind: one-to-one, via: wal_position}
+    - {to: CompactionJob, kind: many-to-many, via: tenant_id}
+  CompleteBlock:
+    fields: [block_id, tenant_id, start_time, end_time, size_bytes, parquet_objects, meta]
+    relations:
+    - {to: Tenant, kind: many-to-one, via: tenant_id}
+    - {to: BlockBackend, kind: many-to-one, via: block_id}
+    - {to: CompactionJob, kind: many-to-many, via: block_ids}
+  BlockBackend:
+    fields: [backend_type, tenant_index, layout_version]
+    relations:
+    - {to: Tenant, kind: one-to-many, via: tenant_index}
+    - {to: CompleteBlock, kind: one-to-many, via: id}
+  CompactionJob:
+    fields: [tenant_id, block_ids, window]
+    relations:
+    - {to: CompleteBlock, kind: many-to-one, via: block_ids}
+    - {to: Tenant, kind: many-to-one, via: tenant_id}
+  RetentionPolicy:
+    fields: [tenant_id, block_retention, compaction_window]
+    relations:
+    - {to: Tenant, kind: one-to-one, via: tenant_id}
+    - {to: CompleteBlock, kind: one-to-many, via: tenant_id}
+  Tenant:
+    fields: [tenant_id, active_traces, overrides]
+    relations:
+    - {to: TenantOverrides, kind: one-to-one, via: overrides}
+    - {to: FederatedQuery, kind: one-to-many, via: tenant_list}
+  TenantOverrides:
+    fields: [ingestion, read, compaction, metrics_generator, search_attributes, source]
+    relations:
+    - {to: Tenant, kind: many-to-one, via: tenant_id}
+  FederatedQuery:
+    fields: [requesting_tenant, tenant_list]
+    relations:
+    - {to: Tenant, kind: many-to-many, via: tenant_list}
+contracts:
+  trace_ingestion:
+    kind: http
+    producer: otel_collectors
+    consumers: [ingestion]
+    idempotency: "pushes are retried by collectors; distributor deduplicates by trace ID on re-shard (ING-R09)"
+    rules: [ING-R01, ING-R02, ING-R04, ING-R05, ING-R08, ING-R09, ING-R10, TEN-R01]
+  distributor_to_blockbuilder:
+    kind: queue
+    producer: ingestion
+    consumers: [storage]
+    idempotency: "traces carry stable trace IDs and are re-sharded idempotently by hash (ING-R08)"
+    on_failure: "write failures surface as retryable errors to the producer and the WAL replays unflushed traces after restart (ING-R09, STB-R01)"
+    rules: [ING-R08, ING-R09, STB-R01]
+  block_lifecycle:
+    kind: job
+    producer: storage
+    consumers: [object_storage]
+    idempotency: "blocks are immutable once sealed; re-upload of the same block_id is a no-op (STB-R02, STB-R03)"
+    on_failure: "failed uploads keep the writeable block in WAL and retry on the next flush window (STB-R01, STB-R02)"
+    rules: [STB-R01, STB-R02, STB-R03, STB-R04, STB-R05]
+  traceql_queries:
+    kind: http
+    producer: trace_consumers
+    consumers: [querying]
+    idempotency: "search and metrics queries are read-only and safe to retry; results are bounded by read limits (QRY-R02, QRY-R09)"
+    rules: [QRY-R01, QRY-R02, QRY-R03, QRY-R06, QRY-R08, QRY-R10, TEN-R02]
+  derived_metrics:
+    kind: event
+    producer: metrics-generator
+    consumers: [prometheus_remote_write]
+    idempotency: "series carry name+labels+timestamp so remote-write retries are idempotent (GEN-R05)"
+    on_failure: "failed remote-writes stay in the retry queue with exponential backoff until the endpoint recovers (GEN-R05)"
+    rules: [GEN-R01, GEN-R04, GEN-R05, GEN-R07]
+  tenant_overrides:
+    kind: http
+    producer: operators
+    consumers: [tenancy]
+    idempotency: "override documents are validated atomically; identical reloads are no-ops (TEN-R04)"
+    rules: [TEN-R03, TEN-R04, TEN-R06, TEN-R07]
+external: [otel_collectors, trace_consumers, object_storage, prometheus_remote_write, operators]
+structure: "Go modules layout: cmd/tempo entrypoint, modules/{distributor,blockbuilder,querier,frontend,generator,storage,overrides,livestore}, tempodb for block encoding, operations/helm for deployment"

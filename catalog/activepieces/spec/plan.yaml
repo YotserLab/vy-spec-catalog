@@ -1,0 +1,87 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "TypeScript Fastify server (packages/server/api) exposing REST + Socket.IO endpoints"
+  engine: "Deno-based flow engine (packages/server/engine) executing piece actions inside an isolate"
+  queue: "BullMQ on Redis for run dispatch, retries and scheduled triggers"
+  database: "PostgreSQL (pgvector image) via TypeORM for flows, runs, pieces and waitpoints"
+  workers: "AP_CONTAINER_TYPE=WORKER processes pulling jobs from the same Redis queues"
+  frontend: "React web app (packages/web) for flow editing, run inspection and approvals"
+  pieces: "installable piece packages fetched from the community piece registry"
+decisions:
+  D01:
+    decision: "Publish flows as immutable FlowVersion snapshots; draft edits clone a new draft away from the locked published version"
+    because: "FLW rules require published runs to keep executing the exact version they started on while drafts keep evolving"
+    rejected: "single mutable flow document edited in place"
+    accepted_loss: "version proliferation needs retention and clone-on-write bookkeeping"
+    revisit_when: "flow definitions grow large enough that cloning costs matter"
+  D02:
+    decision: "Execute runs asynchronously through BullMQ queues on Redis with worker replicas"
+    because: "RUN rules require queueing, retries, cancellation and parent-child dispatch across horizontally scaled workers"
+    rejected: "synchronous in-request execution of flows"
+    accepted_loss: "Redis becomes a hard runtime dependency and queue depth must be monitored"
+    revisit_when: "a deployment cannot tolerate the Redis dependency"
+  D03:
+    decision: "Model human pauses as Waitpoint rows with resume dates and signals instead of blocking worker threads"
+    because: "NF04 and APR rules require deadline recovery via DB indexes over pending deadlines, independent of worker memory"
+    rejected: "long-lived in-memory suspensions inside the engine"
+    accepted_loss: "resume latency depends on the sweeper interval"
+    revisit_when: "sub-second resume latency becomes a requirement"
+  D04:
+    decision: "Run untrusted piece code inside a Deno isolate sandbox provided by the engine"
+    because: "pieces are third-party installable packages; the isolate confines their filesystem and network access"
+    rejected: "executing pieces in the API process with full privileges"
+    accepted_loss: "piece code is limited to the isolate's Deno APIs and permissions model"
+    revisit_when: "a piece needs capabilities the isolate cannot grant"
+data_model:
+  Flow: {fields: [id, projectId, folderId, status, externalId, publishedVersionId, metadata, operationStatus, timeSavedPerRun, ownerId, templateId, createdBy, workerGroupId], relations: [{to: Folder, kind: many-to-one, via: folderId}, {to: FlowVersion, kind: many-to-one, via: publishedVersionId}]}
+  FlowVersion: {fields: [id, flowId, displayName, schemaVersion, trigger, connectionIds, agentIds, updatedBy, valid, state, backupFiles, notes], relations: [{to: Flow, kind: many-to-one, via: flowId}]}
+  Folder: {fields: [id, projectId, displayName]}
+  PieceMetadata: {fields: [id, name, authors, displayName, logoUrl, projectUsage, description, platformId, version, minimumSupportedRelease, maximumSupportedRelease, auth, actions, triggers, pieceType, categories, deprecated, packageType, archiveId, i18n]}
+  PiecePackage: {fields: [packageType, pieceType, pieceName, pieceVersion, archiveId, platformId]}
+  FlowRun: {fields: [id, projectId, flowId, flowVersionId, environment, logsFileId, parentRunId, parentWaitpointId, dispatchIndex, failParentOnFailure, status, tags, startTime, finishTime, timeline, failedStep, archivedAt, stepNameToTest, stepsCount, triggeredBy], relations: [{to: Flow, kind: many-to-one, via: flowId}, {to: FlowVersion, kind: many-to-one, via: flowVersionId}, {to: FlowRun, kind: many-to-one, via: parentRunId}, {to: Waitpoint, kind: many-to-one, via: parentWaitpointId}]}
+  StepOutput: {fields: [stepName, status, input, output, errorMessage, durationMs]}
+  Waitpoint: {fields: [id, flowRunId, projectId, type, version, status, stepName, resumeDateTime, responseToSend, workerHandlerId, httpRequestId, resumePayload, sealed, policy, deadLetteredAt], relations: [{to: FlowRun, kind: many-to-one, via: flowRunId}]}
+  WaitpointSignal: {fields: [id, waitpointId, projectId, status, refId, sequence, label, result], relations: [{to: Waitpoint, kind: many-to-one, via: waitpointId}]}
+  FormResponse: {fields: [id, title, props, projectId, version]}
+  ChatUIResponse: {fields: [id, title, props, projectId, platformLogoUrl, platformName]}
+contracts:
+  flow_publish:
+    kind: http
+    producer: flows
+    consumers: [pieces, runs]
+    rules: [FLW-R05, FLW-R06, FLW-R07, FLW-R08, FLW-R09, FLW-R10, PCE-R02, RUN-R01]
+  run_enqueue:
+    kind: queue
+    producer: flows
+    consumers: [runs]
+    idempotency: "run ids are unique per dispatch; retried enqueues dedupe by run id"
+    on_failure: "failed enqueue leaves the flow run in a retryable failed state surfaced in the run list"
+    rules: [RUN-R02, RUN-R03, RUN-R04, RUN-R05, RUN-R06, RUN-R07]
+  waitpoint_signal:
+    kind: http
+    producer: approvals
+    consumers: [runs, flows]
+    rules: [APR-R01, APR-R02, APR-R03, APR-R04, APR-R05, APR-R06, APR-R07, APR-R08]
+  waitpoint_deadline_sweep:
+    kind: job
+    producer: approvals
+    consumers: [runs]
+    on_failure: "expired waitpoints are dead-lettered and the parent run fails or resumes per its policy"
+    rules: [APR-R09, APR-R10, APR-R11, APR-R12, RUN-R08, RUN-R09]
+  piece_install:
+    kind: http
+    producer: pieces
+    consumers: [flows, runs]
+    rules: [PCE-R01, PCE-R03, PCE-R04, PCE-R05, PCE-R06, PCE-R07, PCE-R08, PCE-R09, PCE-R10, FLW-R11, FLW-R12]
+external:
+  - "PostgreSQL database"
+  - "Redis broker and lock store"
+  - "community piece registry (npm-hosted piece packages)"
+  - "external webhook, form and chat callers submitting waitpoint signals"
+  - "object storage for run logs"
+structure:
+  - "packages/server/api: Fastify REST + Socket.IO API"
+  - "packages/server/engine: Deno flow execution engine"
+  - "packages/server/worker + sandbox: job workers and piece sandbox"
+  - "packages/web: React frontend"
+  - "packages/pieces: community piece packages"

@@ -1,0 +1,101 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+domain: taskruns
+prefix: TRN
+summary: "TaskRun execution lifecycle: resolving the Task, binding workspaces and params, running one Pod with retries and timeout, and reporting status."
+patterns: [builder, state]
+pattern_details:
+  builder:
+    roles:
+      builder: pod.Builder
+      product: corev1.Pod
+      director: TaskRun reconciler
+    evidence: ["pkg/pod/pod.go", "pkg/reconciler/taskrun/taskrun.go"]
+    note: "pod.Builder assembles the run Pod from TaskRun + TaskSpec with optional Transformer funcs"
+  state:
+    roles:
+      context: TaskRun
+      states: [TaskRunStatus condition set (Succeeded, Failed, Running)]
+    evidence: ["pkg/apis/pipeline/v1/taskrun_types.go", "pkg/reconciler/taskrun/taskrun.go"]
+    note: "status conditions and retries drive re-execution until success or retry exhaustion"
+entities:
+  TaskRun:
+    - name
+    - namespace
+    - task_ref
+    - task_spec
+    - params
+    - workspaces
+    - retries
+    - timeout
+    - pod_template
+    - status
+  TaskRunStatus:
+    - conditions
+    - task_spec
+    - results
+    - steps
+    - sidecars
+    - child_references
+  WorkspaceBinding:
+    - name
+    - empty_dir
+    - persistent_volume_claim
+    - config_map
+    - secret
+    - projected
+    - csi
+states:
+  TaskRun: "absent -> pending -> running -> succeeded | failed | cancelled | timed_out"
+permissions:
+  pipeline_operator: [create, read, update, delete]
+  ci_automation: [create, read, update, delete]
+  pipeline_author: [read]
+  viewer: [read]
+rules:
+  TRN-R01: A TaskRun references its Task either by taskRef (name, optionally kind ClusterTask) or by an inline taskSpec; at most one of the two may be set.
+  TRN-R02: taskRef resolution fails the TaskRun with a resolution error when the named Task or ClusterTask does not exist or is forbidden by trusted-resources policy.
+  TRN-R03: Each TaskRun attempt runs in its own Pod whose name derives from the TaskRun name; the controller rewrites each step's entrypoint.
+  TRN-R04: retries declares how many additional attempts run after a failed attempt; the default is zero unless configured in config-defaults.
+  TRN-R05: timeout bounds each attempt; when unset it defaults to 60 minutes and expiry marks the attempt TaskRunTimeout.
+  TRN-R06: A TaskRun must bind every workspace declared by its Task to a volume source; unbound required workspaces fail validation.
+  TRN-R07: Workspace bindings support emptyDir, PersistentVolumeClaim, ConfigMap, Secret, projected volumes and CSI volumes.
+  TRN-R08: The Succeeded condition reports reasons including Started, Running, Succeeded, Failed, ToBeRetried, TaskRunCancelled, TaskRunTimeout, PodCreationFailed and validation/resolution failures.
+  TRN-R09: Setting spec.status to Cancelled requests cancellation; the controller deletes the backing Pod and marks the run cancelled.
+  TRN-R10: podTemplate customizes the TaskRun Pod with nodeSelector, tolerations, serviceAccountName, volumes and security settings.
+  TRN-R11: stepSpecs and sidecarSpecs (alpha) patch step and sidecar container fields at run time without editing the Task.
+  TRN-R12: status.taskSpec records the fully resolved Task spec and status.results records extracted results for downstream consumption.
+  TRN-R13: computeResources on the TaskRun override the Task's declared resource requests and limits.
+  TRN-R14: debug mode pauses step execution at breakpoints using a debug container and special commands.
+  TRN-R15: A TaskRun is namespaced; cluster-scoped access is only through ClusterTask references, and managedBy can delegate reconciliation to another controller.
+use_cases:
+  TRN-UC01:
+    priority: P1
+    story: Operator triggers a TaskRun from a Task with params and workspace bindings
+    rules: [TRN-R01, TRN-R03, TRN-R06, TRN-R08]
+    acceptance:
+      - "Given a Task requiring a git workspace, when the TaskRun binds it to a PVC, then a Pod starts and steps execute sequentially"
+      - "Given the Pod completes successfully, when status is read, then the Succeeded condition is true with reason Succeeded"
+  TRN-UC02:
+    priority: P1
+    story: Operator cancels a running TaskRun
+    rules: [TRN-R09, TRN-R08]
+    acceptance:
+      - "Given a running TaskRun, when spec.status is set to Cancelled, then the Pod is deleted and the condition reports TaskRunCancelled"
+  TRN-UC03:
+    priority: P2
+    story: Failed TaskRun is retried automatically
+    rules: [TRN-R04, TRN-R05, TRN-R08]
+    acceptance:
+      - "Given retries=2 and a failing step, when the first attempt fails, then up to two more attempts run before the run is marked Failed"
+  TRN-UC04:
+    priority: P3
+    story: Operator debugs a failing TaskRun interactively
+    rules: [TRN-R14]
+    acceptance:
+      - "Given debug enabled, when a step hits a breakpoint, then execution pauses until the operator continues or fails the step"
+edge_cases:
+  - "TaskRun sets both taskRef and taskSpec -> TRN-R01"
+  - "taskRef points to a missing Task -> TRN-R02"
+  - "Task declares a workspace the TaskRun does not bind -> TRN-R06"
+  - "Attempt exceeds timeout -> TRN-R05"
+  - "Result exceeds max-result-size -> TRN-R08"

@@ -1,0 +1,93 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: content
+prefix: CNT
+summary: Content store and snapshots - content-addressed blob ingest with digest verification, snapshot prepare/commit/view lifecycle, and image unpack into snapshots.
+patterns: [repository, value-object, proxy, strategy]
+pattern_details:
+  repository:
+    roles:
+      store: content.Store
+      metadata: metadata content store
+    evidence: ["core/content/content.go", "core/metadata/content.go", "plugins/services/content/"]
+    note: "content blobs indexed by digest in the bolt metadata store behind the content.Store interface"
+  value-object:
+    roles:
+      digest: digest.Digest
+    evidence: ["vendor/github.com/opencontainers/go-digest/digest.go", "core/content/content.go", "api/types/descriptor.pb.go"]
+    note: "digests are validated content addresses used as keys across content, images and transfers"
+  proxy:
+    roles:
+      proxy: core/content/proxy content store
+      real: remotes Fetcher/Ingester
+    evidence: ["core/content/proxy/", "core/remotes/resolver.go"]
+    note: "remote fetches are proxied through a local content store that verifies digests on ingest"
+  strategy:
+    roles:
+      context: images.HandlerFunc
+      strategy: remotes.Fetcher
+      impls: [dockerFetcher]
+    evidence: ["core/remotes/resolver.go", "core/remotes/docker/fetcher.go", "core/remotes/handlers.go"]
+    note: "registry fetchers implement remotes.Fetcher; dockerFetcher is the OCI registry implementation"
+entities:
+  ContentBlob:
+  - digest
+  - size
+  - media_type
+  - ref_count
+  IngestRef:
+  - ref
+  - expected_digest
+  - expected_size
+  - status
+  Snapshot:
+  - key
+  - kind
+  - parent
+  - labels
+  - mounts
+states:
+  IngestRef: active -> committed | aborted
+  Snapshot: active -> committed -> removed
+permissions:
+  client_application: [ingest_content, read_content, prepare_snapshot, commit_snapshot, mount_snapshot]
+  daemon_operator: [configure_snapshotter]
+rules:
+  CNT-R01: Content is stored by digest (sha256 by default); identical blobs are stored once and shared across namespaces.
+  CNT-R02: Ingest requires a unique ref; the client streams bytes and the daemon verifies size and digest before commit.
+  CNT-R03: Committing an ingest whose bytes do not match the expected digest or size fails and the ingest ref is abandoned.
+  CNT-R04: Readers can fetch content by digest with offset/reader support for ranged reads; missing digests return not-found.
+  CNT-R05: Snapshots have kinds - active (mutable, writable layer), committed (read-only layer), and view (combined mount of committed layers plus optional active layer).
+  CNT-R06: A committed snapshot records its parent and chain of lower snapshots; removal of a snapshot with dependents is rejected unless forced per plugin semantics.
+  CNT-R07: Preparing an active snapshot from a parent returns mounts the caller uses as the container rootfs upper layer.
+  CNT-R08: Committing an active snapshot produces a committed snapshot capturing its filesystem diff; the active snapshot is removed on commit.
+  CNT-R09: Unpacking an image applies each layer blob onto successive committed snapshots using the configured snapshotter; skipped layers produce the same result as unpacked ones.
+  CNT-R10: The default snapshotter is overlayfs; alternative snapshotters (native, btrfs, zfs, devmapper, fuse-overlayfs, stargz, nydus) are selected per operation or namespace default.
+  CNT-R11: Snapshotter mounts may return multiple mount entries including bind mounts for subdirectories inside the container rootfs.
+  CNT-R12: Content and snapshots are garbage-collected only when unreferenced; leases and GC labels protect in-use resources (see leases domain).
+use_cases:
+  CNT-UC01:
+    priority: P1
+    story: Client pulls image content into the content store
+    rules: [CNT-R01, CNT-R02, CNT-R03]
+    acceptance:
+    - "Given an ingest ref with expected digest, when bytes are streamed and committed, then the blob is stored once and readable by that digest"
+    - "Given corrupted bytes, when commit is requested, then the ingest fails digest/size verification and no blob is stored"
+  CNT-UC02:
+    priority: P1
+    story: Client creates a container root filesystem via snapshots
+    rules: [CNT-R05, CNT-R07, CNT-R08]
+    acceptance:
+    - "Given a committed image layer chain, when an active snapshot is prepared and committed, then a new committed snapshot exists capturing the layer diff"
+    - "Given a view snapshot over the chain, when mounts are requested, then an overlay mount exposing the full rootfs is returned"
+  CNT-UC03:
+    priority: P2
+    story: Client unpacks an image for a container
+    rules: [CNT-R09, CNT-R10]
+    acceptance:
+    - "Given image manifest blobs in the content store, when unpack runs with the overlayfs snapshotter, then each layer becomes a committed snapshot in order and a view snapshot is ready for container creation"
+edge_cases:
+- Duplicate ingest of same digest -> CNT-R01
+- Commit with wrong expected digest -> CNT-R03
+- Snapshot removal while referenced by a container -> CNT-R06
+- Unpack interrupted mid-layer -> CNT-R09

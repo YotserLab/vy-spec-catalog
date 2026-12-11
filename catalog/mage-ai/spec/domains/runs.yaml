@@ -1,0 +1,89 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: runs
+prefix: RUN
+summary: Pipeline runs and block runs with status lifecycle, upstream-gated scheduling, failure propagation, retries, timeouts and crash recovery.
+patterns: [state-machine, strategy, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      context: [PipelineRun, BlockRun]
+      states: [PipelineRunStatus, BlockRunStatus]
+      transitions: [PipelineScheduler, RunStatusChecker]
+    evidence: ["mage_ai/orchestration/db/models/schedules.py", "mage_ai/orchestration/run_status_checker.py", "mage_ai/orchestration/pipeline_scheduler.py"]
+    note: "runs move initial -> running -> terminal statuses driven by the scheduler"
+  strategy:
+    roles:
+      context: QueueFactory
+      strategy: Queue
+      impls: [ProcessQueue, CeleryQueue]
+    evidence: ["mage_ai/orchestration/queue/queue_factory.py"]
+    note: "queue backend selected by QueueConfig queue_type"
+  embedded-queue:
+    roles:
+      queue: ProcessQueue
+      runner: ExecutionProcessManager
+      jobs: [BlockExecutor, PipelineExecutor]
+    evidence: ["mage_ai/orchestration/queue/process_queue.py", "mage_ai/orchestration/execution_process_manager.py"]
+    note: "local mode processes queued block/pipeline runs as in-process jobs"
+entities:
+  PipelineRun: [id, pipeline_uuid, pipeline_schedule_id, execution_date, status, variables, metrics, backfill_id]
+  BlockRun: [id, pipeline_run_id, block_uuid, status, started_at, completed_at, metrics]
+  RetryConfig: [retries, delay, max_delay, exponential_backoff]
+  Job: [job_type, block_run_id, process]
+states:
+  PipelineRun: "initial -> running -> completed | failed | cancelled"
+  BlockRun: "initial -> queued -> running -> completed | failed | cancelled | upstream_failed | condition_failed"
+permissions:
+  engineer: [execute_block, execute_pipeline, set_retry_config, set_block_timeout]
+  operator: [launch_run, retry_run, cancel_run, view_logs]
+  scheduler_daemon: [schedule_blocks, mark_statuses, recover_crashed_runs]
+rules:
+  RUN-R01: A pipeline run starts in initial status, moves to running when the scheduler starts it, and ends in completed, failed or cancelled.
+  RUN-R02: Each block of a pipeline run gets a block run starting in initial; the scheduler queues it and it transitions through running to a terminal status.
+  RUN-R03: A block run becomes executable only when every upstream block run has completed, enforcing topological order.
+  RUN-R04: When a block run fails and the run does not allow blocks to fail, the pipeline run is marked failed and downstream block runs become upstream_failed.
+  RUN-R05: With the allow_blocks_to_fail setting, a pipeline run completes even when some block runs failed, and only non-dependent blocks keep executing.
+  RUN-R06: When a conditional evaluates false, the block run and all downstream block runs are marked condition_failed without executing their code.
+  RUN-R07: Retryable block executions retry according to the merged repo and block retry config with configurable delay and exponential backoff.
+  RUN-R08: A schedule-level timeout marks the pipeline run with the configured timeout status or failed once elapsed time exceeds it.
+  RUN-R09: A block-level timeout fails the individual block run when its execution exceeds the configured seconds.
+  RUN-R10: A running or queued block run whose job process no longer exists is reset to initial and rescheduled, recovering from crashes.
+  RUN-R11: Retrying a pipeline run creates a new run copying its variables, execution date and event variables, linked to the same schedule.
+  RUN-R12: Block run concurrency is capped by the configured block run limit, counting queued and running block runs of the same run.
+  RUN-R13: A heartbeat monitors pipeline runs and can fail a run when memory usage exceeds the configured maximum on the local executor.
+use_cases:
+  RUN-UC01:
+    priority: P1
+    story: Pipeline run executes blocks in dependency order
+    rules: [RUN-R01, RUN-R02, RUN-R03]
+    acceptance:
+      - "Given a run with loader -> transformer -> exporter, when scheduled, then each block run executes only after its upstream completed"
+  RUN-UC02:
+    priority: P1
+    story: Failed block fails the run and marks downstream upstream_failed
+    rules: [RUN-R04]
+    acceptance:
+      - "Given a transformer block run fails, when the scheduler evaluates, then the pipeline run becomes failed and dependent block runs become upstream_failed"
+  RUN-UC03:
+    priority: P1
+    story: Block retries before failing
+    rules: [RUN-R07]
+    acceptance:
+      - "Given a retryable block with retries 2 that fails twice then succeeds, when executed, then the block run completes after retries"
+  RUN-UC04:
+    priority: P2
+    story: Crash recovery reschedules orphaned block runs
+    rules: [RUN-R10]
+    acceptance:
+      - "Given a block run stuck in running with no live job, when the scheduler loops, then it is reset to initial and queued again"
+  RUN-UC05:
+    priority: P2
+    story: allow_blocks_to_fail completes the run despite failures
+    rules: [RUN-R05]
+    acceptance:
+      - "Given allow_blocks_to_fail enabled and one block failed, when all remaining blocks finish, then the pipeline run completes"
+edge_cases:
+  - "Block timeout exceeded -> RUN-R09"
+  - "Run exceeds schedule timeout -> RUN-R08"
+  - "Memory usage above maximum on local executor -> RUN-R13"

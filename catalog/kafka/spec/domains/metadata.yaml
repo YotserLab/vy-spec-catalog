@@ -1,0 +1,112 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: metadata
+prefix: META
+summary: "KRaft cluster membership, topic and partition lifecycle, leader assignment, auto-creation and per-topic configuration."
+patterns: [event-sourcing, observer]
+pattern_details:
+  event-sourcing:
+    roles:
+      log: QuorumController
+      loader: MetadataLoader
+      state: [MetadataImage, MetadataDelta, AclsImage, TopicsImage]
+    evidence: ["metadata/src/main/java/org/apache/kafka/controller/QuorumController.java", "metadata/src/main/java/org/apache/kafka/image/", "metadata/src/main/java/org/apache/kafka/image/loader/MetadataLoader.java"]
+    note: "cluster metadata is derived by replaying records from the __cluster_metadata raft log into deltas and immutable images"
+  observer:
+    roles:
+      subject: MetadataLoader
+      listeners: [KRaftMetadataCachePublisher, ControllerRegistrationsPublisher, BrokerRegistrationTracker, SnapshotEmitter]
+    evidence: ["metadata/src/main/java/org/apache/kafka/image/publisher/"]
+    note: "publishers implement the MetadataPublisher interface and receive each committed metadata delta and snapshot"
+entities:                   # Entity: [fields]
+  Topic:
+  - name
+  - partitions
+  - replication_factor
+  - configs
+  Partition:
+  - id
+  - leader
+  - replicas
+  - isr
+  - epoch
+  Broker:
+  - node_id
+  - host
+  - port
+  - rack
+  Controller:
+  - node_id
+  - quorum_members
+  MetadataLog:
+  - offset
+  - record
+  - epoch
+states:                     # Entity: "a -> b -> c | d"  or  "na: reason"
+  Topic: "creating -> active -> deleting -> deleted"
+  Partition: "leaderless -> active -> leaderless"
+  Broker: "started -> fenced -> shut_down"
+permissions:                # actor (from spec.users): [actions]  or  "na: reason"
+  admin:
+  - create_topic
+  - delete_topic
+  - alter_config
+  - describe_topic
+  producer_app:
+  - auto_create_topic
+  consumer_app:
+  - auto_create_topic
+rules:
+  META-R01: Cluster nodes run as broker, controller or combined roles; controller nodes form a Raft quorum that persists all cluster metadata in an internal replicated log.
+  META-R02: Topic creation is executed by the controller, which assigns a leader broker and replica set per partition and records the change in the metadata log.
+  META-R03: Creating a topic with a replication factor greater than the number of available brokers is rejected.
+  META-R04: The default replication factor is 1 and the default partition count per topic is 1 unless broker configuration overrides them.
+  META-R05: Auto topic creation is enabled by default; producing to or requesting metadata for an unknown topic implicitly creates it using cluster defaults.
+  META-R06: Deleting a topic removes its metadata through the controller and instructs every hosting replica broker to delete the local log data.
+  META-R07: Clients learn partition leadership and replica placement only from metadata responses, which report the leader node id for each partition.
+  META-R08: Per-topic log configuration overrides broker defaults, and topic configs can be altered incrementally through the admin API without recreating the topic.
+  META-R09: The internal consumer offsets topic is auto-created with replication factor 3 by default and a partition count from offsets.topic.num.partitions.
+  META-R10: A metadata change is visible to brokers only after the controller commits it to the quorum log and brokers apply the new metadata records.
+  META-R11: Replica reassignments are controller-driven multi-step operations that add new replicas before removing old ones to avoid data loss.
+  META-R12: Requests naming a nonexistent partition or topic fail with an unknown-topic or unknown-partition error unless auto-creation applies.
+  META-R13: Topic names are case-sensitive strings; the '*' wildcard only expands inside ACL resource patterns, never as a literal topic name.
+  META-R14: A partition leader must be one of its assigned replicas; the controller never assigns leadership outside the replica set.
+  META-R15: Brokers cache cluster metadata in memory and serve metadata, produce and fetch requests from that cache without querying the controller per request.
+use_cases:                  # user stories; P1 = MVP, each one testable on its own
+  META-UC01:
+    priority: P1
+    story: Operator creates a replicated topic ready for produce and consume
+    rules: [META-R02, META-R03, META-R04, META-R14]
+    acceptance:
+    - "Given a running cluster, when the admin creates a topic with 3 partitions and replication factor 2, then each partition has one leader and two replicas"
+    - "Given only one broker online, when creating a topic with replication factor 3, then the request fails"
+  META-UC02:
+    priority: P1
+    story: Producer triggers auto-creation of a missing topic
+    rules: [META-R05, META-R12]
+    acceptance:
+    - "Given auto.create.topics.enable true, when a producer sends to an unknown topic, then the topic is created with cluster defaults and the produce succeeds"
+    - "Given auto-create disabled, when metadata for an unknown topic is requested, then the request fails with unknown topic"
+  META-UC03:
+    priority: P1
+    story: Operator deletes a topic and frees broker storage
+    rules: [META-R06]
+    acceptance:
+    - "Given an existing topic, when the admin deletes it, then metadata no longer lists it and replica brokers remove the local log directories"
+  META-UC04:
+    priority: P2
+    story: Admin tunes a topic without recreating it
+    rules: [META-R08, META-R10]
+    acceptance:
+    - "Given a topic with default retention, when the admin alters retention.ms, then subsequent retention checks use the new value after metadata propagates"
+  META-UC05:
+    priority: P2
+    story: Clients discover leaders before sending data
+    rules: [META-R07, META-R12, META-R15]
+    acceptance:
+    - "Given a partition, when a client refreshes metadata, then the response names the leader broker for that partition"
+    - "Given a metadata response naming a dead leader, when the client refreshes again, then it obtains the new leader after controller election"
+edge_cases:
+- "Replication factor larger than the broker count -> META-R03"
+- "Metadata requested for a topic that does not exist while auto-create is disabled -> META-R12"
+- "Leader election during a broker failure leaves a partition leaderless until an ISR member is chosen -> META-R02"

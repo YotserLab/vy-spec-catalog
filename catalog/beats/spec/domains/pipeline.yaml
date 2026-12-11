@@ -1,0 +1,124 @@
+domain: pipeline
+prefix: PL
+summary: libbeat publishing pipeline — client publish modes, processors, bounded queues, output groups, bulk batching, retries and acknowledgment tracking.
+patterns: [embedded-queue, observer, plugin-architecture, chain-of-responsibility]
+pattern_details:
+  embedded-queue:
+    roles:
+      port: Queue
+      impls: [memqueue, diskqueue, slabqueue]
+      producer: Producer
+      consumer: outputController
+    evidence: ["libbeat/publisher/queue/queue.go", "libbeat/publisher/queue/memqueue/", "libbeat/publisher/queue/diskqueue/", "libbeat/publisher/queue/slabqueue/"]
+    note: "queue.Queue implementation selected by config; disk queue survives restarts"
+  observer:
+    roles:
+      subjects: [client, pipeline]
+      listeners: [EventListener, ClientListener, CombinedClientListener, ackHandler]
+    evidence: ["libbeat/beat/pipeline.go", "libbeat/publisher/pipeline/pipeline.go", "libbeat/publisher/pipeline/client.go"]
+    note: "ACK counts flow back to client listeners in order; filtered events still produce ACKs"
+  plugin-architecture:
+    roles:
+      host: Processors
+      extension-point: RegisterPlugin
+      plugins: [add_cloud_metadata, dissect, decode_csv_fields, script]
+    evidence: ["libbeat/processors/registry.go", "libbeat/processors/processor.go", "libbeat/processors/"]
+    note: "processor packages self-register constructors by name for config lookup"
+  chain-of-responsibility:
+    roles:
+      handlers: Processors
+      request: Event
+      drop: Run_returns_nil
+    evidence: ["libbeat/processors/processor.go", "libbeat/publisher/pipeline/client.go"]
+    note: "each processor transforms the event; a nil return drops it and short-circuits the chain"
+entities:
+  BeatClient:
+  - publish_mode
+  - event_listener
+  - state
+  Event:
+  - content
+  - fields
+  - timestamp
+  - flags
+  PipelineQueue:
+  - type
+  - capacity
+  - events
+  OutputGroup:
+  - hosts
+  - bulk_size
+  - worker_count
+  BulkRequest:
+  - events
+  - items
+  - ack_count
+states:
+  Event: published -> queued -> batched -> sent -> acked
+  Event: queued -> dropped | retrying
+  BeatClient: open -> closing -> closed
+  BulkRequest: building -> sent -> acknowledged | failed
+permissions:
+  operator:
+  - configure_outputs
+  - configure_processors
+  - tune_queue
+  - view_pipeline_metrics
+rules:
+  PL-R01: Every published event passes through the client's processor chain before entering the queue; a processor returning nil drops it.
+  PL-R02: A central queue decouples collectors from outputs; events are batched and pulled by output workers.
+  PL-R03: Default publish mode blocks when the queue is full, applying backpressure to collectors.
+  PL-R04: DropIfFull publish mode drops events when the queue is full so internal state processing can continue.
+  PL-R05: GuaranteedSend marks events so the output retries them until acknowledged.
+  PL-R06: Output workers group queued events into bulk requests up to a configured batch size and worker count.
+  PL-R07: A bulk request is acknowledged only when the output confirms acceptance; the ACK count flows back to client listeners in order.
+  PL-R08: A failed bulk send is retried with configurable max_retries and exponential backoff; after exhaustion events are dropped and logged.
+  PL-R09: Per-item failures inside an accepted bulk response are reported individually so only failed items are retried.
+  PL-R10: Queue implementations include in-memory ring, disk-spooled and slab queues selected by configuration; disk queue survives restarts.
+  PL-R11: "Client close is two-stage: it stops accepting events first while ACKs for published events keep flowing until disconnect."
+  PL-R12: Outputs connect lazily and re-resolve hosts; a permanently failing output is removed from the group rotation.
+  PL-R13: The pipeline tracks filtered-out events internally so clients still receive ordered ACK callbacks.
+  PL-R14: Pipeline and queue depth are exposed as internal metrics for monitoring backpressure.
+use_cases:
+  PL-UC01:
+    priority: P1
+    story: Operator ships events to Elasticsearch in bulk batches
+    rules:
+    - PL-R01
+    - PL-R02
+    - PL-R06
+    - PL-R07
+    acceptance:
+    - Given events queued, when a bulk batch fills, then workers send it and ACK propagates to the client listener
+    - Given a processor drops an event, when the queue drains, then an ACK is still delivered in order
+  PL-UC02:
+    priority: P1
+    story: Output goes down and events are retried without data loss within retry limits
+    rules:
+    - PL-R08
+    - PL-R05
+    acceptance:
+    - Given a bulk send failure, when retries remain, then the batch is resent with backoff
+    - Given retries exhausted, when the failure persists, then events are dropped and a metric increments
+  PL-UC03:
+    priority: P2
+    story: Operator protects memory under output outage
+    rules:
+    - PL-R03
+    - PL-R04
+    - PL-R10
+    acceptance:
+    - Given a full memory queue, when a collector publishes, then it blocks until space frees
+    - Given DropIfFull mode and a full queue, when a collector publishes, then the event is dropped immediately
+  PL-UC04:
+    priority: P2
+    story: Beat restarts with disk queue retaining unsent events
+    rules:
+    - PL-R10
+    - PL-R11
+    acceptance:
+    - Given events persisted in the disk queue, when the beat restarts, then output workers resume draining them
+edge_cases:
+- Partial bulk failure retries only the failed items, accepted items are not resent -> PL-R09
+- Queue full with default mode stalls harvesters rather than dropping file positions -> PL-R03, HV-R06
+- Client closed while publishes are in flight still receives ACKs for already queued events -> PL-R11

@@ -1,0 +1,66 @@
+domain: persistence
+prefix: PERS
+summary: Point-in-time RDB snapshots, append-only file durability modes, background rewrites and restart loading order.
+entities:
+  RDBSnapshot:
+  - file
+  - timestamp
+  - checksum
+  AOFManifest:
+  - dir
+  - base_file
+  - incr_files
+  SavePoint:
+  - seconds
+  - changes
+states: 'na: snapshots and manifests are rewritten atomically; no lifecycle'
+permissions:
+  operator:
+  - trigger_saves
+  - trigger_rewrites
+  - configure_durability
+rules:
+  PERS-R01: RDB is a point-in-time binary snapshot of all databases; SAVE writes it synchronously while BGSAVE forks a child to write it in the background.
+  PERS-R02: BGSAVE fails with an error when another save or AOF rewrite is already in progress.
+  PERS-R03: LASTSAVE reports the unix timestamp of the last successful RDB save.
+  PERS-R04: Automatic BGSAVE triggers when the number of changes since the last save reaches a configured threshold within the configured seconds.
+  PERS-R05: AOF records every write command; appendfsync everysec fsyncs once per second, always fsyncs per command, and no lets the OS decide.
+  PERS-R06: everysec can lose up to about one second of acknowledged writes on OS or process crash; always is the only mode bounding loss to the in-flight command.
+  PERS-R07: BGREWRITEAOF forks a child that compacts the log into a minimal command sequence while the parent keeps appending to a new incr file.
+  PERS-R08: On restart with appendonly enabled the server loads the AOF; otherwise it loads the RDB snapshot, preferring AOF when both exist.
+  PERS-R09: RDB files carry a checksum verified on load; a corrupt snapshot aborts startup instead of loading partial data.
+  PERS-R10: SHUTDOWN performs a final RDB save unless nosave is given; replication full resync also uses the RDB format including its preamble.
+  PERS-R11: CONFIG SET save replaces the save-point rules; an empty save list disables automatic snapshots.
+  PERS-R12: WAITAOF blocks until the local AOF fsync (and optionally replicas) reaches a target offset, mirroring WAIT for replication.
+use_cases:
+  PERS-UC01:
+    priority: P1
+    story: Operator snapshots data without blocking clients
+    rules: [PERS-R01, PERS-R02]
+    acceptance:
+    - Given BGSAVE running, when another BGSAVE is issued, then it returns an error 'Background save already in progress'
+    - Given BGSAVE completed, when LASTSAVE runs, then it returns the save timestamp
+  PERS-UC02:
+    priority: P1
+    story: Server survives restart with minimal data loss
+    rules: [PERS-R05, PERS-R06, PERS-R08]
+    acceptance:
+    - Given appendfsync everysec and a crash, when the server restarts, then at most the last unfsynced second of writes is lost
+    - Given appendonly yes and both AOF and RDB exist, when the server starts, then the AOF is loaded
+  PERS-UC03:
+    priority: P2
+    story: Operator compacts a large AOF
+    rules: [PERS-R07]
+    acceptance:
+    - Given a 10GB AOF, when BGREWRITEAOF completes, then the new base file contains only commands reconstructing current state
+  PERS-UC04:
+    priority: P2
+    story: Application waits for durability before acknowledging
+    rules: [PERS-R12]
+    acceptance:
+    - Given WAITAOF 0 0 5000 after writes, when local fsync reaches the offset, then it returns the fsynced offset
+edge_cases:
+- BGSAVE during heavy write load can trigger copy-on-write memory growth on the parent -> PERS-R01 -> PERS-R01
+- AOF rewrite failure keeps the old manifest; the server continues appending to incr files -> PERS-R07 -> PERS-R07
+- Loading a truncated RDB fails fast; Redis does not partially load corrupt snapshots -> PERS-R09 -> PERS-R09
+- SAVE points with multiple rules trigger on whichever threshold is reached first -> PERS-R04 -> PERS-R04

@@ -1,0 +1,119 @@
+# Technical plan for the Pydio Cells extraction (Go backend).
+stack:
+  language: "Go"
+  api: "gRPC services fronted by a grpc-gateway REST/JSON edge"
+  docstore: "MongoDB document store for users, workspaces, nodes, links and ACLs"
+  metadata: "SQL store via gorm (MySQL/PostgreSQL) for events, locks and indexes"
+  messaging: "NATS for internal events and work queues"
+  object_storage: "pluggable blob driver (local disk, S3-compatible)"
+  auth: "JWT verified against external OIDC providers; password bind for local login"
+  deployment: "one binary per service role; Docker Compose bundles, Helm charts upstream"
+decisions:
+  D01:
+    decision: "Split the backend into role-scoped Go services (gateway, idm, broker, scheduler, docstore) talking gRPC, with a grpc-gateway REST edge."
+    because: "Upstream cells is a Go microservices layout; constraints.infra_allowed already budgets MongoDB, a SQL metadata store, NATS and object storage as separate services."
+    rejected: "Single monolithic process serving every role"
+    accepted_loss: "More moving parts to operate; local development needs the compose stack."
+    revisit_when: "If the deployment target shrinks to one always-on host without compose."
+  D02:
+    decision: "Store all business documents (users, groups, workspaces, tree nodes, share links) as MongoDB docstore collections keyed by UUID."
+    because: "The upstream docstore driver is MongoDB and schemaless documents fit the ACL/policy-heavy model described by the WSP, CEL and LNK rules."
+    rejected: "Normalized relational schema for every entity"
+    accepted_loss: "No referential integrity; ACL and uniqueness consistency is enforced in code."
+    revisit_when: "If a deployment forbids MongoDB or requires SQL-only persistence."
+  D03:
+    decision: "Authenticate API calls with JWTs issued by external OIDC providers, with password bind as the local-login fallback; no server sessions."
+    because: "IDN-R01 requires JWT/OIDC authentication and constraints.infra_allowed permits an external identity provider."
+    rejected: "Cookie sessions backed by a built-in user database as sole auth"
+    accepted_loss: "Password recovery, MFA and account lifecycle are delegated to the IdP."
+    revisit_when: "If an air-gapped deployment has no reachable IdP."
+  D04:
+    decision: "Run copy/move, thumbnail, preview and index generation as asynchronous background jobs fed by NATS queues."
+    because: "NOD-R10 and NOD-R11 require async processing and NATS is part of constraints.infra_allowed."
+    rejected: "Synchronous in-request processing of file operations"
+    accepted_loss: "Job latency and a queue backend become operational dependencies."
+    revisit_when: "If workloads stay small enough for synchronous processing."
+data_model:
+  AuditEvent:
+    fields: [id, timestamp, actor, action, target, message]
+  ActivityStream:
+    fields: [uuid, subscription, events]
+    relations:
+      - {to: AuditEvent, kind: one-to-many, via: events}
+  Cell:
+    fields: [uuid, label, description, rootNodes, acls, accessEnd, policies]
+    relations:
+      - {to: Workspace, kind: one-to-one, via: workspace}
+      - {to: TreeNode, kind: many-to-many, via: rootNodes}
+  TreeNode:
+    fields: [uuid, path, type, size, mtime, etag, meta, versions]
+    relations:
+      - {to: ContentRevision, kind: one-to-many, via: versions}
+      - {to: Workspace, kind: many-to-many, via: rootNodes}
+      - {to: ShareLink, kind: many-to-many, via: rootNodes}
+  ContentRevision:
+    fields: [uuid, nodeUuid, versionId, size, mtime]
+    relations:
+      - {to: TreeNode, kind: many-to-one, via: nodeUuid}
+  User:
+    fields: [uuid, login, groupPath, attributes, roles, policies, isGroup]
+    relations:
+      - {to: Role, kind: many-to-many, via: roles}
+      - {to: ShareLink, kind: one-to-one, via: hiddenUser}
+  Role:
+    fields: [uuid, label, policies, "bitmask flags"]
+  ShareLink:
+    fields: [uuid, linkHash, linkUrl, label, description, passwordRequired, accessStart, accessEnd, maxDownloads, currentDownloads, viewTemplateName, targetUsers, restrictToTargetUsers, rootNodes, permissions, policies]
+    relations:
+      - {to: Workspace, kind: one-to-one, via: workspace}
+      - {to: User, kind: one-to-one, via: hiddenUser}
+      - {to: TreeNode, kind: many-to-many, via: rootNodes}
+  Workspace:
+    fields: [uuid, label, slug, description, scope, policies, attributes, rootNodes, lastUpdated]
+    relations:
+      - {to: TreeNode, kind: many-to-many, via: rootNodes}
+contracts:
+  oidc-login:
+    kind: http
+    producer: "OIDC identity provider"
+    consumers: [identity-access]
+    idempotency: "JWT verification is stateless; a token stays valid until expiry"
+    rules: [IDN-R01, IDN-R02]
+  public-link-access:
+    kind: http
+    producer: share-links
+    consumers: [file-tree, workspaces]
+    idempotency: "Reads by link hash are side-effect free; downloads are counted per LNK-R07"
+    rules: [LNK-R02, LNK-R06, LNK-R07, LNK-R09]
+  file-background-jobs:
+    kind: job
+    producer: file-tree
+    consumers: ["Job worker pool"]
+    idempotency: "Copy/move and purge jobs are idempotent per node UUID per NOD-R03/NOD-R10"
+    on_failure: "NATS redelivers failed jobs; recycle-bin purge retries until success"
+    rules: [NOD-R03, NOD-R10, NOD-R11]
+  audit-events:
+    kind: event
+    producer: audit-activity
+    consumers: ["NATS event bus"]
+    idempotency: "Events carry unique ids so subscribers can deduplicate"
+    on_failure: "Emission failure is logged; the audited action itself is not rolled back (AUD-R06)"
+    rules: [AUD-R01, AUD-R04, AUD-R05]
+  object-storage:
+    kind: http
+    producer: file-tree
+    consumers: ["Object storage"]
+    idempotency: "Blob PUT is keyed by content/etag; presigned download URLs expire (NOD-R12)"
+    rules: [NOD-R12, NOD-R13]
+  web-client:
+    kind: screen
+    producer: "Web client"
+    consumers: [identity-access, workspaces, share-links, cells, file-tree, audit-activity]
+    rules: [WSP-R01, CEL-R01, LNK-R01]
+external:
+  - "OIDC identity provider"
+  - "Job worker pool"
+  - "NATS event bus"
+  - "Object storage"
+  - "Web client"
+structure: "na: upstream Go workspace already mirrors roles (cmd/, common/, gateway/, idm/, broker/, scheduler/)"

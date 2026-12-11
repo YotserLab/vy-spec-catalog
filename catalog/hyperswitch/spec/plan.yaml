@@ -1,0 +1,125 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Rust workspace split into services: router (HTTP API), producer, consumer, scheduler, drainer and shared crates (hyperswitch_domain_models, common_utils)"
+  database: "PostgreSQL via diesel models for all domain state"
+  queue: "Kafka for internal event streaming between services; Redis for caches and locks"
+  connectors: "per-provider connector implementations behind a common connector framework, invoked over HTTPS"
+  rules_engine: "euclid WASM-based rule program evaluating static and dynamic routing decisions"
+  delivery: "signed outgoing webhook deliveries retried by the drainer service"
+decisions:
+  D01:
+    decision: "Split the platform into router, producer, consumer and drainer Rust services sharing domain-model crates"
+    because: "Payment traffic needs an async event pipeline decoupled from the synchronous API; upstream ships exactly this split in docker-compose"
+    rejected: "single monolith serving API and async workers"
+    accepted_loss: "more moving parts and deployment orchestration for self-hosters"
+    revisit_when: "constraints allow a single-binary deployment without losing throughput isolation"
+  D02:
+    decision: "Use a Kafka broker for internal event streaming between services"
+    because: "high event volume, replay and multiple consumers are required; upstream docker-compose bundles Kafka, which constraints.infra_allowed covers for self-hosted deployments"
+    rejected: "Redis-only queues or in-process channels"
+    accepted_loss: "extra broker to operate in self-hosted installs"
+    revisit_when: "constraints change to disallow running a Kafka broker"
+  D03:
+    decision: "Isolate each payment processor behind a connector framework with normalized request/response types"
+    because: "dozens of providers with divergent APIs must not leak into core payment logic; connector crates live in hyperswitch_connectors"
+    rejected: "provider-specific code paths inside the router"
+    accepted_loss: "connector maintenance burden per provider"
+    revisit_when: "a provider family converges on a shared API (e.g. all card-network compliant)"
+  D04:
+    decision: "Evaluate routing rules as euclid WASM programs instead of hardcoded matchers"
+    because: "static rules, volume splits and dynamic algorithms share one sandboxed execution model (RTE-R01, RTE-R02)"
+    rejected: "per-algorithm imperative matcher code"
+    accepted_loss: "WASM toolchain complexity for rule authors"
+    revisit_when: "rule expressions become simple enough for a DSL interpreter"
+  D05:
+    decision: "Deliver merchant webhooks through a dedicated drainer with signed payloads, attempt tracking and scheduled retries"
+    because: "at-least-once delivery with idempotent event ids is required by WHK-R05 to WHK-R09"
+    rejected: "synchronous webhook calls inside the request path"
+    accepted_loss: "duplicate deliveries possible; consumers must dedupe by event id"
+    revisit_when: "consumers adopt webhook signature verification plus event-id dedupe universally"
+data_model:
+  PaymentIntent:
+    fields: [id, merchant_id, amount, currency, amount_captured, amount_authorized, status, capture_method, confirm, client_secret, merchant_order_id, description, metadata]
+    relations: []
+  PaymentAttempt:
+    fields: [id, payment_id, merchant_connector_id, status, amount, currency, connector, error_code, retry_type, created_at, updated_at]
+    relations:
+    - {to: PaymentIntent, kind: many-to-one, via: payment_id}
+  Refund:
+    fields: [id, payment_id, attempt_id, merchant_id, amount, currency, refund_amount, refund_surcharge_amount, net_refund_amount, status, reason, connector_refund_id, metadata]
+    relations:
+    - {to: PaymentIntent, kind: many-to-one, via: payment_id}
+    - {to: PaymentAttempt, kind: many-to-one, via: attempt_id}
+  RefundAttempt:
+    fields: [id, refund_id, status, error_code]
+    relations:
+    - {to: Refund, kind: many-to-one, via: refund_id}
+  Dispute:
+    fields: [id, payment_id, merchant_id, amount, currency, status, dispute_stage, reason, connector_dispute_id, evidence, deadline, submitted_at]
+    relations:
+    - {to: PaymentIntent, kind: many-to-one, via: payment_id}
+  Payout:
+    fields: [id, merchant_id, amount, currency, payout_type, status, payout_link, destination, failure_reason, metadata]
+    relations:
+    - {to: PayoutAttempt, kind: one-to-many, via: payout_id}
+  PayoutAttempt:
+    fields: [id, payout_id, connector, status, error_code]
+    relations:
+    - {to: Payout, kind: many-to-one, via: payout_id}
+  RoutingAlgorithm:
+    fields: [id, profile_id, name, kind, algorithm, is_active, version]
+    relations: []
+  ConnectorChoice:
+    fields: [connector, merchant_connector_id, weight, priority]
+    relations: []
+  IncomingWebhookEvent:
+    fields: [id, merchant_id, connector, event_type, payload, received_at]
+    relations: []
+  OutgoingWebhookEndpoint:
+    fields: [id, merchant_id, url, description, enabled, event_types]
+    relations: []
+  WebhookEvent:
+    fields: [id, merchant_id, event_type, primary_object_id, content, delivery_attempt, status]
+    relations: []
+contracts:
+  connector_operations:
+    kind: http
+    producer: payments
+    consumers: [payment_connectors]
+    idempotency: "connector calls carry idempotency semantics per payment attempt"
+    rules: [PAY-R03, PAY-R04, PAY-R08]
+  connector_incoming_webhooks:
+    kind: http
+    producer: payment_connectors
+    consumers: [webhooks, payments, refunds, disputes, payouts]
+    idempotency: "events keyed by connector dispute/payment ids make replays safe"
+    rules: [WHK-R01, WHK-R03, DSP-R01]
+  merchant_outgoing_webhooks:
+    kind: http
+    producer: webhooks
+    consumers: [merchant_endpoints]
+    idempotency: "event ids derived from primary object, event type and content prevent duplicate deliveries (WHK-R09)"
+    rules: [WHK-R05, WHK-R06, WHK-R07, WHK-R09]
+  automatic_payment_retries:
+    kind: job
+    producer: payments
+    consumers: [payments]
+    idempotency: "each retry creates a new PaymentAttempt row; attempt ids are unique"
+    on_failure: "failed attempts re-enter the retry feature until the attempt limit is exhausted (PAY-R07)"
+    rules: [PAY-R06, PAY-R07, RTE-R06]
+  routing_decision:
+    kind: http
+    producer: routing
+    consumers: [payments]
+    idempotency: "deterministic rule evaluation over the same payment attributes"
+    rules: [RTE-R02, RTE-R04, RTE-R05, RTE-R08]
+external:
+- payment_connectors
+- merchant_endpoints
+structure:
+- crates/router
+- crates/producer
+- crates/consumer
+- crates/drainer
+- crates/hyperswitch_domain_models
+- docker

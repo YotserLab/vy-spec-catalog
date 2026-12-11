@@ -1,0 +1,98 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  cli: "Go CLI (cmd/helm + pkg/cmd, cobra) — install, upgrade, rollback, uninstall, package, repo, registry commands"
+  engine: "Go template engine (pkg/engine) with Sprig functions rendering chart templates"
+  cluster: "k8s.io/client-go abstraction (pkg/kube) issuing Kubernetes API calls only; Helm runs no controllers"
+  storage: "release storage driver interface (pkg/storage): Secrets default, ConfigMap, SQL and memory drivers"
+  charts: "chart format v2 (pkg/chart/v2) plus v3 in internal/chart/v3; dependencies resolved via Chart.yaml + Chart.lock"
+  repositories: "HTTP(S) index.yaml repositories with local cache, plus OCI registry support (pkg/registry)"
+decisions:
+  D01:
+    decision: "Store each release as a Kubernetes Secret (default driver) behind a storage driver interface"
+    because: "REL rules and NF01/NF03 tie release records to cluster-scoped names and timeouts; secrets keep release state next to the workload it manages, and the driver interface keeps ConfigMap/SQL/memory alternatives per constraints.infra_allowed"
+    rejected: "a Helm-owned database or local-only state file as the release store"
+    accepted_loss: "release history is bounded by cluster secret retention and NF02 pruning defaults"
+    revisit_when: "clusters forbid secret storage or history limits prove insufficient"
+  D02:
+    decision: "Render charts with Go templates plus Sprig inside a sandboxed engine that only sees declared capabilities"
+    because: "TMP rules require deterministic rendering gated by Capabilities (kube version, API versions) and values precedence"
+    rejected: "server-side or cluster-side template rendering"
+    accepted_loss: "template authors must work within Sprig's function set and Helm's value model"
+    revisit_when: "charts need functions Sprig cannot express"
+  D03:
+    decision: "Resolve chart dependencies at package/install time into Chart.lock so builds are reproducible"
+    because: "CH rules require locked dependency digests so the same chart resolves identically on every run"
+    rejected: "floating dependency resolution at render time"
+    accepted_loss: "lock files must be regenerated whenever dependency ranges change"
+    revisit_when: "lock maintenance becomes a frequent source of drift"
+  D04:
+    decision: "Treat chart repositories as either HTTP(S) index.yaml endpoints or OCI registries behind one repository abstraction"
+    because: "REP rules require index generation, caching and credential handling to behave identically for both transports"
+    rejected: "separate code paths with divergent semantics per transport"
+    accepted_loss: "OCI support must emulate index.yaml semantics that OCI does not natively provide"
+    revisit_when: "OCI-native discovery replaces index.yaml workflows"
+  D05:
+    decision: "Execute lifecycle operations (install/upgrade/rollback/uninstall) as client-side action objects that diff desired vs current manifests and wait on Kubernetes readiness"
+    because: "LIC rules require three-way merge, hooks with phases, timeouts (NF01) and failure rollbacks without any cluster-side agent"
+    rejected: "a cluster operator/controller performing releases"
+    accepted_loss: "a closed Helm CLI cannot manage a release after it exits; state lives only in release records"
+    revisit_when: "users need continuous reconciliation of drifted releases"
+data_model:
+  Chart:
+    fields: [name, version, api_version, type, description, maintainers, dependencies, values, templates, charts]
+    relations: [{to: Dependency, kind: one-to-many, via: dependencies}]
+  Dependency: {fields: [name, version_range, repository, alias, condition, tags, enabled, import_values]}
+  Lock: {fields: [generated, digest, dependencies]}
+  Values: {fields: [chart_defaults, user_files, cli_overrides, merged]}
+  Template: {fields: [name, source, rendered, hooks]}
+  Capabilities: {fields: [kube_version, api_versions]}
+  Release:
+    fields: [name, namespace, version, chart, config, manifest, hooks, info, labels, status]
+    relations: [{to: Chart, kind: many-to-one, via: chart}, {to: StorageRecord, kind: one-to-one, via: key}]
+  StorageRecord:
+    fields: [key, owner, name, status, version, chart]
+    relations: [{to: Release, kind: one-to-one, via: key}]
+  Operation: {fields: [type, release, chart, values, dry_run, timeout, wait], relations: [{to: Release, kind: many-to-one, via: release}]}
+  HookExecution: {fields: [hook, event, phase, started_at, completed_at]}
+  Repository: {fields: [name, url, cached_index], relations: [{to: ChartIndex, kind: one-to-many, via: cached_index}]}
+  ChartIndex: {fields: [api_version, generated, entries, server], relations: [{to: IndexEntry, kind: one-to-many, via: entries}]}
+  IndexEntry: {fields: [name, version, urls, digest, created]}
+contracts:
+  cli_commands:
+    kind: screen
+    producer: lifecycle
+    consumers: ["operator CLI", "CI pipelines"]
+    idempotency: "install/upgrade/rollback are keyed by release name+namespace; reruns converge on release state"
+    rules: [LIC-R01, LIC-R02, LIC-R03, LIC-R04, LIC-R05, LIC-R06, LIC-R07, LIC-R08, LIC-R09, LIC-R10, LIC-R11, LIC-R12, LIC-R13, LIC-R14, LIC-R15, REL-R01, REL-R02, REL-R03, REL-R04, REL-R05, REL-R06, REL-R07, REL-R08, REL-R09, REL-R10, REL-R11, REL-R12]
+  template_render:
+    kind: screen
+    producer: templates
+    consumers: ["operator CLI", "CI pipelines"]
+    idempotency: "rendering is pure: same chart + values + capabilities produce the same manifests"
+    rules: [TMP-R01, TMP-R02, TMP-R03, TMP-R04, TMP-R05, TMP-R06, TMP-R07, TMP-R08, TMP-R09, TMP-R10, TMP-R11, TMP-R12, TMP-R13, TMP-R14, CH-R01, CH-R02, CH-R03, CH-R04, CH-R05, CH-R06, CH-R07, CH-R08, CH-R09, CH-R10, CH-R11]
+  chart_repository:
+    kind: http
+    producer: repositories
+    consumers: ["app clients", "CI pipelines"]
+    idempotency: "index fetches are cacheable by URL; repo index generation is deterministic per chart set"
+    rules: [REP-R01, REP-R02, REP-R03, REP-R04, REP-R05, REP-R06, REP-R07, REP-R08, REP-R09, REP-R10, REP-R11]
+  oci_registry:
+    kind: http
+    producer: repositories
+    consumers: ["OCI registries"]
+    idempotency: "chart push/pull is content-addressed by digest; re-pushing the same chart version is rejected"
+    rules: [REP-R01, REP-R02, REP-R03, REP-R04, REP-R05, REP-R06, REP-R07, REP-R08, REP-R09, REP-R10, REP-R11]
+  release_storage:
+    kind: http
+    producer: releases
+    consumers: ["Kubernetes cluster"]
+    idempotency: "storage records are keyed by release name+version; writes are create-or-update per key"
+    rules: [REL-R01, REL-R02, REL-R03, REL-R04, REL-R05, REL-R06, REL-R07, REL-R08, REL-R09, REL-R10, REL-R11, REL-R12]
+external:
+  - "operator CLI"
+  - "CI pipelines"
+  - "app clients"
+  - "Kubernetes cluster"
+  - "OCI registries"
+  - "chart repository servers"
+structure: "na: Go repo (cmd/helm, pkg/{action,chart,engine,kube,registry,release,repo,storage}, internal/chart/v3); spec tracks the CLI tool"

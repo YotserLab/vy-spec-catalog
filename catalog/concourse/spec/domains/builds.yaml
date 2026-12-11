@@ -1,0 +1,80 @@
+domain: builds
+prefix: BLD
+summary: Build lifecycle - statuses, scheduling, abort, rerun, logs and artifacts.
+patterns: [state-machine, command, observer, factory]
+pattern_details:
+  state-machine:
+    roles:
+      lifecycle: Build
+      states: [BuildStatusPending, BuildStatusStarted, BuildStatusSucceeded, BuildStatusFailed, BuildStatusErrored, BuildStatusAborted]
+    evidence: ["atc/db/build.go"]
+    note: "status column guarded transitions pending -> started -> terminal"
+  command:
+    roles:
+      invoker: engine
+      command: [GetStep, PutStep, TaskStep, CheckStep, SetPipelineStep, LoadVarStep, IdentityStep]
+      receiver: RunState
+    evidence: ["atc/exec/step.go", "atc/engine/engine.go", "atc/engine/step_factory.go"]
+    note: "plans compile into executable Step objects run idempotently by the engine"
+  observer:
+    roles:
+      subject: [Build, Step]
+      listeners: [BuildEventSource, LogEventWriter, NotificationsBus]
+    evidence: ["atc/db/build_event_source.go", "atc/event/events.go", "atc/db/notifications_bus.go", "atc/engine/log_event_writer.go"]
+    note: "step events stream as an append-only build log consumed by API clients"
+  factory:
+    roles:
+      factory: [PlanFactory, Planner, StepFactory, BuildFactory]
+      products: [Plan, Step, Build]
+    evidence: ["atc/plan_factory.go", "atc/builds/planner.go", "atc/engine/step_factory.go", "atc/db/build_factory.go"]
+entities:
+  Build: [id, job_id, status, created_at, scheduled_at, start_time, end_time, rerun_of, rerun_number]
+  BuildStep: [name, state, exit_status, error, logs]
+  Artifact: [name, path, build_id]
+states:
+  Build: "pending -> started -> succeeded | failed | errored | aborted"
+permissions:
+  developer: [read, trigger, abort, rerun, read_logs, download_artifacts]
+  admin: [read, trigger, abort, rerun, read_logs, download_artifacts]
+rules:
+  BLD-R01: A build belongs to exactly one job and executes that job's plan steps in order.
+  BLD-R02: A build stays pending until its declared inputs have checked versions available; manual builds may wait for all inputs.
+  BLD-R03: Terminal states are succeeded, failed, errored and aborted; only succeeded builds produce usable output artifacts.
+  BLD-R04: A failed build means a step exited non-zero or a step errored at runtime; an errored build means the system itself failed.
+  BLD-R05: Aborting a pending build cancels it before start; aborting a started build signals running containers to stop.
+  BLD-R06: Rerunning a build creates a new build copying the original inputs and plan; rerun builds track their lineage.
+  BLD-R07: disable_reruns on the job rejects rerun attempts on its builds.
+  BLD-R08: Build logs are streamed per step and are retained according to the job's build log retention policy.
+  BLD-R09: Build artifacts are named outputs produced by task steps and get/put steps, downloadable while the build is retained.
+  BLD-R10: A manually triggered build is marked as such and typically waits for all inputs rather than only triggering ones.
+  BLD-R11: Builds of a paused pipeline or paused job are not scheduled, but already pending builds may still run.
+  BLD-R12: Each step tracks its own state (running, succeeded, failed, aborted, errored) shown in the build UI.
+use_cases:
+  BLD-UC01:
+    priority: P1
+    story: Developer watches a build go from pending to success
+    rules: [BLD-R01, BLD-R02, BLD-R03, BLD-R08]
+    acceptance:
+      - "Given a scheduled build, when inputs resolve, then it starts and streams step logs until it succeeds or fails"
+  BLD-UC02:
+    priority: P1
+    story: Developer aborts a stuck build
+    rules: [BLD-R05]
+    acceptance:
+      - "Given a running build, when the developer aborts it, then its status becomes aborted and containers are stopped"
+  BLD-UC03:
+    priority: P1
+    story: Developer reruns a failed build
+    rules: [BLD-R06, BLD-R07]
+    acceptance:
+      - "Given a failed build, when the developer reruns it, then a new build with the same inputs is created"
+  BLD-UC04:
+    priority: P2
+    story: Developer downloads build artifacts
+    rules: [BLD-R03, BLD-R09]
+    acceptance:
+      - "Given a succeeded build with outputs, when the developer downloads them, then the artifacts are returned"
+edge_cases:
+  - "Abort issued on an already finished build -> BLD-R05"
+  - "Rerun on a job with disable_reruns -> BLD-R07"
+  - "Worker dies mid-build -> BLD-R04"

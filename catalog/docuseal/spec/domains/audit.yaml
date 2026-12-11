@@ -1,0 +1,65 @@
+domain: audit
+prefix: AUD
+summary: Every delivery, view, verification and form event is recorded per submitter, producing a downloadable audit trail and document fingerprints.
+patterns: [observer, polymorphic-relation]
+pattern_details:
+  observer:
+    roles:
+      subject: ApplicationMailer
+      listeners: [ActionMailerEventsObserver]
+    evidence: ["app/mailers/application_mailer.rb", "lib/action_mailer_events_observer.rb", "lib/submission_events.rb"]
+    note: "register_observer hooks delivered_email to write EmailEvent rows; SubmissionEvents.create_with_tracking_data logs a SubmissionEvent per tracked request"
+  polymorphic-relation:
+    roles:
+      host: EmailEvent
+      relation: emailable
+      targets: [Submission, Submitter]
+    evidence: ["app/models/email_event.rb"]
+    note: "emailable_type/emailable_id attaches email events to any emailable record; SearchEntry uses the same (record_type, record_id) shape"
+entities:
+  SubmissionEvent: [id, submission_id, submitter_id, event_type, data, ip, ua, event_timestamp, created_at]
+  CompletedSubmitter: [submitter_id, submission_id, is_first, sms_count, verification_method, completed_at]
+  CompletedDocument: [submitter_id, sha256, file fingerprint]
+  AuditTrailPDF: [combined signed document with event log attachment]
+  SearchEntry: [record_type, record_id, account_id, tsvector for fulltext search]
+states:
+  SubmissionEvent: "created -> recorded"
+  AuditTrailPDF: "pending -> generated"
+permissions:
+  sender: [view_events, download_audit_trail]
+  signer: [implicit_event_generation]
+  api_client: [read_events, download_audit_trail]
+rules:
+  AUD-R01: The event catalog enumerates 25 types covering email delivery (send/bounce/complaint/open/click), SMS and 2FA sends, phone/email verification, verification and KBA start/complete/fail, and form lifecycle (view/start/complete/decline/delegate/invite_party/api_complete).
+  AUD-R02: Each event stores free-form data (e.g. decline reason, verification method, SMS segment count), the client ip and user agent, and an event_timestamp separate from created_at.
+  AUD-R03: The first completed submitter is flagged is_first on its CompletedSubmitter record; the flag is unique per submission.
+  AUD-R04: CompletedSubmitter aggregates sms_count from send_sms/send_2fa_sms events (data.segments summed) and exposes verification_method ('kba' or the method recorded on the complete_verification event).
+  AUD-R05: Result documents produced for a submitter are fingerprinted (sha256) and deduplicated into CompletedDocument so identical outputs are stored once per submitter.
+  AUD-R06: The audit-trail PDF is generated once per submission when the last non-viewer submitter completes, via a background job.
+  AUD-R07: Regenerating documents deletes existing per-submitter result attachments and rebuilds them in completed_at order, then rebuilds the combined document if present.
+  AUD-R08: Events are per-submitter and ordered by timestamp; the API serialization exposes only whitelisted attributes per event type (e.g. decline_form exposes only its reason).
+  AUD-R09: "view/open events are deduplicated: opening the form again does not duplicate start_form, and only the first view triggers form.viewed."
+  AUD-R10: When the submitter or submission is deleted, personally identifying event data is anonymized (email events hashed) rather than erased wholesale, keeping the audit integrity.
+use_cases:
+  AUD-UC01:
+    priority: P1
+    story: Sender downloads an audit trail proving who signed, when and how they were verified.
+    rules: [AUD-R01, AUD-R02, AUD-R06]
+    acceptance:
+      - "Given a completed submission, when the sender opens the audit trail, then it lists all submission events with timestamps, ip and verification details per signer"
+  AUD-UC02:
+    priority: P1
+    story: Sender verifies a signer's identity verification method after completion.
+    rules: [AUD-R04]
+    acceptance:
+      - "Given a submitter who passed SMS 2FA, when completion is processed, then CompletedSubmitter.verification_method is 'sms' and sms_count reflects all sent segments"
+  AUD-UC03:
+    priority: P2
+    story: A regenerated document produces a new CompletedDocument fingerprint.
+    rules: [AUD-R05, AUD-R07]
+    acceptance:
+      - "Given an admin regenerates documents, when the job finishes, then CompletedDocument rows exist per sha256 without duplicates"
+edge_cases:
+- "Decline reason privacy -> AUD-R08 (only the reason attribute is serialized, not raw event data)"
+- "Multiple completion jobs racing -> AUD-R03 (is_first resolved by unique find_or_create retry)"
+- "Audit trail requested before generation -> AUD-R06 (generated lazily/once; not on-demand per request)"

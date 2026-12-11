@@ -1,0 +1,172 @@
+domain: runs
+prefix: RUN
+summary: Durable execution records, queue dispatch, retries, cancellation, retention,
+  archiving and parent-child runs.
+patterns: [state-machine, embedded-queue]
+pattern_details:
+  state-machine:
+    roles:
+      entity: FlowRun
+      states: [QUEUED, RUNNING, SUCCEEDED, FAILED, PAUSED, TIMEOUT, CANCELED,
+        QUOTA_EXCEEDED, INTERNAL_ERROR, MEMORY_LIMIT_EXCEEDED, LOG_SIZE_EXCEEDED]
+      guards: [CANCELLABLE_STATUSES, RETRYABLE_FROM_FAILED_STEP_STATUSES, isFlowRunStateTerminal]
+    evidence: ["packages/core/execution/src/lib/flow-run/execution/flow-execution.ts",
+      "packages/server/api/src/app/flows/flow-run/flow-run-service.ts"]
+    note: "cancel and retry are guarded by status sets; terminal states reject further transitions"
+  embedded-queue:
+    roles:
+      queue: jobQueue
+      broker: job-broker
+      dispatcher: queue-dispatcher
+      queues: [QueueName.WORKER_JOBS, QueueName.RUNS_METADATA]
+      jobs: [ExecuteFlowJobData, RunsMetadataJobData]
+    evidence: ["packages/server/api/src/app/workers/job-queue/job-queue.ts",
+      "packages/server/api/src/app/workers/job-queue/job-broker.ts",
+      "packages/server/api/src/app/flows/flow-run/flow-runs-queue.ts"]
+    note: "BullMQ queues dispatch run jobs to workers; runs metadata upserts are deduplicated per run"
+entities:
+  FlowRun:
+  - id
+  - projectId
+  - flowId
+  - flowVersionId
+  - environment
+  - logsFileId
+  - parentRunId
+  - parentWaitpointId
+  - dispatchIndex
+  - failParentOnFailure
+  - status
+  - tags
+  - startTime
+  - finishTime
+  - timeline
+  - failedStep
+  - archivedAt
+  - stepNameToTest
+  - stepsCount
+  - triggeredBy
+  StepOutput:
+  - stepName
+  - status
+  - input
+  - output
+  - errorMessage
+  - durationMs
+states:
+  FlowRun: QUEUED -> RUNNING -> PAUSED -> RUNNING -> SUCCEEDED | FAILED | TIMEOUT |
+    CANCELED | QUOTA_EXCEEDED | MEMORY_LIMIT_EXCEEDED | LOG_SIZE_EXCEEDED | INTERNAL_ERROR
+permissions:
+  project_admin:
+  - read
+  - list
+  - start
+  - retry
+  - cancel
+  - archive
+  project_editor:
+  - read
+  - list
+  - start
+  - retry
+  - cancel
+  - archive
+  project_viewer:
+  - read
+  - list
+  external_user:
+  - trigger_public_run
+  system:
+  - enqueue
+  - execute
+  - finish
+  - sweep
+rules:
+  RUN-R01: FlowRunStatus is one of FAILED, QUOTA_EXCEEDED, INTERNAL_ERROR, PAUSED, QUEUED,
+    RUNNING, SUCCEEDED, MEMORY_LIMIT_EXCEEDED, TIMEOUT, CANCELED or LOG_SIZE_EXCEEDED.
+  RUN-R02: Terminal statuses are SUCCEEDED, TIMEOUT, FAILED, QUOTA_EXCEEDED, MEMORY_LIMIT_EXCEEDED,
+    LOG_SIZE_EXCEEDED and CANCELED; INTERNAL_ERROR is terminal only when internal errors
+    are not being ignored, while QUEUED, RUNNING and PAUSED are nonterminal.
+  RUN-R03: The failed-state family is FAILED, INTERNAL_ERROR, QUOTA_EXCEEDED, TIMEOUT and
+    MEMORY_LIMIT_EXCEEDED.
+  RUN-R04: Cancellation is offered only for PAUSED and QUEUED runs by default, cascades
+    to descendant child runs and is executed with bounded concurrency of 10.
+  RUN-R05: Archiving sets archivedAt but does not delete the run; normal list queries
+    exclude archived rows unless includeArchived is true.
+  RUN-R06: Retry FROM_FAILED_STEP requeues the same run only when its current database
+    status is a failed state, QUEUED or RUNNING; otherwise the retry fails as not retryable.
+  RUN-R07: Retry FROM_FAILED_STEP is forbidden for child or step-dispatched runs having
+    parentWaitpointId or dispatchIndex; the user must retry the dispatching parent instead.
+  RUN-R08: Terminal runs outside the project execution-data retention window cannot be
+    retried and produce FLOW_RUN_RETRY_OUTSIDE_RETENTION.
+  RUN-R09: Retry ON_LATEST_VERSION starts a new BEGIN execution using the latest locked
+    flow version, preserving environment, parent linkage and failParentOnFailure.
+  RUN-R10: If the trigger step itself failed, retry resolves its output payload and executes
+    the trigger again; otherwise the existing run resumes from the failed-step state.
+  RUN-R11: Parent-bound retry dispatch uses a thirty-second backoff when a parent run is
+    blocked on the child run.
+  RUN-R12: Every run remains scoped to project, flow and immutable flowVersionId; a run
+    does not silently migrate to a new version except through explicit ON_LATEST_VERSION
+    retry creating another run.
+use_cases:
+  RUN-UC01:
+    priority: P1
+    story: System executes a flow run through a durable lifecycle
+    rules:
+    - RUN-R01
+    - RUN-R02
+    - RUN-R12
+    acceptance:
+    - Given a queued run, when a worker starts it, then status is nonterminal and progress
+      remains queryable
+    - Given execution succeeds, when completion is written, then finishTime is set and the
+      status is terminal
+    - Given a published flow changes later, when the old run is read, then flowVersionId
+      still points at the executed version
+  RUN-UC02:
+    priority: P1
+    story: User retries a failed run from the failed step
+    rules:
+    - RUN-R06
+    - RUN-R07
+    - RUN-R08
+    - RUN-R10
+    acceptance:
+    - Given a FAILED root run inside retention, when FROM_FAILED_STEP retry begins, then
+      the row is conditionally requeued
+    - Given a SUCCEEDED run, when FROM_FAILED_STEP retry begins, then FLOW_RUN_NOT_RETRYABLE
+      is returned
+    - Given a child dispatched run, when retry is attempted, then validation directs the
+      user to retry the parent
+    - Given the trigger failed, when retry is dispatched, then trigger execution begins
+      again with its payload
+  RUN-UC03:
+    priority: P1
+    story: User retries a run on the latest published definition
+    rules:
+    - RUN-R09
+    acceptance:
+    - Given a newer locked version exists, when ON_LATEST_VERSION retry is used, then a
+      new run starts against that latest version
+    - Given the old run was a child, when the retry is created, then parent linkage and
+      failParentOnFailure are retained
+  RUN-UC04:
+    priority: P2
+    story: User cancels and archives queued work
+    rules:
+    - RUN-R04
+    - RUN-R05
+    acceptance:
+    - Given a queued parent with queued children, when cancellation succeeds, then parent
+      and descendants are canceled
+    - Given a running run, when default cancellation filtering is used, then it is not
+      selected
+    - Given archived runs exist, when default listing runs, then they are hidden without
+      deletion
+edge_cases:
+- Retry request arrives after run already changed status -> RUN-R06
+- Child step-dispatched run selected for retry -> RUN-R07
+- Terminal failure older than retention window -> RUN-R08
+- Trigger step failed rather than a later action step -> RUN-R10
+- Parent waits on retried child -> RUN-R11
+- Archived history must remain auditable -> RUN-R05

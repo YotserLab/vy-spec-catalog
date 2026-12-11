@@ -1,0 +1,230 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "PHP 8.x, PrestaShop 9.x module and core architecture"
+  datastore: "MySQL or MariaDB accessed through PrestaShop's Db/Doctrine-style layer"
+  shop_model: "multi-shop groups sharing one installation and database via id_shop scoping"
+  extensibility: "module system for payment, carrier and tax providers"
+  frontend: "Smarty-templated storefront plus admin back office"
+decisions:
+  D01:
+    decision: "Model order states as data rows (OrderState) flagged logable/invoice/delivery/paid/shipped instead of a fixed transition graph"
+    because: "NF04 lets merchants create custom states while side effects derive from flags"
+    rejected: "a hard-coded enum state machine in code"
+    accepted_loss: "every state change must be validated against flag combinations at runtime"
+    revisit_when: "state semantics become too complex for flag-driven behavior"
+  D02:
+    decision: "Implement cart rules as a first-class entity with CartRuleRestriction rows and usage counted from non-error orders via order_cart_rule"
+    because: "NF05 keeps voucher usage auditable and releases quantities on failure or error states"
+    rejected: "ephemeral discount codes evaluated without persisted usage records"
+    accepted_loss: "every order stores its applied rules in join tables"
+    revisit_when: "promotion complexity outgrows the single cart-rule model"
+  D03:
+    decision: "Scope catalog, cart and order entities per shop with id_shop inside one shared database"
+    because: "A03: multi-shop groups share one installation; per-shop scoping is the tenancy model"
+    rejected: "one database per shop or fully isolated instances"
+    accepted_loss: "every query must remember shop context to avoid cross-shop leakage"
+    revisit_when: "shop isolation requirements exceed shared-database scoping"
+  D04:
+    decision: "Store money as float but compare at the shop currency precision via number_format"
+    because: "NF01 documents the upstream convention; comparisons at fixed precision avoid float drift in totals"
+    rejected: "integer cents or Decimal end to end"
+    accepted_loss: "rounding discipline must be applied at every comparison site"
+    revisit_when: "upstream migrates to a decimal or integer money type"
+  D05:
+    decision: "Serialize order creation per cart with a lock so a second validateOrder is rejected while one is in flight"
+    because: "NF02 prevents double orders and double stock decrements on concurrent submits"
+    rejected: "allowing parallel validation of the same cart"
+    accepted_loss: "a stuck validation blocks retries until the lock expires"
+    revisit_when: "checkout throughput requires optimistic concurrency instead"
+data_model:
+  Product:
+    fields: [id, reference, name, product_type, price, unit_price, quantity_discount, minimal_quantity, out_of_stock, available_date, cache_default_attribute, is_virtual, state, id_shop_default]
+    relations:
+      - {to: Category, kind: many-to-many, via: id_category}
+      - {to: Combination, kind: one-to-many, via: id_product}
+      - {to: StockAvailable, kind: one-to-many, via: id_product}
+      - {to: ProductAttribute, kind: one-to-many, via: id_product_attribute}
+      - {to: OrderDetail, kind: one-to-many, via: id_product}
+      - {to: CartProduct, kind: one-to-many, via: id_product}
+  Combination:
+    fields: [id, id_product, reference, ean13, price, unit_price_impact, weight, minimal_quantity, default_on, available_date]
+    relations:
+      - {to: Product, kind: many-to-one, via: id_product}
+      - {to: StockAvailable, kind: one-to-many, via: id_product_attribute}
+      - {to: OrderDetail, kind: one-to-many, via: id_product_attribute}
+      - {to: CartProduct, kind: one-to-many, via: id_product_attribute}
+  AttributeGroup:
+    fields: [id, name, is_color_group, group_type, public_name]
+    relations:
+      - {to: Attribute, kind: one-to-many, via: id_attribute_group}
+  Attribute:
+    fields: [id, id_attribute_group, name, color]
+    relations:
+      - {to: AttributeGroup, kind: many-to-one, via: id_attribute_group}
+      - {to: ProductAttribute, kind: one-to-many, via: id_attribute}
+  ProductAttribute:
+    fields: [id_product_attribute, id_attribute]
+    relations:
+      - {to: Attribute, kind: many-to-one, via: id_attribute}
+  Category:
+    fields: [id, name, id_parent, active, id_shop_default]
+    relations:
+      - {to: Category, kind: many-to-one, via: id_parent}
+      - {to: Product, kind: many-to-many, via: id_category}
+  StockAvailable:
+    fields: [id_product, id_product_attribute, id_shop, quantity]
+    relations:
+      - {to: Product, kind: many-to-one, via: id_product}
+      - {to: Combination, kind: many-to-one, via: id_product_attribute}
+  Carrier:
+    fields: [id, name, delay, active, shipping_method, is_free, shipping_handling, need_range, max_weight, max_width, max_height, max_depth, position, is_module, url]
+    relations:
+      - {to: Delivery, kind: one-to-many, via: id_carrier}
+      - {to: RangeWeight, kind: one-to-many, via: id_carrier}
+      - {to: RangePrice, kind: one-to-many, via: id_carrier}
+      - {to: OrderCarrier, kind: one-to-many, via: id_carrier}
+      - {to: Order, kind: one-to-many, via: id_carrier}
+      - {to: Cart, kind: one-to-many, via: id_carrier}
+  Zone:
+    fields: [id, name, active, zone_members]
+    relations:
+      - {to: Delivery, kind: one-to-many, via: id_zone}
+  Delivery:
+    fields: [id_carrier, id_zone, id_range_weight, id_range_price, price]
+    relations:
+      - {to: Carrier, kind: many-to-one, via: id_carrier}
+      - {to: Zone, kind: many-to-one, via: id_zone}
+      - {to: RangeWeight, kind: many-to-one, via: id_range_weight}
+      - {to: RangePrice, kind: many-to-one, via: id_range_price}
+  RangeWeight:
+    fields: [id_carrier, delimiter1, delimiter2]
+    relations:
+      - {to: Carrier, kind: many-to-one, via: id_carrier}
+  RangePrice:
+    fields: [id_carrier, delimiter1, delimiter2]
+    relations:
+      - {to: Carrier, kind: many-to-one, via: id_carrier}
+  OrderCarrier:
+    fields: [id_order, id_carrier, id_order_invoice, weight, shipping_cost_tax_excl, shipping_cost_tax_incl, tracking_number]
+    relations:
+      - {to: Order, kind: many-to-one, via: id_order}
+      - {to: Carrier, kind: many-to-one, via: id_carrier}
+      - {to: OrderInvoice, kind: many-to-one, via: id_order_invoice}
+  Cart:
+    fields: [id, id_shop, id_customer, id_guest, id_currency, id_address_delivery, id_address_invoice, id_carrier, delivery_option, secure_key, gift, gift_message, checked_tos, date_add, date_upd]
+    relations:
+      - {to: CartProduct, kind: one-to-many, via: id}
+      - {to: CartCartRule, kind: one-to-many, via: id_cart}
+      - {to: Order, kind: one-to-one, via: id_cart}
+      - {to: Carrier, kind: many-to-one, via: id_carrier}
+  CartProduct:
+    fields: [id_product, id_product_attribute, quantity, id_customization, id_address_delivery]
+    relations:
+      - {to: Product, kind: many-to-one, via: id_product}
+      - {to: Combination, kind: many-to-one, via: id_product_attribute}
+      - {to: Cart, kind: many-to-one, via: id}
+  DeliveryOption:
+    fields: [id_address, carrier_list, package_list]
+    relations:
+      - {to: Carrier, kind: many-to-many, via: carrier_list}
+  CartRule:
+    fields: [id, name, code, id_customer, date_from, date_to, quantity, quantity_per_user, priority, partial_use, minimum_amount, minimum_amount_currency, minimum_amount_shipping, minimum_product_quantity, country_restriction, carrier_restriction, group_restriction, shop_restriction, product_restriction, cart_rule_restriction, free_shipping, reduction_percent, reduction_amount, reduction_product, reduction_exclude_special, gift_product, gift_product_attribute, active, id_cart_rule_type]
+    relations:
+      - {to: CartRuleRestriction, kind: one-to-many, via: id_cart_rule}
+      - {to: OrderCartRule, kind: one-to-many, via: id_cart_rule}
+      - {to: CartCartRule, kind: one-to-many, via: id_cart_rule}
+      - {to: Product, kind: many-to-one, via: reduction_product}
+      - {to: Combination, kind: many-to-one, via: gift_product_attribute}
+  CartRuleRestriction:
+    fields: [id_cart_rule, type, value]
+    relations:
+      - {to: CartRule, kind: many-to-one, via: id_cart_rule}
+  OrderCartRule:
+    fields: [id_order, id_cart_rule, name, value, deleted]
+    relations:
+      - {to: Order, kind: many-to-one, via: id_order}
+      - {to: CartRule, kind: many-to-one, via: id_cart_rule}
+  CartCartRule:
+    fields: [id_cart, id_cart_rule]
+    relations:
+      - {to: Cart, kind: many-to-one, via: id_cart}
+      - {to: CartRule, kind: many-to-one, via: id_cart_rule}
+  Order:
+    fields: [id, reference, secure_key, id_cart, id_customer, id_carrier, current_state, valid, payment, module, total_paid, total_paid_real, total_products, total_shipping, total_discounts, invoice_number, delivery_number, invoice_date, delivery_date, id_shop]
+    relations:
+      - {to: Cart, kind: one-to-one, via: id_cart}
+      - {to: Carrier, kind: many-to-one, via: id_carrier}
+      - {to: OrderState, kind: many-to-one, via: current_state}
+      - {to: OrderHistory, kind: one-to-many, via: id_order}
+      - {to: OrderDetail, kind: one-to-many, via: id_order}
+      - {to: OrderPayment, kind: one-to-many, via: order_reference}
+      - {to: OrderInvoice, kind: one-to-many, via: id_order}
+      - {to: OrderCartRule, kind: one-to-many, via: id_order}
+      - {to: OrderCarrier, kind: one-to-many, via: id_order}
+  OrderState:
+    fields: [id, name, logable, invoice, delivery, paid, shipped, send_email, hidden, unremovable, color, module_name]
+    relations:
+      - {to: OrderHistory, kind: one-to-many, via: id_order_state}
+      - {to: Order, kind: one-to-many, via: current_state}
+  OrderHistory:
+    fields: [id_order, id_order_state, id_employee, date_add]
+    relations:
+      - {to: Order, kind: many-to-one, via: id_order}
+      - {to: OrderState, kind: many-to-one, via: id_order_state}
+  OrderDetail:
+    fields: [id_order, id_product, id_product_attribute, product_quantity, product_price, total_price_tax_incl, total_price_tax_excl, tax_calculator]
+    relations:
+      - {to: Order, kind: many-to-one, via: id_order}
+      - {to: Product, kind: many-to-one, via: id_product}
+      - {to: Combination, kind: many-to-one, via: id_product_attribute}
+  OrderPayment:
+    fields: [order_reference, amount, payment_method, transaction_id]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_reference}
+  OrderInvoice:
+    fields: [id_order, invoice_number, delivery_number]
+    relations:
+      - {to: Order, kind: many-to-one, via: id_order}
+      - {to: OrderCarrier, kind: one-to-many, via: id_order_invoice}
+contracts:
+  checkout_order_creation:
+    kind: http
+    producer: checkout
+    consumers: [orders, catalog, carriers, discounts]
+    idempotency: "NF02 serializes validation per cart; a second validateOrder while one is in flight is rejected"
+    rules: [CHK-R01, CHK-R05, CHK-R09, ORD-R01, ORD-R05, DSC-R05]
+  carrier_selection:
+    kind: http
+    producer: checkout
+    consumers: [carriers]
+    rules: [CHK-R06, CHK-R08, CAR-R03, CAR-R07]
+  stock_update:
+    kind: event
+    producer: orders
+    consumers: [catalog]
+    idempotency: "stock decrements once per order detail at order creation; canceled or error states release or skip per NF03"
+    on_failure: "a failed stock update rolls back with the order transaction so no order is created without stock consistency"
+    rules: [ORD-R08, CAT-R07, CAT-R10]
+  payment_validation:
+    kind: http
+    producer: orders
+    consumers: ["payment modules (bankwire, cheques, PayPal and other installed modules)"]
+    idempotency: "module validateOrder runs once per cart lock; the order state change and stock effects commit atomically"
+    rules: [ORD-R10, ORD-R12, ORD-R14]
+  cart_rule_application:
+    kind: http
+    producer: discounts
+    consumers: [checkout, orders]
+    idempotency: "rule usage is counted from non-error orders; failed orders release reserved quantities per NF05"
+    rules: [DSC-R01, DSC-R05, DSC-R09, DSC-R12]
+external:
+  - "payment modules (bankwire, cheques, PayPal and other installed modules)"
+  - "carrier modules implementing carrierCalculate and range lookups"
+  - "tax calculation engines (tax rules and address-based providers)"
+  - "webservice and Admin API clients"
+structure:
+  - "classes/PrestaShop: Cart, Order, Product, Carrier and CartRule core classes"
+  - "controllers/front: cart, order-opc and order controllers"
+  - "controllers/admin: order state, carrier and cart rule management"
+  - "modules/: payment, carrier and tax provider modules"
+  - "override/: shop-scoped model overrides and hooks"

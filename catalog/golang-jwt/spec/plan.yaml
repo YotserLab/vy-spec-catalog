@@ -1,0 +1,60 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go module (github.com/golang-jwt/jwt/v5), zero runtime dependencies"
+  crypto: "Go standard library crypto/*: hmac, rsa, ecdsa, ed25519 and the ML-DSA post-quantum schemes"
+  encoding: "encoding/base64 (base64url, padding stripped) and encoding/json for JWS compact serialization"
+  http: "net/http request extraction in the request package only; no server or client framework"
+decisions:
+  D01:
+    decision: "Resolve the signing algorithm through a global SigningMethod registry keyed by the JWT alg header"
+    because: "ALG-R01 and ALG-R09 let new algorithms (HMAC, RSA, ECDSA, EdDSA, ML-DSA, none, custom) ship without parser changes; NF01 keeps HMAC verification constant-time inside each method"
+    rejected: "a hard-coded if/else dispatch on alg inside Parse"
+    accepted_loss: "algorithm-confusion risk if the caller skips WithValidMethods (TOK-R07); the registry is process-global"
+    revisit_when: "JOSE/JWK-based key resolution replaces alg-only dispatch"
+  D02:
+    decision: "Supply verification keys through a keyfunc callback evaluated at parse time"
+    because: "TOK-R05 and TOK-R08 let the host pick the key source (single key, VerificationKeySet tried key by key) while NF03 keeps the library free of storage or network I/O"
+    rejected: "accepting one static key or an embedded key store"
+    accepted_loss: "hosts must implement correct key selection and rotation themselves; the library ships no JWKS handling"
+    revisit_when: "upstream adopts a key-source abstraction or JWK support"
+  D03:
+    decision: "Keep TimePrecision, MarshalSingleStringAsArray and the signing registry as package-level mutable globals"
+    because: "matches the v4 heritage and keeps the API surface minimal for a zero-dependency library"
+    rejected: "threading an options struct through every sign/parse call"
+    accepted_loss: "A02: concurrent mutation of the globals is not synchronized; callers must configure once at init"
+    revisit_when: "a v6 API redesign or race reports force per-parser options"
+  D04:
+    decision: "Let the request package only extract token strings from HTTP requests and never verify them"
+    because: "HTTP-R01 to HTTP-R09 separate transport extraction from cryptographic verification, which stays in the tokens domain (TOK-R05, TOK-R06)"
+    rejected: "a ParseFromRequest variant that auto-verifies inside the extractor"
+    accepted_loss: "callers must compose extractor, keyfunc and parser options explicitly"
+    revisit_when: "never expected; the boundary is intentional, revisit only if a dominant misuse pattern emerges"
+data_model:
+  Token: {fields: [raw, header, claims, signature, method, valid], relations: [{to: Claims, kind: one-to-one, via: claims}, {to: SigningMethod, kind: many-to-one, via: method}]}
+  VerificationKeySet: {fields: [keys]}
+  Claims: {fields: [exp, iat, nbf, iss, sub, aud], relations: [{to: NumericDate, kind: many-to-one, via: exp}]}
+  NumericDate: {fields: [time]}
+  ClaimStrings: {fields: [values]}
+  SigningMethod: {fields: [alg, sign, verify]}
+  Extractor: {fields: [extract]}
+  HTTPRequest: {fields: [headers, form, url arguments]}
+contracts:
+  inbound_http_token_extraction:
+    kind: http
+    producer: embedding_go_service
+    consumers: [http-extraction]
+    idempotency: "na: pure extraction from the request; no side effects"
+    rules: [HTTP-R01, HTTP-R02, HTTP-R05, HTTP-R08, HTTP-R09]
+  token_sign_verify_cycle:
+    kind: http
+    producer: tokens
+    consumers: [signing-methods, claims-validation]
+    idempotency: "na: pure functions; re-parsing the same token yields the same result"
+    rules: [TOK-R04, TOK-R05, TOK-R06, ALG-R11, CLM-R02]
+external:
+  - embedding_go_service
+structure:
+  - "token.go / parser.go: JWS compact parse, verify and serialize"
+  - "claims.go / map_claims.go: claims model and validation"
+  - "signing_method*.go: algorithm registry and built-in methods"
+  - "request/: HTTP extractors and ParseFromRequest"

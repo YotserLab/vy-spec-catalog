@@ -1,0 +1,80 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: federation
+prefix: FED
+summary: Federation - ActivityPub inbox signature and digest verification, activity type dispatch, collections, actor refresh, delivery queue and relays.
+patterns: [embedded-queue, chain-of-responsibility]
+pattern_details:
+  embedded-queue:
+    roles:
+      queue: QueueService
+      producers: [ApDeliverManagerService, ApInboxService]
+      consumers: [DeliverProcessorService, InboxProcessorService]
+    evidence: ["packages/backend/src/core/QueueService.ts", "packages/backend/src/queue/processors/DeliverProcessorService.ts", "packages/backend/src/queue/processors/InboxProcessorService.ts", "packages/backend/src/core/activitypub/ApDeliverManagerService.ts"]
+    note: "BullMQ queues carry ActivityPub deliveries and inbox processing inside the backend"
+  chain-of-responsibility:
+    roles:
+      handler: ApInboxService.performOneActivity
+      chain: [create, delete, update, follow, accept, reject, add, remove, announce, like, undo, block, flag, move]
+    evidence: ["packages/backend/src/core/activitypub/ApInboxService.ts", "packages/backend/src/core/activitypub/type.ts"]
+    note: "ordered type-guard checks dispatch each inbox activity to its dedicated handler"
+entities:
+  Activity:
+  - id
+  - type
+  - actor
+  - object
+  InboxJob:
+  - activity
+  - signature
+  Actor:
+  - uri
+  - lastFetchedAt
+  - isSuspended
+  Relay:
+  - inbox
+  - status
+states:
+  InboxJob: received -> queued -> processed | failed
+  Relay: requested -> accepted | rejected
+permissions:
+  remote-instance: [deliver_signed_activities_to_inbox, send_follow_like_announce]
+  user: [be_followed_remotely, receive_deliveries]
+  moderator: [manage_relays, fetch_remote_user_metadata]
+  administrator: [manage_relay_list, disable_federation]
+rules:
+  FED-R01: Inbox endpoints reject requests when federation is disabled, the HTTP signature is missing or unparseable, or the signed host does not match the instance host.
+  FED-R02: Inbox bodies are limited to 64KB and must carry a Digest header with SHA-256 matching the raw body; mismatches get 401.
+  FED-R03: Activities without an actor field are rejected with 400 before enqueueing; valid ones are queued and answered 202.
+  FED-R04: "performOneActivity ignores activities whose actor is suspended and dispatches by type - Create, Delete, Update, Follow, Accept, Reject, Add, Remove, Announce, Like, Undo, Block, Flag, Move."
+  FED-R05: Collection activities are resolved item by item; items whose id host differs from the actor host or that would exceed the recursion limit are skipped.
+  FED-R06: Each inbox activity result records an ok/reason string; failures of one item do not abort the rest of the collection.
+  FED-R07: Actors whose data is older than 24h are refreshed asynchronously after processing their activities, deduplicated per actor URI.
+  FED-R08: Outbound delivery goes through a queue that posts signed requests to followers' and relays' shared inboxes.
+  FED-R09: Relays are registered, accepted or rejected by admins; accepted relays receive announcements of public local notes.
+  FED-R10: Remote users and notes are resolved by their ActivityPub URI and stored locally; remote-only objects never create local users implicitly.
+  FED-R11: A remote instance cannot follow a remote user through this instance - follows are always anchored on a local party.
+  FED-R12: Suspend and account-move federate Delete/Undo activities to every known shared inbox.
+use_cases:
+  FED-UC01:
+    priority: P1
+    story: As a remote instance I deliver a signed Create Note activity to a user's inbox.
+    rules: [FED-R01, FED-R02, FED-R03, FED-R04]
+    acceptance:
+    - "Given a valid signature and digest, when I POST an activity with an actor, then it is queued, processed asynchronously and returns 202."
+  FED-UC02:
+    priority: P1
+    story: As the instance I reject forged inbox traffic.
+    rules: [FED-R01, FED-R02]
+    acceptance:
+    - "Given a request without a Digest header or with a wrong SHA-256, when it hits the inbox, then it is rejected with 401 before processing."
+  FED-UC03:
+    priority: P2
+    story: As an admin I accept a relay so public notes are announced to it.
+    rules: [FED-R09, FED-R08]
+    acceptance:
+    - "Given a relay in requested status, when I accept it, then its inbox is added to the delivery targets for public notes."
+edge_cases:
+- "An activity from a suspended actor returns early without dispatch (FED-R04)."
+- "Collection items hosted on a different domain than the actor are skipped as untrusted (FED-R05)."
+- "Inbox accepts the request before processing, so downstream failures are logged per-activity rather than failing the HTTP call (FED-R03, FED-R06)."

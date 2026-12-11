@@ -1,0 +1,89 @@
+domain: keyspace
+prefix: KEY
+summary: Flat binary-safe keyspace with per-key expiry, lazy and active expiration, maxmemory eviction policies and keyspace notifications.
+patterns: [observer, strategy]
+pattern_details:
+  observer:
+    roles:
+      subject: "notifyKeyspaceEvent"
+      listeners: ["keyspace notification subscribers", "keyevent notification subscribers"]
+    evidence: ["src/notify.c"]
+    note: "write operations emit keyspace/keyevent notifications to subscribers of the affected key and event channels"
+  strategy:
+    roles:
+      context: "performEvictions"
+      strategy: "maxmemory-policy"
+      impls: ["LRU eviction", "LFU eviction", "random eviction", "ttl eviction"]
+    evidence: ["src/evict.c"]
+    note: "the eviction algorithm is selected by the maxmemory-policy configuration at runtime"
+entities:
+  Key:
+  - name
+  - type
+  - encoding
+  - value
+  - expires_at
+  Database:
+  - index
+  - key_count
+  - expires_count
+states:
+  Key: active -> expired | deleted | evicted
+permissions:
+  client:
+  - read_keys
+  - write_keys
+  - delete_keys
+  - scan_keys
+  - subscribe_notifications
+  operator:
+  - configure_eviction
+  - configure_notifications
+rules:
+  KEY-R01: Keys are binary-safe strings of any content; the server imposes no separator or namespace semantics beyond the flat keyspace.
+  KEY-R02: The server hosts 16 numbered logical databases selected with SELECT; most commands operate on the selected database only.
+  KEY-R03: TYPE, EXISTS, DEL and TOUCH inspect or remove keys; DEL is synchronous while UNLINK frees memory in a background thread.
+  KEY-R04: An expired key behaves as nonexistent for every command, and accessing it removes it lazily before the command runs.
+  KEY-R05: A background expiration cycle runs periodically, sampling random keys with TTL and deleting expired ones within a time budget.
+  KEY-R06: EXPIRE-family commands set TTL in seconds or milliseconds; a non-positive resulting TTL deletes the key immediately.
+  KEY-R07: EXPIRE accepts NX, XX, GT and LT conditions that only apply the new TTL when the current expiry state satisfies them.
+  KEY-R08: PERSIST removes the TTL; TTL returns -2 for missing keys, -1 for keys without expiry and the remaining seconds otherwise.
+  KEY-R09: SCAN iterates the keyspace with an opaque cursor guaranteeing that keys present for the whole iteration are returned at least once.
+  KEY-R10: RENAME overwrites an existing destination key atomically; RENAMENX fails with nil when the destination exists.
+  KEY-R11: COPY duplicates a key into the same or another database and only overwrites the destination when REPLACE is given.
+  KEY-R12: When used memory exceeds maxmemory the server evicts keys per policy; noeviction instead rejects write commands with an OOM error.
+  KEY-R13: Eviction policies are allkeys-lru, allkeys-lfu, allkeys-random, volatile-lru, volatile-lfu, volatile-random, volatile-ttl and noeviction; volatile-* only consider keys with a TTL.
+  KEY-R14: Keyspace notifications publish events on __keyspace@<db>__ and __keyevent@<db>__ channels filtered by class flags for keyspace, keyevent, generic, string, list, set, hash, zset, expired, evicted, stream, key-miss, new and all.
+use_cases:
+  KEY-UC01:
+    priority: P1
+    story: Client stores and retrieves a value under a binary-safe key
+    rules: [KEY-R01, KEY-R02, KEY-R03]
+    acceptance:
+    - Given key 'a\x00b' holding a string, when GET 'a\x00b' runs, then the value is returned byte-for-byte
+    - Given the client selected database 3, when SET k v runs, then GET k on database 0 returns nil
+  KEY-UC02:
+    priority: P1
+    story: Client sets a TTL with expiry conditions
+    rules: [KEY-R06, KEY-R07, KEY-R08]
+    acceptance:
+    - Given a key with 100 seconds left, when EXPIRE k 50 XX runs, then the TTL becomes 50
+    - Given PERSIST on a key with TTL, when it completes, then TTL returns -1
+  KEY-UC03:
+    priority: P1
+    story: Server keeps memory bounded under maxmemory pressure
+    rules: [KEY-R12, KEY-R13]
+    acceptance:
+    - Given maxmemory reached with allkeys-lfu, when a write needs memory, then the least frequently used key is evicted
+    - Given maxmemory reached with noeviction, when a write needs memory, then the command fails with an OOM error
+  KEY-UC04:
+    priority: P2
+    story: Subscriber receives keyspace change notifications
+    rules: [KEY-R14]
+    acceptance:
+    - Given a client subscribed to __keyevent@0__:g$ with notifications configured, when SET foo bar runs, then a set event for foo is published
+edge_cases:
+- Accessing an expired-but-not-yet-collected key deletes it and returns nil as if it never existed -> KEY-R04
+- EXPIRE with NX on a key that already has a TTL leaves the expiry unchanged and returns 0 -> KEY-R07
+- Eviction under volatile-* policies finds no candidate when no key has a TTL, so writes still fail with OOM -> KEY-R13
+- SCAN may return the same key twice or skip keys modified during iteration; only the stable-membership guarantee holds -> KEY-R09

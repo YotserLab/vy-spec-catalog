@@ -1,0 +1,121 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+# Rules: 1 line, <= 500 characters, testable, 1 fact per rule, no repeating another rule.
+domain: changes
+prefix: CHG
+summary: Object change logging for every mutation and webhook event rules that dispatch HTTP notifications.
+patterns: [observer, embedded-queue, outbox]
+pattern_details:
+  observer:
+    roles:
+      subject: netbox\models\features.ChangeLoggingMixin
+      listeners: [extras\signals, netbox\events]
+    evidence: ["netbox/models/features.py", "extras/signals.py", "netbox/events.py"]
+    note: "post_save/m2m_changed/pre_delete signals enqueue object changes and event notifications"
+  embedded-queue:
+    roles:
+      queue: netbox\jobs.JobRunner
+      workers: [extras\jobs, core\jobs]
+      backend: django-rq
+    evidence: ["netbox/jobs.py", "extras/jobs.py", "core/jobs.py"]
+    note: "webhook and event deliveries run as in-process rq jobs"
+  outbox:
+    roles:
+      store: core\models\ObjectChange
+      dispatcher: extras\events.enqueue_event
+    evidence: ["netbox/models/features.py", "extras/events.py"]
+    note: "change records written in the same transaction are later dispatched to event-rule queues"
+entities:
+  ObjectChange:
+  - id
+  - time
+  - user_id
+  - user_name
+  - request_id
+  - action
+  - changed_object_type
+  - changed_object_id
+  - related_object_type
+  - related_object_id
+  - object_repr
+  - message
+  - prechange_data
+  - postchange_data
+  EventRule:
+  - id
+  - name
+  - type
+  - action_object_type
+  - action_object_id
+  - enabled
+  - conditions
+  - action_type
+  Webhook:
+  - id
+  - name
+  - payload_url
+  - http_method
+  - http_content_type
+  - additional_headers
+  - body_template
+  - secret
+  - ssl_verification
+  - ca_file_path
+  - timeout
+states: "na: change records are immutable log entries without a lifecycle"
+permissions:
+  admin:
+  - view
+  - manage_webhooks
+  - manage_event_rules
+  staff:
+  - view
+  api_client:
+  - view
+rules:
+  CHG-R01: Every create, update or delete on a change-logged model writes an ObjectChange with action, user, request id, timestamp and pre/post JSON data.
+  CHG-R02: ObjectChange actions are exactly create, update and delete.
+  CHG-R03: Changes to component models record the parent object as the related object so they surface in the parent's changelog.
+  CHG-R04: ObjectChange records the user name and a request id correlating the change to the originating request.
+  CHG-R05: Webhooks are dispatched through event rules that filter by action types and object types and evaluate optional conditions.
+  CHG-R06: Event rules can be disabled without deleting the webhook configuration.
+  CHG-R07: Webhook requests support configurable HTTP method, content type, additional Jinja2-rendered headers and body template.
+  CHG-R08: When a webhook secret is set, requests carry an X-Hook-Signature HMAC hex digest of the payload.
+  CHG-R09: Webhook SSL verification is enabled by default and a CA file path is only valid while verification is enabled.
+  CHG-R10: Delete events serialize the object payload eagerly at enqueue time because the object becomes inaccessible after deletion.
+  CHG-R11: Queued event payloads serialize lazily on first access so duplicate enqueues within a request see the latest state.
+  CHG-R12: Object change history is exposed through the REST API for auditing.
+use_cases:
+  CHG-UC01:
+    priority: P1
+    story: Operator audits who changed an object
+    rules:
+    - CHG-R01
+    - CHG-R03
+    - CHG-R04
+    acceptance:
+    - Given an interface was edited, when viewing the device changelog, then the interface change appears with user, time and request id
+    - Given an object was created, when its history is listed, then a create record with post-change data exists
+  CHG-UC02:
+    priority: P1
+    story: Integration receives a webhook on object change
+    rules:
+    - CHG-R05
+    - CHG-R07
+    - CHG-R08
+    acceptance:
+    - Given a webhook subscribed to device updates, when a device is saved, then an HTTP request is queued with the serialized object
+    - Given a secret configured, when the webhook fires, then the request includes a valid X-Hook-Signature
+    - Given the event rule disabled, when the object changes, then no webhook is sent
+  CHG-UC03:
+    priority: P2
+    story: Operator deletes an object and webhook consumers still get data
+    rules:
+    - CHG-R10
+    - CHG-R11
+    acceptance:
+    - Given an object is deleted, when the delete event is processed, then the payload contains the frozen pre-delete data
+    - Given the same event enqueued twice in one request, when processed, then consumers see the latest serialized state
+edge_cases:
+- Related-object linkage keeps component changes visible under the parent -> CHG-R03
+- CA file path without SSL verification is rejected at validation -> CHG-R09
+- Webhook header values built from untrusted data require the header_safe filter -> CHG-R07

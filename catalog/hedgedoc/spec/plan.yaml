@@ -1,0 +1,93 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "NestJS (TypeScript) modular monolith under backend/src — api/private + api/public modules"
+  database: "PostgreSQL 15 via knex + nest-knexjs with versioned migrations (backend/src/database/migrations)"
+  realtime: "WebSocket (ws / @nestjs/platform-ws) channel carrying Yjs updates for collaborative editing"
+  collaboration: "Yjs CRDT documents persisted as yjs_state_vector snapshots in revisions"
+  frontend: "React SPA (frontend/) — out of spec scope"
+  auth: "local, LDAP (ldapauth-fork) and OIDC providers — out of spec scope except guest caps"
+decisions:
+  D01:
+    decision: "Model note content as a Yjs CRDT document synced over WebSocket, persisted periodically as state-vector snapshots"
+    because: "NOTE rules require real-time collaborative editing with mergeable concurrent edits and recoverable history"
+    rejected: "last-write-wins text blobs or operational-transform-only sync"
+    accepted_loss: "binary Yjs state plus markdown projection must both be stored and kept consistent"
+    revisit_when: "snapshot size or sync conflicts become a storage problem"
+  D02:
+    decision: "Keep a single NestJS backend with knex-managed PostgreSQL schema as the only datastore"
+    because: "the upstream architecture is a modular monolith; notes, permissions and revisions share transactions"
+    rejected: "splitting note, permission and revision stores"
+    accepted_loss: "all load concentrates on one PostgreSQL instance"
+    revisit_when: "write throughput outgrows a single primary"
+  D03:
+    decision: "Resolve note permissions per request from owner, user ACL, group ACL, public flag and guest cap rules"
+    because: "ACC rules require the intersection of explicit grants and the instance guest permission ceiling"
+    rejected: "a single stored effective-permission flag per note"
+    accepted_loss: "permission checks cost several lookups per request"
+    revisit_when: "permission checks dominate request latency"
+  D04:
+    decision: "Store every content change as a Revision row holding full content, a patch, title/description metadata and authorship info"
+    because: "REV rules require browsable, restorable history with per-revision authorship"
+    rejected: "diff-only storage without materialized content"
+    accepted_loss: "storage grows linearly with edit frequency"
+    revisit_when: "revision storage cost requires compaction"
+  D05:
+    decision: "Identify guests by a session guest UUID instead of accounts, capped by configured guest permissions"
+    because: "NOTE/ACC rules require anonymous editing up to a configurable ceiling without registration"
+    rejected: "requiring accounts for all editors"
+    accepted_loss: "guest sessions cannot be recovered across browsers"
+    revisit_when: "abuse of guest editing requires stronger identity"
+data_model:
+  Note: {fields: [id, owner_id, version, publicly_visible, created_at, updated_at], relations: [{to: Alias, kind: one-to-many, via: note_id}, {to: NoteUserPermission, kind: one-to-many, via: note_id}, {to: NoteGroupPermission, kind: one-to-many, via: note_id}, {to: VisitedNote, kind: one-to-many, via: note_id}, {to: PinnedNote, kind: one-to-many, via: note_id}, {to: Revision, kind: one-to-many, via: note_id}, {to: ExploreEntry, kind: one-to-many, via: note_id}]}
+  Alias: {fields: [id, note_id, alias, primary], relations: [{to: Note, kind: many-to-one, via: note_id}]}
+  VisitedNote: {fields: [note_id, user_id, visited_at], relations: [{to: Note, kind: many-to-one, via: note_id}]}
+  PinnedNote: {fields: [note_id, user_id], relations: [{to: Note, kind: many-to-one, via: note_id}]}
+  NoteUserPermission: {fields: [note_id, user_id, can_edit], relations: [{to: Note, kind: many-to-one, via: note_id}]}
+  NoteGroupPermission: {fields: [note_id, group_id, can_edit], relations: [{to: Note, kind: many-to-one, via: note_id}, {to: Group, kind: many-to-one, via: group_id}]}
+  Group: {fields: [id, name]}
+  ExploreEntry: {fields: [note_id, primary_alias, title, description, tags, pinned, visited_at], relations: [{to: Note, kind: many-to-one, via: note_id}]}
+  Revision:
+    fields: [uuid, note_id, content, patch, title, description, note_type, yjs_state_vector, created_at]
+    relations: [{to: Note, kind: many-to-one, via: note_id}, {to: AuthorshipInfo, kind: one-to-many, via: revision_uuid}, {to: RevisionTag, kind: one-to-many, via: revision_uuid}]
+  AuthorshipInfo: {fields: [revision_uuid, author_id, created_at], relations: [{to: Revision, kind: many-to-one, via: revision_uuid}]}
+  RevisionTag: {fields: [revision_uuid, tag], relations: [{to: Revision, kind: many-to-one, via: revision_uuid}]}
+contracts:
+  note_api:
+    kind: http
+    producer: notes
+    consumers: ["app clients"]
+    idempotency: "note updates carry a version field; stale writes are rejected"
+    rules: [NOTE-R01, NOTE-R02, NOTE-R03, NOTE-R04, NOTE-R05, NOTE-R06, NOTE-R07, NOTE-R08, NOTE-R09, NOTE-R10, NOTE-R11]
+  realtime_collab:
+    kind: event
+    producer: notes
+    consumers: ["realtime editor clients"]
+    idempotency: "Yjs updates are CRDT-merged; replayed updates converge to the same document state"
+    on_failure: "clients resync from the persisted yjs_state_vector snapshot after reconnect"
+    rules: [NOTE-R01, NOTE-R02, NOTE-R03, NOTE-R04, NOTE-R05, NOTE-R06, NOTE-R07, NOTE-R08, NOTE-R09, NOTE-R10, NOTE-R11]
+  permission_api:
+    kind: http
+    producer: access
+    consumers: ["app clients"]
+    idempotency: "permission grants are idempotent per note, user or group"
+    rules: [ACC-R01, ACC-R02, ACC-R03, ACC-R04, ACC-R05, ACC-R06, ACC-R07, ACC-R08, ACC-R09, ACC-R10, ACC-R11]
+  revision_api:
+    kind: http
+    producer: revisions
+    consumers: ["app clients"]
+    idempotency: "revision reads are pure; restores create a new revision rather than mutating history"
+    rules: [REV-R01, REV-R02, REV-R03, REV-R04, REV-R05, REV-R06, REV-R07, REV-R08, REV-R09, REV-R10]
+  explore_api:
+    kind: http
+    producer: explore
+    consumers: ["app clients"]
+    idempotency: "explore listings are read-only projections of note metadata"
+    rules: [EXP-R01, EXP-R02, EXP-R03, EXP-R04, EXP-R05, EXP-R06, EXP-R07, EXP-R08, EXP-R09, EXP-R10]
+external:
+  - "app clients"
+  - "realtime editor clients"
+  - "LDAP directory"
+  - "OIDC identity provider"
+  - "SMTP email server"
+  - "media storage"
+structure: "na: pnpm/turbo monorepo (backend, frontend, commons, database); spec tracks the backend service"

@@ -1,0 +1,89 @@
+domain: flows
+prefix: FLW
+summary: Flow definition validation, creation, revisioned updates, deletion and downstream recomputation.
+patterns: [soft-delete, plugin-architecture, repository, embedded-queue]
+pattern_details:
+  soft-delete:
+    roles:
+      entity: io.kestra.core.models.flows.Flow
+      marker: Flow.toDeleted
+      store: io.kestra.jdbc.repository.AbstractJdbcFlowRepository
+    evidence: ["core/src/main/java/io/kestra/core/models/flows/Flow.java", "jdbc/src/main/java/io/kestra/jdbc/repository/AbstractJdbcFlowRepository.java"]
+    note: "delete writes a revision row with deleted=true; trigger notification reads the last published revision"
+  plugin-architecture:
+    roles:
+      registry: io.kestra.core.plugins.PluginRegistry
+      impl: io.kestra.core.plugins.DefaultPluginRegistry
+      resolver: io.kestra.core.services.FlowService
+    evidence: ["core/src/main/java/io/kestra/core/plugins/PluginRegistry.java", "core/src/main/java/io/kestra/core/services/FlowService.java"]
+    note: "task/trigger/input types resolved from the plugin registry; missing types are auto-installed before validation"
+  repository:
+    roles:
+      repository: io.kestra.core.repositories.FlowRepositoryInterface
+      impls: [io.kestra.jdbc.repository.AbstractJdbcFlowRepository, io.kestra.repository.postgres.PostgresFlowRepository, io.kestra.repository.mysql.MysqlFlowRepository, io.kestra.repository.h2.H2FlowRepository]
+    evidence: ["core/src/main/java/io/kestra/core/repositories/FlowRepositoryInterface.java", "jdbc/src/main/java/io/kestra/jdbc/repository/AbstractJdbcFlowRepository.java"]
+    note: "collection-like interface over flow revisions with per-database JDBC implementations"
+  embedded-queue:
+    roles:
+      queue: io.kestra.core.queues.BroadcastQueueInterface
+      events: [io.kestra.core.events.CrudEvent]
+      consumers: [io.kestra.scheduler.TriggerScheduler]
+    evidence: ["core/src/main/java/io/kestra/core/services/FlowService.java", "queue/src/main/java/io/kestra/queue/", "core/src/main/java/io/kestra/core/events/CrudEvent.java"]
+    note: "flowQueue.emit broadcasts flow revisions in-process so the scheduler and topology recompute react"
+entities:
+  Flow: [id, namespace, tenant_id, revision, source, tasks, triggers, inputs, deleted, concurrency]
+  FlowTopology: [flow_uid, edges, computed_at_revision]
+states:
+  Flow: "draft -> published -> revisioned | soft_deleted"
+permissions:
+  author: [create_flow, update_flow, delete_flow, restore_revision]
+  operator: [read_flow, execute_flow]
+  api_client: [manage_scoped]
+  scheduler: [read_published]
+rules:
+  FLW-R01: A flow with a null or blank YAML source is rejected at creation and update.
+  FLW-R02: Non-draft flows are strictly parsed, rejecting unknown and duplicate properties; drafts may be saved invalid and fail at execution time instead.
+  FLW-R03: Validation parses the source after governance is applied, so a required property supplied by governance keeps the flow valid.
+  FLW-R04: Missing plugin types are best-effort auto-installed before validation; a failed install leaves the invalid-type validation error in place.
+  FLW-R05: A namespace must exist before a flow can be created in it.
+  FLW-R06: Duplicate task ids across the flow are rejected, as are duplicate trigger ids and duplicate input names.
+  FLW-R07: A flow that recursively calls itself through subflow tasks is rejected at validation.
+  FLW-R08: Cyclic dependencies between flows are detected and rejected at save time.
+  FLW-R09: Every update increments the flow revision by one.
+  FLW-R10: Deleting a flow is a soft delete that writes a delete marker; the marker copies a draft's triggers but the scheduler notification uses the last published revision's triggers.
+  FLW-R11: Recreating a flow whose previous revision was soft-deleted emits trigger-created events so scheduler state is rebuilt from nothing.
+  FLW-R12: Create, update and delete each asynchronously recompute the flow topology, recompute trigger events for the scheduler, emit to the flow queue and update concurrency limits.
+  FLW-R13: A topology computation that finishes after a newer flow revision exists is discarded rather than overwriting fresher topology.
+use_cases:
+  FLW-UC01:
+    priority: P1
+    story: Author publishes a valid new flow
+    rules: [FLW-R01, FLW-R02, FLW-R05, FLW-R06, FLW-R12]
+    acceptance:
+      - "Given a blank source, when the author saves, then the request is rejected"
+      - "Given two tasks with the same id, when the author saves a non-draft flow, then validation reports the duplicate id"
+      - "Given a namespace that does not exist, when the author creates the flow, then it is rejected"
+  FLW-UC02:
+    priority: P1
+    story: Author iterates on a flow across revisions
+    rules: [FLW-R09, FLW-R13]
+    acceptance:
+      - "Given a flow at revision 3, when the author updates it, then the stored revision is 4"
+      - "Given a topology computation started before another update, when it finishes after the newer revision was saved, then its result is discarded"
+  FLW-UC03:
+    priority: P1
+    story: Author deletes and recreates a flow with triggers
+    rules: [FLW-R10, FLW-R11]
+    acceptance:
+      - "Given a deleted flow, when the delete marker is written, then the scheduler receives trigger-deleted events for the last published revision's triggers"
+      - "Given a recreated flow after soft deletion, when it is saved, then trigger-created events are emitted so state is rebuilt"
+  FLW-UC04:
+    priority: P2
+    story: Author saves work in progress as a draft
+    rules: [FLW-R02]
+    acceptance:
+      - "Given a syntactically invalid definition, when saved as draft, then it is stored but fails validation at execution time"
+edge_cases:
+  - "A plugin type is not yet installed and auto-install fails offline -> FLW-R04"
+  - "Governance injects a required property absent from the raw source -> FLW-R03"
+  - "Delete marker written for a never-published draft -> FLW-R10"

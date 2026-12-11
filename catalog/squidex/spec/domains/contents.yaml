@@ -1,0 +1,138 @@
+domain: contents
+prefix: CNT
+summary: Content items stored per schema with a current published version and an optional draft
+  version, custom status workflows, scheduled status changes and schema-driven validation.
+patterns: [state-machine, soft-delete, repository]
+pattern_details:
+  state-machine:
+    roles:
+      context: ContentDomainObject
+      states: [Draft, Published, Unpublished]
+      workflow: [DynamicContentWorkflow, WorkflowDefinition, WorkflowStep]
+    evidence: ["backend/src/Squidex.Domain.Apps.Entities/Contents/DomainObject/ContentDomainObject.cs", "backend/src/Squidex.Domain.Apps.Entities/Contents/DynamicContentWorkflow.cs", "backend/src/Squidex.Domain.Apps.Entities/Contents/WorkflowDefinition.cs", "backend/src/Squidex.Domain.Apps.Entities/Contents/DomainObject/Guards/WorkflowExtensions.cs"]
+    note: "per-schema workflow definitions guard status transitions via CheckTransitionAsync"
+  soft-delete:
+    roles:
+      subject: ContentDomainObject
+      flags: [IsDeleted]
+      events: [ContentDeleted, ContentDraftDeleted]
+    evidence: ["backend/src/Squidex.Domain.Apps.Entities/Contents/DomainObject/ContentDomainObject.State.cs", "backend/src/Squidex.Domain.Apps.Entities/Contents/DomainObject/ContentDomainObject.cs"]
+    note: "deletion is an event that flips the snapshot IsDeleted flag; queries filter flagged content"
+  repository:
+    roles:
+      repos: [IContentRepository, IAppRepository, ISchemaRepository]
+      impls: [EFContentRepository, MongoContentRepository]
+    evidence: ["backend/src/Squidex.Domain.Apps.Entities/Contents/Repositories/IContentRepository.cs", "backend/src/Squidex.Data.EntityFramework/", "backend/src/Squidex.Data.MongoDb/"]
+    note: "one repository interface per aggregate with EF Core and MongoDB implementations"
+entities:
+  Content:
+  - id
+  - appId
+  - schemaId
+  - status
+  - currentVersion
+  - newVersion
+  - scheduleJob
+  - version
+  ContentVersion:
+  - status
+  - data
+  ContentData:
+  - fields
+  - fieldValues
+  Workflow:
+  - name
+  - initial
+  - steps
+  - schemaIds
+  - validateOnPublish
+  WorkflowStep:
+  - transitions
+  - color
+  - noUpdate
+  - validate
+states:
+  Content: draft -> published -> archived | draft -> archived
+  ContentVersion: none -> draft -> published
+permissions:
+  admin:
+  - manage_contents_globally
+  team_owner:
+  - manage_app_contents
+  editor:
+  - read_contents_scoped
+  - write_contents_scoped
+  - change_content_status
+  api_client:
+  - permissions_from_role
+  public:
+  - read_published_contents
+rules:
+  CNT-R01: Each content item keeps a current published version and optionally a draft version;
+    creating a draft copies current data into the new version.
+  CNT-R02: Status changes require the AppContentsChangeStatus permission unless scheduled or flagged
+    to skip workflow checks.
+  CNT-R03: Status transitions are validated against the app's workflow definition; default workflow
+    allows Draft to Published or Archived and Published to Draft or Archived.
+  CNT-R04: A content scheduled for a future status change stores a schedule job; the scheduled run
+    reuses the recorded job id and skips re-validation of permission and workflow.
+  CNT-R05: Cancelling a pending schedule or editing content implicitly cancels the scheduled status
+    change.
+  CNT-R06: Changing status to Published validates the editing data against schema rules including
+    required-on-publish fields unless validation is disabled.
+  CNT-R07: Unpublishing or archiving a published content can check referrers so referenced content is
+    not silently broken.
+  CNT-R08: Status change scripts may transform content data; resulting data cannot grant more
+    permissions than the actor holds.
+  CNT-R09: Singleton schemas reject status changes that would violate single-instance semantics.
+  CNT-R10: Unique field values are validated across contents of the same app excluding the content
+    being saved.
+  CNT-R11: Reference fields validate that targets exist and optionally require published status via
+    mustBePublished.
+  CNT-R12: Bulk update commands run as jobs that iterate contents applying patch operations.
+  CNT-R13: Content queries default to published scope for frontend and anonymous clients; unpublished
+    contents require explicit permission or headers.
+use_cases:
+  CNT-UC01:
+    priority: P1
+    story: Editor creates and publishes content
+    rules:
+    - CNT-R01
+    - CNT-R03
+    - CNT-R06
+    - CNT-R10
+    acceptance:
+    - Given write permission, when an editor creates content, then a draft version is stored
+    - Given a valid draft, when status changes to Published, then it becomes the current version
+    - Given a duplicate unique value, when publishing, then validation fails
+  CNT-UC02:
+    priority: P1
+    story: Editor schedules a future publish
+    rules:
+    - CNT-R04
+    - CNT-R05
+    acceptance:
+    - Given a future due time, when status change is requested, then a schedule job is stored
+    - Given a schedule exists, when the content is edited, then the schedule is cancelled
+    - Given the due time arrives, when the job runs, then the status change applies without re-checking workflow
+  CNT-UC03:
+    priority: P1
+    story: Editor unpublishes referenced content
+    rules:
+    - CNT-R07
+    - CNT-R11
+    acceptance:
+    - Given published content referenced by others, when unpublish is requested with referrer check, then blockers are reported
+    - Given a reference requiring published target, when the target is unpublished, then validation fails
+  CNT-UC04:
+    priority: P2
+    story: Anonymous client reads published content
+    rules:
+    - CNT-R13
+    acceptance:
+    - Given published content, when an anonymous client queries, then only published data is returned
+    - Given unpublished content, when an anonymous client queries with default scope, then it is not returned
+edge_cases:
+- A scheduled status job reuses its job id so repeated runs are idempotent -> CNT-R04
+- Status change to the current editing status is a no-op and returns early -> CNT-R03
+- Creating a draft implicitly cancels any pending scheduled update -> CNT-R05

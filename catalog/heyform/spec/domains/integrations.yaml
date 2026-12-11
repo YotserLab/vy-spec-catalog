@@ -1,0 +1,70 @@
+# Integrations: marketplace apps bound to forms, OAuth/API-key auth, delivery records.
+domain: integrations
+prefix: INT
+summary: Third-party apps (Slack, Sheets, etc.) attach to a form and receive each submission asynchronously with reconnect handling.
+patterns: [plugin-architecture, repository, embedded-queue]
+pattern_details:
+  plugin-architecture:
+    roles:
+      registry: apps
+      plugins: [webhook, googlesheets, privatusanalytics]
+      contract: AppDefinition
+      context: AppService
+    evidence: ["packages/server/src/apps/index.ts", "packages/server/src/apps/types.ts", "packages/server/src/service/app.service.ts"]
+    note: "each app is a defineApp descriptor with settings/auth/run registered in a Record keyed by app id"
+  repository:
+    roles:
+      ports: [IntegrationRepository, ConnectionRepository]
+      impls: [MongoIntegrationRepository, PgIntegrationRepository]
+      selector: DATABASE_DIALECT
+    evidence: ["packages/server/src/repository/integration/integration.repository.ts", "packages/server/src/repository/integration/mongo-integration.repository.ts", "packages/server/src/repository/integration/pg-integration.repository.ts"]
+    note: "integration and connection persistence behind abstract repositories with Mongo and Postgres backends"
+  embedded-queue:
+    roles:
+      jobs: [IntegrationQueue]
+      queue: bull
+    evidence: ["packages/server/src/queue/integration-queue.ts"]
+    note: "each submission fans out to an IntegrationQueue job that retries with IntegrationRecord attempts"
+entities:
+  App: [uniqueId, name, category, status, authType, clientId, redirectUri]
+  Integration: [id, formId, appId, config, connectionId, apiKey, apiKeyHint, status]
+  IntegrationConnection: [id, teamId, provider, accountId, scopes, tokenVersion]
+  IntegrationRecord: [integrationId, submissionId, status, attempts, deliveredAt]
+states:
+  Integration: "pending -> active -> disabled | needs_reconnect"
+  App: "pending -> active -> discarded | banned"
+permissions:
+  collaborator: [configure integrations on forms in assigned projects]
+  member: [view integrations of assigned projects]
+  owner: [manage workspace-level connected accounts]
+  respondent: [na: respondents never see integrations]
+rules:
+  INT-R01: "An integration binds exactly one marketplace app to one form; the (formId, appId) pair is unique per form."
+  INT-R02: "Every stored submission queues a delivery job for each active integration of the form."
+  INT-R03: "When an app's OAuth grant is revoked or expired, the integration moves to needs_reconnect and deliveries are held until the account is reconnected."
+  INT-R04: "After reconnect, held records are resent automatically for integrations that became active again."
+  INT-R05: "Apps authenticated by API key store the secret encrypted server-side and only expose a hint to clients."
+  INT-R06: "Delivery records are kept for 30 days and purged by a scheduled job; they let owners inspect what was sent."
+  INT-R07: "A delivery job that finishes after its integration was deleted cannot resurrect records or notifications."
+  INT-R08: "Marketplace apps are moderated: entries move through pending, active, discarded and banned states."
+  INT-R09: "Per-app job options (retry/backoff) come from the app definition, not from user input."
+use_cases:
+  INT-UC01:
+    priority: P1
+    story: Member connects an app to a form
+    rules: [INT-R01, INT-R02]
+    acceptance:
+      - "Given a form without a Slack integration, when the member configures it, then each new submission queues a delivery"
+      - "Given an existing integration for the app, when configured again, then the config updates instead of duplicating"
+  INT-UC02:
+    priority: P2
+    story: Integration recovers after OAuth expiry
+    rules: [INT-R03, INT-R04]
+    acceptance:
+      - "Given a revoked OAuth grant, when a delivery is attempted, then the integration is marked needs_reconnect and the record is held"
+      - "Given the member reconnects the account, when resend runs, then held records are delivered"
+edge_cases:
+  - "Duplicate app on same form -> INT-R01"
+  - "OAuth token revoked mid-flight -> INT-R03"
+  - "Job finishes after integration deleted -> INT-R07"
+  - "API key exposure -> INT-R05"

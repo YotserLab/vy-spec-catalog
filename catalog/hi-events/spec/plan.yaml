@@ -1,0 +1,186 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  backend: "Laravel (PHP) DDD layers: Action -> Handler -> Domain Service -> Repository"
+  frontend: "React server-side rendered storefront and organizer dashboard (TypeScript)"
+  database: "PostgreSQL"
+  queue_cache: "Redis for Laravel queues and cache"
+  storage: "S3-compatible object storage (MinIO in dev) for invoices and uploads, dompdf for invoice PDFs"
+  payments: "Stripe via stripe-php plus organizer-confirmed offline payment methods"
+decisions:
+  D01:
+    decision: "Run order creation, attendee creation and stock updates inside one database transaction behind an event-level lock."
+    because: "Concurrent checkouts must never oversell shared capacity pools (NF01-NF03, ORD-R01)."
+    rejected: "Post-commit counter reconciliation or cache-based availability for writes."
+    accepted_loss: "Checkout throughput is serialized per event."
+    revisit_when: "Event volumes require sharded or eventually-consistent stock."
+  D02:
+    decision: "Derive sold-out and check-in-window states at read time instead of storing them."
+    because: "Derived states cannot drift from the counters that produce them (CAT-R09, CHK-R02)."
+    rejected: "Persisted status flags updated by jobs."
+    accepted_loss: "Every read recomputes availability, requiring indexed counters."
+    revisit_when: "Read latency on hot events demands a materialized cache."
+  D03:
+    decision: "Keep promo usage authoritative as a live order count and update the stored counter only asynchronously."
+    because: "The stored counter drifts under concurrency; the live count is the source of truth (PRM-R03)."
+    rejected: "Trusting the persisted usage counter for validation."
+    accepted_loss: "Promo validation queries orders on each checkout."
+    revisit_when: "Promo checks become a measurable hotspot."
+  D04:
+    decision: "Authorize public check-in endpoints solely by list UUID plus an activation/expiry window."
+    because: "Door staff need frictionless scanning without accounts (CHK-R01, CHK-R02)."
+    rejected: "Authenticated check-in sessions or per-scanner tokens."
+    accepted_loss: "Anyone holding the UUID inside the window can check in attendees."
+    revisit_when: "Organizers request scanner-level accountability."
+data_model:
+  Event:
+    fields: ["id: bigint", "organizer_id: ref User", "status: enum", "currency: string", "title: string", "starts_at: datetime", "ends_at: datetime"]
+    relations:
+      - {to: EventOccurrence, kind: one-to-many, via: event_id}
+      - {to: Product, kind: one-to-many, via: event_id}
+      - {to: CapacityAssignment, kind: one-to-many, via: event_id}
+      - {to: CheckInList, kind: one-to-many, via: event_id}
+      - {to: PromoCode, kind: one-to-many, via: event_id}
+      - {to: Order, kind: one-to-many, via: event_id}
+      - {to: WaitlistEntry, kind: one-to-many, via: event_id}
+  EventOccurrence:
+    fields: ["id: bigint", "event_id: ref Event", "starts_at: datetime", "ends_at: datetime", "status: enum", "capacity: int"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+  Product:
+    fields: ["id: bigint", "event_id: ref Event", "type: enum", "title: string", "is_hidden: bool", "is_hidden_without_promo_code: bool", "sale_start_date: datetime", "sale_end_date: datetime", "waitlist_enabled: bool", "min_per_order: int", "max_per_order: int", "quantity_available: int", "initial_quantity_available: int", "quantity_applies_to: enum"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: ProductPrice, kind: one-to-many, via: product_id}
+      - {to: Attendee, kind: one-to-many, via: product_id}
+      - {to: OrderItem, kind: one-to-many, via: product_id}
+      - {to: WaitlistEntry, kind: one-to-many, via: product_price_id}
+  ProductPrice:
+    fields: ["id: bigint", "product_id: ref Product", "type: enum", "price: decimal", "quantity_available: int", "sale_start_date: datetime", "sale_end_date: datetime"]
+    relations:
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: WaitlistEntry, kind: one-to-many, via: product_price_id}
+      - {to: Attendee, kind: one-to-many, via: product_price_id}
+  CapacityAssignment:
+    fields: ["id: bigint", "event_id: ref Event", "capacity: int", "product_ids: list"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+  Order:
+    fields: ["id: bigint", "event_id: ref Event", "short_id: string", "public_id: string", "session_id: string", "status: enum", "payment_status: enum", "refund_status: enum", "reserved_until: datetime", "currency: string", "promo_code_id: ref PromoCode", "total_before_additions: decimal", "total_tax: decimal", "total_fee: decimal", "total_gross: decimal", "total_refunded: decimal"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: PromoCode, kind: many-to-one, via: promo_code_id}
+      - {to: OrderItem, kind: one-to-many, via: order_id}
+      - {to: OrderRefund, kind: one-to-many, via: order_id}
+      - {to: Attendee, kind: one-to-many, via: order_id}
+      - {to: WaitlistEntry, kind: one-to-many, via: order_id}
+      - {to: AttendeeCheckIn, kind: one-to-many, via: order_id}
+      - {to: QuestionAnswer, kind: one-to-many, via: order_id}
+  OrderItem:
+    fields: ["id: bigint", "order_id: ref Order", "product_id: ref Product", "product_price_id: ref ProductPrice", "quantity: int", "price: decimal", "total_gross: decimal", "purchase_status: enum"]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: ProductPrice, kind: many-to-one, via: product_price_id}
+  OrderRefund:
+    fields: ["id: bigint", "order_id: ref Order", "amount: decimal", "status: enum"]
+    relations:
+      - {to: Order, kind: many-to-one, via: order_id}
+  PromoCode:
+    fields: ["id: bigint", "event_id: ref Event", "code: string", "discount_type: enum", "discount: decimal", "discount_applies_to: enum", "applicable_product_ids: list", "expiry_date: datetime", "max_allowed_usages: int", "order_usage_count: int"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: Order, kind: one-to-many, via: promo_code_id}
+  Attendee:
+    fields: ["id: bigint", "event_id: ref Event", "order_id: ref Order", "product_id: ref Product", "product_price_id: ref ProductPrice", "event_occurrence_id: ref EventOccurrence", "public_id: string", "first_name: string", "last_name: string", "email: string", "status: enum", "ticket_token: string"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: ProductPrice, kind: many-to-one, via: product_price_id}
+      - {to: EventOccurrence, kind: many-to-one, via: event_occurrence_id}
+      - {to: AttendeeCheckIn, kind: one-to-many, via: attendee_id}
+      - {to: QuestionAnswer, kind: one-to-many, via: attendee_id}
+  QuestionAnswer:
+    fields: ["id: bigint", "attendee_id: ref Attendee", "order_id: ref Order", "question_id: string", "answer: string"]
+    relations:
+      - {to: Attendee, kind: many-to-one, via: attendee_id}
+      - {to: Order, kind: many-to-one, via: order_id}
+  CheckInList:
+    fields: ["id: bigint", "event_id: ref Event", "name: string", "uuid: string", "activates_at: datetime", "expires_at: datetime", "product_ids: list"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: AttendeeCheckIn, kind: one-to-many, via: check_in_list_id}
+  AttendeeCheckIn:
+    fields: ["id: bigint", "event_id: ref Event", "check_in_list_id: ref CheckInList", "attendee_id: ref Attendee", "order_id: ref Order", "product_id: ref Product", "event_occurrence_id: ref EventOccurrence", "short_id: string", "ip_address: string", "checked_in_at: datetime"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: CheckInList, kind: many-to-one, via: check_in_list_id}
+      - {to: Attendee, kind: many-to-one, via: attendee_id}
+      - {to: Order, kind: many-to-one, via: order_id}
+      - {to: Product, kind: many-to-one, via: product_id}
+      - {to: EventOccurrence, kind: many-to-one, via: event_occurrence_id}
+  WaitlistEntry:
+    fields: ["id: bigint", "event_id: ref Event", "product_price_id: ref ProductPrice", "event_occurrence_id: ref EventOccurrence", "email: string", "first_name: string", "last_name: string", "status: enum", "position: int", "offer_token: string", "offered_at: datetime", "offer_expires_at: datetime", "order_id: ref Order", "cancel_token: string", "locale: string"]
+    relations:
+      - {to: Event, kind: many-to-one, via: event_id}
+      - {to: ProductPrice, kind: many-to-one, via: product_price_id}
+      - {to: EventOccurrence, kind: many-to-one, via: event_occurrence_id}
+      - {to: Order, kind: many-to-one, via: order_id}
+contracts:
+  public-checkout:
+    kind: http
+    producer: orders
+    consumers: [catalog, promo]
+    idempotency: "new checkout deletes the session's previous unpaid reserved orders before creating the new one (ORD-R02)"
+    rules: "ORD-R01, ORD-R02, ORD-R03, ORD-R04, ORD-R05"
+  payment-webhook:
+    kind: http
+    producer: Stripe
+    consumers: [orders]
+    idempotency: "confirmed payment marks payment_status and completes the order once (ORD-R07)"
+    rules: "ORD-R07"
+  offline-payment-confirmation:
+    kind: http
+    producer: orders
+    consumers: [attendees]
+    idempotency: "staff confirmation marks the latest invoice paid and activates attendees once (ORD-R08)"
+    rules: "ORD-R08, ATT-R04"
+  waitlist-offer:
+    kind: job
+    producer: waitlist
+    consumers: [orders]
+    idempotency: "offers create a real reserved order with offer token; expiry is capped by offer timeout and reserved_until (WLT-R04, ORD-R14)"
+    on_failure: "expired offers are cleaned by a periodic job that releases capacity and reverts entries (WLT-R06)"
+    rules: "WLT-R03, WLT-R04, WLT-R05, WLT-R08, ORD-R14"
+  order-reservation-cleanup:
+    kind: job
+    producer: orders
+    consumers: [waitlist, catalog]
+    idempotency: "only unexpired-grace reservations are touched; released stock returns to availability (ORD-R09)"
+    on_failure: "abandoned/cancelled orders release stock and revert bound waitlist offers (ORD-R10, ORD-R11, WLT-R07)"
+    rules: "ORD-R09, ORD-R10, ORD-R11, WLT-R06, WLT-R07"
+  public-checkin:
+    kind: http
+    producer: checkin
+    consumers: [attendees, orders]
+    idempotency: "duplicate scans return the existing check-in; uniqueness constraint resolves races (CHK-R03)"
+    rules: "CHK-R01, CHK-R02, CHK-R03, CHK-R04, CHK-R05, CHK-R09"
+  attendee-notifications:
+    kind: job
+    producer: attendees
+    consumers: [SMTP mail service]
+    idempotency: "ticket summary and edit notifications sent once per order completion or detail change (ATT-R07, ATT-R09)"
+    on_failure: "failed sends are retried by the queue; invoice marked paid on offline confirmation (ATT-R08)"
+    rules: "ATT-R07, ATT-R08, ATT-R09"
+  invoice-generation:
+    kind: job
+    producer: orders
+    consumers: [S3-compatible object storage]
+    idempotency: "invoice generated once per completed order via dompdf and stored on the public/private disks (ATT-R08)"
+    on_failure: "invoice marked paid later by offline confirmation path (ORD-R08)"
+    rules: "ATT-R08, ORD-R08"
+external:
+  - Stripe
+  - SMTP mail service
+  - S3-compatible object storage
+structure: "backend/ (Laravel, DDD), frontend/ (React SSR), docker/ compose stacks per service, e2e/"

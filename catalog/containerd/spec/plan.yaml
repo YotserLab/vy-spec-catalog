@@ -1,0 +1,185 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go"
+  api: "gRPC services for containers, content, images, snapshots, tasks, leases, events, namespaces, transfer and CRI"
+  metadata_db: "bbolt embedded key-value store"
+  snapshotters: "overlayfs default; native, btrfs, zfs, devmapper and fuse-overlayfs pluggable"
+  runtime: "Runtime v2/v3 shims over ttRPC invoking OCI runtimes such as runc"
+  cri: "CRI plugin exposing RuntimeService and ImageService to kubelet"
+  networking: "CNI invoked by the CRI plugin for pod sandbox networking"
+decisions:
+  D01:
+    decision: "Namespaces as an administrative multi-tenancy boundary only"
+    because: "NF01 and NSP-R02 state namespaces are not a security feature; rejected hard per-namespace isolation; accepted_loss: tenants share the daemon trust domain; revisit_when: stronger isolation is demanded via user namespaces or sandboxed runtimes"
+    rejected: "hard security isolation per namespace"
+    accepted_loss: "namespace separation is administrative, not a security boundary"
+    revisit_when: "multi-tenant isolation requirements emerge"
+  D02:
+    decision: "Content-addressable store verified by digest before commit"
+    because: "NF02 and CNT-R02/CNT-R03 verify size and digest during ingest; rejected mutable blob references; accepted_loss: digest computation cost on ingest; revisit_when: new hash algorithms are needed"
+    rejected: "mutable or unverified blob references"
+    accepted_loss: "every ingest pays digest verification cost"
+    revisit_when: "additional content hash algorithms are required"
+  D03:
+    decision: "Leases plus a conservative background GC scheduler"
+    because: "NF03, NF04 and LSE-R08 keep the metadata database unlocked at least ~98% of the time; rejected eager refcounting only; accepted_loss: garbage accumulates until thresholds trip; revisit_when: storage pressure grows"
+    rejected: "eager reference counting without scheduled GC"
+    accepted_loss: "unreferenced resources linger until GC runs"
+    revisit_when: "disk pressure demands more aggressive collection"
+  D04:
+    decision: "Shim-based runtime delegation over ttRPC"
+    because: "NF07 and RTM-R01 keep containerd from launching containers directly; rejected in-process runtime execution; accepted_loss: one shim process per task group; revisit_when: the runtime v3 API consolidates the shim contract"
+    rejected: "in-process container execution inside the daemon"
+    accepted_loss: "an extra shim process per task or pod group"
+    revisit_when: "Runtime v3 becomes the stable shim API"
+  D05:
+    decision: "CRI plugin owning pod sandbox lifecycle for kubelet"
+    because: "NF05 and CRI-R01/R02 run CNI networking and the pause container before sandbox start; rejected delegating pod semantics to clients; accepted_loss: kubelet compatibility constrains the plugin; revisit_when: the CRI specification changes"
+    rejected: "client-driven pod sandbox assembly"
+    accepted_loss: "CRI must track kubelet expectations exactly"
+    revisit_when: "the upstream CRI spec evolves"
+data_model:
+  Namespace:
+    fields: ["name: string", "labels: map"]
+    relations:
+      - {to: NamespaceLabel, kind: one-to-many, via: name}
+      - {to: PodSandbox, kind: one-to-many, via: namespace}
+  NamespaceLabel:
+    fields: ["key: string", "value: string", "namespace: string"]
+    relations:
+      - {to: Namespace, kind: many-to-one, via: namespace}
+  ContentBlob:
+    fields: ["digest: string", "size: int64", "media_type: string", "ref_count: int"]
+    relations:
+      - {to: IngestRef, kind: one-to-many, via: expected_digest}
+  IngestRef:
+    fields: ["ref: string", "expected_digest: string", "expected_size: int64", "status: enum"]
+    relations:
+      - {to: ContentBlob, kind: many-to-one, via: expected_digest}
+  Snapshot:
+    fields: ["key: string", "kind: enum", "parent: string", "labels: map", "mounts: map[]"]
+    relations:
+      - {to: Snapshot, kind: many-to-one, via: parent}
+      - {to: Container, kind: one-to-many, via: snapshot_key}
+  ImageRecord:
+    fields: ["name: string", "target_descriptor: map", "labels: map", "created_at: timestamp", "updated_at: timestamp"]
+    relations:
+      - {to: ContentBlob, kind: many-to-one, via: target_descriptor}
+  TransferJob:
+    fields: ["operation: enum", "progress: int", "status: enum", "error: string"]
+  RemoteImage:
+    fields: ["ref: string", "descriptor: map", "platform: string"]
+    relations:
+      - {to: TransferJob, kind: many-to-one, via: operation}
+  Lease:
+    fields: ["id: string", "labels: map", "expiration: timestamp", "resource_refs: string[]"]
+    relations:
+      - {to: GCResource, kind: many-to-many, via: resource_refs}
+  GCResource:
+    fields: ["type: string", "labels: map", "refs: string[]"]
+    relations:
+      - {to: Lease, kind: many-to-many, via: refs}
+      - {to: GCScheduler, kind: many-to-one, via: type}
+  GCScheduler:
+    fields: ["pause_threshold: duration", "deletion_threshold: duration", "mutation_threshold: int", "schedule_delay: duration"]
+    relations:
+      - {to: GCResource, kind: one-to-many, via: type}
+  Container:
+    fields: ["id: string", "sandbox_id: string", "name: string", "image: string", "state: enum", "snapshot_key: string", "runtime: string", "spec: map", "labels: map"]
+    relations:
+      - {to: PodSandbox, kind: many-to-one, via: sandbox_id}
+      - {to: Snapshot, kind: many-to-one, via: snapshot_key}
+      - {to: Task, kind: one-to-many, via: container_id}
+      - {to: ImageRecord, kind: many-to-one, via: image}
+  Task:
+    fields: ["container_id: string", "pid: int", "status: enum", "exit_code: int", "io: map"]
+    relations:
+      - {to: Container, kind: many-to-one, via: container_id}
+      - {to: ShimProcess, kind: many-to-one, via: io}
+  PodSandbox:
+    fields: ["id: string", "name: string", "namespace: string", "metadata: map", "linux_netns: string", "state: enum"]
+    relations:
+      - {to: Namespace, kind: many-to-one, via: namespace}
+      - {to: Container, kind: one-to-many, via: sandbox_id}
+  ContainerConfig:
+    fields: ["sandbox_id: string", "name: string", "image: string", "command: string[]", "mounts: map[]", "resources: map"]
+    relations:
+      - {to: PodSandbox, kind: many-to-one, via: sandbox_id}
+  RuntimeHandler:
+    fields: ["type: string", "path: string", "options: map", "platforms: string[]"]
+    relations:
+      - {to: ShimProcess, kind: one-to-many, via: runtime_type}
+  ShimProcess:
+    fields: ["id: string", "runtime_type: string", "socket: string", "task_ids: string[]", "pid: int"]
+    relations:
+      - {to: RuntimeHandler, kind: many-to-one, via: runtime_type}
+      - {to: Task, kind: one-to-many, via: task_ids}
+contracts:
+  containers-api:
+    kind: http
+    producer: lifecycle
+    consumers: [ctr, nerdctl, moby, kubelet]
+    idempotency: "task operations are idempotent per state machine; delete requires STOPPED tasks (LCY-R10)"
+    rules: "LCY-R01, LCY-R03, LCY-R05, LCY-R09, LCY-R10"
+  content-ingest:
+    kind: http
+    producer: content
+    consumers: [ctr, nerdctl, images]
+    idempotency: "content is stored once by digest; duplicate ingest is deduplicated (CNT-R01)"
+    rules: "CNT-R01, CNT-R02, CNT-R03, CNT-R04"
+  image-transfer:
+    kind: job
+    producer: images
+    consumers: [container-registries]
+    idempotency: "unpack is idempotent per snapshotter; pushes skip blobs the registry has (IMG-R09, IMG-R06)"
+    on_failure: "transfer job records status and error; retries resume from recorded progress"
+    rules: "IMG-R06, IMG-R07, IMG-R09, IMG-R12"
+  snapshot-unpack:
+    kind: job
+    producer: content
+    consumers: [images]
+    idempotency: "already-unpacked layers are skipped via snapshot existence checks (IMG-R09)"
+    on_failure: "failed layer unpack aborts the pull; next pull retries from committed snapshots"
+    rules: "CNT-R09, CNT-R10, IMG-R03"
+  task-events:
+    kind: event
+    producer: runtime
+    consumers: [lifecycle, containerd-clients]
+    idempotency: "shim state changes map to typed containerd events (RTM-R07)"
+    on_failure: "shim exit and task state re-reconciled via shim wait; events re-emitted on reconnect"
+    rules: "RTM-R07, LCY-R09"
+  gc-scheduler:
+    kind: job
+    producer: leases
+    consumers: [content, images]
+    idempotency: "GC keeps resources with leases, roots or incoming references (LSE-R11)"
+    on_failure: "scheduler reschedules after schedule_delay; thresholds prevent metadata DB starvation (LSE-R08, LSE-R09)"
+    rules: "LSE-R08, LSE-R09, LSE-R11, CNT-R12"
+  cri-runtime-api:
+    kind: http
+    producer: cri
+    consumers: [kubelet]
+    idempotency: "sandbox and container lifecycle reports status back to kubelet (CRI-R08)"
+    rules: "CRI-R01, CRI-R02, CRI-R03, CRI-R05, CRI-R08"
+  cri-image-service:
+    kind: http
+    producer: cri
+    consumers: [kubelet]
+    idempotency: "image GC driven by kubelet requests; in-use images marked by sandboxes (CRI-R12)"
+    rules: "CRI-R06, CRI-R12"
+  shim-ttprc:
+    kind: event
+    producer: runtime
+    consumers: [lifecycle]
+    idempotency: "shim API version negotiated per connection (RTM-R09)"
+    on_failure: "shim restart reconnects over the socket; task state queried via shim wait"
+    rules: "RTM-R03, RTM-R04, RTM-R07, RTM-R08"
+  namespace-scoping:
+    kind: http
+    producer: namespace
+    consumers: [lifecycle, content, images, cri]
+    idempotency: "every API call requires a namespace context (NSP-R01)"
+    rules: "NSP-R01, NSP-R02, NSP-R04"
+external: ["ctr", "nerdctl", "moby", "kubelet", "container-registries", "containerd-clients", "runc", "crun", "cni-plugins"]
+structure:
+  - "catalog/containerd/spec/"

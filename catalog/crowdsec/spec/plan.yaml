@@ -1,0 +1,121 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  language: "Go single-binary services (LAPI, CAPI/PAPI clients, cscli)"
+  datastore: "Embedded bbolt by default; SQL backends (Postgres/MySQL/SQLite) via the same store interface"
+  api: "REST LAPI for watchers, bouncers and cscli; streaming endpoint for decision pulls"
+  auth: "JWT for machines, SHA-512-hashed API keys for bouncers, optional mTLS auto-registration"
+  hub: "Content-hashed YAML items on the local filesystem with a remote hub index"
+decisions:
+  D01:
+    decision: "Default persistence is an embedded bbolt store behind a database interface, with SQL backends optional"
+    because: "constraints allow bbolt/sqlite/postgres/mysql; an embedded store keeps single-node installs zero-dependency while SQL serves larger fleets"
+    rejected: "Requiring an external database for every installation"
+    accepted_loss: "bbolt is single-writer, so very large decision volumes need the SQL backend"
+    revisit_when: "Decision or alert throughput outgrows embedded storage on target deployments"
+  D02:
+    decision: "Alerts flow through allowlist pre-filtering then profile evaluation that derives decisions in the same request"
+    because: "ALT-R02 to ALT-R08 define the pipeline order; deriving decisions at ingest keeps bouncer pulls read-only"
+    rejected: "Asynchronous decision computation after alert storage"
+    accepted_loss: "Profile evaluation latency is paid on the alert ingestion path"
+    revisit_when: "Profile counts or alert rates make synchronous evaluation a bottleneck"
+  D03:
+    decision: "Bouncers authenticate with hashed API keys (stored SHA-512, shown once) and optionally auto-register via mTLS client certificates"
+    because: "NF02 forbids retrievable plaintext keys; BNC-R02 to BNC-R05 define hash lookup, first-IP binding and mTLS adoption"
+    rejected: "Long-lived bearer tokens or certificate-only auth without API keys"
+    accepted_loss: "A stolen API key remains valid until revoked; there is no per-request rotation"
+    revisit_when: "Deployments require shorter credential lifetimes or per-decision authorization"
+  D04:
+    decision: "Decision pulls are cursor-paginated streams that persist the last delivered position per bouncer"
+    because: "BNC-R08 and DEC-R09 require resumable pulls covering both new decisions by id and expirations by until"
+    rejected: "Full decision table dumps on every pull"
+    accepted_loss: "Stream state adds a cursor column and reconnect logic to every bouncer client"
+    revisit_when: "Push-based decision delivery replaces the pull model"
+  D05:
+    decision: "Hub runtime state is rebuilt by scanning the local filesystem and comparing content hashes against the index"
+    because: "HUB-R07 and HUB-R10 make local edits visible and detect tainted items without a separate registry"
+    rejected: "A central database of installed items as the source of truth"
+    accepted_loss: "Manual file edits outside cscli are interpreted as taints, not ignored"
+    revisit_when: "Hub content needs signed provenance beyond hash comparison"
+data_model:
+  Alert:
+    fields: [id, uuid, machine_id, scenario, scenario_version, scenario_hash, message, source_scope, source_value, events_count, capacity, leakspeed, simulated, kind, started_at, stopped_at, created_at, remediation]
+    relations:
+      - {to: Bouncer, kind: many-to-one, via: machine_id}
+  Profile:
+    fields: [name, filters, decisions, duration_expr, on_success, on_failure]
+    relations: []
+  Bouncer:
+    fields: [id, name, api_key_hash, auth_type, ip_address, revoked, auto_created, last_pull, stream_cursor, bouncer_type, version]
+    relations: []
+  ConsoleCredentials:
+    fields: [login, machine_id, enrolled, token]
+    relations: []
+  CommunityBlocklist:
+    fields: [origin, scenario, decisions, pull_cursor]
+    relations: []
+  AllowlistLink:
+    fields: [id, name, content]
+    relations: []
+  Decision:
+    fields: [id, uuid, scenario, scope, value, type, origin, duration, until, simulated, start_ip, end_ip, ip_size]
+    relations: []
+  AlertDecisionLink:
+    fields: [alert_id, decision_id]
+    relations:
+      - {to: Alert, kind: many-to-one, via: alert_id}
+      - {to: Decision, kind: many-to-one, via: decision_id}
+  HubItem:
+    fields: [type, name, version, state, tainted, tainted_by, belongs_to_collections, local_path, local_version, local_hash]
+    relations:
+      - {to: HubCollection, kind: many-to-many, via: belongs_to_collections}
+  HubCollection:
+    fields: [name, sub_items, dependencies]
+    relations:
+      - {to: HubItem, kind: many-to-many, via: sub_items}
+contracts:
+  alert-ingest:
+    kind: http
+    producer: CrowdSec Agent
+    consumers: [alerts]
+    idempotency: "Re-posting an alert with an existing UUID does not duplicate it (ALT-R12, NF01)"
+    rules: [ALT-R01, ALT-R02, ALT-R03, ALT-R04, ALT-R05, ALT-R12]
+  profile-to-decision:
+    kind: http
+    producer: alerts
+    consumers: [decisions]
+    idempotency: "Matching filters deterministically derive decisions; on_success break makes evaluation order-significant (ALT-R06, ALT-R08)"
+    rules: [ALT-R06, ALT-R07, ALT-R08, ALT-R10]
+  decision-stream:
+    kind: http
+    producer: decisions
+    consumers: [bouncers]
+    idempotency: "Cursor-paginated stream resumes from the persisted position; HEAD requests authenticate without side effects (BNC-R06, DEC-R09)"
+    rules: [DEC-R08, DEC-R09, DEC-R10, BNC-R07, BNC-R08, BNC-R12]
+  alert-notifications:
+    kind: event
+    producer: alerts
+    consumers: [Notification Plugins]
+    idempotency: "Each matching profile forwards once per alert evaluation (ALT-R09)"
+    on_failure: "Plugin delivery failure does not roll back alert storage; the alert remains queryable"
+    rules: [ALT-R09]
+  console-sync:
+    kind: job
+    producer: console-sync
+    consumers: [CrowdSec Console]
+    idempotency: "Pull cursors and randomized intervals make repeated syncs converge without lockstep (CON-R08, CON-R10)"
+    on_failure: "Failed pulls keep persisted cursors and retry on the next randomized interval"
+    rules: [CON-R01, CON-R02, CON-R03, CON-R04, CON-R05, CON-R06, CON-R07, CON-R08, CON-R10]
+  hub-index-fetch:
+    kind: http
+    producer: Hub Index
+    consumers: [hub]
+    idempotency: "Index updates are allowed only before local changes; installs resolve dependencies first (HUB-R04, HUB-R05)"
+    rules: [HUB-R04, HUB-R05, HUB-R09, HUB-R10]
+external:
+  - CrowdSec Agent
+  - CrowdSec Console
+  - PAPI Console
+  - Hub Index
+  - Notification Plugins
+  - cscli
+structure: "Go workspace: pkg/apiserver (LAPI), pkg/capi + pkg/papi (console sync), pkg/hub, cmd/crowdsec + cmd/cscli"

@@ -1,0 +1,231 @@
+# Technical plan: how the spec will be built. Business rules stay in domains/.
+stack:
+  api: "Python Flask REST API (dify-api image)"
+  workers: "Celery workers for indexing, mail and asynchronous tasks"
+  database: "PostgreSQL (dedicated pgvector image available)"
+  cache_queue: "Redis for Celery queues and caching"
+  vector_store: "pluggable: Weaviate, Qdrant, Milvus, Chroma, Elasticsearch, pgvector, pgvecto-rs, Couchbase, OceanBase, Tencent VectorDB"
+  web: "Next.js console (dify-web image)"
+  sandbox: "isolated code-execution sandbox container for code nodes"
+  proxy: "SSRF proxy sidecar guarding outbound HTTP nodes"
+  ingress: "nginx plus certbot; optional plugin daemon for tools"
+decisions:
+  D01:
+    decision: "Flask API plus Celery workers on PostgreSQL/Redis with a pluggable vector store"
+    because: "NF04 requires asynchronous document indexing with visible states and constraints.infra_allowed lists exactly these components"
+    rejected: "A single-process deployment without background workers"
+    accepted_loss: "Operators must run api, worker, db, redis and a vector store"
+    revisit_when: "indexing throughput exceeds worker capacity under constraints.infra_allowed"
+  D02:
+    decision: "Provider credentials stored encrypted at rest and resolved to models at run time"
+    because: "NF02 forbids plaintext credential exposure and PRV-R02 defines encrypted per-name credentials"
+    rejected: "Storing provider secrets in plaintext configuration"
+    accepted_loss: "Credential rotation requires re-encryption of stored config"
+    revisit_when: "key-management requirements outgrow application-level encryption"
+  D03:
+    decision: "Draft and published workflow versions; only published graphs serve end-user traffic"
+    because: "WFL-R02 and WFL-R08 make published versions immutable while drafts autosave safely (WFL-R09)"
+    rejected: "Live-editing the graph that production runs execute"
+    accepted_loss: "An explicit publish step adds friction to iteration"
+    revisit_when: "hot-reload editing of production graphs becomes a requirement"
+  D04:
+    decision: "Workspace multi-tenancy via tenantId filtering on every scoped query"
+    because: "NF01 and WRK-R01 make the workspace the isolation boundary across all domains"
+    rejected: "Schema-per-tenant or database-per-tenant isolation"
+    accepted_loss: "Tenant isolation is enforced in application code, not the datastore"
+    revisit_when: "compliance requires hard storage-level tenant isolation"
+data_model:
+  Workspace:
+    fields: [id, name, plan, status, createdAt]
+    relations:
+      - {to: Member, kind: one-to-many, via: workspaceId}
+      - {to: Invitation, kind: one-to-many, via: workspaceId}
+      - {to: CustomConfig, kind: one-to-one, via: workspaceId}
+      - {to: App, kind: one-to-many, via: tenantId}
+      - {to: Dataset, kind: one-to-many, via: tenantId}
+      - {to: Provider, kind: one-to-many, via: tenantId}
+      - {to: Workflow, kind: one-to-many, via: tenantId}
+      - {to: EndUser, kind: one-to-many, via: tenantId}
+  Member:
+    fields: [id, workspaceId, accountId, role, current]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+      - {to: DatasetPermission, kind: one-to-many, via: accountId}
+  Invitation:
+    fields: [id, workspaceId, email, role, token, expiresAt, status]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+  CustomConfig:
+    fields: [id, workspaceId, keys]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: workspaceId}
+  App:
+    fields: [id, tenantId, name, mode, status, enableSite, enableApi, apiRpm, apiRph, isPublic, workflowId, appModelConfigId, createdBy, createdAt]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: tenantId}
+      - {to: Workflow, kind: one-to-one, via: workflowId}
+      - {to: AppModelConfig, kind: one-to-one, via: appModelConfigId}
+      - {to: AppApiKey, kind: one-to-many, via: appId}
+      - {to: EndUser, kind: one-to-many, via: appId}
+      - {to: Conversation, kind: one-to-many, via: appId}
+      - {to: EndUserToken, kind: one-to-many, via: appId}
+  AppModelConfig:
+    fields: [id, appId, modelId, prePrompt, promptConfig]
+    relations:
+      - {to: App, kind: many-to-one, via: appId}
+      - {to: ProviderModel, kind: many-to-one, via: modelId}
+  AppApiKey:
+    fields: [id, appId, token, lastUsedAt]
+    relations:
+      - {to: App, kind: many-to-one, via: appId}
+  Dataset:
+    fields: [id, tenantId, name, description, permission, indexingTechnique, runtimeMode, createdBy, createdAt]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: tenantId}
+      - {to: DatasetDocument, kind: one-to-many, via: datasetId}
+      - {to: DatasetPermission, kind: one-to-many, via: datasetId}
+  DatasetDocument:
+    fields: [id, datasetId, name, dataSourceType, indexingStatus, displayStatus, tokens, createdAt]
+    relations:
+      - {to: Dataset, kind: many-to-one, via: datasetId}
+      - {to: DocumentSegment, kind: one-to-many, via: documentId}
+  DocumentSegment:
+    fields: [id, documentId, content, status, keywords, indexNodeId]
+    relations:
+      - {to: DatasetDocument, kind: many-to-one, via: documentId}
+  DatasetPermission:
+    fields: [id, datasetId, accountId, hasPermission]
+    relations:
+      - {to: Dataset, kind: many-to-one, via: datasetId}
+      - {to: Member, kind: many-to-one, via: accountId}
+  EndUser:
+    fields: [id, tenantId, appId, sessionId, externalUserId, name, email, lastActiveAt]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: tenantId}
+      - {to: App, kind: many-to-one, via: appId}
+      - {to: Conversation, kind: one-to-many, via: fromEndUserId}
+  Conversation:
+    fields: [id, appId, fromSource, fromEndUserId, name, status, createdAt]
+    relations:
+      - {to: App, kind: many-to-one, via: appId}
+      - {to: EndUser, kind: many-to-one, via: fromEndUserId}
+      - {to: Message, kind: one-to-many, via: conversationId}
+  Message:
+    fields: [id, conversationId, query, answer, messageFiles, feedback, createdAt]
+    relations:
+      - {to: Conversation, kind: many-to-one, via: conversationId}
+  EndUserToken:
+    fields: [id, appId, token, lastUsedAt]
+    relations:
+      - {to: App, kind: many-to-one, via: appId}
+  Provider:
+    fields: [id, tenantId, providerName, providerType, credentialId, isValid, quotaType, quotaLimit, quotaUsed]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: tenantId}
+      - {to: ProviderCredential, kind: many-to-one, via: credentialId}
+      - {to: ProviderModel, kind: one-to-many, via: providerName}
+  ProviderCredential:
+    fields: [id, tenantId, providerName, credentialName, encryptedConfig, credentialSourceType]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: tenantId}
+      - {to: Provider, kind: one-to-many, via: providerName}
+  ProviderModel:
+    fields: [id, tenantId, providerName, modelName, modelType, isValid]
+    relations:
+      - {to: Provider, kind: many-to-one, via: providerName}
+      - {to: AppModelConfig, kind: one-to-many, via: modelId}
+  Workflow:
+    fields: [id, tenantId, appId, type, version, graph, features, createdBy, createdAt]
+    relations:
+      - {to: Workspace, kind: many-to-one, via: tenantId}
+      - {to: App, kind: many-to-one, via: appId}
+      - {to: WorkflowRun, kind: one-to-many, via: workflowId}
+      - {to: WorkflowTrigger, kind: one-to-many, via: workflowId}
+  WorkflowRun:
+    fields: [id, workflowId, tenantId, status, elapsedTime, totalTokens, createdAt]
+    relations:
+      - {to: Workflow, kind: many-to-one, via: workflowId}
+      - {to: Workspace, kind: many-to-one, via: tenantId}
+      - {to: WorkflowNodeExecution, kind: one-to-many, via: nodeId}
+  WorkflowNodeExecution:
+    fields: [id, nodeId, nodeType, status, inputs, outputs, elapsedTime]
+    relations:
+      - {to: WorkflowRun, kind: many-to-one, via: nodeId}
+  WorkflowTrigger:
+    fields: [id, workflowId, nodeId, triggerType, config]
+    relations:
+      - {to: Workflow, kind: many-to-one, via: workflowId}
+      - {to: WorkflowNodeExecution, kind: many-to-one, via: nodeId}
+contracts:
+  llm-invocation:
+    kind: http
+    producer: [apps, workflows]
+    consumers: [providers]
+    idempotency: "each run/node execution is recorded with status, elapsed time and token usage (WFL-R03, WFL-R04)"
+    rules: "Apps and workflows resolve provider models through app model configuration -> APP-R07, PRV-R04, PRV-R05, PRV-R09, WFL-R01"
+  model-catalog:
+    kind: http
+    producer: providers
+    consumers: ["LLM provider endpoints"]
+    idempotency: "model lists are refreshed from upstream; validity flags mark unusable credentials (PRV-R04, PRV-R08)"
+    rules: "Provider credentials are validated against upstream and expose typed models -> PRV-R01, PRV-R02, PRV-R04, PRV-R08"
+  indexing-pipeline:
+    kind: job
+    producer: datasets
+    consumers: ["vector stores"]
+    idempotency: "documents progress through explicit states; pause/resume/restart reprocess safely (KNW-R02, KNW-R03)"
+    on_failure: "indexing failures land in error state with visible status and can be retried (KNW-R02, NF04)"
+    rules: "Documents are parsed, segmented and indexed into the vector store -> KNW-R01, KNW-R02, KNW-R03, KNW-R05, KNW-R06, KNW-R10"
+  knowledge-retrieval:
+    kind: http
+    producer: datasets
+    consumers: [apps, workflows]
+    idempotency: "retrieval reads indexed segments; permissions filter datasets per member (KNW-R04, KNW-R07)"
+    rules: "Segments feed retrieval in general or rag_pipeline mode -> KNW-R04, KNW-R06, KNW-R07, KNW-R08"
+  app-api-access:
+    kind: http
+    producer: endusers
+    consumers: [apps]
+    idempotency: "per-app API keys authenticate calls; rate limits cap rpm/rph per app (APP-R05, APP-R06)"
+    rules: "End users and API clients invoke published apps with tokens -> APP-R04, APP-R05, APP-R06, EUS-R01, EUS-R02, EUS-R08"
+  conversation-history:
+    kind: http
+    producer: endusers
+    consumers: [apps, workflows, providers]
+    idempotency: "conversations group messages per end user and source preserving history (EUS-R03)"
+    rules: "Chat messages store query, answer, files and feedback -> EUS-R03, EUS-R04, EUS-R05, EUS-R06, EUS-R07"
+  workflow-triggers:
+    kind: job
+    producer: workflows
+    consumers: ["webhook callers", "scheduled triggers", "plugin events"]
+    idempotency: "triggers start runs idempotently per configured schedule/webhook event (WFL-R06)"
+    on_failure: "failed node executions mark the run failed and preserve partial outputs (WFL-R05, WFL-R07)"
+    rules: "Triggers start workflow runs outside interactive sessions -> WFL-R03, WFL-R04, WFL-R05, WFL-R06, WFL-R07, WFL-R10"
+  member-invitations:
+    kind: job
+    producer: workspace
+    consumers: ["SMTP mail server"]
+    idempotency: "one invitation row per email+workspace with token and expiry (WRK-R04, WRK-R05)"
+    on_failure: "failed invite email leaves the pending invitation usable via token (WRK-R04)"
+    rules: "Members are invited by email with role and token -> WRK-R03, WRK-R04, WRK-R05, WRK-R06"
+  agent-tooling:
+    kind: http
+    producer: apps
+    consumers: ["plugin daemon", "agent runtime sandbox", "code-execution sandbox"]
+    idempotency: "agent-bound apps run through the roster agent session; sandbox calls are per-execution (APP-R08)"
+    rules: "Agent flows bind apps to a roster agent and session support -> APP-R08, WFL-R01"
+external:
+  - LLM provider endpoints
+  - vector stores
+  - webhook callers
+  - scheduled triggers
+  - plugin events
+  - SMTP mail server
+  - plugin daemon
+  - agent runtime sandbox
+  - code-execution sandbox
+structure:
+  - "api/ Flask REST services"
+  - "api/core workflow and agent orchestration"
+  - "web/ Next.js console"
+  - "docker/ compose topology (api, worker, db, redis, sandbox, proxy, nginx)"

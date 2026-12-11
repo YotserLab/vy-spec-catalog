@@ -1,0 +1,86 @@
+# Cohesive business domain. Max. 15 rules; above that, split the domain.
+domain: errors
+prefix: ERR
+summary: Backend and frontend errors are grouped into deduplicated error groups using fingerprints and embeddings, with lifecycle states and activity logs.
+patterns: [state-machine, repository, strategy]
+pattern_details:
+  state-machine:
+    roles:
+      context: ErrorGroup
+      states: [OPEN, RESOLVED, IGNORED]
+      guard: SnoozedUntil
+    evidence: ["backend/model/model.go", "backend/store/error_groups.go"]
+    note: "state transitions are written by admins or the autoresolver and recorded in ErrorGroupActivityLog"
+  repository:
+    roles:
+      repository: Store
+      aggregates: [ErrorGroup, ErrorObject, ErrorFingerprint, ErrorTag, ErrorGroupActivityLog]
+    evidence: ["backend/store/error_groups.go", "backend/store/error_group_activity_logs.go", "backend/store/store.go"]
+    note: "GORM-backed store methods encapsulate error group persistence and activity logging"
+  strategy:
+    roles:
+      strategy: embeddings.Client
+      impls: [OpenAIClient, HuggingfaceModelClient]
+    evidence: ["backend/embeddings/embeddings.go", "backend/errorgroups/fingerprint.go"]
+    note: "error dedup combines deterministic fingerprints (errorgroups.GetFingerprints) with provider-based embedding similarity"
+entities:
+  ErrorObject: [id, projectId, event, type, url, source, stackTrace, timestamp, environment, serviceName, serviceVersion, fingerprint]
+  ErrorGroup: [id, secureId, projectId, event, type, stackTrace, mappedStackTrace, state, snoozedUntil, environments, serviceName, isPublic]
+  ErrorFingerprint: [id, errorGroupId, fingerprint, score]
+  ErrorTag: [id, title, description, embedding]
+  ErrorGroupActivityLog: [id, errorGroupId, adminId, eventType, eventData]
+states:
+  ErrorGroup: "OPEN -> RESOLVED | IGNORED | snoozed until SnoozedUntil -> OPEN"
+  ErrorObject: "received -> matched to group | new group"
+permissions:
+  admin: [view, resolve, ignore, snooze, reopen, comment, share_public, tag]
+  member: [view, comment]
+rules:
+  ERR-R01: Each ingested error is matched against existing error groups of the same project by fingerprint or embedding similarity before a new group is created.
+  ERR-R02: Error groups deduplicate repeated occurrences; each occurrence is stored as an error object linked to the group with its own timestamp.
+  ERR-R03: An error group has a secure id for shareable URLs and can be made public for unauthenticated access.
+  ERR-R04: Group states are OPEN, RESOLVED and IGNORED; resolving or ignoring logs an activity event with the acting admin or system.
+  ERR-R05: A group can be snoozed until a future time, after which it returns to OPEN.
+  ERR-R06: Stale open errors can be auto-resolved after a configurable number of days without occurrences.
+  ERR-R07: Errors are matched primarily by stack trace fingerprints, with source-mapped stack traces improving grouping accuracy.
+  ERR-R08: Embedding-based matching groups semantically similar errors when enabled at workspace level, using a similarity threshold.
+  ERR-R09: Error tags with embeddings can be suggested or applied to groups to categorize them.
+  ERR-R10: Error groups track first and last occurrence, occurrence frequency and distribution metrics for dashboards.
+  ERR-R11: Errors carry environment and service name/version so groups can be filtered and attributed to deployments.
+  ERR-R12: Error objects support comments and replies visible to the team, similar to session comments.
+  ERR-R13: Error alert matching evaluates each incoming error against enabled project error alerts by query and threshold.
+use_cases:
+  ERR-UC01:
+    priority: P1
+    story: Admin reviews grouped errors for a project
+    rules: [ERR-R01, ERR-R02, ERR-R10]
+    acceptance:
+      - "Given repeated occurrences of the same exception, when errors are ingested, then they are grouped under one error group with occurrence counts"
+  ERR-UC02:
+    priority: P1
+    story: Admin resolves an error group after a fix
+    rules: [ERR-R04]
+    acceptance:
+      - "Given an OPEN error group, when admin marks it resolved, then state becomes RESOLVED and an activity log entry is recorded"
+  ERR-UC03:
+    priority: P2
+    story: Admin snoozes a noisy known issue
+    rules: [ERR-R05]
+    acceptance:
+      - "Given an OPEN error group, when admin snoozes it for a week, then it stays out of the default view until the snooze expires"
+  ERR-UC04:
+    priority: P2
+    story: Admin shares an error group publicly with a customer
+    rules: [ERR-R03]
+    acceptance:
+      - "Given an error group marked public, when an unauthenticated user opens the secure id link, then the group details are visible"
+  ERR-UC05:
+    priority: P3
+    story: Workspace relies on embeddings to catch variant errors
+    rules: [ERR-R08, ERR-R09]
+    acceptance:
+      - "Given embedding grouping enabled, when a new error is semantically similar to an existing group, then it is attached to that group"
+edge_cases:
+  - "error with unmapped or missing stack trace -> ERR-R07"
+  - "group with no occurrences beyond auto-resolve window -> ERR-R06"
+  - "error below embedding similarity threshold -> ERR-R08"
