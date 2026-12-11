@@ -22,6 +22,14 @@
 1. Review the seven newly extracted specs for editorial quality and decide whether any need deeper domain coverage.
 2. Regenerate catalog artifacts with the normal build/index workflow only when intentionally publishing; they were deliberately not regenerated during extraction.
 
+## 2026-12-11 — git zerado + publicado no GitHub
+
+- Histórico zerado por decisão do usuário: commit atômico único `f8c653a` (backup do histórico antigo em `~/Downloads/vy-spec-catalog-history-backup.bundle`)
+- Repo público: https://github.com/YotserLab/vy-spec-catalog (org YotserLab, remote origin, branch main)
+- README reescrito: live site, estrutura real, dev.sh/deploy.sh, CLI
+- deploy.sh criado e testado (build + `wrangler pages deploy` com CLOUDFLARE_ACCOUNT_ID embutida)
+- Badge de versão `v<pkg.version>` no header do site (lê package.json); deploy publicado
+
 ## 2026-12-11 — deploy Cloudflare Pages CONCLUÍDO
 
 - Site no ar: `https://spec-catalog.pages.dev` (200 OK) + custom domain `https://spec-catalog.yotserlab.com` anexado via API (status initializing → SSL/DNS propagando)
