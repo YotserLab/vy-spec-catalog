@@ -8,7 +8,7 @@ Curated database of machine-verifiable **vy-spec** specifications extracted from
 
 ## What's inside
 
-Each of the **371 catalog entries** is a reverse-engineered, machine-verifiable spec of a real open-source project (Airbyte, Kubernetes, Supabase, n8n, Odoo…), written in the [vy-spec](https://github.com/c4tom/vy-spec) format:
+Each of the **371 catalog entries** is a reverse-engineered, machine-verifiable spec of a real open-source project (Airbyte, Kubernetes, Supabase, n8n, Odoo…), written in the [vy-spec](https://github.com/YotserLab/vy-spec) format:
 
 - `spec.yaml` — vision, users, scope, non-functional requirements, constraints, assumptions
 - `domains/*.yaml` — entities, states, permissions, business rules and Given/When/Then acceptance scenarios
